@@ -697,6 +697,7 @@ impl HyperliquidDataClient {
 
         self.session_tasks.spawn(async move {
             log::debug!("Hyperliquid WebSocket consumption loop started");
+            let mut snapshots = SnapshotTimes::default();
 
             loop {
                 tokio::select! {
@@ -706,6 +707,9 @@ impl HyperliquidDataClient {
                     }
                     msg_opt = ws_client.next_event() => {
                         if let Some(msg) = msg_opt {
+                            if !snapshots.accept(&msg) {
+                                continue;
+                            }
                             if let Some((channel, instrument_id, ts_event)) =
                                 stream_health_update(&msg)
                             {
@@ -2166,6 +2170,31 @@ impl MarketDataChannel {
 
 type MarketDataStreamKey = (MarketDataChannel, InstrumentId);
 
+// Ordinary l2Book messages replace the entire book. Nautilus applies even
+// older snapshots but keeps the highest ts_last, which would make stale
+// contents look current. Fence them before the cache and freshness gates.
+#[derive(Default)]
+struct SnapshotTimes(AHashMap<MarketDataStreamKey, UnixNanos>);
+
+impl SnapshotTimes {
+    fn accept(&mut self, msg: &NautilusWsMessage) -> bool {
+        if matches!(msg, NautilusWsMessage::Reconnected) {
+            self.0.clear();
+        }
+        // Only the independent full-image channels are tracked here. Never
+        // discard a compact delta: its own sequence/recovery tracker owns it.
+        let Some((channel, id, at)) = stream_health_update(msg) else {
+            return true;
+        };
+        let latest = self.0.entry((channel, id)).or_insert(at);
+        if at < *latest {
+            return false;
+        }
+        *latest = at;
+        true
+    }
+}
+
 #[derive(Clone, Debug)]
 struct MarketDataStreamHealth {
     last_receive_at: Instant,
@@ -3245,6 +3274,35 @@ mod tests {
                 .expect("quote event");
             assert!(!quote_event.quote_is_fresh);
         }
+    }
+
+    #[rstest]
+    fn snapshot_time_fence_is_per_market_and_channel_and_resets_on_reconnect() {
+        let mut times = SnapshotTimes::default();
+        let deltas = stub_deltas();
+        let id = deltas.instrument_id;
+        let book = |ts: u64| {
+            let mut d = deltas.clone();
+            d.ts_event = ts.into();
+            NautilusWsMessage::Deltas(d)
+        };
+        let quote = |instrument_id, ts: u64| {
+            NautilusWsMessage::Quote(QuoteTick {
+                instrument_id,
+                ts_event: ts.into(),
+                ..QuoteTick::default()
+            })
+        };
+        assert!(times.accept(&book(200)));
+        assert!(times.accept(&quote(id, 150)));
+        assert!(!times.accept(&book(100)));
+        assert!(!times.accept(&book(199)));
+        assert!(times.accept(&book(200)));
+        assert!(!times.accept(&quote(id, 149)));
+        assert!(times.accept(&quote(InstrumentId::from("OTHER.HYPERLIQUID"), 100)));
+        assert!(times.accept(&NautilusWsMessage::Reconnected));
+        assert!(times.accept(&book(100)));
+        assert!(times.accept(&quote(id, 100)));
     }
 
     #[rstest]

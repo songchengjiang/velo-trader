@@ -193,6 +193,7 @@ pub(super) fn execute_strategy_query(
                     execution_connected: false,
                     last_error: None,
                     nuke_task: None,
+                    execution_health: None,
                 }),
                 StrategyQuery::Risk => serde_json::to_value(RiskStatus::default()),
                 _ => {

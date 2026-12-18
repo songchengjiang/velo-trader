@@ -119,7 +119,15 @@ impl Dataset {
             let (a, b) = catalog.bounds(id)?;
             start = start.max(a);
             end = end.min(b);
-            for (source, interval_ms) in catalog.streams(id)? {
+            let streams = catalog.streams(id)?;
+            if run.is_some_and(|r| r.queue_position) {
+                ensure!(
+                    streams.contains(&(Source::L2Book, None))
+                        && streams.contains(&(Source::Trades, None)),
+                    "queue_position requires both L2 and trades for {id}"
+                );
+            }
+            for (source, interval_ms) in streams {
                 required.push(RequiredSource {
                     instrument: id.to_string(),
                     source,

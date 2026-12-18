@@ -14,8 +14,10 @@
 //! 5. `HyperliquidDataClient` stale-stream / disconnect `OrderGate` signaling and
 //!    `CryptoPerpetual.info["maxLeverage"]`.
 
+pub(crate) mod address_quota;
+
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -30,7 +32,7 @@ use nautilus_model::{
     data::MarkPriceUpdate,
     enums::{OrderSide, OrderType, TrailingOffsetType, TriggerType},
     events::AccountState,
-    identifiers::{AccountId, ClientId, InstrumentId},
+    identifiers::{AccountId, ClientId, InstrumentId, Venue},
     instruments::{Instrument, InstrumentAny},
     orders::{Order, OrderAny},
     reports::{ExecutionMassStatus, OrderStatusReport},
@@ -107,6 +109,8 @@ pub struct AccountSnapshot {
     pub account: AccountState,
     pub equity: Decimal,
     pub marks: Vec<MarkPriceUpdate>,
+    /// Exchange-reported liquidation prices for all DEXes in this complete read.
+    pub liquidation_prices: HashMap<InstrumentId, Decimal>,
 }
 
 #[derive(Debug)]
@@ -115,11 +119,60 @@ struct StartupRead {
     candidate: Option<(u64, AccountSnapshot)>,
 }
 
+/// Matched private account data. A mark is derived from the same position
+/// value and signed size as the liquidation price, even for quote-only runs.
+#[derive(Debug, Default)]
+pub struct LiquidationSnapshot {
+    pub prices: HashMap<InstrumentId, Decimal>,
+    pub marks: HashMap<InstrumentId, Decimal>,
+    pub ts_ns: u64,
+}
+
 #[derive(Debug)]
 struct PositionCheck {
     generation: u64,
     revision: u64,
-    positions: Vec<(ustr::Ustr, Decimal)>,
+    ts_ns: u64,
+    positions: Vec<(ustr::Ustr, Decimal, Decimal, Decimal)>,
+}
+
+#[derive(Debug, Default)]
+struct PendingPositionChecks {
+    discrepancy: Option<Arc<PositionCheck>>,
+    liquidations: Option<Arc<PositionCheck>>,
+    last_time: Option<(u64, u64)>,
+}
+
+impl PositionCheck {
+    fn matches_cache(
+        &self,
+        cache: &Cache,
+        account: AccountId,
+        venue: Venue,
+        mut snapshot: Option<&mut LiquidationSnapshot>,
+    ) -> bool {
+        let mut delta = HashMap::with_capacity(self.positions.len());
+        for &(coin, qty, price, mark) in &self.positions {
+            if delta.insert(coin, (qty, price, mark)).is_some() {
+                return false;
+            }
+        }
+        for p in cache.positions_open_refs(Some(&venue), None, None, Some(&account), None) {
+            let Some(inst) = cache.instrument(&p.instrument_id) else {
+                return false;
+            };
+            let coin = inst.raw_symbol().inner();
+            if matches!(inst, InstrumentAny::CryptoPerpetual(_)) && !coin.contains(':') {
+                let (qty, price, mark) = delta.entry(coin).or_default();
+                *qty -= p.signed_decimal_qty();
+                if let Some(out) = snapshot.as_deref_mut() {
+                    out.prices.insert(p.instrument_id, *price);
+                    out.marks.insert(p.instrument_id, *mark);
+                }
+            }
+        }
+        delta.values().all(|(qty, _, _)| qty.is_zero())
+    }
 }
 
 /// Shared safety gates governing order submission and cancellations on one execution client.
@@ -140,10 +193,13 @@ pub struct HyperliquidExecutionGates {
     pub dms_armed: Arc<AtomicBool>,
     /// Wakes the DMS refresh loop immediately after a WebSocket reconnect.
     pub dms_rearm: Arc<tokio::sync::Notify>,
+    pub(crate) dms_refresh_failures: Arc<AtomicU64>,
+    pub(crate) address_quota: Arc<address_quota::AddressQuota>,
+    recovering_since_ms: Arc<AtomicU64>,
     // Only needed between generate_mass_status and the first Running notification.
     startup: Arc<RwLock<Option<StartupRead>>>,
     private_revision: Arc<AtomicU64>,
-    position_check: Arc<RwLock<Option<PositionCheck>>>,
+    position_check: Arc<RwLock<PendingPositionChecks>>,
 }
 
 impl Default for HyperliquidExecutionGates {
@@ -166,6 +222,11 @@ impl HyperliquidExecutionGates {
             latest_equity_usdc: Arc::new(RwLock::new(None)),
             dms_armed: Arc::new(AtomicBool::new(false)),
             dms_rearm: Arc::default(),
+            dms_refresh_failures: Arc::default(),
+            address_quota: Arc::default(),
+            recovering_since_ms: Arc::new(AtomicU64::new(
+                nautilus_core::time::get_atomic_clock_realtime().get_time_ms(),
+            )),
             startup: Arc::default(),
             private_revision: Arc::default(),
             position_check: Arc::default(),
@@ -206,16 +267,39 @@ impl HyperliquidExecutionGates {
     pub(crate) fn note_positions(&self, state: &crate::http::models::ClearinghouseState) {
         // Keep updates during startup and reconnect too. Position quantities
         // can change before the corresponding fill or balance update arrives.
-        if self.opening.requires_account_snapshot() {
-            *self.position_check.write() = Some(PositionCheck {
-                generation: self.connection.state().generation,
+        let connection = self.connection.state();
+        if connection.ready && self.opening.requires_account_snapshot() {
+            let check = Arc::new(PositionCheck {
+                ts_ns: state.time.and_then(|ms| ms.checked_mul(1_000_000)).unwrap_or_default(),
+                generation: connection.generation,
                 revision: self.private_revision(),
                 positions: state
                     .asset_positions
                     .iter()
-                    .map(|row| (row.position.coin, row.position.szi))
+                    .map(|row| &row.position)
+                    .filter(|p| !p.coin.contains(':'))
+                    .map(|p| {
+                        (
+                            p.coin,
+                            p.szi,
+                            p.liquidation_px.unwrap_or_default().max(Decimal::ZERO),
+                            p.position_value.checked_div(p.szi.abs()).unwrap_or_default(),
+                        )
+                    })
                     .collect(),
             });
+            let mut pending = self.position_check.write();
+            if let Some(time) = state.time {
+                if pending.last_time.is_some_and(|(generation, previous)| {
+                    generation == connection.generation && time < previous
+                }) {
+                    return;
+                }
+                pending.last_time = Some((connection.generation, time));
+            }
+            pending.discrepancy = Some(Arc::clone(&check));
+            pending.liquidations = Some(check);
+            drop(pending);
             self.account_activity.notify_one();
         }
     }
@@ -224,9 +308,9 @@ impl HyperliquidExecutionGates {
         &self,
         cache: &Cache,
         account: AccountId,
-        venue: nautilus_model::identifiers::Venue,
+        venue: Venue,
     ) -> bool {
-        let Some(check) = self.position_check.write().take() else {
+        let Some(check) = self.position_check.write().discrepancy.take() else {
             return false;
         };
         if check.generation != self.connection.state().generation
@@ -234,17 +318,38 @@ impl HyperliquidExecutionGates {
         {
             return false;
         }
-        let mut delta: std::collections::HashMap<_, _> = check.positions.into_iter().collect();
-        for p in cache.positions_open_refs(Some(&venue), None, None, Some(&account), None) {
-            let Some(inst) = cache.instrument(&p.instrument_id) else {
-                return true;
-            };
-            let coin = inst.raw_symbol().inner();
-            if matches!(inst, InstrumentAny::CryptoPerpetual(_)) && !coin.contains(':') {
-                *delta.entry(coin).or_default() -= p.signed_decimal_qty();
-            }
+        !check.matches_cache(cache, account, venue, None)
+    }
+
+    /// Consume the latest default-DEX prices independently of discrepancy
+    /// checks. Merge by instrument: zero clears an unavailable price, and
+    /// absence carries no information about positions on any named DEX.
+    pub fn take_liquidation_snapshot(
+        &self,
+        cache: &Cache,
+        account_id: AccountId,
+        venue: Venue,
+    ) -> Option<LiquidationSnapshot> {
+        let check = self.position_check.write().liquidations.take()?;
+        let current = || {
+            let conn = self.connection.state();
+            conn.ready
+                && conn.generation == check.generation
+                && self.private_revision() == check.revision
+        };
+        let mut snapshot = LiquidationSnapshot { ts_ns: check.ts_ns, ..Default::default() };
+        if !current()
+            || !check.matches_cache(cache, account_id, venue, Some(&mut snapshot))
+            || !current()
+        {
+            return None;
         }
-        delta.values().any(|v| !v.is_zero())
+        // Do not publish an older update if a newer one arrived during the cache read.
+        self.position_check
+            .read()
+            .liquidations
+            .is_none()
+            .then_some(snapshot)
     }
 
     /// Release startup reports only once the engine and risk gate have applied them.
@@ -257,6 +362,39 @@ impl HyperliquidExecutionGates {
     #[must_use]
     pub fn is_dms_armed(&self) -> bool {
         self.dms_armed.load(std::sync::atomic::Ordering::Acquire) && self.opening.dms_ready()
+    }
+
+    /// Account-local telemetry. Does not acquire transport permits or issue requests.
+    #[must_use]
+    pub fn execution_health(&self) -> Value {
+        let now = nautilus_core::time::get_atomic_clock_realtime().get_time_ms();
+        let connection = self.connection.state();
+        let recovery = self.recovery.state();
+        let since = if recovery.ready {
+            recovery.opened_ns / 1_000_000
+        } else {
+            self.recovering_since_ms.load(Ordering::Acquire)
+        };
+        let dms = self.opening.dms_deadline();
+        serde_json::json!({
+            "connected": connection.ready,
+            "connection_generation": connection.generation,
+            "opening_ready": connection.ready && recovery.ready && self.opening.state().ready
+                && self.address_quota.normal_ready(),
+            "account_snapshot_current": self.opening.account_snapshot_current(),
+            "recovery": {
+                "ready": recovery.ready,
+                "generation": recovery.generation,
+                "age_ms": now.saturating_sub(since),
+            },
+            "dms": {
+                "configured": dms.is_some(),
+                "armed": self.is_dms_armed(),
+                "deadline_ms": dms.filter(|&value| value != 0),
+                "refresh_failures": self.dms_refresh_failures.load(Ordering::Relaxed),
+            },
+            "address_quota": self.address_quota.health(),
+        })
     }
 
     /// Updates the latest true account equity snapshot in USDC.
@@ -287,7 +425,12 @@ impl HyperliquidExecutionGates {
     /// Marks the connection and recovery gates closed immediately upon disconnect.
     pub fn mark_disconnected(&self) {
         self.connection.close();
-        self.recovery.close();
+        self.mark_recovering();
+        if self.opening.dms_deadline().is_some() {
+            // A previous connection's acknowledgement cannot authorize a new opening.
+            // Keep dms_armed for graceful disarm of a possibly live venue timer.
+            self.opening.set_dms_deadline(0);
+        }
     }
 
     /// Marks execution reconciliation complete, opening the recovery gate on its current generation.
@@ -297,6 +440,10 @@ impl HyperliquidExecutionGates {
 
     /// Closes the recovery gate until reconciliation completes.
     pub fn mark_recovering(&self) {
+        self.recovering_since_ms.store(
+            nautilus_core::time::get_atomic_clock_realtime().get_time_ms(),
+            Ordering::Release,
+        );
         self.recovery.close();
     }
 
@@ -475,10 +622,15 @@ impl HyperliquidExecutionHandle {
         pre_send_guard: Option<OrderGuard>,
     ) -> HyperliquidResult<HyperliquidExchangeResponse> {
         let ws = match action {
-            HyperliquidExchangeAction::TwapPlace { twap } => {
+            HyperliquidExchangeAction::Order { .. }
+            | HyperliquidExchangeAction::Modify { .. }
+            | HyperliquidExchangeAction::BatchModify { .. }
+            | HyperliquidExchangeAction::TrailingStop { .. }
+            | HyperliquidExchangeAction::TwapPlace { .. } => {
+                let opens = crate::websocket::client::opens_exposure(action);
                 let mut guard = self
                     .gates
-                    .acquire_order_guard(!twap.reduce_only)
+                    .acquire_order_guard(opens)
                     .map_err(crate::http::error::Error::OrderNotSent)?;
                 if let Some(book_guard) = pre_send_guard {
                     guard.extend(&book_guard);
@@ -487,14 +639,11 @@ impl HyperliquidExecutionHandle {
                         .map_err(crate::http::error::Error::OrderNotSent)?;
                 }
                 let mut ws = self.ws_client.clone().with_order_guard(guard);
-                if !twap.reduce_only {
+                if opens {
                     ws = ws.with_opening_guard(OrderGuard::acquire([self.gates.opening.clone()]));
                 }
                 ws
             }
-            HyperliquidExchangeAction::TrailingStop { reduce_only, .. } => self
-                .guarded_ws_for_order(!*reduce_only)
-                .map_err(crate::http::error::Error::OrderNotSent)?,
             _ => self
                 .guarded_ws_for_action()
                 .map_err(crate::http::error::Error::OrderNotSent)?,

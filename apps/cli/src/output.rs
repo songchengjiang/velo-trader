@@ -405,6 +405,7 @@ fn write_recovery_status(out: &mut impl Write, r: &RecoveryStatus) -> io::Result
         r.state, r.account_configured, r.execution_connected
     )?;
     opt_ln!(out, "last_error", &r.last_error);
+    opt_ln!(out, "execution_health", &r.execution_health);
     if r.native_unconfirmed_count > 0 {
         writeln!(
             out,
@@ -431,11 +432,20 @@ fn write_risk_status(out: &mut impl Write, r: &RiskStatus) -> io::Result<()> {
         "risk | paused={} | open_orders={}",
         r.paused, r.open_orders_count
     )?;
+    if r.recovering {
+        writeln!(out, "  recovering=true")?;
+    }
+    opt_ln!(out, "halt_reason", &r.halt_reason);
     opt_ln!(out, "max_order_notional", r.max_order_notional);
     opt_ln!(out, "max_market_exposure", r.max_market_exposure);
     opt_ln!(out, "max_account_exposure", r.max_account_exposure);
     opt_ln!(out, "max_adverse_price_bps", r.max_adverse_price_bps);
     opt_ln!(out, "max_spread_bps", r.max_spread_bps);
+    opt_ln!(
+        out,
+        "min_liquidation_buffer_bps",
+        r.min_liquidation_buffer_bps
+    );
     opt_ln!(out, "max_daily_loss", r.max_daily_loss);
     if let Some(v) = r.max_drawdown_pct {
         writeln!(out, "  max_drawdown_pct: {v}%")?;
@@ -462,6 +472,17 @@ fn write_risk_status(out: &mut impl Write, r: &RiskStatus) -> io::Result<()> {
             s.max_market_exposure,
             s.max_open_orders
         )?;
+        opt_ln!(out, "halt_reason", &s.halt_reason);
+        if s.max_daily_loss.is_some() || s.max_consecutive_rejections.is_some() {
+            writeln!(
+                out,
+                "    daily_pnl={} max_daily_loss={:?} consecutive_rejections={} max_consecutive_rejections={:?}",
+                s.daily_pnl,
+                s.max_daily_loss,
+                s.consecutive_rejections,
+                s.max_consecutive_rejections
+            )?;
+        }
     }
     Ok(())
 }
@@ -534,6 +555,29 @@ fn write_strategy_runs(out: &mut impl Write, runs: &[StrategyStatus]) -> io::Res
             s.trades_processed,
             s.bars_processed
         )?;
+        if let Some(m) = &s.metrics {
+            writeln!(
+                out,
+                "    queue_peak={} query_conflicts={} timeouts={} snapshot_hits={} denied={} rejected={} pending_acks={} untracked={}",
+                m.queue_high_water,
+                m.query_conflicts,
+                m.query_timeouts,
+                m.snapshot_hits,
+                m.local_denials,
+                m.rejections,
+                m.pending_acks,
+                m.untracked
+            )?;
+            for (stage, h) in &m.latency {
+                if h.count != 0 {
+                    writeln!(
+                        out,
+                        "    {stage} (us) n={} p50={} p95={} p99={} max={}",
+                        h.count, h.p50_us, h.p95_us, h.p99_us, h.max_us
+                    )?;
+                }
+            }
+        }
         if let Some(err) = &s.last_error {
             writeln!(out, "    error: {err}")?;
         }

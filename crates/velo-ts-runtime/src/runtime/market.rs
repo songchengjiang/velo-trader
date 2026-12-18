@@ -41,6 +41,7 @@ struct WorkerView {
     instruments: HashMap<InstrumentId, InstrumentInfo>,
     aliases: HashMap<String, Option<InstrumentId>>,
     quotes: HashMap<InstrumentId, QuoteTick>,
+    delta_instruments: HashSet<InstrumentId>,
     freshness: Option<Duration>,
 }
 
@@ -86,6 +87,12 @@ impl LocalMarket {
                 .collect(),
             aliases,
             quotes: HashMap::new(),
+            delta_instruments: session
+                .instrument_table
+                .iter()
+                .zip(&session.subscriptions)
+                .filter_map(|(&id, s)| s.book_deltas.then_some(id))
+                .collect(),
             freshness: seed.freshness,
         });
         for q in seed.quotes {
@@ -139,7 +146,15 @@ impl LocalMarket {
                 deferred.frame = None;
             }
         }
-        if source == InputGap::BookDeltas {
+        // Reconnect invalidates all books. Only consumers of raw deltas have
+        // a continuity check to wait for. Snapshot-only workers resync on
+        // the next managed image after the connection gate reopens.
+        if source == InputGap::BookDeltas
+            && self
+                .worker
+                .as_ref()
+                .is_none_or(|w| w.delta_instruments.contains(&id))
+        {
             self.awaiting_book.insert(id);
         }
         if source == InputGap::Quote
@@ -254,6 +269,40 @@ mod tests {
     use nautilus_model::types::{Price, Quantity};
 
     use super::*;
+
+    #[test]
+    fn only_delta_subscribers_wait_for_raw_book_resync_after_reconnect() {
+        let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        for book_deltas in [false, true] {
+            let session = Session::single(
+                id,
+                velo_command::strategy::StrategyMarketCallbacks {
+                    quote: true,
+                    book_deltas,
+                    ..Default::default()
+                },
+            );
+            let mut market = LocalMarket::default();
+            market
+                .bind(&session, StrategyMarketSnapshot::default())
+                .unwrap();
+            let image = BookSnapshot {
+                instrument_id: id,
+                bids: vec![(100.0, 1.0), (99.0, 2.0)],
+                asks: vec![(101.0, 1.0), (102.0, 2.0)],
+                ts_ms: 1,
+            };
+            market.update_book(image.clone());
+            market.gap(id, InputGap::Quote);
+            market.gap(id, InputGap::BookDeltas);
+            assert!(market.book(id).is_none());
+            market.update_book(image.clone());
+            assert_eq!(market.book(id).is_some(), !book_deltas);
+            market.book_in_sync(id);
+            market.update_book(image);
+            assert_eq!(market.book(id).unwrap().asks.len(), 2);
+        }
+    }
 
     #[test]
     fn deferred_depth_is_read_only_on_demand_and_scoped_to_one_delivery() {

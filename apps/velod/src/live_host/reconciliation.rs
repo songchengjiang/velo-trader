@@ -421,6 +421,8 @@ impl LiveNodeContext {
         }
         self.risk_gate
             .on_equity_at(snapshot.equity, account.ts_event.as_millis());
+        self.risk_gate
+            .set_liquidation_prices(snapshot.liquidation_prices);
         self.apply_twap_snapshot(twaps);
         gates.confirm_account_snapshot(generation);
         Ok(())

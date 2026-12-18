@@ -296,7 +296,8 @@ fn run_headless_backtest_json(args: &[&str]) -> Value {
 
 struct MockLiveState {
     settlement: tokio::sync::watch::Sender<Value>,
-    btc_ask: tokio::sync::watch::Sender<(u64, bool)>,
+    btc_quote: tokio::sync::watch::Sender<(u64, u64)>,
+    btc_book: tokio::sync::watch::Sender<(u64, u64)>,
     btc_mark: tokio::sync::watch::Sender<u64>,
     book_reads: AtomicUsize,
     charge_taker: std::sync::atomic::AtomicBool,
@@ -307,6 +308,19 @@ struct MockLiveState {
     history_reads: AtomicUsize,
     current_qty: std::sync::Mutex<Option<&'static str>>,
     report_flat: tokio::sync::Notify,
+}
+
+impl MockLiveState {
+    fn btc_tick(&self, ask: u64, send_bbo: bool) {
+        let frame = (
+            ask,
+            nautilus_core::time::get_atomic_clock_realtime().get_time_ms(),
+        );
+        if send_bbo {
+            self.btc_quote.send_replace(frame);
+        }
+        self.btc_book.send_replace(frame);
+    }
 }
 
 async fn spawn_minimal_mock_http(
@@ -537,7 +551,9 @@ async fn spawn_minimal_mock_ws(
                     return;
                 };
                 let mut settlement = state.settlement.subscribe();
-                let mut asks = state.btc_ask.subscribe();
+                let mut quotes = state.btc_quote.subscribe();
+                let mut books = state.btc_book.subscribe();
+                let level = |px: u64| json!({"px":px.to_string(),"sz":"0.50000","n":1});
                 let mut marks = state.btc_mark.subscribe();
                 let mut btc_streams = std::collections::HashSet::<String>::new();
                 let mut resting_order = None;
@@ -548,21 +564,21 @@ async fn spawn_minimal_mock_ws(
                             Some(Ok(msg)) => msg,
                             _ => break,
                         },
-                        Ok(()) = asks.changed(), if btc_streams.contains("bbo") && btc_streams.contains("l2Book") => {
-                            let (ask, send_bbo) = *asks.borrow_and_update();
-                            let time = nautilus_core::time::get_atomic_clock_realtime().get_time_ms();
-                            let level = |px: u64| json!({"px":px.to_string(),"sz":"0.50000","n":1});
+                        Ok(()) = quotes.changed(), if btc_streams.contains("bbo") => {
+                            let (ask, time) = *quotes.borrow_and_update();
                             let bbo = json!({"channel":"bbo","data":{
                                 "coin":"BTC","time":time,"bbo":[level(ask - 1),level(ask)]
                             }});
+                            ws.send(Message::Text(bbo.to_string().into())).await.unwrap();
+                            continue;
+                        }
+                        Ok(()) = books.changed(), if btc_streams.contains("l2Book") => {
+                            let (ask, time) = *books.borrow_and_update();
                             let book = json!({"channel":"l2Book","data":{
                                 "coin":"BTC","time":time,"levels":[
                                     [level(ask - 1),level(ask - 2)],[level(ask),level(ask + 1)]
                                 ]
                             }});
-                            if send_bbo {
-                                ws.send(Message::Text(bbo.to_string().into())).await.unwrap();
-                            }
                             ws.send(Message::Text(book.to_string().into())).await.unwrap();
                             continue;
                         }
@@ -1065,21 +1081,41 @@ async fn recv_accepted_signatures(
     sigs
 }
 
-async fn mock_live_host(
-    btc_position: Option<&'static str>,
-    partial_order: bool,
-    max_order_notional: Option<Decimal>,
-    max_market_exposure: Option<Decimal>,
-) -> (
+type MockHost = (
     LiveNodeHost,
     TempDir,
     tokio::task::JoinHandle<()>,
     tokio::task::JoinHandle<()>,
     Arc<MockLiveState>,
-) {
+);
+
+async fn mock_live_host(
+    btc_position: Option<&'static str>,
+    partial_order: bool,
+    max_order_notional: Option<Decimal>,
+    max_market_exposure: Option<Decimal>,
+) -> MockHost {
+    mock_host(
+        btc_position,
+        partial_order,
+        max_order_notional,
+        max_market_exposure,
+        false,
+    )
+    .await
+}
+
+async fn mock_host(
+    btc_position: Option<&'static str>,
+    partial_order: bool,
+    max_order_notional: Option<Decimal>,
+    max_market_exposure: Option<Decimal>,
+    paper: bool,
+) -> MockHost {
     let state = Arc::new(MockLiveState {
         settlement: tokio::sync::watch::channel(Value::Null).0,
-        btc_ask: tokio::sync::watch::channel((50_000, true)).0,
+        btc_quote: tokio::sync::watch::channel((50_000, 0)).0,
+        btc_book: tokio::sync::watch::channel((50_000, 0)).0,
         btc_mark: tokio::sync::watch::channel(50_000).0,
         book_reads: AtomicUsize::new(0),
         charge_taker: std::sync::atomic::AtomicBool::new(false),
@@ -1097,6 +1133,31 @@ async fn mock_live_host(
     let dir = TempDir::new().unwrap();
     let venue = Venue::from("HYPERLIQUID");
 
+    let options = HyperliquidLiveOptions {
+        book_feed: BookFeedMode::Snapshot,
+        normalize_prices: true,
+        base_url_http: Some(format!("http://{http_addr}/info")),
+        base_url_ws: Some(format!("ws://{ws_addr}/ws")),
+        base_url_exchange: Some(format!("http://{http_addr}/exchange")),
+        ..HyperliquidLiveOptions::default()
+    };
+    if paper {
+        let host = LiveNodeHost::build_paper(
+            TraderId::from("TRADER-A2A-PAPER"),
+            venue,
+            Money::new(100_000.0, Currency::USDC()),
+            false,
+            Some(HyperliquidLiveOptions {
+                environment: VenueEnvironment::Paper,
+                connect_execution: false,
+                ..options
+            }),
+            max_order_notional,
+            max_market_exposure,
+        )
+        .unwrap();
+        return (host, dir, http_task, ws_task, state);
+    }
     let host = LiveNodeHost::build(LiveNodeHostConfig {
         trader_id: TraderId::from("TRADER-A2A-LIVE"),
         venue,
@@ -1106,14 +1167,9 @@ async fn mock_live_host(
             environment: VenueEnvironment::Testnet,
             connect_execution: true,
             account_id: Some(AccountId::from("HYPERLIQUID-001")),
-            book_feed: BookFeedMode::Snapshot,
-            normalize_prices: true,
             include_builder_attribution: false,
             ws_post_timeout_secs: 5,
-            base_url_http: Some(format!("http://{http_addr}/info")),
-            base_url_ws: Some(format!("ws://{ws_addr}/ws")),
-            base_url_exchange: Some(format!("http://{http_addr}/exchange")),
-            ..HyperliquidLiveOptions::default()
+            ..options
         },
         credentials: Some(VenueCredentials {
             api_secret: TEST_PRIVATE_KEY.to_owned(),
@@ -1139,6 +1195,261 @@ async fn mock_live_host(
 }
 
 #[test]
+fn live_ts_books_survive_manual_unsubscribe() {
+    for deltas in [false, true] {
+        check_ts_depth(false, deltas);
+    }
+}
+
+#[test]
+fn paper_ts_books_and_ioc_follow_bbo_when_depth_stalls() {
+    for deltas in [false, true] {
+        check_ts_depth(true, deltas);
+    }
+}
+
+fn check_ts_depth(paper: bool, deltas: bool) {
+    use nautilus_model::enums::OrderStatus;
+    use velo_command::strategy_step::{
+        Session, StepBatch, StepReply, StepRequest, StrategyMarketSnapshot,
+    };
+    use velod::bridge::MarketMailbox;
+
+    run_isolated_local_test(move || async move {
+        let (host, dir, http, ws, state) = mock_host(None, false, None, None, paper).await;
+        host.run_hosted(move |ctx| async move {
+            ctx.wait_until_running(Duration::from_secs(5)).await?;
+            timeout(Duration::from_secs(5), async {
+                while ctx.recovery_gate.as_ref().is_some_and(|g| !g.state().ready) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await?;
+            let instrument = ctx.resolve_instrument("BTC").unwrap();
+            let id = instrument.id();
+            let path = dir.path().join("depth.ts");
+            let source = r#"
+                function sample(ctx, tag) {
+                    const b = ctx.book(undefined, 2), query = ctx.query.book(undefined, 2);
+                    ctx.log(JSON.stringify([tag, b.bids.length, b.asks.length,
+                        b.bids[0][0], b.asks[0][0], query.asks[0][0], query.asks.length]));
+                }
+                export default {
+                    timer_ms: 1000,
+                    on_timer(ctx) { sample(ctx, "timer"); },
+                    on_quote(ctx, q) {
+                        if (ctx.book().asks[0][0] !== q.ask_price) throw Error("stale ask");
+                        sample(ctx, "quote");
+                    },
+                    DELTA_HANDLER
+                };
+            "#;
+            fs::write(
+                &path,
+                source.replace(
+                    "DELTA_HANDLER",
+                    if deltas {
+                        r#"on_book_deltas(ctx) { sample(ctx, "depth"); }"#
+                    } else {
+                        ""
+                    },
+                ),
+            )
+            .unwrap();
+            let ready = velo_ts_runtime::driver::spawn_strategy(&path, None, 128)
+                .await
+                .unwrap();
+            let mut driver = ready.driver;
+            let mailbox = MarketMailbox::strict_ordered(
+                vec![id],
+                Arc::new(AtomicU64::new(1)),
+                1,
+                Arc::new(AtomicU64::new(1)),
+                false,
+            );
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let sid = StrategyId::from("VELO-DEPTH-TSB");
+            assert_eq!(ready.callbacks.book_deltas, deltas);
+            ctx.attach_strategy(VeloStrategyBridge::new_live(
+                sid,
+                BridgeSubscriptions {
+                    instrument_id: id,
+                    extra_instruments: vec![],
+                    quotes: ready.callbacks.quote,
+                    trades: false,
+                    book_deltas: ready.callbacks.book_deltas,
+                    bar_types: vec![],
+                    mark_funding: false,
+                    timer_ms: ready.callbacks.timer_ms,
+                    role_gate: None,
+                },
+                mailbox.clone(),
+                tx,
+                BridgeLiveWaiters::new(),
+                ctx.risk_gate(),
+                BridgeTelemetry::default(),
+            ))
+            .unwrap();
+            driver
+                .send(
+                    StepRequest::Start {
+                        market: Box::new(StrategyMarketSnapshot {
+                            freshness: Some(Duration::from_secs(10)),
+                            ..Default::default()
+                        }),
+                        session: Session::single(id, ready.callbacks),
+                        bar_type: None,
+                        indicator_bars: Default::default(),
+                        bar_type_table: vec![],
+                        initial_params: Default::default(),
+                    },
+                    1,
+                    0,
+                )
+                .unwrap();
+            let reply = driver.receive().await.unwrap();
+            assert!(matches!(reply, StepReply::StepDone { .. }), "{reply:?}");
+
+            let mut owner = None;
+            let mut previous_ms = 0;
+            // Gate each WS send on receipt of the prior frame. Both arrival
+            // orders and a final BBO with no corresponding L2 are intentional.
+            for (ask, events) in [
+                (50_001, &["depth", "quote"][..]),
+                (50_013, &["quote", "depth", "timer"][..]),
+                (50_014, &["depth", "quote"][..]),
+                (50_023, &["quote"][..]),
+            ] {
+                match ask {
+                    50_013 => owner = Some(ctx.subscribe_manual_market(id).unwrap()),
+                    50_014 => drop(owner.take()),
+                    _ => {}
+                }
+                // Keep equal timestamps within one BBO/L2 pair only. On a
+                // fast loopback two different pairs can otherwise share a
+                // millisecond, where the BBO deliberately takes precedence.
+                let clock = nautilus_core::time::get_atomic_clock_realtime();
+                while clock.get_time_ms() <= previous_ms {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                let time = clock.get_time_ms();
+                previous_ms = time;
+                for &event in events {
+                    match event {
+                        "quote" => {
+                            state.btc_quote.send_replace((ask, time));
+                        }
+                        "depth" => {
+                            state.btc_book.send_replace((ask, time));
+                        }
+                        _ => assert!(!mailbox.push_timer(time)),
+                    }
+                    let mut batch = StepBatch::default();
+                    timeout(Duration::from_secs(4), async {
+                        while !mailbox.drain_into_batch(&mut batch) {
+                            mailbox.notified().await;
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!("missing {event} for {ask}, paper={paper}, deltas={deltas}")
+                    });
+                    assert_eq!(batch.quotes.len(), usize::from(event == "quote"));
+                    assert_eq!(
+                        batch.book_deltas.len(),
+                        usize::from(event == "depth" && deltas)
+                    );
+                    driver
+                        .send(StepRequest::StepBatch(Box::new(batch)), 1, 0)
+                        .unwrap();
+                    let reply = driver.receive().await.unwrap();
+                    let StepReply::StepDone { logs, .. } = reply else {
+                        panic!("{reply:?}")
+                    };
+                    if event == "depth" && !deltas {
+                        assert!(logs.is_empty(), "{logs:?}");
+                        continue;
+                    }
+                    let n = if event == "quote" && events[0] == "quote" {
+                        1
+                    } else {
+                        2
+                    };
+                    assert_eq!(
+                        logs,
+                        [json!([event, n, n, ask - 1, ask, ask, n]).to_string()]
+                    );
+                }
+            }
+            if paper {
+                // An IOC through the prior 50014 ask must not fill. The same
+                // size at the new ask must still execute at the current price.
+                for (count, price) in [(1, "50016"), (2, "50023")] {
+                    let order = StrategyTrade::Limit {
+                        instrument_id: id,
+                        side: OrderSide::Buy,
+                        amount: "0.01000".into(),
+                        price: price.into(),
+                        tif: Some(StrategyTimeInForce::Ioc),
+                        sl: None,
+                        tp: None,
+                        reduce_only: false,
+                        ttl_ms: None,
+                        client_order_id: None,
+                    };
+                    ctx.dispatch_strategy_trade_fire_and_forget(sid, &order, &instrument)
+                        .unwrap();
+                    timeout(Duration::from_secs(4), async {
+                        loop {
+                            let done = ctx
+                                .cache
+                                .borrow()
+                                .orders(None, Some(&id), None, None, None)
+                                .iter()
+                                .filter(|o| o.is_closed())
+                                .count();
+                            if done == count {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await?;
+                    let cache = ctx.cache.borrow();
+                    let orders = cache.orders(None, Some(&id), None, None, None);
+                    let order = orders
+                        .iter()
+                        .find(|o| o.price().unwrap().as_f64() == price.parse::<f64>().unwrap())
+                        .unwrap();
+                    if count == 1 {
+                        assert_eq!(order.status(), OrderStatus::Canceled);
+                        assert_eq!(order.filled_qty().as_f64(), 0.0);
+                        assert!(
+                            cache
+                                .positions_open_refs(None, Some(&id), None, None, None)
+                                .is_empty()
+                        );
+                    } else {
+                        assert_eq!(order.status(), OrderStatus::Filled);
+                        assert_eq!(order.avg_px(), Some(Decimal::from(50_023)));
+                    }
+                }
+            }
+            for request in [StepRequest::Stop, StepRequest::FinishStop] {
+                driver.send(request, 1, 0).unwrap();
+                driver.receive().await.unwrap();
+            }
+            driver.exit.await.unwrap().unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+        http.abort();
+        ws.abort();
+    });
+}
+
+#[test]
 fn live_manual_market_queries_follow_websocket_cache_without_http() {
     use velo_command::{command::Command, protocol::ExchangeResult};
 
@@ -1160,7 +1471,7 @@ fn live_manual_market_queries_follow_websocket_cache_without_http() {
             let book = Command::parse_repl("query book --depth 2").unwrap();
             let positions = Command::parse_repl("query positions -s BTC").unwrap();
             for (ask, mark, pnl) in [(50_001, 51_000, 1), (50_004, 49_000, -1)] {
-                state.btc_ask.send_replace((ask, true));
+                state.btc_tick(ask, true);
                 state.btc_mark.send_replace(mark);
                 timeout(Duration::from_secs(3), async {
                     loop {
@@ -1255,7 +1566,7 @@ fn live_manual_market_queries_follow_websocket_cache_without_http() {
             })
             .await
             .expect("mark must not depend on a prior BBO");
-            state.btc_ask.send_replace((50_012, false));
+            state.btc_tick(50_012, false);
             let top = ctx
                 .execute_manual_command(&quote, None)
                 .await

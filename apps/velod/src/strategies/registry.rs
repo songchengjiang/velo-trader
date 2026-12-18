@@ -207,6 +207,7 @@ impl ManagedRun {
 }
 
 pub(super) fn apply_bridge_drops(s: &mut StrategyStatus, t: &BridgeTelemetry) {
+    s.metrics = Some(Box::new(t.metrics.snapshot()));
     s.market_events_dropped = t.market_events_dropped.load(Ordering::Relaxed);
     s.conflated_quotes = t.conflated_quotes.load(Ordering::Relaxed);
     s.bars_dropped = t.bars_dropped.load(Ordering::Relaxed);

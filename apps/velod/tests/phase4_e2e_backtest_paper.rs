@@ -1221,6 +1221,11 @@ import { VeloStrategy } from "@velo/strategy-sdk";
 let placed = false;
 
 export default VeloStrategy({
+  on_start(ctx) {
+    const first = ctx.query.risk();
+    const second = ctx.query.risk();
+    if (JSON.stringify(first) !== JSON.stringify(second)) throw Error("inconsistent risk snapshot");
+  },
   on_quote(ctx, quote) {
     if (!placed) {
       placed = true;
@@ -1271,6 +1276,12 @@ export default VeloStrategy({
             .as_array()
             .is_some_and(|logs| logs.iter().any(|l| l == "paper_pos PositionOpened"))
     });
+    let metrics = &run["metrics"];
+    assert_eq!(metrics["snapshot_hits"], 1, "{metrics}");
+    assert_eq!(metrics["latency"]["cold_query"]["count"], 2);
+    assert_eq!(metrics["latency"]["ingress_to_dispatch"]["count"], 1);
+    assert_eq!(metrics["latency"]["admission"]["count"], 1);
+    assert_eq!(metrics["pending_acks"], 0);
     let elapsed = started.elapsed();
     assert!(
         elapsed < Duration::from_secs(5),

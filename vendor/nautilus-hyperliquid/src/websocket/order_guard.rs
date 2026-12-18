@@ -13,6 +13,8 @@ pub enum OrderDenial {
     MarketDisconnected,
     #[error("Opening orders are paused for this account. The order was not sent.")]
     RiskPaused,
+    #[error("Hyperliquid address quota is low. The action was not sent.")]
+    AddressQuota,
     #[error("The Hyperliquid WebSocket action queue is full. The action was not sent.")]
     PostQueueFull,
     #[error(
@@ -39,6 +41,7 @@ impl OrderDenial {
             Self::Recovering => "execution_recovering",
             Self::MarketDisconnected => "strategy_market_disconnected",
             Self::RiskPaused => "risk_paused",
+            Self::AddressQuota => "address_quota",
             Self::PostQueueFull => "execution_queue_full",
             Self::PostQueueTimeout => "execution_queue_timeout",
             Self::QuoteStale | Self::BookInvalidated => "risk_price_guard",
@@ -117,6 +120,11 @@ impl OrderGate {
         self.dms_until.store(deadline, Ordering::Release);
     }
 
+    pub(crate) fn dms_deadline(&self) -> Option<u64> {
+        let deadline = self.dms_until.load(Ordering::Acquire);
+        (deadline != u64::MAX).then_some(deadline)
+    }
+
     /// Whether new exposure is protected or scheduled cancellation is disabled.
     pub fn dms_ready(&self) -> bool {
         let until = self.dms_until.load(Ordering::Acquire);
@@ -166,11 +174,9 @@ pub struct OrderGuard {
 
 impl OrderGuard {
     fn push_gate(&mut self, gate: OrderGate, generation: u64) {
-        if self
-            .gates
-            .iter()
-            .any(|(existing, existing_gen)| existing.same_gate(&gate) && *existing_gen == generation)
-        {
+        if self.gates.iter().any(|(existing, existing_gen)| {
+            existing.same_gate(&gate) && *existing_gen == generation
+        }) {
             return;
         }
         self.gates.push((gate, generation));
@@ -315,6 +321,29 @@ impl GuardedPost {
     pub(super) fn deny(self, denial: OrderDenial) {
         let _ = self.denied.send(denial);
     }
+}
+
+#[test]
+fn dms_must_be_reconfirmed_after_reconciliation() {
+    let gates = crate::velo::HyperliquidExecutionGates::new();
+    gates.mark_connected();
+    gates.mark_recovery_ready();
+    assert_eq!(gates.execution_health()["dms"]["configured"], false);
+    gates.opening.set_dms_deadline(u64::MAX - 1);
+    gates.dms_armed.store(true, Ordering::Release);
+    assert!(gates.is_dms_armed());
+    gates.mark_disconnected();
+    assert!(!gates.is_dms_armed());
+    gates.mark_connected();
+    gates.mark_recovery_ready();
+    assert_eq!(gates.execution_health()["dms"]["configured"], true);
+    assert_eq!(gates.execution_health()["dms"]["armed"], false);
+    assert!(gates.acquire_order_guard(true).is_err());
+    assert!(gates.acquire_order_guard(false).is_ok());
+    assert!(gates.acquire_cancel_guard().is_ok());
+    gates.opening.set_dms_deadline(u64::MAX - 1);
+    assert!(gates.is_dms_armed());
+    assert!(gates.acquire_order_guard(true).is_ok());
 }
 
 #[test]

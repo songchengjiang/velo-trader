@@ -114,6 +114,7 @@ fn subscribe_order_audit_and_equity(
                 }));
             }
             OrderEventAny::Accepted(e) => {
+                risk.on_order_accepted(&e.client_order_id);
                 if ctx_fill.live_execution_enabled
                     && e.account_id == acct_id
                     && e.instrument_id.venue == ctx_fill.primary_venue
@@ -422,6 +423,8 @@ async fn monitor_live_account(
     };
     let (mut pending_reconnect_sync, mut retry_at) = (false, Instant::now());
     let mut verify_at = None;
+    let mut freshness = tokio::time::interval(Duration::from_secs(1));
+    freshness.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     while ctx.is_running() {
         tokio::select! {
             biased;
@@ -434,6 +437,7 @@ async fn monitor_live_account(
                     retry_at = Instant::now();
                 }
             }
+            _ = freshness.tick() => ctx.risk_gate.refresh_liquidation_freshness(),
             () = handle.gates.account_activity.notified(), if !pending_reconnect_sync && verify_at.is_none() => {
                 // Allow private fills and account messages to arrive in either order.
                 verify_at = Some(Instant::now() + Duration::from_millis(200));
@@ -447,6 +451,11 @@ async fn monitor_live_account(
                     pending_reconnect_sync = true;
                     backoff = Duration::from_millis(200);
                     retry_at = Instant::now();
+                } else if !pending_reconnect_sync && gate.state().ready
+                    && let Some(update) = handle.gates.take_liquidation_snapshot(
+                        &ctx.cache.borrow(), ctx.account_id, ctx.primary_venue,
+                    ) {
+                    ctx.risk_gate.update_liquidation_snapshot(update.prices, update.marks, update.ts_ns);
                 }
             }
             () = tokio::time::sleep_until(retry_at), if pending_reconnect_sync && gate.state().ready => {
@@ -625,6 +634,12 @@ impl LiveNodeHost {
             };
             watcher.finish(&cancel_inner).await;
             tokio::task::yield_now().await;
+            let flushed = self
+                .ctx
+                .risk_gate
+                .flush_risk_state()
+                .map_err(|e| anyhow::anyhow!("{}", e.message));
+            let node_result = node_result.and(flushed);
             drop(self);
             if armed_inner.load(Ordering::Acquire)
                 && !stopping_inner.load(Ordering::Acquire)
@@ -671,7 +686,8 @@ impl LiveNodeHost {
                 tokio::task::yield_now().await;
                 drop(host_fut);
                 drop(node_fut);
-                return node_res;
+                let flushed = self.ctx.risk_gate.flush_risk_state().map_err(|e| anyhow::anyhow!("{}", e.message));
+                return node_res.and(flushed);
             }
             host_res = &mut host_fut => host_res,
         };
@@ -680,7 +696,12 @@ impl LiveNodeHost {
         stop_handle.stop();
         let node_result = node_fut.await;
         drop(host_fut);
+        let flushed = self
+            .ctx
+            .risk_gate
+            .flush_risk_state()
+            .map_err(|e| anyhow::anyhow!("{}", e.message));
         host_result?;
-        node_result
+        node_result.and(flushed)
     }
 }

@@ -573,6 +573,10 @@ async fn candle_burst_delivers_1000_closed_bars_without_gaps_or_drops() {
     assert_eq!(delivered.bars_processed, expected_bars as u64);
     assert_eq!(delivered.bars_dropped, 0);
     assert_eq!(delivered.market_events_dropped, 0);
+    let metrics = delivered.metrics.as_ref().expect("live run metrics");
+    assert!(metrics.queue_high_water > 0);
+    assert!(metrics.latency["queue"].count >= expected_bars as u64);
+    assert!(metrics.latency["callback"].count >= expected_bars as u64);
 
     let stopped = daemon.send_runs(&format!("strat stop {run_id}")).await;
     assert_eq!(stopped[0].state, StrategyState::Stopped);

@@ -745,6 +745,7 @@ pub fn answer_backtest_query_with_risk(
             execution_connected: true,
             last_error: None,
             nuke_task: None,
+            execution_health: None,
         }),
         StrategyQuery::Risk => {
             serde_json::to_value(risk_status.cloned().unwrap_or_else(|| RiskStatus {

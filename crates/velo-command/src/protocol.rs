@@ -473,6 +473,8 @@ pub struct RecoveryStatus {
     pub funding_unsettled: bool,
     pub execution_connected: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_health: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nuke_task: Option<NukeStatusSummary>,
@@ -653,6 +655,16 @@ impl NukeReport {
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct StrategyRiskStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub halt_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_daily_loss: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_consecutive_rejections: Option<u32>,
+    #[serde(default)]
+    pub daily_pnl: Decimal,
+    #[serde(default)]
+    pub consecutive_rejections: u32,
     pub paused: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_order_notional: Option<Decimal>,
@@ -666,6 +678,12 @@ pub struct StrategyRiskStatus {
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct RiskStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub halt_reason: Option<String>,
+    #[serde(default)]
+    pub recovering: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_liquidation_buffer_bps: Option<u32>,
     pub paused: bool,
     pub max_order_notional: Option<Decimal>,
     pub max_market_exposure: Option<Decimal>,
@@ -1050,6 +1068,9 @@ mod tests {
     #[test]
     fn risk_status_round_trips_extended_hft_limits() {
         let status = RiskStatus {
+            halt_reason: Some("daily loss".into()),
+            recovering: false,
+            min_liquidation_buffer_bps: Some(250),
             paused: true,
             max_order_notional: Some(Decimal::from(5_000)),
             max_market_exposure: Some(Decimal::from(20_000)),
@@ -1070,11 +1091,16 @@ mod tests {
             per_strategy: BTreeMap::from([(
                 "mm-btc".into(),
                 StrategyRiskStatus {
+                    halt_reason: None,
                     paused: false,
                     max_order_notional: Some(Decimal::from(1_000)),
                     max_market_exposure: Some(Decimal::from(5_000)),
                     max_open_orders: Some(10),
                     open_notional: Decimal::from(500),
+                    max_daily_loss: Some(Decimal::from(100)),
+                    max_consecutive_rejections: Some(3),
+                    daily_pnl: Decimal::from(-5),
+                    consecutive_rejections: 1,
                 },
             )]),
         };

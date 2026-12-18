@@ -2,13 +2,14 @@
 
 //! Current-state reconciliation for the account-wide Hyperliquid execution client.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use anyhow::{Context, ensure};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use nautilus_model::{
     data::MarkPriceUpdate, identifiers::ClientId, reports::ExecutionMassStatus, types::Price,
 };
+use rust_decimal::Decimal;
 
 use super::{
     AHashSet, ClearinghouseState, HYPERLIQUID_VENUE, HyperliquidHttpClient,
@@ -139,6 +140,7 @@ impl HyperliquidHttpClient {
 
         let mut positions = Vec::new();
         let mut marks = Vec::new();
+        let mut liquidation_prices = HashMap::new();
         let mut instruments = AHashSet::new();
         let mut default_state = None;
         for (dex, raw) in states {
@@ -167,6 +169,9 @@ impl HyperliquidHttpClient {
                 // price or an extra REST request per position.
                 let p = &row.position;
                 if !p.szi.is_zero() {
+                    if let Some(price) = p.liquidation_px.filter(|price| *price > Decimal::ZERO) {
+                        liquidation_prices.insert(inst.id(), price);
+                    }
                     let px = p
                         .position_value
                         .checked_div(p.szi.abs())
@@ -207,6 +212,7 @@ impl HyperliquidHttpClient {
             account: balances,
             equity: equity.context("Missing account equity")?,
             marks,
+            liquidation_prices,
         })
     }
 }

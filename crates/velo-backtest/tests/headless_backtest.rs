@@ -764,6 +764,7 @@ export default {
     let stop_flag = Arc::new(AtomicBool::new(false));
 
     let (status_tx, status_rx) = watch::channel(StrategyStatus {
+        metrics: None,
         name: "slow_loop".into(),
         instrument_id: Some(instrument.id()),
         run_id: "bt-cancel-1".into(),
@@ -1041,6 +1042,7 @@ export default VeloStrategy({
     engine.add_instrument(&instrument).unwrap();
 
     let (status_tx, status_rx) = watch::channel(StrategyStatus {
+        metrics: None,
         name: "all_callbacks_query".into(),
         instrument_id: Some(inst_id),
         run_id: "bt-all-cb".into(),
@@ -1317,6 +1319,7 @@ export default VeloStrategy({
     let callbacks = ready.callbacks;
 
     let (status_tx, status_rx) = watch::channel(StrategyStatus {
+        metrics: None,
         name: "all_callbacks_query".into(),
         instrument_id: Some(inst_id),
         run_id: "sub-all-cb".into(),
@@ -1512,6 +1515,7 @@ fn initial_status(
     watch::Receiver<StrategyStatus>,
 ) {
     watch::channel(StrategyStatus {
+        metrics: None,
         name: name.into(),
         instrument_id: Some(inst_id),
         run_id: run_id.into(),

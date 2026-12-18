@@ -42,7 +42,7 @@ fn prop(
 }
 
 #[test]
-fn restart_uses_first_equity_and_only_restores_operator_config() {
+fn restart_restores_daily_limit_and_latch_but_requires_current_account() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("risk.json");
     let store = Arc::new(RiskConfigStore::new(&path));
@@ -67,26 +67,127 @@ fn restart_uses_first_equity_and_only_restores_operator_config() {
     assert!(gate.is_paused());
     assert!(!std::fs::read_to_string(&path).unwrap().contains("equity"));
     drop(gate);
-    let reopened = VeloRiskGuard::with_store(store, None).unwrap();
-    reopened.on_equity_update(89.into());
-    assert!(!reopened.is_paused());
-    assert_eq!(reopened.status().day_start_equity, Some(89.into()));
-    assert_eq!(reopened.status().max_open_orders, Some(3));
-    reopened.on_equity_update(79.into());
+    let reopened = VeloRiskGuard::with_store(store.clone(), None).unwrap();
     assert!(reopened.is_paused());
+    assert_eq!(reopened.status().current_equity, None);
+    assert!(reopened.reset_drawdown_watermarks().is_err());
+    assert!(reopened.set_paused(false, None).is_err());
+    reopened.on_equity_update(89.into());
+    assert!(reopened.is_paused());
+    assert_eq!(reopened.status().day_start_equity, Some(100.into()));
+    assert_eq!(reopened.status().max_open_orders, Some(3));
+    assert!(reopened.set_paused(false, None).is_err());
+    reopened.reset_drawdown_watermarks().unwrap();
+    assert!(reopened.is_paused());
+    reopened.set_paused(false, None).unwrap();
+    drop(reopened);
+    let gate = VeloRiskGuard::with_store(store, None).unwrap();
+    assert!(!gate.is_paused());
+    gate.on_equity_update(79.into());
+    assert!(gate.is_paused());
 }
 
 #[test]
-fn reset_watermarks_is_memory_only() {
+fn reset_watermarks_persists_separately_and_simulation_never_writes_live_state() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("risk.json");
-    let gate = VeloRiskGuard::with_store(Arc::new(RiskConfigStore::new(&path)), None).unwrap();
+    let store = Arc::new(RiskConfigStore::new(&path));
+    let gate = VeloRiskGuard::with_store(store.clone(), None).unwrap();
     gate.on_equity_update(100.into());
     gate.on_equity_update(94.into());
-    std::fs::create_dir(&path).unwrap();
     let status = gate.reset_drawdown_watermarks().unwrap();
     assert_eq!(status.day_start_equity, Some(94.into()));
     assert_eq!(status.peak_equity, Some(94.into()));
+    gate.begin_simulation(9000.into(), 1);
+    gate.on_equity_at(10_000.into(), 5);
+    gate.set_paused(true, None).unwrap();
+    drop(gate);
+    assert!(!path.exists());
+    let gate = VeloRiskGuard::with_store(store, None).unwrap();
+    assert_eq!(gate.status().day_start_equity, Some(94.into()));
+    assert_eq!(gate.status().peak_equity, Some(94.into()));
+    assert!(!gate.is_paused());
+}
+
+#[test]
+fn restart_checks_fresh_equity_and_keeps_peak_across_utc_midnight() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(RiskConfigStore::new(dir.path().join("risk.json")));
+    store
+        .save(&PersistedRiskConfig {
+            max_daily_loss: Some(5.into()),
+            max_drawdown_pct: Some(20.into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let gate = VeloRiskGuard::with_store(store.clone(), None).unwrap();
+    gate.on_equity_at(90.into(), 86_400_001);
+    gate.on_equity_at(100.into(), 86_400_002);
+    gate.set_paused_in_memory(true, None);
+    drop(gate);
+    let gate = VeloRiskGuard::with_store(store, None).unwrap();
+    let opening_gate = Arc::new(MockGate::default());
+    gate.register_opening_gate(opening_gate.clone());
+    assert!(!gate.is_paused());
+    let mut order = prop(
+        "opening",
+        "BTC-USD-PERP.HYPERLIQUID",
+        None,
+        OrderSide::Buy,
+        "5",
+        "1",
+        false,
+    );
+    gate.on_equity_at(800.into(), 1);
+    gate.on_equity_at(800.into(), 86_400_001);
+    assert_eq!(gate.status().current_equity, None);
+    assert_eq!(
+        gate.admit(std::slice::from_ref(&order)).unwrap_err().code,
+        "recovery_in_progress"
+    );
+    assert!(!opening_gate.open.load(Ordering::Acquire));
+    order.reduce_only = true;
+    gate.admit(&[order]).unwrap();
+    gate.on_equity_at(84.into(), 2 * 86_400_000);
+    assert_eq!(gate.status().day_start_equity, Some(84.into()));
+    assert_eq!(gate.status().peak_equity, Some(100.into()));
+    assert!(opening_gate.open.load(Ordering::Acquire));
+    gate.on_equity_at(80.into(), 2 * 86_400_000 + 1);
+    assert!(gate.is_paused());
+    assert!(!opening_gate.open.load(Ordering::Acquire));
+}
+
+#[test]
+fn checkpoint_failure_closes_openings_and_unclean_restart_requires_acknowledgement() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(RiskConfigStore::new(dir.path().join("risk.json")));
+    let gate = VeloRiskGuard::with_store(store.clone(), None).unwrap();
+    let opening_gate = Arc::new(MockGate::default());
+    gate.register_opening_gate(opening_gate.clone());
+    gate.on_equity_update(100.into());
+    gate.sync_checkpoint().unwrap();
+    let file = store.checkpoint_path();
+    let previous = std::fs::read(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    gate.on_equity_update(110.into());
+    assert!(gate.sync_checkpoint().is_err());
+    assert!(gate.is_paused());
+    assert!(!opening_gate.open.load(Ordering::Acquire));
+    assert!(gate.set_paused(false, None).is_err());
+    assert!(gate.flush_risk_state().is_err());
+    drop(gate);
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::write(&file, previous).unwrap();
+    let gate = VeloRiskGuard::with_store(store.clone(), None).unwrap();
+    assert!(gate.is_paused());
+    gate.on_equity_update(104.into());
+    gate.set_paused(false, None).unwrap();
+    assert!(!gate.is_paused());
+    gate.flush_risk_state().unwrap();
+    assert!(store.load_checkpoint().unwrap().unwrap().clean_shutdown);
+    std::fs::write(&file, b"{}").unwrap();
+    assert!(VeloRiskGuard::with_store(store, None).is_err());
 }
 
 fn test_book(id: InstrumentId, bid: &str, ask: &str) -> OrderBookFreshness {
@@ -102,6 +203,337 @@ fn test_book(id: InstrumentId, bid: &str, ask: &str) -> OrderBookFreshness {
         )),
         100,
     )
+}
+
+#[test]
+fn liquidation_buffer_checks_the_entire_account_and_only_blocks_new_risk() {
+    let gate = VeloRiskGuard::in_memory();
+    let long = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+    let short = InstrumentId::from("ETH-USD-PERP.HYPERLIQUID");
+    let buy = |cid| {
+        prop(
+            cid,
+            "SOL-USD-PERP.HYPERLIQUID",
+            None,
+            OrderSide::Buy,
+            "5",
+            "2",
+            false,
+        )
+    };
+    gate.sync_from_snapshot(
+        &[
+            (long, 1.into(), 100.into()),
+            (short, (-1).into(), 100.into()),
+        ],
+        &[],
+    );
+    let existing = buy("existing").client_order_id;
+    gate.admit(&[buy("existing")]).unwrap();
+    let epoch = gate.dispatch_epoch();
+    let mut config = RiskLimitUpdate {
+        min_liquidation_buffer_bps: Some(500),
+        strategy: Some("STRAT-1".into()),
+        ..Default::default()
+    };
+    assert!(gate.configure(config.clone(), None).is_err());
+    config.strategy = None;
+    gate.configure(config, None).unwrap();
+    assert_eq!(gate.status().min_liquidation_buffer_bps, Some(500));
+    assert_eq!(
+        gate.admit(&[buy("missing")]).unwrap_err().code,
+        "liquidation_price_unavailable"
+    );
+    gate.set_liquidation_prices(HashMap::from([(long, 95.into()), (short, 105.into())]));
+    assert!(!gate.can_dispatch(&existing, epoch));
+    let epoch = gate.dispatch_epoch();
+    assert!(gate.can_dispatch(&existing, epoch));
+    gate.on_mark(short, 101.into(), 20);
+    assert!(!gate.can_dispatch(&existing, epoch));
+    gate.on_mark(short, 100.into(), 10);
+    gate.on_quote(&test_book(short, "98", "100").quote.unwrap());
+    assert_eq!(
+        gate.admit(&[buy("short")]).unwrap_err().code,
+        "liquidation_buffer_breached"
+    );
+    gate.update_liquidation_snapshot(
+        HashMap::from([(short, 107.into())]),
+        HashMap::from([(short, 101.into())]),
+        21,
+    );
+    assert!(!gate.can_dispatch(&existing, epoch));
+    assert!(gate.can_dispatch(&existing, gate.dispatch_epoch()));
+    gate.on_mark(long, 94.into(), 500);
+    assert_eq!(
+        gate.admit_amend(&existing, None, Some(3.into()), None)
+            .unwrap_err()
+            .code,
+        "liquidation_buffer_breached"
+    );
+    gate.admit_amend(&existing, None, Some(1.into()), None)
+        .unwrap();
+    gate.admit_cancel(1).unwrap();
+    let mut exit = buy("exit");
+    exit.reduce_only = true;
+    gate.admit(&[exit]).unwrap();
+    gate.on_mark(long, 100.into(), 501);
+    assert!(!gate.can_dispatch(&existing, epoch));
+    assert!(gate.can_dispatch(&existing, gate.dispatch_epoch()));
+    gate.update_liquidation_snapshot(
+        HashMap::from([(long, Decimal::ZERO)]),
+        HashMap::from([(long, 100.into())]),
+        502,
+    );
+    assert!(!gate.can_dispatch(&existing, epoch));
+    gate.set_liquidation_prices(HashMap::from([(long, 95.into())]));
+    assert!(!gate.can_dispatch(&existing, epoch));
+    gate.update_liquidation_snapshot(
+        HashMap::from([(short, 107.into())]),
+        HashMap::from([(short, 101.into())]),
+        503,
+    );
+    gate.admit(&[buy("safe")]).unwrap();
+    gate.on_order_filled(
+        &ClientOrderId::from("fill"),
+        long,
+        OrderSide::Buy,
+        1.into(),
+        100.into(),
+        true,
+    );
+    assert_eq!(
+        gate.admit(&[buy("resized")]).unwrap_err().code,
+        "liquidation_price_unavailable"
+    );
+    gate.clear_limits(None).unwrap();
+    gate.admit(&[buy("disabled")]).unwrap();
+}
+
+#[test]
+fn live_liquidation_updates_fence_old_leases_and_expire_without_a_quote() {
+    let gate = VeloRiskGuard::in_memory_with_config(PersistedRiskConfig {
+        min_liquidation_buffer_bps: Some(500),
+        ..Default::default()
+    })
+    .unwrap();
+    let opening = Arc::new(MockGate::default());
+    gate.register_opening_gate(opening.clone());
+    let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+    let now = nautilus_core::time::get_atomic_clock_realtime()
+        .get_time_ns()
+        .as_u64();
+    let open = prop(
+        "queued",
+        "ETH-USD-PERP.HYPERLIQUID",
+        None,
+        OrderSide::Buy,
+        "20",
+        "1",
+        false,
+    );
+    gate.sync_from_snapshot(&[(id, 1.into(), 100.into())], &[]);
+    assert!(!opening.open.load(Ordering::Acquire));
+    let snapshot = |price: i64, mark: i64, ts| {
+        gate.update_liquidation_snapshot(
+            HashMap::from([(id, price.into())]),
+            HashMap::from([(id, mark.into())]),
+            ts,
+        );
+    };
+    snapshot(90, 100, now - 4);
+    assert!(opening.open.load(Ordering::Acquire));
+    gate.admit(std::slice::from_ref(&open)).unwrap();
+    let epoch = gate.dispatch_epoch();
+    snapshot(90, 93, now - 3);
+    assert!(!opening.open.load(Ordering::Acquire));
+    snapshot(80, 100, now - 4);
+    snapshot(80, 100, 0);
+    assert!(!opening.open.load(Ordering::Acquire));
+    snapshot(90, 100, now - 2);
+    assert!(opening.open.load(Ordering::Acquire));
+    assert!(!gate.can_dispatch(&open.client_order_id, epoch));
+    gate.on_mark(id, 92.into(), now - 1);
+    assert!(!opening.open.load(Ordering::Acquire));
+    gate.on_mark(id, 100.into(), now);
+    assert!(opening.open.load(Ordering::Acquire));
+    // Simulate a silent feed by expiring the budget before the next watchdog tick.
+    gate.set_price_freshness_budget(Some(Duration::from_millis(5)));
+    std::thread::sleep(Duration::from_millis(8));
+    gate.refresh_liquidation_freshness();
+    assert!(!opening.open.load(Ordering::Acquire));
+    assert_eq!(
+        gate.admit(&[open]).unwrap_err().code,
+        "liquidation_mark_stale"
+    );
+    gate.admit_cancel(1).unwrap();
+    gate.set_price_freshness_budget(Some(DEFAULT_QUOTE_FRESHNESS_BUDGET));
+    assert!(opening.open.load(Ordering::Acquire));
+    gate.on_order_filled(
+        &ClientOrderId::from("resize"),
+        id,
+        OrderSide::Buy,
+        1.into(),
+        100.into(),
+        true,
+    );
+    assert!(!opening.open.load(Ordering::Acquire));
+    gate.clear_limits(None).unwrap();
+    assert!(opening.open.load(Ordering::Acquire));
+}
+
+#[test]
+fn missing_mark_cannot_be_replaced_by_a_quote_or_entry_price() {
+    let gate = VeloRiskGuard::in_memory_with_config(PersistedRiskConfig {
+        min_liquidation_buffer_bps: Some(100),
+        ..Default::default()
+    })
+    .unwrap();
+    let long = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+    let open = prop(
+        "new",
+        "BTC-USD-PERP.HYPERLIQUID",
+        None,
+        OrderSide::Buy,
+        "5",
+        "1",
+        false,
+    );
+    gate.on_order_filled(
+        &ClientOrderId::from("fill"),
+        long,
+        OrderSide::Buy,
+        1.into(),
+        100.into(),
+        true,
+    );
+    gate.set_liquidation_prices(HashMap::from([(long, 90.into())]));
+    gate.on_quote(&test_book(long, "99", "101").quote.unwrap());
+    assert_eq!(
+        gate.admit(std::slice::from_ref(&open)).unwrap_err().code,
+        "liquidation_price_unavailable"
+    );
+    gate.on_mark(long, 100.into(), 101);
+    gate.admit(&[open]).unwrap();
+}
+
+#[test]
+fn strategy_rejection_streak_is_idempotent_persistent_and_manually_resettable() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(RiskConfigStore::new(dir.path().join("risk.json")));
+    let gate = VeloRiskGuard::with_store(store.clone(), None).unwrap();
+    gate.on_equity_update(100.into());
+    let mut update = RiskLimitUpdate {
+        max_consecutive_rejections: Some(2),
+        ..Default::default()
+    };
+    assert!(gate.configure(update.clone(), None).is_err());
+    update.strategy = Some("STRAT-1".into());
+    gate.configure(update, None).unwrap();
+    let buy = |cid| {
+        prop(
+            cid,
+            "BTC-USD-PERP.HYPERLIQUID",
+            Some("STRAT-1"),
+            OrderSide::Buy,
+            "10",
+            "1",
+            false,
+        )
+    };
+    let admit = |cid| {
+        let order = buy(cid);
+        let id = order.client_order_id;
+        gate.admit(&[order]).unwrap();
+        id
+    };
+    let first = admit("first");
+    gate.on_order_rejected(&first);
+    gate.on_order_rejected(&first);
+    assert_eq!(
+        gate.status().per_strategy["STRAT-1"].consecutive_rejections,
+        1
+    );
+    let accepted = admit("ack");
+    gate.on_order_accepted(&accepted);
+    assert_eq!(
+        gate.status().per_strategy["STRAT-1"].consecutive_rejections,
+        0
+    );
+    gate.on_order_denied(&admit("denied"));
+    gate.on_order_accepted(&accepted);
+    gate.on_order_rejected(&admit("rejected"));
+    assert!(!gate.is_paused());
+    assert!(gate.status().per_strategy["STRAT-1"].paused);
+    assert_eq!(
+        gate.admit(&[buy("blocked")]).unwrap_err().code,
+        "strategy_halted"
+    );
+    assert!(!gate.can_dispatch(&accepted, gate.dispatch_epoch()));
+    assert_eq!(
+        gate.admit_amend(&accepted, None, Some(2.into()), None)
+            .unwrap_err()
+            .code,
+        "strategy_halted"
+    );
+    let mut exit = buy("exit");
+    exit.reduce_only = true;
+    gate.admit(&[exit]).unwrap();
+    let mut sibling = buy("sibling");
+    sibling.strategy_id = Some(StrategyId::from("STRAT-2"));
+    gate.admit(&[sibling]).unwrap();
+    drop(gate);
+    let gate = VeloRiskGuard::with_store(store, None).unwrap();
+    gate.on_equity_update(101.into());
+    assert!(gate.status().per_strategy["STRAT-1"].paused);
+    let status = gate.set_strategy_paused("STRAT-1", false).unwrap();
+    assert!(!status.per_strategy["STRAT-1"].paused);
+    assert_eq!(status.per_strategy["STRAT-1"].consecutive_rejections, 0);
+    gate.admit(&[buy("resumed")]).unwrap();
+}
+
+#[test]
+fn strategy_loss_marks_only_its_positions_and_rolls_at_utc_midnight() {
+    let gate = VeloRiskGuard::in_memory();
+    let update = |limit: i64| RiskLimitUpdate {
+        strategy: Some("STRAT-1".into()),
+        max_daily_loss: Some(limit.into()),
+        ..Default::default()
+    };
+    assert!(gate.configure(update(0), None).is_err());
+    gate.configure(update(10), None).unwrap();
+    assert!(gate.has_exposure_limits());
+    gate.begin_simulation(1_000.into(), 0);
+    let entry = prop(
+        "long",
+        "BTC-USD-PERP.HYPERLIQUID",
+        Some("STRAT-1"),
+        OrderSide::Buy,
+        "100",
+        "2",
+        false,
+    );
+    gate.admit(std::slice::from_ref(&entry)).unwrap();
+    gate.on_order_filled(
+        &entry.client_order_id,
+        entry.instrument_id,
+        entry.side,
+        2.into(),
+        100.into(),
+        true,
+    );
+    gate.on_mark(entry.instrument_id, 95.into(), 1_000_000);
+    let status = gate.status();
+    assert!(!status.paused);
+    assert_eq!(status.per_strategy["STRAT-1"].daily_pnl, Decimal::from(-10));
+    assert!(status.per_strategy["STRAT-1"].paused);
+    assert!(gate.set_strategy_paused("STRAT-1", false).is_err());
+    gate.on_equity_at(990.into(), 86_400_001);
+    assert!(gate.status().per_strategy["STRAT-1"].paused);
+    let status = gate.set_strategy_paused("STRAT-1", false).unwrap();
+    assert_eq!(status.per_strategy["STRAT-1"].daily_pnl, Decimal::ZERO);
+    assert!(!status.per_strategy["STRAT-1"].paused);
+    gate.begin_simulation(1_000.into(), 0);
+    assert!(!gate.status().per_strategy["STRAT-1"].paused);
 }
 
 #[test]
@@ -339,13 +771,20 @@ fn dispatch_rechecks_strategy_halt_but_allows_exits() {
             ro,
         )
     };
-    gate.admit(&[mk("A", false), mk("B", true)]).unwrap();
+    let mut sibling = mk("C", false);
+    sibling.strategy_id = Some(StrategyId::from("STRAT-2"));
+    gate.admit(&[mk("A", false), mk("B", true), sibling])
+        .unwrap();
     let (open, exit) = (ClientOrderId::from("A"), ClientOrderId::from("B"));
     let epoch = gate.dispatch_epoch();
     assert!(gate.can_dispatch(&open, epoch));
     gate.set_strategy_paused("STRAT-1", true).unwrap();
     assert!(!gate.can_dispatch(&open, epoch));
     assert!(gate.can_dispatch(&exit, epoch));
+    gate.set_strategy_paused("STRAT-1", false).unwrap();
+    assert!(!gate.can_dispatch(&open, epoch));
+    assert!(gate.can_dispatch(&ClientOrderId::from("C"), epoch));
+    assert!(gate.can_dispatch(&open, gate.dispatch_epoch()));
     gate.set_paused_in_memory(true, None);
     assert!(gate.can_dispatch(&exit, epoch));
     assert!(!gate.config().paused);
@@ -713,6 +1152,7 @@ fn enforces_stp_open_orders_exposure_and_per_strategy_limits() {
             max_order_notional: Some(Decimal::from(1_000)),
             max_market_exposure: Some(Decimal::from(1_500)),
             max_open_orders: Some(2),
+            ..Default::default()
         },
     );
     let gate = VeloRiskGuard::in_memory_with_config(cfg).unwrap();
@@ -925,6 +1365,7 @@ fn reduce_only_exempt_from_open_order_caps_and_submit_rate_limit() {
             max_order_notional: None,
             max_market_exposure: None,
             max_open_orders: Some(1),
+            ..Default::default()
         },
     );
     let gate = VeloRiskGuard::in_memory_with_config(cfg).unwrap();
@@ -990,6 +1431,7 @@ fn strategy_position_exposure_batch_amend_stp_and_drawdown_reset() {
             max_order_notional: None,
             max_market_exposure: Some(Decimal::from(600)),
             max_open_orders: None,
+            ..Default::default()
         },
     );
     let gate = VeloRiskGuard::in_memory_with_config(cfg).unwrap();
@@ -1000,7 +1442,7 @@ fn strategy_position_exposure_batch_amend_stp_and_drawdown_reset() {
         gate.configure(
             RiskLimitUpdate {
                 strategy: Some("STRAT-MM".into()),
-                max_daily_loss: Some(Decimal::from(50)),
+                max_drawdown_pct: Some(Decimal::from(50)),
                 ..Default::default()
             },
             None

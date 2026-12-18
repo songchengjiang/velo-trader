@@ -446,8 +446,14 @@ pub enum RiskCmd {
         max_adverse_price_bps: Option<u32>,
         #[arg(long, value_parser = parse_spread_bps)]
         max_spread_bps: Option<u32>,
+        /// Minimum distance to liquidation across account positions, in bps of mark.
+        #[arg(long, conflicts_with = "strategy", value_parser = clap::value_parser!(u32).range(1..=10000))]
+        min_liquidation_buffer_bps: Option<u32>,
         #[arg(long, value_parser = parse_positive_decimal)]
         max_daily_loss: Option<Decimal>,
+        /// Pause this strategy after N consecutive order rejections.
+        #[arg(long, requires = "strategy", value_parser = clap::value_parser!(u32).range(1..))]
+        max_consecutive_rejections: Option<u32>,
         #[arg(long, value_parser = parse_drawdown_pct)]
         max_drawdown_pct: Option<Decimal>,
         #[arg(long, value_parser = parse_positive_usize)]
@@ -980,6 +986,8 @@ mod tests {
             "strat start mm --bind leg1=BTC,leg2=ETH --candle 1m -p spread=2 -p active=true",
             "strat set run-1 -p spread=3",
             "strat status --watch",
+            "risk set --strategy VELO-STRAT-1 --max-daily-loss 50 --max-consecutive-rejections 3",
+            "risk set --min-liquidation-buffer-bps 500",
             "risk set --max-daily-loss 500 --max-drawdown-pct 5 --max-open-orders 20 --max-cancel-rate 50/00:00:01",
             "risk clear",
             "halt",

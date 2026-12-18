@@ -33,6 +33,7 @@ use velo_command::protocol::{
     CommandError, DEFAULT_MAX_ADVERSE_PRICE_BPS, DEFAULT_MAX_SPREAD_BPS, RiskStatus,
     StrategyRiskStatus,
 };
+use velo_storage::risk_config::StrategyRiskState;
 use velo_storage::{AuditEvent, AuditLog, AuditRecord, PersistedRiskConfig, RiskConfigStore};
 
 use crate::params::{
@@ -155,7 +156,9 @@ pub struct RiskLimitUpdate {
     pub max_account_exposure: Option<Decimal>,
     pub max_adverse_price_bps: Option<u32>,
     pub max_spread_bps: Option<u32>,
+    pub min_liquidation_buffer_bps: Option<u32>,
     pub max_daily_loss: Option<Decimal>,
+    pub max_consecutive_rejections: Option<u32>,
     pub max_drawdown_pct: Option<Decimal>,
     pub max_open_orders: Option<usize>,
     pub max_order_submit_rate: Option<String>,
@@ -171,7 +174,9 @@ impl RiskLimitUpdate {
             && self.max_account_exposure.is_none()
             && self.max_adverse_price_bps.is_none()
             && self.max_spread_bps.is_none()
+            && self.min_liquidation_buffer_bps.is_none()
             && self.max_daily_loss.is_none()
+            && self.max_consecutive_rejections.is_none()
             && self.max_drawdown_pct.is_none()
             && self.max_open_orders.is_none()
             && self.max_order_submit_rate.is_none()
@@ -313,7 +318,10 @@ pub fn verified_position_owner(cache: &Cache, p: &Position) -> bool {
     OwnerProof::default().verify(cache, p)
 }
 
+mod checkpoint;
+mod liquidation;
 mod reserve;
+mod strategy;
 mod valuation;
 use reserve::OpenOrderReserve;
 
@@ -668,7 +676,15 @@ impl AmendChain {
 struct GateInner {
     amendments: HashMap<ClientOrderId, AmendChain>,
     halt_epoch: u64,
+    dispatch_epoch: u64,
+    strategy_resume_epoch: HashMap<StrategyId, u64>,
     breach: Option<CommandError>,
+    strategy_state: BTreeMap<String, StrategyRiskState>,
+    pending_decisions: HashMap<ClientOrderId, StrategyId>,
+    liquidation: liquidation::LiquidationGuard,
+    awaiting_equity: bool,
+    persistence_error: Option<CommandError>,
+    shutting_down: bool,
     session_paused: bool,
     config: PersistedRiskConfig,
     ledger: ExposureView,
@@ -680,8 +696,37 @@ struct GateInner {
 }
 
 impl GateInner {
+    fn invalidate_openings(&mut self) {
+        self.dispatch_epoch += 1;
+        self.halt_epoch = self.dispatch_epoch;
+        self.strategy_resume_epoch.clear();
+    }
+
+    // Resume permits new orders only. Invalidate the affected strategy's
+    // unsent commands without disturbing a sibling's backtest queue.
+    fn invalidate_resumed_strategies(
+        &mut self,
+        candidate: &PersistedRiskConfig,
+        resume: Option<&str>,
+    ) {
+        for sid in self.config.per_strategy.keys() {
+            if (resume == Some(sid.as_str()) || !candidate.per_strategy.contains_key(sid))
+                && self.strategy_paused(sid)
+                && let Ok(id) = StrategyId::new_checked(sid.as_str())
+            {
+                self.dispatch_epoch += 1;
+                self.strategy_resume_epoch.insert(id, self.dispatch_epoch);
+            }
+        }
+    }
     fn paused(&self) -> bool {
-        self.config.paused || self.session_paused || self.breach.is_some()
+        self.config.paused
+            || self.session_paused
+            || self.breach.is_some()
+            || self.persistence_error.is_some()
+    }
+    fn recovering(&self) -> bool {
+        self.awaiting_equity || self.reconcile_blocking || self.shutting_down
     }
     fn publish_amend(&mut self, cid: &ClientOrderId) {
         let chain = &self.amendments[cid];
@@ -697,7 +742,15 @@ impl GateInner {
         Ok(Self {
             amendments: HashMap::new(),
             halt_epoch: 0,
+            dispatch_epoch: 0,
+            strategy_resume_epoch: HashMap::new(),
             breach: None,
+            strategy_state: BTreeMap::new(),
+            pending_decisions: HashMap::new(),
+            liquidation: Default::default(),
+            awaiting_equity: false,
+            persistence_error: None,
+            shutting_down: false,
             session_paused: false,
             config,
             ledger: ExposureView::default(),
@@ -714,7 +767,7 @@ impl GateInner {
         }
     }
     fn sync_gates(&self) {
-        if self.paused() || self.reconcile_blocking {
+        if self.paused() || self.recovering() || !self.liquidation.clear() {
             self.close_opening_gates();
         } else {
             for g in &self.opening_gates {
@@ -754,6 +807,7 @@ pub struct VeloRiskGuard {
     persist_lock: Arc<Mutex<()>>,
     signals: Arc<GateSignals>,
     store: Option<Arc<RiskConfigStore>>,
+    writer: Option<Arc<checkpoint::RiskWriter>>,
     audit: Option<Arc<AuditLog>>,
 }
 
@@ -773,26 +827,41 @@ impl VeloRiskGuard {
             .expect("default risk config must be valid")
     }
     pub fn in_memory_with_config(config: PersistedRiskConfig) -> Result<Self, String> {
-        Ok(Self {
+        let gate = Self {
             inner: Arc::new(Mutex::new(GateInner::from_config(config)?)),
             persist_lock: Arc::new(Mutex::new(())),
             signals: Arc::default(),
             store: None,
+            writer: None,
             audit: None,
-        })
+        };
+        gate.refresh_strategy_limits(&mut gate.inner.lock().unwrap(), None);
+        Ok(gate)
     }
     pub fn with_store(
         store: Arc<RiskConfigStore>,
         audit: Option<Arc<AuditLog>>,
     ) -> anyhow::Result<Self> {
-        let inner = GateInner::from_config(store.load()?).map_err(anyhow::Error::msg)?;
-        Ok(Self {
-            inner: Arc::new(Mutex::new(inner)),
+        let mut inner = GateInner::from_config(store.load()?).map_err(anyhow::Error::msg)?;
+        inner.restore_checkpoint(&store)?;
+        let inner = Arc::new(Mutex::new(inner));
+        let signals = Arc::new(GateSignals::default());
+        let writer = checkpoint::RiskWriter::start(
+            store.clone(),
+            inner.clone(),
+            signals.state_version.clone(),
+            audit.clone(),
+        )?;
+        let gate = Self {
+            inner,
             persist_lock: Arc::new(Mutex::new(())),
-            signals: Arc::default(),
+            signals,
             store: Some(store),
+            writer: Some(Arc::new(writer)),
             audit,
-        })
+        };
+        gate.refresh_strategy_limits(&mut gate.inner.lock().unwrap(), None);
+        Ok(gate)
     }
     #[must_use]
     pub fn with_audit_log(mut self, audit: Arc<AuditLog>) -> Self {
@@ -825,6 +894,7 @@ impl VeloRiskGuard {
         risk_engine: Option<&Rc<RefCell<RiskEngine>>>,
         refresh_limiters: bool,
         sync_gates: bool,
+        resume_strategy: Option<&str>,
         f: impl FnOnce(&mut PersistedRiskConfig) -> Result<(), CommandError>,
     ) -> Result<RiskStatus, CommandError> {
         let _persist_guard = self.persist_lock.lock().unwrap();
@@ -832,6 +902,22 @@ impl VeloRiskGuard {
             let inner = self.inner.lock().unwrap();
             let mut candidate = inner.config.clone();
             f(&mut candidate)?;
+            if sync_gates && !candidate.paused || resume_strategy.is_some() {
+                if let Some(err) = &inner.persistence_error {
+                    return Err(err.clone());
+                }
+                if inner.recovering() {
+                    return Err(rerr(
+                        "recovery_in_progress",
+                        "Verify the account before resuming trading",
+                    ));
+                }
+                if let Some(sid) = resume_strategy {
+                    inner.check_strategy_resume(sid)?;
+                } else if let Some((_, detail)) = check_drawdown_breach(&candidate, &inner.ledger) {
+                    return Err(rerr("risk_breach_halted", detail));
+                }
+            }
             let limiters = if refresh_limiters {
                 candidate
                     .validate()
@@ -842,7 +928,9 @@ impl VeloRiskGuard {
             };
             (candidate, limiters, inner.halt_epoch)
         };
-        if let Some(store) = &self.store {
+        if let Some(store) = &self.store
+            && self.signals.simulated_time().is_none()
+        {
             store
                 .save(&candidate)
                 .map_err(|e| rerr("risk_persist_failed", e.to_string()))?;
@@ -856,12 +944,20 @@ impl VeloRiskGuard {
             // Only an explicit pause/resume can replace the session latch.
             if sync_gates && !superseded {
                 if candidate.paused && !inner.config.paused {
-                    inner.halt_epoch += 1;
+                    inner.invalidate_openings();
                 }
                 inner.session_paused = false;
-                inner.breach = None;
+                if !candidate.paused && !inner.recovering() {
+                    inner.breach = None;
+                }
             }
+            inner.invalidate_resumed_strategies(&candidate, resume_strategy);
             inner.config = candidate;
+            inner.refresh_liquidation_buffer();
+            self.refresh_strategy_limits(&mut inner, resume_strategy);
+            if inner.breach.is_none() {
+                let _ = self.maybe_drawdown_halt(&mut inner);
+            }
             self.publish_change();
             if let Some((sub, can)) = limiters {
                 // Orders may have consumed tokens while persistence was in progress.
@@ -877,6 +973,7 @@ impl VeloRiskGuard {
         if let Some(re) = risk_engine {
             self.sync_to_risk_engine(re);
         }
+        self.sync_checkpoint()?;
         Ok(status)
     }
 
@@ -891,15 +988,15 @@ impl VeloRiskGuard {
     }
 
     fn maybe_drawdown_halt(&self, inner: &mut GateInner) -> Result<(), CommandError> {
-        let Some((_, detail)) = check_drawdown_breach(&inner.config, &mut inner.ledger) else {
+        let Some((_, detail)) = check_drawdown_breach(&inner.config, &inner.ledger) else {
             return Ok(());
         };
-        let was_paused = inner.paused();
         inner.close_opening_gates();
         let err = rerr("risk_breach_halted", detail);
-        if !was_paused {
-            inner.halt_epoch += 1;
+        if inner.breach.is_none() {
+            inner.invalidate_openings();
             inner.breach = Some(err.clone());
+            self.checkpoint_changed(inner);
             self.publish_change();
             self.audit_breach(&err, None);
         }
@@ -908,12 +1005,13 @@ impl VeloRiskGuard {
 
     pub fn register_opening_gate(&self, gate: Arc<dyn OpeningGate>) {
         let mut inner = self.inner.lock().unwrap();
-        if inner.paused() || inner.reconcile_blocking {
+        if inner.paused() || inner.recovering() || !inner.liquidation.clear() {
             gate.close();
         } else {
             gate.open();
         }
         inner.opening_gates.push(gate);
+        inner.refresh_liquidation_buffer();
     }
     pub fn set_reconcile_blocking(&self, blocking: bool) {
         let mut i = self.inner.lock().unwrap();
@@ -923,10 +1021,12 @@ impl VeloRiskGuard {
     }
     #[must_use]
     pub fn reconcile_blocking(&self) -> bool {
-        self.inner.lock().unwrap().reconcile_blocking
+        self.inner.lock().unwrap().recovering()
     }
     pub fn set_price_freshness_budget(&self, budget: Option<Duration>) {
-        self.inner.lock().unwrap().price_freshness_budget = budget;
+        let mut inner = self.inner.lock().unwrap();
+        inner.price_freshness_budget = budget;
+        inner.refresh_liquidation_buffer();
     }
     #[must_use]
     pub fn price_freshness_budget(&self) -> Option<Duration> {
@@ -961,10 +1061,7 @@ impl VeloRiskGuard {
     ) {
         {
             let mut i = self.inner.lock().unwrap();
-            i.halt_epoch += 1;
-            if !paused {
-                i.breach = None;
-            }
+            i.invalidate_openings();
             i.session_paused = paused;
             self.publish_change();
             i.sync_gates();
@@ -978,7 +1075,7 @@ impl VeloRiskGuard {
         paused: bool,
         risk_engine: Option<&Rc<RefCell<RiskEngine>>>,
     ) -> Result<RiskStatus, CommandError> {
-        self.mutate_config(risk_engine, false, true, |c| {
+        self.mutate_config(risk_engine, false, true, None, |c| {
             c.paused = paused;
             Ok(())
         })
@@ -988,7 +1085,7 @@ impl VeloRiskGuard {
         strategy_id: &str,
         paused: bool,
     ) -> Result<RiskStatus, CommandError> {
-        self.mutate_config(None, false, false, |c| {
+        self.mutate_config(None, false, false, (!paused).then_some(strategy_id), |c| {
             c.per_strategy
                 .entry(strategy_id.to_owned())
                 .or_default()
@@ -1007,44 +1104,82 @@ impl VeloRiskGuard {
                 "Specify at least one risk limit to set",
             ));
         }
-        self.mutate_config(risk_engine, true, false, |c| {
+        self.mutate_config(risk_engine, true, false, None, |c| {
             if let Some(sid) = u.strategy {
-                if u.max_account_exposure.is_some() || u.max_adverse_price_bps.is_some() || u.max_spread_bps.is_some()
-                    || u.max_daily_loss.is_some() || u.max_drawdown_pct.is_some()
-                    || u.max_order_submit_rate.is_some() || u.max_cancel_rate.is_some()
-                { return Err(rerr("invalid_argument", "--strategy only supports --max-order-notional, --max-market-exposure, --max-open-orders, and --strategy-paused")); }
+                if u.max_account_exposure.is_some()
+                    || u.max_adverse_price_bps.is_some()
+                    || u.max_spread_bps.is_some()
+                    || u.max_drawdown_pct.is_some()
+                    || u.min_liquidation_buffer_bps.is_some()
+                    || u.max_order_submit_rate.is_some()
+                    || u.max_cancel_rate.is_some()
+                {
+                    return Err(rerr(
+                        "invalid_argument",
+                        "Account-only limits cannot be set with --strategy",
+                    ));
+                }
                 let e = c.per_strategy.entry(sid).or_default();
                 e.max_order_notional = u.max_order_notional.or(e.max_order_notional);
                 e.max_market_exposure = u.max_market_exposure.or(e.max_market_exposure);
                 e.max_open_orders = u.max_open_orders.or(e.max_open_orders);
+                e.max_daily_loss = u.max_daily_loss.or(e.max_daily_loss);
+                e.max_consecutive_rejections = u
+                    .max_consecutive_rejections
+                    .or(e.max_consecutive_rejections);
             } else {
+                if u.max_consecutive_rejections.is_some() {
+                    return Err(rerr(
+                        "invalid_argument",
+                        "--max-consecutive-rejections requires --strategy",
+                    ));
+                }
                 c.max_order_notional = u.max_order_notional.or(c.max_order_notional);
                 c.max_market_exposure = u.max_market_exposure.or(c.max_market_exposure);
                 c.max_account_exposure = u.max_account_exposure.or(c.max_account_exposure);
                 c.max_adverse_price_bps = u.max_adverse_price_bps.or(c.max_adverse_price_bps);
                 c.max_spread_bps = u.max_spread_bps.or(c.max_spread_bps);
+                c.min_liquidation_buffer_bps = u
+                    .min_liquidation_buffer_bps
+                    .or(c.min_liquidation_buffer_bps);
                 c.max_daily_loss = u.max_daily_loss.or(c.max_daily_loss);
                 c.max_drawdown_pct = u.max_drawdown_pct.or(c.max_drawdown_pct);
                 c.max_open_orders = u.max_open_orders.or(c.max_open_orders);
-                if u.max_order_submit_rate.is_some() { c.max_order_submit_rate = u.max_order_submit_rate; }
-                if u.max_cancel_rate.is_some() { c.max_cancel_rate = u.max_cancel_rate; }
+                if u.max_order_submit_rate.is_some() {
+                    c.max_order_submit_rate = u.max_order_submit_rate;
+                }
+                if u.max_cancel_rate.is_some() {
+                    c.max_cancel_rate = u.max_cancel_rate;
+                }
             }
             Ok(())
         })
     }
     pub fn reset_drawdown_watermarks(&self) -> Result<RiskStatus, CommandError> {
+        let _persist_guard = self.persist_lock.lock().unwrap();
         let mut inner = self.inner.lock().unwrap();
+        if let Some(error) = &inner.persistence_error {
+            return Err(error.clone());
+        }
+        if inner.recovering() || inner.ledger.current_equity.is_none() {
+            return Err(rerr(
+                "recovery_in_progress",
+                "A current account valuation is required before resetting watermarks",
+            ));
+        }
         let ledger = &mut inner.ledger;
         ledger.day_start_equity = ledger.current_equity;
         ledger.peak_equity = ledger.current_equity;
         self.publish_change();
-        Ok(build_status(&inner, self.audit.as_deref()))
+        drop(inner);
+        self.sync_checkpoint()?;
+        Ok(self.status())
     }
     pub fn clear_limits(
         &self,
         risk_engine: Option<&Rc<RefCell<RiskEngine>>>,
     ) -> Result<RiskStatus, CommandError> {
-        self.mutate_config(risk_engine, true, false, |c| {
+        self.mutate_config(risk_engine, true, false, None, |c| {
             *c = PersistedRiskConfig {
                 paused: c.paused,
                 ..Default::default()
@@ -1053,7 +1188,7 @@ impl VeloRiskGuard {
         })
     }
     pub fn clear_strategy_limits(&self, strategy_id: &str) -> Result<RiskStatus, CommandError> {
-        self.mutate_config(None, false, false, |c| {
+        self.mutate_config(None, false, false, None, |c| {
             c.per_strategy.remove(strategy_id);
             Ok(())
         })
@@ -1088,6 +1223,9 @@ impl VeloRiskGuard {
         let mut inner = self.inner.lock().unwrap();
         if proposed.iter().any(|p| !p.reduce_only) {
             if inner.paused() {
+                if let Some(error) = &inner.persistence_error {
+                    return Err(error.clone());
+                }
                 if let Some(breach) = &inner.breach {
                     return Err(breach.clone());
                 }
@@ -1096,12 +1234,14 @@ impl VeloRiskGuard {
                     "Trading is halted; only reduce_only orders and cancellations are permitted",
                 ));
             }
-            if inner.reconcile_blocking {
+            if inner.recovering() {
                 return Err(rerr(
                     "recovery_in_progress",
                     "Account reconciliation is in progress; opening orders are temporarily blocked",
                 ));
             }
+            self.expire_liquidation_marks(&mut inner);
+            inner.liquidation.check()?;
             for o in proposed.iter().filter(|p| !p.reduce_only) {
                 if let Some(sid) = o.strategy_id
                     && inner.ledger.unattributed.contains(&o.instrument_id)
@@ -1109,7 +1249,9 @@ impl VeloRiskGuard {
                         .config
                         .per_strategy
                         .get(sid.as_str())
-                        .is_some_and(|s| s.max_market_exposure.is_some())
+                        .is_some_and(|s| {
+                            s.max_market_exposure.is_some() || s.max_daily_loss.is_some()
+                        })
                 {
                     return Err(rerr(
                         "strategy_position_unattributed",
@@ -1117,11 +1259,7 @@ impl VeloRiskGuard {
                     ));
                 }
                 if let Some(sid) = o.strategy_id
-                    && inner
-                        .config
-                        .per_strategy
-                        .get(sid.as_str())
-                        .is_some_and(|s| s.paused)
+                    && inner.strategy_paused(sid.as_str())
                 {
                     return Err(rerr(
                         "strategy_halted",
@@ -1253,6 +1391,15 @@ impl VeloRiskGuard {
             self.publish_change();
         }
         for o in proposed {
+            if let Some(sid) = o.strategy_id
+                && inner
+                    .config
+                    .per_strategy
+                    .get(sid.as_str())
+                    .is_some_and(|s| s.max_consecutive_rejections.is_some())
+            {
+                inner.pending_decisions.insert(o.client_order_id, sid);
+            }
             inner.ledger.reserve.insert_open_order(
                 o.client_order_id,
                 OpenOrderEntry {
@@ -1274,14 +1421,15 @@ impl VeloRiskGuard {
         let cfg = &inner.config;
         cfg.max_account_exposure.is_some()
             || cfg.max_market_exposure.is_some()
+            || cfg.min_liquidation_buffer_bps.is_some()
             || cfg
                 .per_strategy
                 .values()
-                .any(|limit| limit.max_market_exposure.is_some())
+                .any(|limit| limit.max_market_exposure.is_some() || limit.max_daily_loss.is_some())
     }
 
     pub(crate) fn dispatch_epoch(&self) -> u64 {
-        self.inner.lock().unwrap().halt_epoch
+        self.inner.lock().unwrap().dispatch_epoch
     }
 
     /// Resume permits new orders, never an unsent opening from before the halt.
@@ -1295,15 +1443,16 @@ impl VeloRiskGuard {
             .get(cid)
             .is_some_and(|order| {
                 order.reduce_only
-                    || (inner.halt_epoch == epoch
+                    || (inner.halt_epoch <= epoch
                         && !inner.paused()
-                        && !inner.reconcile_blocking
+                        && !inner.recovering()
+                        && inner.liquidation.clear()
                         && !order.strategy_id.is_some_and(|id| {
-                            inner
-                                .config
-                                .per_strategy
-                                .get(id.as_str())
-                                .is_some_and(|cfg| cfg.paused)
+                            inner.strategy_paused(id.as_str())
+                                || inner
+                                    .strategy_resume_epoch
+                                    .get(&id)
+                                    .is_some_and(|e| *e > epoch)
                         }))
             })
     }
@@ -1364,7 +1513,8 @@ impl VeloRiskGuard {
             return Ok(());
         }
         if active.iter().any(|(_, ex, ..)| !ex.reduce_only) {
-            if inner.reconcile_blocking {
+            self.expire_liquidation_marks(&mut inner);
+            if inner.recovering() {
                 return Err(rerr(
                     "recovery_in_progress",
                     "Account reconciliation is in progress; amends are temporarily blocked",
@@ -1391,12 +1541,15 @@ impl VeloRiskGuard {
             }
             // An unconfirmed shrink cannot finance a different order.
             let d = (*ntl - ex.notional).max(Decimal::ZERO);
+            if d > Decimal::ZERO || *qty > ex.remaining_qty {
+                inner.liquidation.check()?;
+            }
             if ex.strategy_id.is_some_and(|sid| {
                 inner
                     .config
                     .per_strategy
                     .get(sid.as_str())
-                    .is_some_and(|s| s.max_market_exposure.is_some())
+                    .is_some_and(|s| s.max_market_exposure.is_some() || s.max_daily_loss.is_some())
             }) && inner.ledger.unattributed.contains(&ex.instrument_id)
                 && d > Decimal::ZERO
             {
@@ -1412,11 +1565,7 @@ impl VeloRiskGuard {
                 ));
             }
             if let Some(sid) = ex.strategy_id
-                && inner
-                    .config
-                    .per_strategy
-                    .get(sid.as_str())
-                    .is_some_and(|s| s.paused)
+                && inner.strategy_paused(sid.as_str())
                 && d > Decimal::ZERO
             {
                 return Err(rerr(
@@ -1665,16 +1814,29 @@ impl VeloRiskGuard {
         view.refresh_ownership(id);
         self.publish_change();
         self.signals.refresh_positions(view);
-        let halted =
-            live && matches!(
+        if net != previous_net {
+            inner.liquidation_quantity_changed(id, net);
+        }
+        let perpetual = (live || !inner.strategy_state.is_empty())
+            && matches!(
                 cache.instrument(&id),
                 Some(InstrumentAny::CryptoPerpetual(_))
-            ) && self.revalue_live_fill(&mut inner, fill, net - previous_net, px);
+            );
+        let halted =
+            live && perpetual && self.revalue_live_fill(&mut inner, fill, net - previous_net, px);
         let Some(order) = cache.order(cid) else {
             return halted;
         };
         if order.account_id() != Some(fill.account_id) || order.instrument_id() != id {
             return halted;
+        }
+        self.record_decision(&mut inner, cid, false);
+        if perpetual
+            && !inner.strategy_state.is_empty()
+            && order.strategy_id() == fill.strategy_id
+            && !order.init_event().reconciliation
+        {
+            self.strategy_fill(&mut inner, fill, net - previous_net, px);
         }
         let leaves = order.leaves_qty().as_decimal();
         let previous = inner
@@ -1723,6 +1885,7 @@ impl VeloRiskGuard {
                 .copied()
                 .unwrap_or(Decimal::ZERO);
             inner.ledger.update_position_qty(id, prev + signed, fill_px);
+            inner.liquidation_quantity_changed(id, prev + signed);
             if let Some(sid) = order_sid {
                 let sp = inner
                     .ledger
@@ -1768,16 +1931,17 @@ impl VeloRiskGuard {
         self.release(cid);
     }
     pub fn on_order_rejected(&self, cid: &ClientOrderId) {
-        self.release(cid);
+        self.record_rejection(cid);
     }
     pub fn on_order_denied(&self, cid: &ClientOrderId) {
-        self.release(cid);
+        self.record_rejection(cid);
     }
     pub fn on_order_expired(&self, cid: &ClientOrderId) {
         self.release(cid);
     }
     pub fn release(&self, cid: &ClientOrderId) {
         let mut inner = self.inner.lock().unwrap();
+        inner.pending_decisions.remove(cid);
         inner.amendments.remove(cid);
         if inner.ledger.reserve.remove_open_order(cid).is_some() {
             self.publish_change();
@@ -1823,6 +1987,11 @@ impl VeloRiskGuard {
     }
     /// Reuse operator configuration, never a previous job's positions, latch or budget.
     pub(crate) fn begin_simulation(&self, initial_equity: Decimal, from_ms: u64) {
+        // Even a caller passing a file-backed gate must not persist simulated results.
+        if self.writer.is_some() && self.signals.simulated_time().is_none() {
+            self.flush_risk_state()
+                .expect("failed to close live risk checkpoint");
+        }
         let mut inner = self.inner.lock().unwrap();
         let day = from_ms / 1000 / SECS_PER_DAY;
         inner.ledger = ExposureView {
@@ -1833,9 +2002,15 @@ impl VeloRiskGuard {
             ..Default::default()
         };
         inner.amendments.clear();
+        inner.strategy_state.clear();
+        inner.liquidation = Default::default();
+        inner.pending_decisions.clear();
+        self.refresh_strategy_limits(&mut inner, None);
+        inner.awaiting_equity = false;
+        inner.shutting_down = false;
         inner.session_paused = false;
         inner.breach = None;
-        inner.halt_epoch += 1;
+        inner.invalidate_openings();
         self.signals.refresh_positions(&inner.ledger);
         self.signals.simulation_ns.store(
             from_ms.saturating_mul(1_000_000).saturating_add(1),
@@ -1940,8 +2115,12 @@ impl VeloRiskGuard {
         for &(id, _, _) in positions {
             inner.ledger.refresh_ownership(id);
         }
+        inner.reset_liquidation_snapshot(positions, cache);
         self.signals.refresh_positions(&inner.ledger);
         let inflight: HashSet<_> = pending.iter().map(|(cid, _)| *cid).collect();
+        inner
+            .pending_decisions
+            .retain(|cid, _| inflight.contains(cid));
         inner.amendments.retain(|cid, _| inflight.contains(cid));
         for (cid, entry) in pending {
             inner.ledger.reserve.insert_open_order(cid, entry);
@@ -2228,7 +2407,7 @@ fn check_single_notional(
 }
 fn check_drawdown_breach(
     cfg: &PersistedRiskConfig,
-    ledger: &mut ExposureView,
+    ledger: &ExposureView,
 ) -> Option<(&'static str, String)> {
     let cur = ledger.current_equity?;
     if let (Some(m), Some(ds)) = (cfg.max_daily_loss, ledger.day_start_equity)
@@ -2337,6 +2516,7 @@ fn build_status(inner: &GateInner, audit: Option<&AuditLog>) -> RiskStatus {
         .per_strategy
         .iter()
         .map(|(sid, limit)| {
+            let state = inner.strategy_state.get(sid);
             let open_notional = StrategyId::new_checked(sid.as_str())
                 .ok()
                 .and_then(|id| inner.ledger.reserve.strategy_open_notional.get(&id))
@@ -2345,7 +2525,12 @@ fn build_status(inner: &GateInner, audit: Option<&AuditLog>) -> RiskStatus {
             (
                 sid.clone(),
                 StrategyRiskStatus {
-                    paused: limit.paused,
+                    halt_reason: state.and_then(|s| s.breach.clone()),
+                    paused: inner.strategy_paused(sid),
+                    max_daily_loss: limit.max_daily_loss,
+                    max_consecutive_rejections: limit.max_consecutive_rejections,
+                    daily_pnl: state.map_or(Decimal::ZERO, |s| s.daily_pnl),
+                    consecutive_rejections: state.map_or(0, |s| s.consecutive_rejections),
                     max_order_notional: limit.max_order_notional,
                     max_market_exposure: limit.max_market_exposure,
                     max_open_orders: limit.max_open_orders,
@@ -2356,6 +2541,12 @@ fn build_status(inner: &GateInner, audit: Option<&AuditLog>) -> RiskStatus {
         .collect();
     let c = &inner.config;
     RiskStatus {
+        halt_reason: inner
+            .persistence_error
+            .as_ref()
+            .or(inner.breach.as_ref())
+            .map(|e| e.message.clone()),
+        recovering: inner.recovering(),
         paused: inner.paused(),
         max_order_notional: c.max_order_notional,
         max_market_exposure: c.max_market_exposure,
@@ -2365,6 +2556,7 @@ fn build_status(inner: &GateInner, audit: Option<&AuditLog>) -> RiskStatus {
                 .unwrap_or(DEFAULT_MAX_ADVERSE_PRICE_BPS),
         ),
         max_spread_bps: Some(c.max_spread_bps.unwrap_or(DEFAULT_MAX_SPREAD_BPS)),
+        min_liquidation_buffer_bps: c.min_liquidation_buffer_bps,
         max_daily_loss: c.max_daily_loss,
         max_drawdown_pct: c.max_drawdown_pct,
         max_open_orders: c.max_open_orders,

@@ -23,6 +23,7 @@ use velo_venues::{OrderGate, OrderGateState};
 
 use super::{
     CALLBACK_TIMEOUT, QUERY_BUDGET, STOP_CLEANUP_TIMEOUT,
+    account_snapshot::{AccountSnapshots, Source},
     driver::{ReadyStrategy, ThreadIsolatedDriver},
     execution::{dispatch_strategy_trade_fire_and_forget, execute_strategy_query},
     registry::{
@@ -32,6 +33,9 @@ use super::{
 };
 
 pub(super) struct AsyncHost {
+    snapshots: AccountSnapshots,
+    metrics: Arc<velo_engine_core::strategy_metrics::RunMetrics>,
+    pub(super) ingress: Option<std::time::Instant>,
     pub(super) driver: ThreadIsolatedDriver,
     session: Option<Session>,
     strategy_id: StrategyId,
@@ -53,8 +57,12 @@ impl AsyncHost {
         backend: SupervisorBackend,
         run_epoch: u64,
         epoch_gate: Arc<AtomicU64>,
+        metrics: Arc<velo_engine_core::strategy_metrics::RunMetrics>,
     ) -> Self {
         Self {
+            snapshots: AccountSnapshots::default(),
+            metrics,
+            ingress: None,
             driver: handshake.driver,
             session: None,
             strategy_id,
@@ -179,8 +187,49 @@ impl AsyncHost {
         }
     }
 
-    // Reject obsolete reads before touching the projection, then recheck on
-    // reply to cover concurrent risk configuration changes.
+    fn query_at_version(
+        &mut self,
+        version: u64,
+        query: StrategyQuery,
+        remaining: std::time::Duration,
+    ) -> StrategyQueryResult {
+        let source = AccountSnapshots::supports(&query)
+            .then(|| Source::current(&self.backend))
+            .flatten();
+        if let Some(src) = &source
+            && let Some(data) = self.snapshots.get(src, version, &query)
+        {
+            self.metrics
+                .snapshot_hits
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return StrategyQueryResult::Ok { data };
+        }
+        if self.backend.state_version() == version {
+            let result =
+                execute_strategy_query(&self.backend, &self.instruments, query.clone(), remaining);
+            if self.backend.state_version() == version
+                && (source.is_none() || source == Source::current(&self.backend))
+            {
+                return match result {
+                    Ok(data) => {
+                        if let Some(src) = source {
+                            self.snapshots.insert(src, version, query, &data);
+                        }
+                        StrategyQueryResult::Ok { data }
+                    }
+                    Err(error) => StrategyQueryResult::Error { error },
+                };
+            }
+        }
+        if source.is_some() {
+            self.snapshots.retry = Some(query);
+        }
+        self.metrics
+            .query_conflicts
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        unavailable()
+    }
+
     async fn answer_query(
         &mut self,
         id: u32,
@@ -194,19 +243,18 @@ impl AsyncHost {
             query_timed_out()
         } else if let Err(error) = check_run_epoch(self.run_epoch, &self.epoch_gate) {
             StrategyQueryResult::Error { error }
-        } else if self.driver.version() != self.backend.state_version() {
-            unavailable()
         } else {
-            match execute_strategy_query(&self.backend, &self.instruments, query, remaining) {
-                Ok(data) => StrategyQueryResult::Ok { data },
-                Err(error) => StrategyQueryResult::Error { error },
-            }
+            self.query_at_version(self.driver.version(), query, remaining)
         };
         let elapsed = started.elapsed();
+        self.metrics.cold_query.record(elapsed);
         let charged = elapsed.min(remaining);
         *budget -= charged;
         *callback_deadline += charged;
         let result = if elapsed >= remaining {
+            self.metrics
+                .query_timeouts
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             query_timed_out()
         } else {
             result
@@ -219,16 +267,9 @@ impl AsyncHost {
         if let StepRequest::Start { session, .. } = &frame {
             self.session = Some(session.clone());
         }
+        // QueryResult carries the original driver's stamp. The projection
+        // was checked on both sides of the read, or came from that exact stamp.
         let version = self.backend.state_version();
-        let frame = match frame {
-            StepRequest::QueryResult { id, .. } if self.driver.version() != version => {
-                StepRequest::QueryResult {
-                    id,
-                    result: unavailable(),
-                }
-            }
-            other => other,
-        };
         let result = self.driver.send(frame, self.run_epoch, version);
         self.check_delivery(result)
     }
@@ -286,19 +327,24 @@ impl AsyncHost {
                 ));
                 continue;
             }
-            if let Err((inst_id, err)) = dispatch_strategy_trade_fire_and_forget(
-                &self.backend,
-                self.strategy_id,
-                &self.instruments,
-                self.role_gate.as_ref(),
-                action,
-                &self.last_quotes,
-                self.run_epoch,
-                &self.epoch_gate,
-            ) {
+            if let Err((inst_id, err)) = self.metrics.measure_dispatch(self.ingress, || {
+                dispatch_strategy_trade_fire_and_forget(
+                    &self.backend,
+                    self.strategy_id,
+                    &self.instruments,
+                    self.role_gate.as_ref(),
+                    action,
+                    &self.last_quotes,
+                    self.run_epoch,
+                    &self.epoch_gate,
+                )
+            }) {
                 denials.push((action.cloid.clone(), inst_id, err));
             }
         }
+        self.metrics
+            .local_denials
+            .fetch_add(denials.len() as u64, std::sync::atomic::Ordering::Relaxed);
         denials
     }
 
@@ -365,6 +411,14 @@ impl TsExecutionDriver for AsyncHost {
     async fn step(&mut self, frame: StrategyStepEnvelope) -> io::Result<StrategyStepOutcome> {
         let deadline = Instant::now() + CALLBACK_TIMEOUT;
         let stamp = frame.stamp;
+        if self.snapshots.retry.is_some()
+            && self.backend.state_version() == stamp.state_version
+            && let Some(query) = self.snapshots.retry.take()
+        {
+            // A single bounded retry only after an actual conflict. No eager
+            // account scans on the usual callback path.
+            let _ = self.query_at_version(stamp.state_version, query, QUERY_BUDGET);
+        }
         let result = self.driver.submit(StrategyStepEnvelope {
             stamp,
             request: StepRequest::StepBatch(Box::new(frame.request)),

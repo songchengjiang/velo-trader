@@ -94,6 +94,9 @@ pub struct SimArgs {
     pub trade_execution: bool,
     #[arg(long = "no-trade-execution", default_value_t = false)]
     pub no_trade_execution: bool,
+    /// Track volume ahead of resting orders using L2 updates and trade prints.
+    #[arg(long, conflicts_with = "no_trade_execution")]
+    pub queue_position: bool,
     #[arg(long = "verify-hash", default_value_t = false)]
     pub verify_hash: bool,
 }
@@ -109,6 +112,7 @@ impl SimArgs {
             taker_fee: self.taker_fee.unwrap_or(d.taker_fee),
             default_leverage: self.default_leverage.unwrap_or(d.default_leverage),
             trade_execution: self.trade_execution && !self.no_trade_execution,
+            queue_position: self.queue_position,
             ..d
         }
         .with_latencies(
@@ -313,7 +317,9 @@ fn execute_run(
         return Err("chunk-frames must be positive".into());
     }
     let run = if let Some(path) = &args.manifest {
-        let f = RunFile::load(path)?;
+        let mut f = RunFile::load(path)?;
+        args.sim.queue_position |= f.queue_position;
+        f.queue_position = args.sim.queue_position;
         args.funding = f.funding;
         args.strategies = vec![f.strategy.clone()];
         args.balance = f.balance.unwrap_or(Decimal::from(10_000));
@@ -341,6 +347,7 @@ fn execute_run(
             to: args.to,
             warmup_ms: args.warmup_ms,
             latency_ms: args.latency_ms,
+            queue_position: args.sim.queue_position,
             seed: args.seed,
             balance: Some(args.balance),
             max_order_notional: args.max_order_notional,
@@ -351,6 +358,9 @@ fn execute_run(
     } else {
         None
     };
+    if args.sim.queue_position && run.is_none() {
+        return Err("--queue-position requires a catalog with both L2 and trades".into());
+    }
     let history = crate::budget::JobHistory::new(workers.memory.reserve(0)?);
     let control = history.decode_control(stop_flag.clone(), args.chunk_frames);
     let dataset = run
@@ -494,6 +504,7 @@ fn execute_run(
         let ordinal = index + 1;
         let strategy_id = StrategyId::from(format!("VELO-BT-{ordinal}").as_str());
         let (status_tx, status_rx) = watch::channel(StrategyStatus {
+            metrics: None,
             name,
             instrument_id: Some(inst.id()),
             run_id: format!("bt-{ordinal}"),
@@ -637,7 +648,7 @@ fn execute_run(
                 };
                 serde_json::json!({"binding_id": id, "instrument": inst_val, "strategy": s.name, "strategy_hash": s.version, "params": s.params})
             }).collect();
-            serde_json::json!({"version":1,"catalog_sha256":ds.catalog_hash,"funding":args.funding,"from":from,"to":to,"warmup_ms":ds.warmup_ms,"latency_ms":args.latency_ms,"clock":"event/visible-ms","seed":args.seed,"balance":args.balance.normalize(),"max_order_notional":args.max_order_notional,"max_market_exposure":args.max_market_exposure,"bindings":bindings})
+            serde_json::json!({"version":1,"catalog_sha256":ds.catalog_hash,"funding":args.funding,"from":from,"to":to,"warmup_ms":ds.warmup_ms,"latency_ms":args.latency_ms,"queue_position":args.sim.queue_position,"clock":"event/visible-ms","seed":args.seed,"balance":args.balance.normalize(),"max_order_notional":args.max_order_notional,"max_market_exposure":args.max_market_exposure,"bindings":bindings})
         });
         let mk_acc = |m| AccountingOutput {
             manifest: m,
@@ -820,8 +831,11 @@ mod tests {
             ],
             [11, 11, 11]
         );
+        assert!(!legacy.queue_position);
+        assert!(Args::try_parse_from(["run", "--queue-position", "--no-trade-execution"]).is_err());
         let split = Args::try_parse_from([
             "opt",
+            "--queue-position",
             "--latency-insert-ms",
             "0",
             "--cancel-latency-ms",
@@ -842,6 +856,7 @@ mod tests {
             ],
             [0, 1, 3]
         );
+        assert!(split.queue_position);
         assert_eq!(split.random_seed, Some(17));
         assert_eq!(split.maker_fee, Decimal::new(-2, 5));
     }

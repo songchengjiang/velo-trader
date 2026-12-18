@@ -11,6 +11,7 @@ use nautilus_model::{
     events::{AccountState, OrderEventAny},
     identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
+    orderbook::OrderBook,
     orders::{Order, OrderAny, OrderCore},
     reports::{FillReport, OrderStatusReport, PositionStatusReport},
     types::{Money, Quantity},
@@ -23,6 +24,20 @@ use super::{LiveNodeContext, instrument_to_info, order_to_status_report, venue_q
 
 fn quote_is_fresh(quote: &QuoteTick, now_ns: u64, budget: Duration) -> bool {
     u128::from(now_ns.saturating_sub(quote.ts_event.as_u64())) <= budget.as_nanos()
+}
+
+// Match the strategy bridge's snapshot selection without converting the
+// manual desk's exact decimal prices and quantities through f64.
+fn prefer_book(book: &OrderBook, quote: Option<&QuoteTick>) -> bool {
+    (book.has_bid() || book.has_ask())
+        && quote.is_none_or(|q| {
+            book.ts_last > q.ts_event
+                || (book.ts_last == q.ts_event
+                    && book.best_bid_price() == Some(q.bid_price)
+                    && book.best_ask_price() == Some(q.ask_price)
+                    && book.best_bid_size() == Some(q.bid_size)
+                    && book.best_ask_size() == Some(q.ask_size))
+        })
 }
 
 impl LiveNodeContext {
@@ -129,7 +144,10 @@ impl LiveNodeContext {
         depth: usize,
     ) -> Result<BookSnapshotResult, CommandError> {
         let (id, depth, cache) = (instrument.id(), depth.clamp(1, 50), self.cache.borrow());
-        if let Some(book) = cache.order_book(&id) {
+        let quote = cache.quote(&id);
+        if let Some(book) = cache.order_book(&id)
+            && prefer_book(book, quote)
+        {
             let prec = instrument.size_precision();
             let to_lvl = |price, sz| BookLevel {
                 price,
@@ -148,7 +166,7 @@ impl LiveNodeContext {
                 ts_event: book.ts_last.as_u64(),
             });
         }
-        if let Some(q) = cache.quote(&id) {
+        if let Some(q) = quote {
             return Ok(BookSnapshotResult {
                 instrument: id,
                 bids: vec![BookLevel {
@@ -170,7 +188,7 @@ impl LiveNodeContext {
 
     /// A disconnected generation can still have positions in Cache. Never
     /// interpret stale or not-yet-reconciled state as the current account.
-    pub(crate) fn require_current_account(&self) -> Result<(), CommandError> {
+    pub fn require_current_account(&self) -> Result<(), CommandError> {
         if self.live_execution_enabled
             && (self.risk_gate.reconcile_blocking()
                 || self
@@ -583,6 +601,42 @@ fn check_fill_scan(
         ));
     }
     Ok(())
+}
+
+#[test]
+fn manual_book_uses_bbo_when_depth_lags_or_same_time_top_disagrees() {
+    use nautilus_model::{
+        data::BookOrder,
+        enums::{BookType, OrderSide},
+        types::Price,
+    };
+    let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+    let mut book = OrderBook::new(id, BookType::L2_MBP);
+    let mut quote = QuoteTick::new(
+        id,
+        Price::from("50012.0"),
+        Price::from("50013.0"),
+        Quantity::from("1.00000"),
+        Quantity::from("2.00000"),
+        100.into(),
+        100.into(),
+    );
+    for (side, px, sz) in [
+        (OrderSide::Buy, quote.bid_price, quote.bid_size),
+        (OrderSide::Sell, quote.ask_price, quote.ask_size),
+    ] {
+        book.add(BookOrder::new(side, px, sz, 0), 0, 0, quote.ts_event);
+    }
+    assert!(prefer_book(&book, Some(&quote)));
+    quote.ask_size = Quantity::from("0.50000");
+    assert!(!prefer_book(&book, Some(&quote)));
+    quote.ts_event = 99.into();
+    assert!(prefer_book(&book, Some(&quote)));
+    quote.ts_event = 101.into();
+    quote.ask_price = Price::from("50023.0");
+    assert!(!prefer_book(&book, Some(&quote)));
+    book.clear(1, 102.into());
+    assert!(!prefer_book(&book, Some(&quote)));
 }
 
 #[test]

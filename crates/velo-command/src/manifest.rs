@@ -43,6 +43,8 @@ pub struct RunFile {
     #[serde(default)]
     pub latency_ms: u64,
     #[serde(default)]
+    pub queue_position: bool,
+    #[serde(default)]
     pub seed: u64,
     pub balance: Option<Decimal>,
     pub max_order_notional: Option<Decimal>,

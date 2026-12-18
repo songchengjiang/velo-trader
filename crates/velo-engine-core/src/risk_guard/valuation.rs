@@ -12,32 +12,49 @@ impl VeloRiskGuard {
         {
             return false;
         }
-        self.on_mark(
+        self.on_price(
             quote.instrument_id,
             (quote.bid_price.as_decimal() + quote.ask_price.as_decimal()) / Decimal::TWO,
             quote.ts_event.as_u64(),
+            false,
         )
     }
 
     pub fn on_mark(&self, id: InstrumentId, price: Decimal, ts_ns: u64) -> bool {
+        self.on_price(id, price, ts_ns, true)
+    }
+
+    fn on_price(&self, id: InstrumentId, price: Decimal, ts_ns: u64, venue_mark: bool) -> bool {
         if !self.signals.has_positions.load(Ordering::Acquire) {
             return false;
         }
         let mut inner = self.inner.lock().unwrap();
         let event_ms = ts_ns / 1_000_000;
-        if inner.reconcile_blocking || event_ms < inner.ledger.account_sample_ms {
+        if inner.recovering() || event_ms < inner.ledger.account_sample_ms {
             return false;
+        }
+        if venue_mark {
+            let clear = inner.liquidation.clear();
+            inner.liquidation_mark(id, price, ts_ns);
+            if clear != inner.liquidation.clear() {
+                self.publish_change();
+            }
         }
         let view = &mut inner.ledger;
         let prev = view.position_mark_px.get(&id).copied();
         if !view.mark_market(id, price, ts_ns) {
             return false;
         }
+        let day = event_ms / 1000 / SECS_PER_DAY;
+        if let Some(last) = prev {
+            self.mark_strategies(&mut inner, id, day, price - last);
+        }
         // Backtest marks all instruments for one timestamp together, then
         // provides a single complete Portfolio valuation. Avoid interim peaks.
         if self.signals.simulation_ns.load(Ordering::Relaxed) != 0 {
             return false;
         }
+        let view = &mut inner.ledger;
         let (Some(last), Some(equity), Some(qty)) =
             (prev, view.current_equity, view.net_position_qty.get(&id))
         else {
@@ -45,7 +62,7 @@ impl VeloRiskGuard {
         };
         let equity = equity + *qty * (price - last);
         view.last_valuation_ms = view.last_valuation_ms.max(event_ms);
-        self.record_equity(&mut inner, equity, event_ms / 1000 / SECS_PER_DAY)
+        self.record_equity(&mut inner, equity, day)
     }
 
     // On linear perpetuals a fill changes marked equity by the executed
@@ -102,12 +119,27 @@ impl VeloRiskGuard {
         if view.day_utc_index.is_some_and(|day| day > today) {
             return false;
         }
-        if view.day_utc_index != Some(today) || view.day_start_equity.is_none() {
+        let new_day = view.day_utc_index != Some(today) || view.day_start_equity.is_none();
+        if new_day {
             (view.day_utc_index, view.day_start_equity) = (Some(today), Some(equity));
         }
         view.current_equity = Some(equity);
         self.publish_change();
-        view.peak_equity = Some(view.peak_equity.map_or(equity, |prev| prev.max(equity)));
-        !inner.paused() && self.maybe_drawdown_halt(inner).is_err()
+        let new_peak = view.peak_equity.is_none_or(|prev| equity > prev);
+        if new_peak {
+            view.peak_equity = Some(equity);
+        }
+        if new_day {
+            inner.roll_strategy_day(today);
+        }
+        if new_day || new_peak {
+            self.checkpoint_changed(inner);
+        }
+        let halted = inner.breach.is_none() && self.maybe_drawdown_halt(inner).is_err();
+        if inner.awaiting_equity {
+            inner.awaiting_equity = false;
+            inner.sync_gates();
+        }
+        halted
     }
 }

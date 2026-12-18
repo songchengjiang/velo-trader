@@ -269,8 +269,17 @@ impl LiveNodeHost {
     pub fn build(cfg: LiveNodeHostConfig) -> anyhow::Result<Self> {
         let submit_rate = resolve_submit_rate(cfg.max_order_submit_rate.as_deref())?;
         let audit_log = cfg.audit_log.unwrap_or_else(AuditLog::noop);
+        let mut store = cfg.risk_config_store;
+        if let (Some(store), Some(address)) = (
+            store.as_mut(),
+            cfg.credentials
+                .as_ref()
+                .and_then(|c| c.account_address.as_deref()),
+        ) {
+            store.scope_checkpoint(address)?;
+        }
         let risk_gate = build_risk_gate(
-            cfg.risk_config_store,
+            store,
             Some(audit_log.clone()),
             cfg.clear_risk_limits,
             RiskLimitUpdate {

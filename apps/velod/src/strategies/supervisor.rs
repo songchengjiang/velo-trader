@@ -459,6 +459,7 @@ impl VeloStrategySupervisor {
 
         let probed_ref = pre_handshake.as_ref();
         let initial = StrategyStatus {
+            metrics: None,
             name: name.to_owned(),
             instrument_id: Some(instrument_id),
             run_id: run.id.clone(),

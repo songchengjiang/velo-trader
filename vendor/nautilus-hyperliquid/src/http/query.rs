@@ -469,6 +469,17 @@ impl InfoRequest {
         }
     }
 
+    /// Account action allowance, independent of the IP-based REST limiter.
+    pub fn user_rate_limit(user: &str) -> Self {
+        Self {
+            request_type: HyperliquidInfoRequestType::UserRateLimit,
+            params: InfoRequestParams::OpenOrders(OpenOrdersParams {
+                user: user.to_string(),
+                dex: None,
+            }),
+        }
+    }
+
     /// Creates a request to get user fee schedule and effective rates.
     pub fn user_fees(user: &str) -> Self {
         Self {

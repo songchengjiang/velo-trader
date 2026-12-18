@@ -93,6 +93,7 @@ pub(super) async fn supervise_async(
                 backend.clone(),
                 run_epoch,
                 Arc::clone(&epoch_gate),
+                telemetry.metrics.clone(),
             );
             status.send_modify(|c| {
                 c.param_version = 1;
@@ -728,7 +729,21 @@ impl LiveLoop<'_> {
         for q in &batch.quotes {
             self.host.last_quotes.insert(q.instrument_id, *q);
         }
-        let (trades, step_logs) = self.host.callback_step_batch(&batch, state_version).await?;
+        let started = std::time::Instant::now();
+        let metrics = &self.telemetry.metrics;
+        if from_feed
+            && let MarketFeedStream::Mailbox { mailbox } = &self.feed
+            && let Some((lag, depth)) = mailbox.frame_backlog()
+        {
+            metrics.queue.record(lag);
+            metrics.queue_high_water.fetch_max(depth, Ordering::Relaxed);
+            if q_cnt + t_cnt + b_cnt + bar_cnt > 0 || !batch.book_snapshots.is_empty() {
+                self.host.ingress = started.checked_sub(lag);
+            }
+        }
+        let reply = self.host.callback_step_batch(&batch, state_version).await;
+        metrics.callback.record(started.elapsed());
+        let (trades, step_logs) = reply?;
         if let Some(gate) = &self.host.role_gate {
             for &gap in &batch.gaps {
                 gate.gap(gap);
@@ -773,6 +788,7 @@ impl LiveLoop<'_> {
             });
         }
         self.dispatch_trades(&trades);
+        self.host.ingress = None;
         Ok(())
     }
 }

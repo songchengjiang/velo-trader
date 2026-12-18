@@ -525,6 +525,7 @@ fn bench_100k_l2_catalog_backtest_speedup_4x() {
             to: Some(T1 as u64),
             warmup_ms: 0,
             latency_ms: 0,
+            queue_position: false,
             seed: 0,
             balance: Some(Decimal::from(10_000)),
             max_order_notional: None,

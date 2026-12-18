@@ -26,8 +26,8 @@ use nautilus_model::{
     events::{
         OrderAccepted, OrderCancelDenied, OrderCancelRejected, OrderCanceled, OrderDenied,
         OrderEventAny, OrderExpired, OrderFilled, OrderModifyDenied, OrderModifyRejected,
-        OrderPendingUpdate, OrderRejected, OrderTriggered, OrderUpdated, PositionChanged,
-        PositionClosed, PositionOpened,
+        OrderPendingUpdate, OrderRejected, OrderSubmitted, OrderTriggered, OrderUpdated,
+        PositionChanged, PositionClosed, PositionOpened,
     },
     identifiers::{ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId},
     orders::{Order, OrderAny},
@@ -158,6 +158,11 @@ impl BridgeSubscriptions {
             None => self.book_deltas && self.contains_instrument(id),
         }
     }
+
+    // A quote callback can read ctx.book even without an on_book_deltas callback.
+    fn needs_managed_book(&self, id: InstrumentId) -> bool {
+        self.wants_quotes(id) || self.wants_book_deltas(id)
+    }
 }
 
 pub const DEFAULT_MAILBOX_TRADE_CAPACITY: usize = 1_024;
@@ -176,6 +181,8 @@ struct StrictOrdered {
     queue: Mutex<OrderedQueue>,
     conflation: Option<QuotePolicy>,
     last_version: AtomicU64,
+    last_lag_ns: AtomicU64,
+    last_depth: AtomicU64,
     execution_callbacks: bool,
 }
 
@@ -315,9 +322,13 @@ impl StrictOrdered {
             queue.frames.clear();
             return false;
         }
-        let Some((_, version, frame)) = queue.frames.pop_front() else {
+        let Some((queued, version, frame)) = queue.frames.pop_front() else {
             return false;
         };
+        self.last_lag_ns
+            .store(queued.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        self.last_depth
+            .store(1 + queue.frames.len() as u64, Ordering::Relaxed);
         self.last_version.store(version, Ordering::Release);
         *batch = frame;
         true
@@ -369,6 +380,8 @@ impl MarketMailbox {
             queue: Mutex::default(),
             conflation: None,
             last_version: AtomicU64::new(0),
+            last_lag_ns: AtomicU64::new(0),
+            last_depth: AtomicU64::new(0),
         });
         mailbox
     }
@@ -451,6 +464,14 @@ impl MarketMailbox {
         self.ordered
             .as_ref()
             .map_or(0, |q| q.queue.lock().unwrap().frames.len())
+    }
+    pub fn frame_backlog(&self) -> Option<(std::time::Duration, u64)> {
+        self.ordered.as_ref().map(|q| {
+            (
+                std::time::Duration::from_nanos(q.last_lag_ns.load(Ordering::Relaxed)),
+                q.last_depth.load(Ordering::Relaxed),
+            )
+        })
     }
     pub fn frame_version(&self) -> Option<u64> {
         self.ordered
@@ -774,7 +795,18 @@ pub fn capture_book_snapshot(
     fallback_quote: Option<&QuoteTick>,
 ) -> Option<BookSnapshot> {
     let depth = depth.max(1);
-    if let Some(book) = cache.order_book(&instrument_id) {
+    // BBO and L2 travel over independent streams. Never attach the previous
+    // frame's depth to a newer quote, even within the same millisecond.
+    if let Some(book) = cache.order_book(&instrument_id)
+        && fallback_quote.is_none_or(|q| {
+            book.ts_last > q.ts_event
+                || (book.ts_last == q.ts_event
+                    && book.best_bid_price() == Some(q.bid_price)
+                    && book.best_ask_price() == Some(q.ask_price)
+                    && book.best_bid_size() == Some(q.bid_size)
+                    && book.best_ask_size() == Some(q.ask_size))
+        })
+    {
         let capacity = depth.min(DEFAULT_BOOK_SNAPSHOT_DEPTH);
         let mut bids = Vec::with_capacity(capacity);
         let mut asks = Vec::with_capacity(capacity);
@@ -950,6 +982,7 @@ pub trait BacktestStepHandlerFactory: Send + 'static {
 
 #[derive(Clone, Default)]
 pub struct BridgeTelemetry {
+    pub metrics: Arc<crate::strategy_metrics::RunMetrics>,
     pub quotes_seen: Arc<AtomicU64>,
     pub trades_seen: Arc<AtomicU64>,
     pub book_deltas_seen: Arc<AtomicU64>,
@@ -1263,7 +1296,11 @@ impl VeloStrategyBridge {
         params: Option<Params>,
     ) -> anyhow::Result<()> {
         let cid = order.client_order_id();
+        let tracked = self.telemetry.metrics.begin(cid);
         if let Err(err) = Strategy::submit_order(self, order, position_id, client_id, params) {
+            if tracked {
+                self.telemetry.metrics.finish(&cid, false);
+            }
             self.risk_gate.release(&cid);
             return Err(err);
         }
@@ -1277,11 +1314,20 @@ impl VeloStrategyBridge {
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) -> anyhow::Result<()> {
-        let cids: Vec<ClientOrderId> = orders.iter().map(Order::client_order_id).collect();
+        let cids: Vec<_> = orders
+            .iter()
+            .map(|o| {
+                let cid = o.client_order_id();
+                (cid, self.telemetry.metrics.begin(cid))
+            })
+            .collect();
         if let Err(err) = Strategy::submit_order_list(self, orders, position_id, client_id, params)
         {
-            for cid in &cids {
-                self.risk_gate.release(cid);
+            for (cid, tracked) in cids {
+                if tracked {
+                    self.telemetry.metrics.finish(&cid, false);
+                }
+                self.risk_gate.release(&cid);
             }
             return Err(err);
         }
@@ -1530,6 +1576,9 @@ impl VeloStrategyBridge {
     }
 
     fn cleanup_terminal(&self, client_order_id: &ClientOrderId) {
+        if matches!(self.mode, BridgeMode::Live { .. }) {
+            self.telemetry.metrics.finish(client_order_id, false);
+        }
         if !self.risk_gate.has_global_event_sync() {
             self.risk_gate.release(client_order_id);
         }
@@ -2389,10 +2438,10 @@ impl DataActor for VeloStrategyBridge {
         self.started = true;
         let is_bt = matches!(self.mode, BridgeMode::Backtest { .. });
         for inst in self.subscriptions.all_instruments() {
-            if is_bt || self.subscriptions.wants_book_deltas(inst) {
-                // Backtest snapshots read the data engine's cache, which is separate
-                // from the simulated venue's book, even for quote-only strategies.
-                self.subscribe_book_deltas(inst, BookType::L2_MBP, None, None, is_bt, None);
+            if is_bt || self.subscriptions.needs_managed_book(inst) {
+                // Own the cache updater for the lifetime of this strategy,
+                // independently of a manual desk or another strategy.
+                self.subscribe_book_deltas(inst, BookType::L2_MBP, None, None, true, None);
             }
             if is_bt || self.subscriptions.wants_quotes(inst) {
                 self.subscribe_quotes(inst, None, None);
@@ -2431,7 +2480,7 @@ impl DataActor for VeloStrategyBridge {
         }
         self.release_buffered_backtest_reservations();
         for inst in self.subscriptions.all_instruments() {
-            if is_bt || self.subscriptions.wants_book_deltas(inst) {
+            if is_bt || self.subscriptions.needs_managed_book(inst) {
                 self.unsubscribe_book_deltas(inst, None, None);
             }
             if is_bt || self.subscriptions.wants_quotes(inst) {
@@ -2502,17 +2551,29 @@ impl DataActor for VeloStrategyBridge {
             .book_deltas_seen
             .fetch_add(1, Ordering::Relaxed);
         if let BridgeMode::Live { mailbox, .. } = &self.mode {
+            let deliver_deltas = self.subscriptions.wants_book_deltas(deltas.instrument_id);
             if self.started
-                && let Some(s) = capture_book_snapshot(
-                    &self.core.cache_rc().borrow(),
-                    deltas.instrument_id,
-                    DEFAULT_BOOK_SNAPSHOT_DEPTH,
-                    None,
-                )
+                && (deliver_deltas || self.subscriptions.wants_quotes(deltas.instrument_id))
             {
-                mailbox.push_book_snapshot(s);
+                let cache = self.core.cache_rc();
+                let cache = cache.borrow();
+                let id = deltas.instrument_id;
+                if let Some(s) =
+                    capture_book_snapshot(&cache, id, DEFAULT_BOOK_SNAPSHOT_DEPTH, cache.quote(&id))
+                {
+                    if !deliver_deltas && mailbox.ordered.is_some() {
+                        // A later L2 frame refreshes the worker for timers and
+                        // other callbacks without inventing a quote or delta.
+                        mailbox.enqueue(StepBatch {
+                            book_snapshots: vec![s],
+                            ..Default::default()
+                        });
+                    } else {
+                        mailbox.push_book_snapshot(s);
+                    }
+                }
             }
-            if self.subscriptions.wants_book_deltas(deltas.instrument_id) {
+            if deliver_deltas {
                 mailbox.push_book_deltas(deltas.clone())?;
             }
             return Ok(());
@@ -2544,14 +2605,13 @@ impl DataActor for VeloStrategyBridge {
         }
         self.telemetry.quotes_seen.fetch_add(1, Ordering::Relaxed);
         if let BridgeMode::Live { mailbox, .. } = &self.mode {
-            // Only allocate full L2 snapshot when an order book exists in cache;
-            // quote-only fallback snapshots are lazily constructed on drain (zero alloc on conflated ticks).
             if self.started
+                && self.subscriptions.wants_quotes(quote.instrument_id)
                 && let Some(s) = capture_book_snapshot(
                     &self.core.cache_rc().borrow(),
                     quote.instrument_id,
                     DEFAULT_BOOK_SNAPSHOT_DEPTH,
-                    None,
+                    Some(quote),
                 )
             {
                 mailbox.push_book_snapshot(s);
@@ -2667,7 +2727,19 @@ impl DataActor for VeloStrategyBridge {
 }
 
 nautilus_strategy!(VeloStrategyBridge, {
+    fn on_order_submitted(&mut self, e: OrderSubmitted) {
+        if matches!(self.mode, BridgeMode::Live { .. }) {
+            self.telemetry.metrics.submitted(&e.client_order_id);
+        }
+    }
     fn on_order_denied(&mut self, e: OrderDenied) {
+        self.telemetry
+            .metrics
+            .rejections
+            .fetch_add(1, Ordering::Relaxed);
+        if !self.risk_gate.has_global_event_sync() {
+            self.risk_gate.on_order_denied(&e.client_order_id);
+        }
         self.cleanup_terminal(&e.client_order_id);
         if let BridgeMode::Live { waiters, .. } = &self.mode {
             waiters.resolve_order(
@@ -2681,6 +2753,13 @@ nautilus_strategy!(VeloStrategyBridge, {
         self.push_execution_event(StrategyExecutionEvent::OrderDenied(e));
     }
     fn on_order_rejected(&mut self, e: OrderRejected) {
+        self.telemetry
+            .metrics
+            .rejections
+            .fetch_add(1, Ordering::Relaxed);
+        if !self.risk_gate.has_global_event_sync() {
+            self.risk_gate.on_order_rejected(&e.client_order_id);
+        }
         self.cleanup_terminal(&e.client_order_id);
         if let BridgeMode::Live { waiters, .. } = &self.mode {
             waiters.resolve_order(
@@ -2694,6 +2773,12 @@ nautilus_strategy!(VeloStrategyBridge, {
         self.push_execution_event(StrategyExecutionEvent::OrderRejected(e));
     }
     fn on_order_accepted(&mut self, e: OrderAccepted) {
+        if matches!(self.mode, BridgeMode::Live { .. }) {
+            self.telemetry.metrics.finish(&e.client_order_id, true);
+        }
+        if !self.risk_gate.has_global_event_sync() {
+            self.risk_gate.on_order_accepted(&e.client_order_id);
+        }
         let imm = DataActorNative::cache_rc(self)
             .borrow()
             .order(&e.client_order_id)

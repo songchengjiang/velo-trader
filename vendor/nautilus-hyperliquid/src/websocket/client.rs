@@ -92,6 +92,7 @@ use crate::{
         },
         rate_limits::exec_action_weight,
     },
+    velo::address_quota::Cost,
     websocket::{
         action_writer::{ActionPriority, ActionWriter},
         book::{
@@ -467,9 +468,7 @@ impl HyperliquidWebSocketClient {
                 Some(sink.with_callback(move |state| (callback.0)(state)))
             }
             (Some(sink), None) => Some(sink),
-            (None, Some(callback)) => {
-                Some(SocketStateSink::new(move |state| (callback.0)(state)))
-            }
+            (None, Some(callback)) => Some(SocketStateSink::new(move |state| (callback.0)(state))),
             (None, None) => None,
         };
         let client_result = WebSocketClient::epoch_builder()
@@ -897,10 +896,22 @@ impl HyperliquidWebSocketClient {
         timeout: Duration,
         expires_after: Option<u64>,
     ) -> Result<HyperliquidExchangeResponse, PostRequestError> {
+        let parsed = self
+            .post_action_raw(signer, action, timeout, expires_after)
+            .await?;
+        self.check_post_action_response(parsed)
+    }
+
+    // Batch cancels need the raw response to report each result separately.
+    // All typed sends still go through the same guards, priority and budget.
+    async fn post_action_raw(
+        &self,
+        signer: &HyperliquidHttpClient,
+        action: &HyperliquidExchangeAction,
+        timeout: Duration,
+        expires_after: Option<u64>,
+    ) -> Result<HyperliquidExchangeResponse, PostRequestError> {
         let weight = exec_action_weight(action);
-        let payload = signer
-            .sign_action_exec_request(action, expires_after)
-            .map_err(PostRequestError::BeforeDispatch)?;
         let guard = match action {
             HyperliquidExchangeAction::Order { .. }
             | HyperliquidExchangeAction::Modify { .. }
@@ -942,14 +953,37 @@ impl HyperliquidWebSocketClient {
                 PostRequestError::BeforeDispatch(HyperliquidError::OrderNotSent(denial))
             })?;
         }
+        let cost = Cost::action(action);
+        let mut reservation = signer
+            .inner
+            .reserve_address(cost, expires_after.is_some())
+            .map_err(PostRequestError::BeforeDispatch)?;
+        let mut refund = || {
+            if let Some(ticket) = &mut reservation {
+                ticket.not_sent();
+            }
+        };
+        let payload = signer
+            .sign_action_exec_request(action, expires_after)
+            .inspect_err(|_| refund())
+            .map_err(PostRequestError::BeforeDispatch)?;
         let response = self
             .send_post_request_checked(
                 PostRequest::Action { payload },
                 timeout,
                 guard,
-                action_priority(action),
+                if cost.priority() {
+                    ActionPriority::Priority
+                } else {
+                    ActionPriority::Normal
+                },
             )
-            .await?;
+            .await
+            .inspect_err(|err| {
+                if matches!(err, PostRequestError::BeforeDispatch(_)) {
+                    refund();
+                }
+            })?;
 
         match response.response {
             PostResponsePayload::Action { payload } => {
@@ -957,7 +991,12 @@ impl HyperliquidWebSocketClient {
                     .parse_post_action_payload(&payload)
                     .map_err(PostRequestError::AfterDispatch)?;
 
-                self.check_post_action_response(parsed)
+                if parsed.is_ok()
+                    && let Some(ticket) = &mut reservation
+                {
+                    ticket.acknowledged(cost);
+                }
+                Ok(parsed)
             }
             PostResponsePayload::Error { payload } => Err(PostRequestError::AfterDispatch(
                 map_post_payload_error(payload, weight),
@@ -1315,20 +1354,9 @@ impl HyperliquidWebSocketClient {
         signer: &HyperliquidHttpClient,
         action: &HyperliquidExchangeAction,
     ) -> HyperliquidResult<HyperliquidExchangeResponse> {
-        let weight = exec_action_weight(action);
-
-        let payload = signer.sign_action_exec_request(action, None)?;
-        let response = self
-            .send_post_request(PostRequest::Action { payload }, self.post_timeout)
-            .await?;
-
-        match response.response {
-            PostResponsePayload::Action { payload } => self.parse_post_action_payload(&payload),
-            PostResponsePayload::Error { payload } => Err(map_post_payload_error(payload, weight)),
-            PostResponsePayload::Info { payload } => Err(HyperliquidError::decode(
-                self.post_decode_context(&payload, "unexpected_info"),
-            )),
-        }
+        self.post_action_raw(signer, action, self.post_timeout, None)
+            .await
+            .map_err(PostRequestError::into_error)
     }
 
     fn response_bytes(response: &HyperliquidExchangeResponse) -> usize {
@@ -1508,6 +1536,7 @@ impl HyperliquidWebSocketClient {
         ensure_ws_action_accepted(&response, "Modify order")
     }
 
+    #[cfg(test)]
     async fn send_post_request(
         &self,
         request: PostRequest,
@@ -1518,6 +1547,7 @@ impl HyperliquidWebSocketClient {
             .map_err(PostRequestError::into_error)
     }
 
+    #[cfg(test)]
     async fn send_post_request_result(
         &self,
         request: PostRequest,
@@ -2975,21 +3005,7 @@ impl Drop for HyperliquidWebSocketClient {
     }
 }
 
-fn action_priority(action: &HyperliquidExchangeAction) -> ActionPriority {
-    match action {
-        HyperliquidExchangeAction::Cancel { .. }
-        | HyperliquidExchangeAction::CancelByCloid { .. }
-        | HyperliquidExchangeAction::ScheduleCancel { .. } => ActionPriority::Priority,
-        HyperliquidExchangeAction::Order { orders, .. }
-            if !orders.is_empty() && orders.iter().all(|order| order.reduce_only) =>
-        {
-            ActionPriority::Priority
-        }
-        _ => ActionPriority::Normal,
-    }
-}
-
-fn opens_exposure(action: &HyperliquidExchangeAction) -> bool {
+pub(crate) fn opens_exposure(action: &HyperliquidExchangeAction) -> bool {
     match action {
         HyperliquidExchangeAction::Order { orders, .. } => {
             orders.iter().any(|order| !order.reduce_only)

@@ -315,6 +315,13 @@ impl HyperliquidAdapter {
     pub fn execution_handle(&self) -> Option<HyperliquidExecutionHandle> {
         self.exec_handle_slot.get()
     }
+    /// Local snapshot of the live account's gates and action allowance. No network I/O.
+    #[must_use]
+    pub fn execution_health(&self) -> Option<serde_json::Value> {
+        self.exec_gates
+            .as_ref()
+            .map(HyperliquidExecutionGates::execution_health)
+    }
     #[must_use]
     pub fn account_address(&self) -> Option<String> {
         self.exec_handle_slot.get().map(|h| h.account_address)

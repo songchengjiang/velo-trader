@@ -75,10 +75,11 @@ use crate::{
         credential::Secrets,
         enums::{HyperliquidAccountAbstraction, HyperliquidProductType},
         parse::{
-            clamp_price_to_precision, derive_limit_from_trigger, derive_market_order_price,
-            extract_error_message, extract_inner_error, extract_inner_errors,
-            normalize_or_validate_wire_price, order_to_hyperliquid_request_with_optional_decimals,
-            parse_combined_account_balances_and_margins, compute_account_equity_usdc, round_to_sig_figs,
+            clamp_price_to_precision, compute_account_equity_usdc, derive_limit_from_trigger,
+            derive_market_order_price, extract_error_message, extract_inner_error,
+            extract_inner_errors, normalize_or_validate_wire_price,
+            order_to_hyperliquid_request_with_optional_decimals,
+            parse_combined_account_balances_and_margins, round_to_sig_figs,
         },
     },
     config::HyperliquidExecutionClientConfig,
@@ -554,6 +555,11 @@ impl HyperliquidExecutionClient {
 
         let ws_url = config.base_url_ws.clone();
         let velo_gates = velo_config.gates;
+        Arc::make_mut(&mut http_client.inner).address_quota =
+            Some(Arc::clone(&velo_gates.address_quota));
+        if config.scheduled_cancel_timeout_secs.is_some() {
+            velo_gates.opening.set_dms_deadline(0);
+        }
         let state_gates = velo_gates.clone();
         let mut ws_client = HyperliquidWebSocketClient::new(
             ws_url,
@@ -929,11 +935,22 @@ impl HyperliquidExecutionClient {
 
         let emitter = self.emitter.clone();
         let clock = self.clock;
-        let fallback_legs: Vec<(ModifyOrder, Option<VenueOrderId>, Option<u64>, Option<(ClientOrderId, Cloid)>)> =
-            valid_legs
-                .iter()
-                .map(|l| (l.cmd.clone(), l.venue_order_id, l.modify_generation, l.generated_cloid))
-                .collect();
+        let fallback_legs: Vec<(
+            ModifyOrder,
+            Option<VenueOrderId>,
+            Option<u64>,
+            Option<(ClientOrderId, Cloid)>,
+        )> = valid_legs
+            .iter()
+            .map(|l| {
+                (
+                    l.cmd.clone(),
+                    l.venue_order_id,
+                    l.modify_generation,
+                    l.generated_cloid,
+                )
+            })
+            .collect();
 
         if !self.spawn_task("batch_modify_orders", async move {
             let action = HyperliquidExchangeAction::BatchModify { modifies };
@@ -1266,9 +1283,22 @@ impl HyperliquidExecutionClient {
         }
     }
 
+    fn start_address_quota_poll(&self) -> anyhow::Result<()> {
+        let address = self.get_account_address()?;
+        let quota = self.velo_gates.address_quota.clone();
+        let http = self.http_client.clone();
+        let cancellation = self.session_tasks.cancellation_token();
+        self.session_tasks.spawn(async move {
+            quota.poll(&http, &address, cancellation).await;
+        })?;
+        Ok(())
+    }
+
     async fn start_scheduled_cancel(&self) -> anyhow::Result<()> {
         let Some(timeout_secs) = self.config.scheduled_cancel_timeout_secs else {
-            self.velo_gates.dms_armed.store(false, std::sync::atomic::Ordering::Release);
+            self.velo_gates
+                .dms_armed
+                .store(false, std::sync::atomic::Ordering::Release);
             return Ok(());
         };
 
@@ -3104,6 +3134,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
         let ready_bracket_parents = self.restore_staged_brackets();
 
         let setup = async {
+            self.start_address_quota_poll()?;
             self.start_scheduled_cancel().await?;
             self.start_ws_stream().await
         }
@@ -3173,10 +3204,21 @@ impl ExecutionClient for HyperliquidExecutionClient {
         self.velo_gates.mark_disconnected();
         self.begin_session_shutdown();
         if disarm_dms {
-            match tokio::time::timeout(Duration::from_secs(2), self.http_client.schedule_cancel(None)).await {
-                Ok(Ok(())) => log::info!("Cleared Hyperliquid scheduled cancel (DMS) on graceful disconnect"),
-                Ok(Err(e)) => log::warn!("Failed to clear Hyperliquid scheduled cancel on disconnect: {e}"),
-                Err(_) => log::warn!("Timed out clearing Hyperliquid scheduled cancel on disconnect"),
+            match tokio::time::timeout(
+                Duration::from_secs(2),
+                self.http_client.schedule_cancel(None),
+            )
+            .await
+            {
+                Ok(Ok(())) => {
+                    log::info!("Cleared Hyperliquid scheduled cancel (DMS) on graceful disconnect")
+                }
+                Ok(Err(e)) => {
+                    log::warn!("Failed to clear Hyperliquid scheduled cancel on disconnect: {e}")
+                }
+                Err(_) => {
+                    log::warn!("Timed out clearing Hyperliquid scheduled cancel on disconnect")
+                }
             }
         }
 
@@ -4184,16 +4226,21 @@ impl HyperliquidExecutionClient {
                             for mut report in reports {
                                 let (instrument_id, oid) = match &report {
                                     ExecutionReport::Fill(r) => (r.instrument_id, r.venue_order_id),
-                                    ExecutionReport::Order(r) => (r.instrument_id, r.venue_order_id),
+                                    ExecutionReport::Order(r) => {
+                                        (r.instrument_id, r.venue_order_id)
+                                    }
                                 };
 
-                                if deferred_iocs.contains_key(&oid) || !http_client.allows_instrument(instrument_id) {
+                                if deferred_iocs.contains_key(&oid)
+                                    || !http_client.allows_instrument(instrument_id)
+                                {
                                     continue;
                                 }
 
                                 if let ExecutionReport::Fill(fill) = &report {
-                                    let tracked = fill.client_order_id
-                                        .is_some_and(|cid| dispatch_state.lookup_context(&cid).is_some());
+                                    let tracked = fill.client_order_id.is_some_and(|cid| {
+                                        dispatch_state.lookup_context(&cid).is_some()
+                                    });
                                     match http_client.fill_ids.handoff(fill, tracked) {
                                         Ok(true) => {}
                                         Ok(false) => continue,
@@ -4401,6 +4448,12 @@ impl HyperliquidExecutionClient {
                             }
                         }
                         NautilusWsMessage::ClearinghouseState(data) => {
+                            if data.user.as_deref().is_some_and(|user| {
+                                !user.eq_ignore_ascii_case(&subscription_address)
+                            }) {
+                                log::warn!("Ignoring clearinghouse state for a different account");
+                                continue;
+                            }
                             let state = data.clearinghouse_state;
                             if data.dex.as_deref().is_none_or(str::is_empty) {
                                 velo_gates.note_positions(&state);
@@ -4414,7 +4467,9 @@ impl HyperliquidExecutionClient {
                                 clock.get_time_ns(),
                             )
                             .inspect(|()| perp_state = state)
-                            .unwrap_or_else(|e| log::error!("Failed to update account state: {e:#}"));
+                            .unwrap_or_else(|e| {
+                                log::error!("Failed to update account state: {e:#}")
+                            });
                         }
                         NautilusWsMessage::SpotState(state) => {
                             emit_account_state(
@@ -4426,7 +4481,9 @@ impl HyperliquidExecutionClient {
                                 clock.get_time_ns(),
                             )
                             .inspect(|()| spot_state = state)
-                            .unwrap_or_else(|e| log::error!("Failed to update account state: {e:#}"));
+                            .unwrap_or_else(|e| {
+                                log::error!("Failed to update account state: {e:#}")
+                            });
                         }
                         NautilusWsMessage::Reconnected => {
                             log::info!("WebSocket reconnected");
@@ -4444,6 +4501,7 @@ impl HyperliquidExecutionClient {
                             let recovery_generation = velo_gates.recovery.state().generation;
                             let connection = velo_gates.connection.state();
                             velo_gates.dms_rearm.notify_one();
+                            velo_gates.address_quota.refresh.notify_one();
                             spawn_reconnect_recovery(
                                 &ws_client,
                                 &http_client,
@@ -4560,6 +4618,22 @@ async fn refresh_scheduled_cancel(
     refresh_interval: Duration,
     gates: &HyperliquidExecutionGates,
 ) -> anyhow::Result<()> {
+    let result = renew_scheduled_cancel(http_client, clock, timeout, refresh_interval, gates).await;
+    if result.is_err() {
+        gates
+            .dms_refresh_failures
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    result
+}
+
+async fn renew_scheduled_cancel(
+    http_client: &HyperliquidHttpClient,
+    clock: &AtomicTime,
+    timeout: Duration,
+    refresh_interval: Duration,
+    gates: &HyperliquidExecutionGates,
+) -> anyhow::Result<()> {
     let generation = gates.connection.state().generation;
     let timeout_ms = u64::try_from(timeout.as_millis())?;
     let deadline = clock
@@ -4568,7 +4642,7 @@ async fn refresh_scheduled_cancel(
         .context("scheduled cancellation deadline overflows milliseconds")?;
 
     tokio::time::timeout(
-        refresh_interval,
+        refresh_interval.min(Duration::from_secs(5)),
         http_client.schedule_cancel(Some(deadline)),
     )
     .await
@@ -4578,9 +4652,16 @@ async fn refresh_scheduled_cancel(
             gates.opening.set_dms_deadline(0);
         }
     })?;
-    anyhow::ensure!(generation == gates.connection.state().generation, "stale DMS response");
+    // Serialize publication with mark_disconnected's generation change. A
+    // delayed response from the prior socket must never reopen the new one.
+    let connection = gates.connection.subscribe();
+    let state = connection.borrow();
+    anyhow::ensure!(generation == state.generation, "stale DMS response");
+    anyhow::ensure!(deadline > clock.get_time_ms(), "expired DMS response");
     gates.opening.set_dms_deadline(deadline);
-    gates.dms_armed.store(true, std::sync::atomic::Ordering::Release);
+    gates
+        .dms_armed
+        .store(true, std::sync::atomic::Ordering::Release);
     Ok(())
 }
 

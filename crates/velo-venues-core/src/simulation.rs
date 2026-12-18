@@ -166,6 +166,8 @@ pub fn build_simulated_venue_config(
 /// Validation failure for simulated venue options.
 #[derive(Debug, Error)]
 pub enum InvalidSimulatedVenue {
+    #[error("Queue position requires trade execution")]
+    QueueWithoutTrades,
     #[error("Simulated default leverage must be positive")]
     Leverage,
     #[error("Simulated probability must be finite and within [0.0, 1.0]")]
@@ -187,6 +189,9 @@ pub fn build_hyperliquid_simulated_venue(
         return Err(InvalidSimulatedVenue::Leverage);
     }
     let valid_prob = |p: f64| p.is_finite() && (0.0..=1.0).contains(&p);
+    if opts.execution.queue_position && !opts.execution.trade_execution {
+        return Err(InvalidSimulatedVenue::QueueWithoutTrades);
+    }
     if !valid_prob(opts.execution.prob_fill_on_limit) || !valid_prob(opts.execution.prob_slippage) {
         return Err(InvalidSimulatedVenue::Probability);
     }
@@ -218,6 +223,23 @@ pub fn build_hyperliquid_simulated_venue(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queue_position_is_explicit_and_requires_trade_execution() {
+        let mut options = SimulatedVenueOptions::default();
+        options.execution.queue_position = true;
+        let config = build_hyperliquid_simulated_venue(&options).unwrap();
+        assert!(
+            build_simulated_venue_config(&config, InsertDelay::Exchange, vec![])
+                .unwrap()
+                .queue_position
+        );
+        options.execution.trade_execution = false;
+        assert!(matches!(
+            build_hyperliquid_simulated_venue(&options),
+            Err(InvalidSimulatedVenue::QueueWithoutTrades)
+        ));
+    }
 
     #[test]
     fn exchange_and_buffered_inserts_share_matching_and_fee_settings() {

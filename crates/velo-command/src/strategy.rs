@@ -916,7 +916,31 @@ pub fn validate_param_updates(
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LatencySummary {
+    pub count: u64,
+    pub p50_us: u64,
+    pub p95_us: u64,
+    pub p99_us: u64,
+    pub max_us: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StrategyMetrics {
+    pub latency: BTreeMap<String, LatencySummary>,
+    pub queue_high_water: u64,
+    pub query_conflicts: u64,
+    pub query_timeouts: u64,
+    pub snapshot_hits: u64,
+    pub local_denials: u64,
+    pub rejections: u64,
+    pub pending_acks: usize,
+    pub untracked: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StrategyStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<Box<StrategyMetrics>>,
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instrument_id: Option<InstrumentId>,

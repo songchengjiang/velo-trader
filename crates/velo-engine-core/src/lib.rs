@@ -12,6 +12,7 @@ pub mod order_planner;
 pub mod params;
 pub mod risk_guard;
 pub mod role_gate;
+pub mod strategy_metrics;
 pub mod strategy_staging;
 
 pub use velo_storage::{

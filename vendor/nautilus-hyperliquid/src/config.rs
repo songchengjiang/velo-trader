@@ -286,7 +286,8 @@ pub struct HyperliquidExecutionClientConfig {
     pub outcome_settlement_poll_secs: u64,
     /// Account-wide scheduled-cancel timeout in seconds, at least 15 when set.
     /// Refreshes every third of the timeout while the execution WebSocket is active.
-    /// `None` leaves the venue schedule unchanged. Shutdown stops refreshing without clearing it.
+    /// `None` leaves the venue schedule unchanged. Graceful disconnect attempts
+    /// to clear a timer armed in this session. A crash leaves the timer in force.
     pub scheduled_cancel_timeout_secs: Option<u64>,
 }
 

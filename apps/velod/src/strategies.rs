@@ -5,6 +5,7 @@
 //! - **Offline Paper Fixture (`--environment paper --offline`)**: drives the deterministic 3-tick
 //!   native Nautilus fixture trace (`paper_sim::offline_paper_fixture_ticks`).
 
+mod account_snapshot;
 mod async_host;
 use velo_ts_runtime::driver;
 mod execution;

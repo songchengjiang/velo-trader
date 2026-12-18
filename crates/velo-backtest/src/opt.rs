@@ -873,6 +873,7 @@ fn decode_window(
             to: Some(window.to_ms),
             warmup_ms: ctx.warmup_ms,
             latency_ms: ctx.latency_ms,
+            queue_position: ctx.sim_params.queue_position,
             seed: ctx.seed,
             balance: Some(ctx.balance),
             max_order_notional: ctx.max_order_notional,
@@ -1066,6 +1067,7 @@ fn run_in_memory_window(
         let ordinal = idx + 1;
         let strategy_id = StrategyId::from(format!("VELO-OPT-{trial_id}-{ordinal}").as_str());
         let (status_tx, status_rx) = watch::channel(StrategyStatus {
+            metrics: None,
             name: ctx.strategy_name.clone(),
             instrument_id: Some(instrument.id()),
             run_id: format!("opt-{trial_id}-{ordinal}"),
@@ -1196,7 +1198,7 @@ fn run_in_memory_window(
         }).collect();
         metrics.manifest = Some(serde_json::json!({
             "version": 1, "catalog_sha256": ds.catalog_hash, "funding": FundingMode::Required, "from": decoded.window.from_ms, "to": decoded.window.to_ms,
-            "warmup_ms": ds.warmup_ms, "latency_ms": ctx.latency_ms, "clock": "event/visible-ms", "seed": ctx.seed,
+            "warmup_ms": ds.warmup_ms, "latency_ms": ctx.latency_ms, "queue_position": ctx.sim_params.queue_position, "clock": "event/visible-ms", "seed": ctx.seed,
             "balance": ctx.balance.normalize(), "max_order_notional": ctx.max_order_notional, "max_market_exposure": ctx.max_market_exposure, "bindings": bindings
         }));
         metrics.ledger = Some(snapshot.ledger);
@@ -1365,12 +1367,16 @@ pub(crate) fn run_opt(
         args.to = run.to;
         args.warmup_ms = run.warmup_ms;
         args.latency_ms = run.latency_ms;
+        args.sim.queue_position |= run.queue_position;
         if let Some(bal) = run.balance {
             args.balance = bal;
         }
         args.indicators = run.indicators;
         args.max_order_notional = run.max_order_notional;
         args.max_market_exposure = run.max_market_exposure;
+    }
+    if args.sim.queue_position && args.data_dir.is_none() {
+        return Err("--queue-position requires a catalog with both L2 and trades".into());
     }
     if args.funding == FundingMode::Disabled {
         return Err("funding=disabled is an unranked experiment, use bt run".to_owned());

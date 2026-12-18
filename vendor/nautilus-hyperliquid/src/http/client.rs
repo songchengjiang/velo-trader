@@ -76,9 +76,10 @@ use crate::{
         },
         parse::{
             bar_type_to_interval, cache_alias_for_symbol, candle_to_bar,
-            derive_market_order_limit_price, determine_order_list_grouping, extract_inner_error,
-            normalize_or_validate_wire_price, order_to_hyperliquid_request_with_optional_decimals,
-            compute_account_equity_usdc, parse_combined_account_balances_and_margins, parse_outcome_symbol,
+            compute_account_equity_usdc, derive_market_order_limit_price,
+            determine_order_list_grouping, extract_inner_error, normalize_or_validate_wire_price,
+            order_to_hyperliquid_request_with_optional_decimals,
+            parse_combined_account_balances_and_margins, parse_outcome_symbol,
             parse_spot_account_balances, parse_trigger_order_type, parse_trigger_order_type_label,
             time_in_force_to_hyperliquid_tif,
         },
@@ -122,6 +123,7 @@ use crate::{
     signing::{
         HyperliquidActionType, HyperliquidEip712Signer, NonceManager, SignRequest, types::SignerId,
     },
+    velo::address_quota::{AddressQuota, Cost, Reservation},
     websocket::messages::WsBasicOrderData,
 };
 
@@ -299,6 +301,7 @@ pub struct HyperliquidRawHttpClient {
     proxy_url: Option<SecretString>,
     info_limiter: Arc<WeightedLimiter>,
     exchange_limiter: Arc<WeightedLimiter>,
+    pub(crate) address_quota: Option<Arc<AddressQuota>>,
     info_max_retries: u32,
     info_retry_delay_initial: Duration,
     info_retry_delay_max: Duration,
@@ -332,6 +335,7 @@ impl HyperliquidRawHttpClient {
             proxy_url: proxy_url.map(SecretString::from),
             info_limiter,
             exchange_limiter,
+            address_quota: None,
             info_max_retries: RATE_LIMIT_INFO_RETRIES_MAX,
             info_retry_delay_initial: RATE_LIMIT_BACKOFF_BASE,
             info_retry_delay_max: RATE_LIMIT_BACKOFF_CAP,
@@ -370,6 +374,7 @@ impl HyperliquidRawHttpClient {
             proxy_url: proxy_url.map(SecretString::from),
             info_limiter,
             exchange_limiter,
+            address_quota: None,
             info_max_retries: RATE_LIMIT_INFO_RETRIES_MAX,
             info_retry_delay_initial: RATE_LIMIT_BACKOFF_BASE,
             info_retry_delay_max: RATE_LIMIT_BACKOFF_CAP,
@@ -870,6 +875,7 @@ impl HyperliquidRawHttpClient {
             HyperliquidExchangeRequest::new(action.clone(), nonce_u64, sig)
         };
 
+        let _reservation = self.reserve_address(Cost::legacy(&action.params), false)?;
         let response = self.http_roundtrip_exchange(&request).await?;
 
         if response.status.is_success() {
@@ -970,6 +976,17 @@ impl HyperliquidRawHttpClient {
         Ok(request)
     }
 
+    pub(crate) fn reserve_address(
+        &self,
+        cost: Cost,
+        expires: bool,
+    ) -> Result<Option<Reservation<'_>>> {
+        self.address_quota
+            .as_ref()
+            .map(|quota| quota.reserve(cost, expires).map_err(Error::OrderNotSent))
+            .transpose()
+    }
+
     /// Send a signed action to the exchange using the typed HyperliquidExchangeAction enum.
     ///
     /// This is the preferred method for placing orders as it uses properly typed
@@ -984,6 +1001,7 @@ impl HyperliquidRawHttpClient {
 
         let request = self.sign_action_exec_request(action, None)?;
 
+        let _reservation = self.reserve_address(Cost::action(action), false)?;
         let response = self.http_roundtrip_exchange(&request).await?;
 
         if response.status.is_success() {

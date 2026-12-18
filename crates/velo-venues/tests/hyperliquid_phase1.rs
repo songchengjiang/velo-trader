@@ -255,12 +255,20 @@ fn btc_perp_instrument() -> InstrumentAny {
 }
 
 async fn spawn_mock_info_server(frontend_orders_payload: Option<Value>) -> String {
+    spawn_mock_info_server_with_quota(frontend_orders_payload, json!([])).await
+}
+
+async fn spawn_mock_info_server_with_quota(
+    frontend_orders_payload: Option<Value>,
+    quota: Value,
+) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let frontend_orders = frontend_orders_payload.unwrap_or_else(|| json!([]));
     tokio::spawn(async move {
         while let Ok((mut socket, _)) = listener.accept().await {
             let frontend_orders = frontend_orders.clone();
+            let quota = quota.clone();
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 65536];
                 let n = match socket.read(&mut buf).await {
@@ -294,6 +302,13 @@ async fn spawn_mock_info_server(frontend_orders_payload: Option<Value>) -> Strin
                         "outcomeMeta" => json!({"outcomes": [], "questions": []}),
                         "perpDexs" => json!([null]),
                         "userAbstraction" => json!("default"),
+                        "userRateLimit" => {
+                            assert_eq!(
+                                parsed,
+                                json!({"type":"userRateLimit", "user":TEST_ACCOUNT_ADDR})
+                            );
+                            quota
+                        }
                         "clearinghouseState" => json!({
                             "assetPositions": [],
                             "crossMaintenanceMarginUsed": "0",
@@ -437,7 +452,7 @@ async fn build_connected_harness(
     action_limit: usize,
     ws_post_timeout_secs: u64,
     auto_open_recovery: bool,
-    default_order_ttl_ms: Option<u64>,
+    dms_timeout_secs: Option<u64>,
 ) -> TestHarness {
     let (exec_tx, exec_rx) = mpsc::unbounded_channel();
     set_exec_event_sender(exec_tx);
@@ -489,6 +504,7 @@ async fn build_connected_harness(
         .normalize_prices(false)
         .include_builder_attribution(false)
         .ws_post_timeout_secs(ws_post_timeout_secs)
+        .maybe_scheduled_cancel_timeout_secs(dms_timeout_secs)
         .build();
 
     let gates = HyperliquidExecutionGates::new();
@@ -498,7 +514,7 @@ async fn build_connected_harness(
         gates: gates.clone(),
         handle_slot: handle_slot.clone(),
         auto_open_recovery_on_connect: auto_open_recovery,
-        default_order_ttl_ms,
+        default_order_ttl_ms: None,
     };
 
     let mut client = HyperliquidExecutionClient::new_with_velo(core, config, velo).unwrap();
@@ -681,6 +697,231 @@ async fn opening_lease_cannot_survive_a_reconciled_connection_change() {
     timeout(Duration::from_secs(1), single.invalidated())
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn explicit_dms_requires_fresh_ack_even_when_quota_read_fails() {
+    let http_url = spawn_mock_info_server(None).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_url = format!("ws://{}", listener.local_addr().unwrap());
+    let (finish, done) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let mut socket = accept_async(listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        tokio::select! {
+            _ = done => {},
+            _ = next_ws_post(&mut socket) => panic!("unexpected WS action"),
+        }
+        let _ = timeout(Duration::from_secs(2), socket.next()).await;
+    });
+    let mut h = build_connected_harness(ws_url, http_url, 8, 5, true, Some(30)).await;
+    timeout(Duration::from_secs(3), async {
+        while h.adapter.execution_health().unwrap()["address_quota"]["refresh_failures"] == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let health = h.adapter.execution_health().unwrap();
+    assert_eq!(health["dms"]["configured"], true);
+    assert_eq!(health["dms"]["armed"], true);
+    assert!(health["dms"]["deadline_ms"].is_u64());
+    assert!(h.gates.acquire_order_guard(true).is_ok());
+    h.gates.mark_disconnected();
+    h.gates.mark_connected();
+    h.gates.mark_recovery_ready();
+    assert!(!h.gates.is_dms_armed());
+    assert!(h.gates.acquire_order_guard(true).is_err());
+    assert!(h.gates.acquire_order_guard(false).is_ok());
+    assert!(h.gates.acquire_cancel_guard().is_ok());
+    finish.send(()).unwrap();
+    h.client.disconnect().await.unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn liquidation_updates_require_current_connection_and_matching_signed_position() {
+    use nautilus_model::{
+        enums::{LiquiditySide, OrderType},
+        events::OrderFilled,
+        identifiers::{PositionId, TradeId},
+        position::Position,
+    };
+    use rust_decimal::Decimal;
+    let http_url = spawn_mock_info_server(None).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_url = format!("ws://{}", listener.local_addr().unwrap());
+    let (tx, mut rx) = mpsc::channel::<Value>(1);
+    let server = tokio::spawn(async move {
+        let mut socket = accept_async(listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        // Acknowledge the initial subscriptions until the harness is connected.
+        let mut frame = tokio::select! {
+            msg = rx.recv() => msg,
+            _ = next_ws_post(&mut socket) => panic!("unexpected WS action"),
+        };
+        while let Some(msg) = frame {
+            socket
+                .send(Message::Text(msg.to_string().into()))
+                .await
+                .unwrap();
+            frame = rx.recv().await;
+        }
+        let _ = timeout(Duration::from_secs(2), socket.next()).await;
+    });
+    let mut h = build_connected_harness(ws_url, http_url, 8, 5, true, None).await;
+    h.gates.opening.bind_account_connection(&h.gates.connection);
+    let account = AccountId::from("HYPERLIQUID-001");
+    let venue = *HYPERLIQUID_VENUE;
+    let inst = btc_perp_instrument();
+    let fill = OrderFilled::new(
+        TraderId::from("TRADER-001"),
+        StrategyId::from("VELO-MANUAL-001"),
+        inst.id(),
+        ClientOrderId::from("C1"),
+        VenueOrderId::from("77"),
+        account,
+        TradeId::from("T1"),
+        OrderSide::Buy,
+        OrderType::Limit,
+        Quantity::new(1.0, inst.size_precision()),
+        Price::new(50000.0, inst.price_precision()),
+        inst.quote_currency(),
+        LiquiditySide::Maker,
+        UUID4::new(),
+        UnixNanos::from(1),
+        UnixNanos::from(1),
+        true,
+        Some(PositionId::from("P1")),
+        None,
+        None,
+    );
+    h.cache
+        .borrow_mut()
+        .add_position_without_order(&Position::new(&inst, fill), OmsType::Netting)
+        .unwrap();
+    let take = || {
+        h.gates
+            .take_liquidation_snapshot(&h.cache.borrow(), account, venue)
+    };
+    for (step, size, price) in [
+        (1, "1", Some("45000.50")),
+        (2, "1", None),
+        (3, "-1", Some("52000")),
+        (4, "1", Some("45000")),
+    ] {
+        let frame = json!({"channel":"clearinghouseState", "data":{
+            "user":TEST_ACCOUNT_ADDR, "dex":"", "clearinghouseState":{
+                "time":step, "withdrawable":"100",
+                "crossMarginSummary":{"accountValue":"500","totalNtlPos":"50000",
+                    "totalRawUsd":"500","totalMarginUsed":"400"},
+                "assetPositions":[{"type":"oneWay","position":{
+                    "coin":"BTC","szi":size,"liquidationPx":price,
+                    "cumFunding":{"allTime":"0","sinceOpen":"0","sinceChange":"0"},
+                    "entryPx":"50000","leverage":{"type":"cross","value":10},
+                    "marginUsed":"400","positionValue":"50000","returnOnEquity":"0",
+                    "unrealizedPnl":"0"
+                }}]
+            }
+        }});
+        tx.send(frame).await.unwrap();
+        timeout(Duration::from_secs(2), h.gates.account_activity.notified())
+            .await
+            .unwrap();
+        assert_eq!(
+            h.gates
+                .take_position_discrepancy(&h.cache.borrow(), account, venue),
+            step == 3
+        );
+        if step == 4 {
+            h.gates.mark_disconnected();
+            h.gates.mark_connected();
+        }
+        match step {
+            1 => {
+                let update = take().unwrap();
+                assert_eq!(update.prices[&inst.id()], Decimal::new(450005, 1));
+                assert_eq!(update.marks[&inst.id()], Decimal::from(50_000));
+                assert_eq!(update.ts_ns, 1_000_000);
+            }
+            2 => assert_eq!(take().unwrap().prices[&inst.id()], Decimal::ZERO),
+            _ => assert!(take().is_none()),
+        }
+        assert!(take().is_none());
+    }
+    drop(tx);
+    h.client.disconnect().await.unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn exhausted_address_reserves_cancels_and_blocks_open_orders_before_dispatch() {
+    use velo_venues::OrderDenial;
+    let http_url = spawn_mock_info_server_with_quota(
+        None,
+        json!({"nRequestsCap":10000,"nRequestsUsed":10000,"nRequestsSurplus":0}),
+    )
+    .await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_url = format!("ws://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let mut socket = accept_async(listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        let post = next_ws_post(&mut socket).await;
+        assert_eq!(post["request"]["payload"]["action"]["type"], "cancel");
+        send_post_ok(
+            &mut socket,
+            &post["id"],
+            json!({"type":"cancel","data":{"statuses":["success","success"]}}),
+        )
+        .await;
+        let _ = timeout(Duration::from_secs(2), socket.next()).await;
+    });
+    let mut h = build_connected_harness(ws_url, http_url, 8, 5, true, None).await;
+    timeout(Duration::from_secs(3), async {
+        while h.adapter.execution_health().unwrap()["address_quota"]["state"] == "unknown" {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let handle = h.adapter.execution_handle().unwrap();
+    assert_eq!(
+        h.adapter.execution_health().unwrap()["opening_ready"],
+        false
+    );
+    let order: HyperliquidExchangeAction = serde_json::from_value(json!({
+        "type":"order", "grouping":"na",
+        "orders":[{"a":0,"b":true,"p":"10000","s":"1","r":false,"t":{"limit":{"tif":"Gtc"}}}]
+    }))
+    .unwrap();
+    assert!(matches!(
+        handle.post_extension_action(&order).await,
+        Err(HyperliquidHttpError::OrderNotSent(
+            OrderDenial::AddressQuota
+        ))
+    ));
+    let cancel = serde_json::from_value(json!({
+        "type":"cancel","cancels":[{"a":0,"o":77},{"a":0,"o":78}]
+    }))
+    .unwrap();
+    h.gates.mark_recovering();
+    handle.post_extension_action(&cancel).await.unwrap();
+    let health = h.adapter.execution_health().unwrap();
+    let quota = &health["address_quota"];
+    assert_eq!(quota["state"], "reserved");
+    assert_eq!(quota["remaining"], 0);
+    assert_eq!(quota["cancel_remaining"], 9998);
+    assert_eq!(quota["charged"], 2);
+    assert_eq!(quota["throttled"], 1);
+    assert_eq!(health["recovery"]["ready"], false);
+    assert_eq!(health["opening_ready"], false);
+    assert_eq!(health["dms"]["configured"], false);
+    h.client.disconnect().await.unwrap();
+    server.await.unwrap();
 }
 
 #[tokio::test]

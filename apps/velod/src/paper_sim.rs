@@ -55,6 +55,7 @@ use nautilus_model::{
     events::AccountState,
     identifiers::{AccountId, ClientId, InstrumentId, Symbol, TradeId, TraderId, Venue},
     instruments::{CryptoPerpetual, Instrument, InstrumentAny},
+    orderbook::OrderBook,
     types::{AccountBalance, Currency, MarginBalance, Money, Price, Quantity},
 };
 use rust_decimal::Decimal;
@@ -152,9 +153,10 @@ struct PaperSimState {
     exchange: Rc<RefCell<SimulatedExchange>>,
     inner: BacktestExecutionClient,
     registered: Rc<RefCell<HashSet<InstrumentId>>>,
-    last_quotes: Rc<RefCell<HashMap<InstrumentId, QuoteTick>>>,
+    // Present only while the matching book is a synthetic BBO. A fresh
+    // managed L2 image replaces it, including after a compact-feed gap.
+    quote_books: Rc<RefCell<HashMap<InstrumentId, QuoteTick>>>,
     live_mark_instruments: Rc<RefCell<HashSet<InstrumentId>>>,
-    live_book_instruments: Rc<RefCell<HashSet<InstrumentId>>>,
 }
 
 impl PaperSimState {
@@ -193,9 +195,8 @@ impl PaperSimState {
             exchange,
             inner,
             registered: Rc::default(),
-            last_quotes: Rc::default(),
+            quote_books: Rc::default(),
             live_mark_instruments: Rc::default(),
-            live_book_instruments: Rc::default(),
         })
     }
 
@@ -347,12 +348,27 @@ impl LiveSimulatedPaperClient {
             }
         }));
     }
+    fn same_top(book: &OrderBook, quote: &QuoteTick) -> bool {
+        book.best_bid_price() == Some(quote.bid_price)
+            && book.best_ask_price() == Some(quote.ask_price)
+            && book.best_bid_size() == Some(quote.bid_size)
+            && book.best_ask_size() == Some(quote.ask_size)
+    }
+
     fn update_quote(
         exchange: &mut SimulatedExchange,
         last_quotes: &mut HashMap<InstrumentId, QuoteTick>,
         quote: QuoteTick,
     ) -> anyhow::Result<()> {
         let previous = last_quotes.get(&quote.instrument_id);
+        if previous.is_none()
+            && exchange.get_book(quote.instrument_id).is_some_and(|book| {
+                book.ts_last > quote.ts_event
+                    || (book.ts_last == quote.ts_event && Self::same_top(book, &quote))
+            })
+        {
+            return Ok(());
+        }
         if previous.is_some_and(|p| {
             let same = quote.ts_event == p.ts_event
                 && quote.bid_price == p.bid_price
@@ -364,6 +380,16 @@ impl LiveSimulatedPaperClient {
             return Ok(());
         }
         let mut deltas = Vec::with_capacity(4);
+        if previous.is_none() {
+            // The old book may have many levels. Deleting the last quoted
+            // prices alone would leave phantom liquidity behind the new BBO.
+            deltas.push(OrderBookDelta::clear(
+                quote.instrument_id,
+                0,
+                quote.ts_event,
+                quote.ts_init,
+            ));
+        }
         let mut push_levels = |action, tick: &QuoteTick| {
             for (side, price, size) in [
                 (OrderSide::Buy, tick.bid_price, tick.bid_size),
@@ -387,7 +413,7 @@ impl LiveSimulatedPaperClient {
         }
         push_levels(BookAction::Add, &quote);
         if let Some(last) = deltas.last_mut() {
-            last.flags = RecordFlag::F_LAST as u8;
+            last.flags |= RecordFlag::F_LAST as u8;
             exchange
                 .process_order_book_deltas(&OrderBookDeltas::new(quote.instrument_id, deltas))?;
         }
@@ -395,18 +421,67 @@ impl LiveSimulatedPaperClient {
         Ok(())
     }
 
+    fn depth_update(
+        deltas: &OrderBookDeltas,
+        managed: Option<&OrderBook>,
+        quote: Option<&QuoteTick>,
+        current: Option<&OrderBook>,
+        synthetic: bool,
+    ) -> Option<OrderBookDeltas> {
+        let id = deltas.instrument_id;
+        if current.is_some_and(|b| b.ts_last > deltas.ts_event)
+            || managed.is_some_and(|b| b.ts_last > deltas.ts_event)
+            || quote.is_some_and(|q| q.ts_event > deltas.ts_event)
+        {
+            return None;
+        }
+        // Never replay an old L2 image over a newer BBO. In particular, a
+        // compact update belongs to its managed book, not to the synthetic
+        // one-level book which may currently be driving the simulator.
+        let valid = managed.filter(|book| {
+            book.ts_last == deltas.ts_event
+                && matches!(
+                    (book.best_bid_price(), book.best_ask_price()),
+                    (Some(bid), Some(ask)) if bid < ask
+                )
+        });
+        if quote.is_some_and(|q| {
+            q.ts_event == deltas.ts_event && valid.map_or(synthetic, |b| !Self::same_top(b, q))
+        }) {
+            return None;
+        }
+        let Some(book) = valid else {
+            let mut clear =
+                OrderBookDelta::clear(id, deltas.sequence, deltas.ts_event, deltas.ts_init);
+            clear.flags |= RecordFlag::F_LAST as u8;
+            return Some(OrderBookDeltas::new(id, vec![clear]));
+        };
+        // A preceding quote task may still be waiting on the LocalSet.
+        if !deltas
+            .deltas
+            .first()
+            .is_some_and(|d| d.action == BookAction::Clear)
+            && (synthetic
+                || current.is_none_or(|b| {
+                    !b.has_bid()
+                        || !b.has_ask()
+                        || quote.is_some_and(|q| {
+                            q.ts_event > b.ts_last
+                                || (q.ts_event == b.ts_last && !Self::same_top(b, q))
+                        })
+                }))
+        {
+            return Some(book.to_deltas(deltas.ts_event, deltas.ts_init));
+        }
+        Some(deltas.clone())
+    }
+
     fn apply_quote(
         sim: &PaperSimState,
         exchange: &mut SimulatedExchange,
         quote: QuoteTick,
     ) -> anyhow::Result<()> {
-        if !sim
-            .live_book_instruments
-            .borrow()
-            .contains(&quote.instrument_id)
-        {
-            Self::update_quote(exchange, &mut sim.last_quotes.borrow_mut(), quote)?;
-        }
+        Self::update_quote(exchange, &mut sim.quote_books.borrow_mut(), quote)?;
         if !sim
             .live_mark_instruments
             .borrow()
@@ -579,11 +654,23 @@ impl ExecutionClient for LiveSimulatedPaperClient {
             let deltas_pattern =
                 MStr::<Pattern>::from(format!("data.book.deltas.{}.*", self.venue));
             let deltas_handler = TypedHandler::from(move |deltas: &OrderBookDeltas| {
-                let (d, sim) = (deltas.clone(), sim_deltas.clone());
+                // Read the cache in the same dispatch as the managed updater.
+                // A later task can otherwise see the next compact frame, and
+                // must never hold a cache borrow across exchange matching.
+                let sim = sim_deltas.clone();
+                let id = deltas.instrument_id;
+                let d = {
+                    let cache = sim.cache.borrow();
+                    Self::depth_update(
+                        deltas,
+                        cache.order_book(&id),
+                        cache.quote(&id),
+                        sim.exchange.borrow().get_book(id),
+                        sim.quote_books.borrow().contains_key(&id),
+                    )
+                };
+                let Some(d) = d else { return };
                 tokio::task::spawn_local(async move {
-                    sim.live_book_instruments
-                        .borrow_mut()
-                        .insert(d.instrument_id);
                     let inst_opt = (!sim.registered.borrow().contains(&d.instrument_id))
                         .then(|| sim.cache.borrow().instrument(&d.instrument_id).cloned())
                         .flatten();
@@ -595,9 +682,12 @@ impl ExecutionClient for LiveSimulatedPaperClient {
                         if let Some(inst) = inst_opt {
                             sim.register_inst(&mut ex, inst);
                         }
-                        if let Err(err) = ex.process_order_book_deltas(&d) {
-                            *sim.failure.borrow_mut() = Some(err.to_string());
-                            return;
+                        if ex.get_book(id).is_none_or(|b| b.ts_last <= d.ts_event) {
+                            if let Err(err) = ex.process_order_book_deltas(&d) {
+                                *sim.failure.borrow_mut() = Some(err.to_string());
+                                return;
+                            }
+                            sim.quote_books.borrow_mut().remove(&id);
                         }
                     }
                     sim.settle(ts);
@@ -1352,8 +1442,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn only_a_fresh_quote_for_the_instrument_replaces_its_liquidity() {
+    fn test_exchange() -> SimulatedExchange {
         let venue = Venue::from("HYPERLIQUID");
         let config = NautilusSimulatedVenueConfig::builder()
             .venue(venue)
@@ -1377,6 +1466,88 @@ mod tests {
         for instrument in FixtureDataClient::default_instruments(venue) {
             exchange.add_instrument(instrument).unwrap();
         }
+        exchange
+    }
+
+    #[test]
+    fn stale_depth_cannot_restore_phantom_levels_and_compact_updates_resync() {
+        let mut exchange = test_exchange();
+        let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let mut quotes = HashMap::new();
+        let mut managed = OrderBook::new(id, BookType::L2_MBP);
+        let level = |side, px, t: u64| {
+            OrderBookDelta::new(
+                id,
+                BookAction::Add,
+                BookOrder::new(side, Price::from(px), Quantity::from("2.00000"), 0),
+                0,
+                t,
+                t.into(),
+                t.into(),
+            )
+        };
+        let snapshot = OrderBookDeltas::new(
+            id,
+            vec![
+                OrderBookDelta::clear(id, 1, 1.into(), 1.into()),
+                level(OrderSide::Buy, "50000.0", 1),
+                level(OrderSide::Sell, "50001.0", 1),
+                level(OrderSide::Sell, "50002.0", 1),
+            ],
+        );
+        managed.apply_deltas(&snapshot).unwrap();
+        exchange.process_order_book_deltas(&snapshot).unwrap();
+        let q = FixtureDataClient::fixture_quote(id, 22.0, 2.into());
+        LiveSimulatedPaperClient::update_quote(&mut exchange, &mut quotes, q).unwrap();
+        let current = exchange.get_book(id).unwrap();
+        assert_eq!(current.best_ask_price(), Some(q.ask_price));
+        assert_eq!(current.asks(None).count(), 1);
+        assert!(
+            LiveSimulatedPaperClient::depth_update(
+                &snapshot,
+                Some(&managed),
+                Some(&q),
+                Some(current),
+                true,
+            )
+            .is_none()
+        );
+        let compact = OrderBookDeltas::new(id, vec![level(OrderSide::Sell, "50003.0", 3)]);
+        managed.apply_deltas(&compact).unwrap();
+        let fresh = LiveSimulatedPaperClient::depth_update(
+            &compact,
+            Some(&managed),
+            Some(&q),
+            Some(current),
+            true,
+        )
+        .unwrap();
+        assert_eq!(fresh.deltas[0].action, BookAction::Clear);
+        exchange.process_order_book_deltas(&fresh).unwrap();
+        let current = exchange.get_book(id).unwrap();
+        assert_eq!(current.asks(None).count(), 3);
+        assert_eq!(current.best_ask_price(), Some(Price::from("50001.0")));
+
+        let gap = OrderBookDeltas::new(id, vec![OrderBookDelta::clear(id, 4, 4.into(), 4.into())]);
+        managed.apply_deltas(&gap).unwrap();
+        // A clear can share a millisecond with the last BBO. The active
+        // multi-level book must still be invalidated.
+        let same_time = FixtureDataClient::fixture_quote(id, 0.0, 4.into());
+        let clear = LiveSimulatedPaperClient::depth_update(
+            &gap,
+            Some(&managed),
+            Some(&same_time),
+            Some(current),
+            false,
+        )
+        .unwrap();
+        exchange.process_order_book_deltas(&clear).unwrap();
+        assert_eq!(exchange.get_book(id).unwrap().best_ask_price(), None);
+    }
+
+    #[test]
+    fn only_a_fresh_quote_for_the_instrument_replaces_its_liquidity() {
+        let mut exchange = test_exchange();
         let eth = QuoteTick::new(
             InstrumentId::from("ETH-USD-PERP.HYPERLIQUID"),
             Price::from("3000.00"),

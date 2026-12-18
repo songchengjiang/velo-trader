@@ -211,6 +211,7 @@ impl LiveNodeContext {
                 .as_ref()
                 .is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire)),
             execution_connected,
+            execution_health: self.adapter.as_ref().and_then(|a| a.execution_health()),
             last_error: self.last_reconcile_error.borrow().clone().or_else(|| {
                 dms_blocked.then(|| "DMS unconfirmed or expired, opening orders blocked".into())
             }),
