@@ -115,7 +115,9 @@ fn live_node_host_disposes_tls_references_on_drop_and_startup_timeout() {
         let rt = Builder::new_current_thread().enable_all().build().unwrap();
         let local = LocalSet::new();
         let weak_cache = rt.block_on(local.run_until(async {
-            let host = LiveNodeHost::build(cfg).expect("build LiveNodeHost");
+            let host = LiveNodeHost::build_async(cfg)
+                .await
+                .expect("build LiveNodeHost");
             let weak_cache = Rc::downgrade(&host.ctx.node.cache);
             let res = host
                 .run_hosted(|ctx| async move {

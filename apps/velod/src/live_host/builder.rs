@@ -58,7 +58,14 @@ fn build_risk_gate(
     let audit_arc = audit.map(Arc::new);
     let gate = match store {
         Some(s) => {
+            #[cfg(not(test))]
             let gate = VeloRiskGuard::with_store(Arc::new(s), audit_arc)?;
+            #[cfg(test)]
+            let gate = VeloRiskGuard::with_store_on_repair(
+                Arc::new(s),
+                audit_arc,
+                super::tests::startup_risk::on_repair,
+            )?;
             if clear_limits {
                 gate.clear_limits(None)
                     .map_err(|e| anyhow::anyhow!(e.message))?;
@@ -88,13 +95,14 @@ fn build_risk_gate(
         }
     };
     if gate.config().max_order_submit_rate.is_none() {
-        let _ = gate.configure(
+        gate.configure(
             RiskLimitUpdate {
                 max_order_submit_rate: Some(submit_rate.to_owned()),
                 ..Default::default()
             },
             None,
-        );
+        )
+        .map_err(|e| anyhow::anyhow!(e.message))?;
     }
     Ok(gate)
 }
@@ -272,34 +280,88 @@ fn finalize_node(builder: LiveNodeBuilder, args: FinalizeArgs) -> anyhow::Result
     Ok(LiveNodeHost { node, ctx })
 }
 
-impl LiveNodeHost {
-    /// Builds a live or read-only Hyperliquid [`LiveNodeHost`].
-    pub fn build(cfg: LiveNodeHostConfig) -> anyhow::Result<Self> {
-        let submit_rate = resolve_submit_rate(cfg.max_order_submit_rate.as_deref())?;
-        let audit_log = cfg.audit_log.unwrap_or_else(AuditLog::noop);
-        let mut store = cfg.risk_config_store;
-        if let (Some(store), Some(address)) = (
-            store.as_mut(),
-            cfg.credentials
-                .as_ref()
-                .and_then(|c| c.account_address.as_deref()),
-        ) {
-            store.scope_checkpoint(address)?;
+// Only the risk inputs cross threads. Keep venue credentials and all
+// thread-local Nautilus objects on the caller's thread.
+fn live_risk_loader(
+    cfg: &mut LiveNodeHostConfig,
+) -> impl FnOnce() -> anyhow::Result<(VeloRiskGuard, AuditLog, String)> + use<> {
+    let mut store = cfg.risk_config_store.take();
+    let address = cfg
+        .credentials
+        .as_ref()
+        .and_then(|c| c.account_address.clone());
+    let audit = cfg.audit_log.take();
+    let rate = cfg.max_order_submit_rate.take();
+    let clear = cfg.clear_risk_limits;
+    let limits = RiskLimitUpdate {
+        max_order_notional: cfg.max_order_notional,
+        max_market_exposure: cfg.max_market_exposure,
+        max_account_exposure: cfg.max_account_exposure,
+        max_adverse_price_bps: cfg.max_adverse_price_bps,
+        max_spread_bps: cfg.max_spread_bps,
+        ..Default::default()
+    };
+    move || {
+        let rate = resolve_submit_rate(rate.as_deref())?;
+        let audit = audit.unwrap_or_else(AuditLog::noop);
+        if let (Some(store), Some(address)) = (&mut store, address) {
+            store.scope_checkpoint(&address)?;
         }
-        let risk_gate = build_risk_gate(
-            store,
-            Some(audit_log.clone()),
-            cfg.clear_risk_limits,
-            RiskLimitUpdate {
-                max_order_notional: cfg.max_order_notional,
-                max_market_exposure: cfg.max_market_exposure,
-                max_account_exposure: cfg.max_account_exposure,
-                max_adverse_price_bps: cfg.max_adverse_price_bps,
-                max_spread_bps: cfg.max_spread_bps,
-                ..Default::default()
-            },
-            &submit_rate,
-        )?;
+        let gate = build_risk_gate(store, Some(audit.clone()), clear, limits, &rate)?;
+        Ok((gate, audit, rate))
+    }
+}
+
+impl LiveNodeHost {
+    /// Synchronous callers must load persisted risk before entering Tokio.
+    pub fn build(mut cfg: LiveNodeHostConfig) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            cfg.risk_config_store.is_none() || tokio::runtime::Handle::try_current().is_err(),
+            "Use LiveNodeHost::build_async for persisted risk inside Tokio"
+        );
+        let (gate, audit, rate) = live_risk_loader(&mut cfg)()?;
+        Self::build_live(cfg, gate, audit, rate)
+    }
+
+    /// Finish all risk reads, recovery writes and checkpoints before installing
+    /// the thread-local message bus or registering any clients.
+    pub async fn build_async(mut cfg: LiveNodeHostConfig) -> anyhow::Result<Self> {
+        let (gate, audit, rate) = tokio::task::spawn_blocking(live_risk_loader(&mut cfg)).await??;
+        // Keep the final writer references off the local error path. Dropping
+        // the last guard can flush a checkpoint and join the writer.
+        let result = Self::build_live(cfg, gate.clone(), audit.clone(), rate);
+        if result.is_err() {
+            tokio::task::spawn_blocking(move || drop((gate, audit))).await?;
+        }
+        result
+    }
+
+    /// Preserve the final CLI override step, after node construction and
+    /// before starting the host. A failed override cannot return a usable node.
+    pub async fn with_startup_limits(self, extra: RiskLimitUpdate) -> Result<Self, String> {
+        let gate = self.ctx.execution.risk_gate.clone();
+        let result = tokio::task::spawn_blocking(move || gate.configure(extra, None))
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.map_err(|e| e.message));
+        if let Err(error) = result {
+            let gate = self.ctx.execution.risk_gate.clone();
+            let audit = self.ctx.execution.audit_log.clone();
+            drop(self);
+            tokio::task::spawn_blocking(move || drop((gate, audit)))
+                .await
+                .map_err(|e| e.to_string())?;
+            return Err(error);
+        }
+        Ok(self)
+    }
+
+    fn build_live(
+        cfg: LiveNodeHostConfig,
+        risk_gate: VeloRiskGuard,
+        audit_log: AuditLog,
+        submit_rate: String,
+    ) -> anyhow::Result<Self> {
         if cfg.live_options.connect_execution {
             risk_gate.set_reconcile_blocking(true);
         }
@@ -524,6 +586,10 @@ impl LiveNodeHost {
         max_order_modify_rate: Option<&str>,
         fail_connect_error: Option<String>,
     ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            risk_config_path.is_none() || tokio::runtime::Handle::try_current().is_err(),
+            "Load persisted fixture risk before entering Tokio"
+        );
         let submit_rate = resolve_submit_rate(max_order_submit_rate)?;
         let risk_gate = build_risk_gate(
             risk_config_path.map(RiskConfigStore::new),

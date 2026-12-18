@@ -24,6 +24,10 @@ use velo_storage::AuditLog;
 
 use super::{lifecycle::WatcherGuard, *};
 
+mod fault_cleanup;
+pub(super) mod resume_races;
+pub(super) mod startup_risk;
+
 #[test]
 fn live_position_queries_use_nautilus_cache_and_reject_stale_snapshots() {
     use nautilus_model::{
@@ -711,9 +715,7 @@ fn nuke_waits_for_submitted_orders_and_cancels_late_ack() {
                     .orders_open(None, None, None, None, None)
                     .is_empty()
             );
-            let report = crate::nuke_manager::execute_kill_switch(&ctx, None, false)
-                .await
-                .unwrap();
+            let report = resume_races::nuke_after_write(&mut ctx, dir.path()).await;
             assert_eq!(
                 ctx.node
                     .cache

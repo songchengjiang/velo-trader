@@ -47,6 +47,12 @@ struct RiskSyncGuard(
     TypedHandler<MarkPriceUpdate>,
     TypedHandler<OrderBookDeltas>,
 );
+
+#[cfg(test)]
+pub(super) fn subscribe_order_events_for_test(ctx: &LiveNodeContext) -> impl Sized {
+    subscribe_order_audit_and_equity(ctx)
+}
+
 impl Drop for RiskSyncGuard {
     fn drop(&mut self) {
         msgbus::unsubscribe_quotes(QUOTES.into(), &self.1);
@@ -384,6 +390,9 @@ fn spawn_ready_watcher(
 ) -> WatcherGuard {
     WatcherGuard::new(tokio::task::spawn_local(async move {
         let _order_audit_guard = subscribe_order_audit_and_equity(&ready_ctx);
+        let _fault_monitor = WatcherGuard::new(tokio::task::spawn_local(
+            ready_ctx.clone().monitor_fault_orders(),
+        ));
         let (mut changes, manual_sid, mut claimed) = (
             None,
             StrategyId::from(MANUAL_DESK_STRATEGY_ID),

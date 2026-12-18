@@ -22,7 +22,7 @@ use tokio::{
     time::{Instant, timeout, timeout_at},
 };
 use velo_command::{
-    command::{Amount, Command, MarginMode, QueryTarget, RiskCmd},
+    command::{Amount, Command, MarginMode, QueryTarget, RiskCmd, TwapCmd},
     protocol::{
         AmendResult, CANCEL_BATCH_CONFIRM_TIMEOUT, CLOSE_UNSUBMITTED_DEADLINE_CODE,
         CLOSE_UNSUBMITTED_DISCONNECTED_CODE, CancelBatchItem, CancelBatchResult, CancelBatchStatus,
@@ -49,6 +49,19 @@ pub(crate) struct SizingInputs {
 }
 
 impl LiveNodeContext {
+    fn check_manual_opening(&self, reduce_only: bool) -> Result<(), CommandError> {
+        if !reduce_only
+            && (self.execution.nuke_state.blocks_opening()
+                || self.execution.risk_gate.emergency_latched())
+        {
+            return Err(CommandError::new(
+                "trading_halted",
+                "Emergency stop permits only reduce-only orders and cancellations",
+            ));
+        }
+        Ok(())
+    }
+
     async fn venue_margin_settings(
         &self,
         instrument: &InstrumentAny,
@@ -157,20 +170,6 @@ impl LiveNodeContext {
                 return Ok(result);
             }
             Command::Resume => {
-                if self.execution.nuke_state.blocks_resume() {
-                    return Err(CommandError::new(
-                        "nuke_in_progress",
-                        "Cannot resume opening orders while an emergency nuke task is in progress.",
-                    ));
-                }
-                if self.require_current_account().is_err()
-                    || self.execution.risk_gate.reconcile_blocking()
-                {
-                    return Err(CommandError::new(
-                        "reconciliation_required",
-                        "Account reconciliation has not completed; cannot resume opening orders.",
-                    ));
-                }
                 result.exchange = Some(ExchangeResult::RiskStatus(
                     self.set_risk_paused_async(false).await?,
                 ));
@@ -209,6 +208,9 @@ impl LiveNodeContext {
 
         match command {
             Command::Twap { cmd } => {
+                if let TwapCmd::Buy(args) | TwapCmd::Sell(args) = cmd {
+                    self.check_manual_opening(args.reduce_only)?;
+                }
                 let symbol = command
                     .explicit_symbol()
                     .or(instrument_query)
@@ -359,6 +361,7 @@ impl LiveNodeContext {
             Command::Close { amount, .. } => (matches!(amount, Some(Amount::Percent(_))), true),
             _ => (false, false),
         };
+        self.check_manual_opening(reduce_only)?;
         let needs_position = live_close
             || (self.venue.live_execution_enabled
                 && (matches!(
@@ -411,6 +414,7 @@ impl LiveNodeContext {
                         "Close quantity exceeds the current venue position",
                     ));
                 }
+                self.check_manual_opening(order.is_reduce_only())?;
                 self.admit_with_price_guard(
                     &inst,
                     std::slice::from_ref(&order),
@@ -441,6 +445,7 @@ impl LiveNodeContext {
                 mut params,
                 risk,
             } => {
+                self.check_manual_opening(orders.iter().all(Order::is_reduce_only))?;
                 self.admit_with_price_guard(
                     &inst,
                     &orders,
@@ -732,6 +737,7 @@ impl LiveNodeContext {
         order: OrderAny,
         params: Option<Params>,
     ) -> Result<oneshot::Receiver<ManualOrderAck>, CommandError> {
+        self.check_manual_opening(order.is_reduce_only())?;
         let pos_id = self.resolve_reduce_only_position_id(&order);
         with_manual_desk(|desk| {
             desk.submit_manual_order(order, pos_id, None, params)
@@ -744,6 +750,7 @@ impl LiveNodeContext {
         orders: Vec<OrderAny>,
         params: Option<Params>,
     ) -> Result<Vec<(ClientOrderId, oneshot::Receiver<ManualOrderAck>)>, CommandError> {
+        self.check_manual_opening(orders.iter().all(Order::is_reduce_only))?;
         let pos_id = orders
             .first()
             .and_then(|o| self.resolve_reduce_only_position_id(o));
@@ -1063,6 +1070,7 @@ impl LiveNodeContext {
             .transpose()?;
         let plan = OrderPlanner::resolve_amendment(&order, new_price, remaining)?;
         let amend_cid = order.client_order_id();
+        self.check_manual_opening(order.is_reduce_only())?;
         let mut params = None;
         if !order.is_reduce_only() {
             self.bind_opening_quote(&mut params, quote)?;

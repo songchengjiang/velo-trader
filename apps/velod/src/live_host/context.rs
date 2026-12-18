@@ -3,6 +3,7 @@ use std::{sync::Arc, time::Duration};
 use nautilus_core::{Params, time::get_atomic_clock_realtime};
 use nautilus_live::node::NodeState;
 use nautilus_model::{
+    enums::TradingState,
     events::AccountState,
     identifiers::{InstrumentId, PositionId, StrategyId},
     orders::{Order, OrderAny},
@@ -10,11 +11,19 @@ use nautilus_model::{
 };
 use rust_decimal::Decimal;
 use velo_command::protocol::{CommandError, RecoveryState, RecoveryStatus, RiskStatus};
+use velo_engine_core::risk_guard::{PreparedResume, ResumeEpoch};
 use velo_venues::HyperliquidAdapter;
 
 use crate::{manual_desk::MANUAL_DESK_STRATEGY_ID, risk_guard::VeloRiskGuard};
 
 use super::LiveNodeContext;
+
+fn persistence_error(error: tokio::task::JoinError) -> CommandError {
+    CommandError::new(
+        "risk_unavailable",
+        format!("Risk persistence task failed: {error}"),
+    )
+}
 
 impl LiveNodeContext {
     /// Scope diagnostic strategy history to the actual venue account where available.
@@ -29,23 +38,162 @@ impl LiveNodeContext {
     pub fn state_version(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
         self.execution.state_version.clone()
     }
-    /// Persists global pause state (off-thread via `spawn_blocking`) and syncs Nautilus `RiskEngine`.
-    pub async fn set_risk_paused_async(&self, paused: bool) -> Result<RiskStatus, CommandError> {
-        let gate = self.execution.risk_gate.clone();
-        let status = tokio::task::spawn_blocking(move || gate.set_paused(paused, None))
-            .await
-            .map_err(|e| {
-                CommandError::new(
-                    "risk_unavailable",
-                    format!("risk persistence task failed: {e}"),
-                )
-            })??;
-        self.execution
-            .risk_gate
-            .sync_to_risk_engine(&self.node.risk_engine);
-        if !paused {
-            self.execution.nuke_state.sync_latched_flag(false);
+    fn check_resume(&self) -> Result<(), CommandError> {
+        if self.is_nuke_in_progress() || self.execution.nuke_state.blocks_resume() {
+            return Err(CommandError::new(
+                "nuke_in_progress",
+                "Emergency cancellation is still in progress",
+            ));
         }
+        if self.require_current_account().is_err() || self.execution.risk_gate.reconcile_blocking()
+        {
+            return Err(CommandError::new(
+                "reconciliation_required",
+                "Account reconciliation has not completed; cannot resume opening orders.",
+            ));
+        }
+        Ok(())
+    }
+
+    fn sync_current_trading_state(&self) {
+        // A late receipt may belong to a previous command. Never project the
+        // requested state or release a report latch from a receipt.
+        let state = if self.execution.risk_gate.is_paused()
+            || self.execution.nuke_state.blocks_opening()
+            || self.execution.risk_gate.reconcile_blocking()
+            || self.require_current_account().is_err()
+        {
+            TradingState::Reducing
+        } else {
+            TradingState::Active
+        };
+        let mut engine = self.node.risk_engine.borrow_mut();
+        if engine.trading_state() != state {
+            engine.set_trading_state(state);
+        }
+    }
+
+    pub async fn set_risk_paused_async(&self, paused: bool) -> Result<RiskStatus, CommandError> {
+        let result = if paused {
+            self.halt_trading().await
+        } else {
+            self.resume_trading().await
+        };
+        self.sync_current_trading_state();
+        result
+    }
+
+    async fn halt_trading(&self) -> Result<RiskStatus, CommandError> {
+        let halt = self
+            .execution
+            .risk_gate
+            .begin_halt(Some(&self.node.risk_engine));
+        #[cfg(test)]
+        let mut hook = super::tests::resume_races::take_hook();
+        #[cfg(test)]
+        let sync_hook = hook.take_if(|h| h.before_sync());
+        let result = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            if let Some(h) = hook {
+                return h.run_blocked(|| halt.persist());
+            }
+            halt.persist()
+        })
+        .await
+        .map_err(persistence_error)?;
+        #[cfg(test)]
+        if let Some(h) = sync_hook {
+            h.wait().await;
+        }
+        result.map(|_| self.execution.risk_gate.status())
+    }
+
+    async fn resume_trading(&self) -> Result<RiskStatus, CommandError> {
+        // No yield between sampling, account checks and accepting the command.
+        let gate = self.execution.risk_gate.clone();
+        let expected = gate.resume_epoch()?;
+        self.check_resume()?;
+        #[cfg(test)]
+        let mut hook = super::tests::resume_races::take_hook();
+        #[cfg(test)]
+        let sync_hook = hook.take_if(|h| h.before_sync());
+        #[cfg(test)]
+        let publish_hook = hook.take_if(|h| h.before_publish());
+        let mut staged = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            if let Some(h) = hook.take_if(|h| h.before_persist()) {
+                h.run_blocked(|| ());
+            }
+            let staged = gate.prepare_resume(expected)?;
+            #[cfg(test)]
+            if let Some(h) = hook {
+                h.run_blocked(|| ());
+            }
+            staged.verify()?;
+            Ok::<_, CommandError>(staged)
+        })
+        .await
+        .map_err(persistence_error)??;
+        #[cfg(test)]
+        if let Some(h) = sync_hook {
+            h.wait().await;
+        }
+
+        self.check_resume()?;
+        staged.commit()?;
+        // Before commit, cancellation just drops the staged state. Afterwards
+        // the node owns publication and its LocalSet acknowledgement, even if
+        // the IPC client disconnects. Never hold a slow lock on this thread.
+        let ctx = self.clone();
+        let status = tokio::task::spawn_local(async move {
+            #[cfg(test)]
+            let done = match publish_hook {
+                Some(h) => Some(h.wait().await),
+                None => None,
+            };
+            let result = ctx.publish_resume(staged, expected).await;
+            ctx.sync_current_trading_state();
+            #[cfg(test)]
+            if let Some(done) = done {
+                let _ = done.send(());
+            }
+            result
+        })
+        .await
+        .map_err(persistence_error)??;
+        if !self.execution.risk_gate.resume_is_current(expected) {
+            return Err(CommandError::new(
+                "resume_superseded",
+                "Trading was paused again during resume",
+            ));
+        }
+        Ok(status)
+    }
+
+    async fn publish_resume(
+        &self,
+        mut staged: PreparedResume,
+        expected: ResumeEpoch,
+    ) -> Result<RiskStatus, CommandError> {
+        let staged = tokio::task::spawn_blocking(move || {
+            staged.publish()?;
+            Ok::<_, CommandError>(staged)
+        })
+        .await
+        .map_err(persistence_error)??;
+        self.check_resume()?;
+        let status = staged.finish()?;
+        if status.paused
+            || !self.execution.risk_gate.resume_is_current(expected)
+            || self.is_nuke_in_progress()
+            || self.execution.nuke_state.blocks_resume()
+        {
+            return Err(CommandError::new(
+                "resume_superseded",
+                "Trading was paused again during resume",
+            ));
+        }
+        self.execution.nuke_state.sync_latched_flag(false);
         Ok(status)
     }
 
@@ -222,6 +370,7 @@ impl LiveNodeContext {
             pending_count: 0,
             native_unconfirmed_count: self.execution.twaps.borrow().unconfirmed_count(),
             orphan_open_order_count: 0,
+            unverified_fault_orders: self.execution.fault_orders.borrow().unverified_count(),
             account_configured: self.venue.connection_gate.is_some(),
             funding_unsettled: self
                 .venue

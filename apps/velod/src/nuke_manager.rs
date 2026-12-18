@@ -131,6 +131,14 @@ impl NukeManagerState {
     pub(crate) fn is_in_progress(&self) -> bool {
         self.in_progress.get()
     }
+    pub(crate) fn blocks_opening(&self) -> bool {
+        self.is_in_progress()
+            || self
+                .latest_report
+                .borrow()
+                .as_ref()
+                .is_some_and(|r| r.latched)
+    }
     pub(crate) fn blocks_resume(&self) -> bool {
         // The sweep may return before a late ACK. Keep its cancellation handler latched.
         self.is_in_progress()
@@ -319,6 +327,11 @@ pub async fn execute_kill_switch(
             state.in_progress.set(false);
         }
     }
+    // Invalidate queued resumes under the gate lock before publishing the
+    // LocalSet flag. Reset never releases this session latch.
+    ctx.execution
+        .risk_gate
+        .latch_emergency(&ctx.node.risk_engine);
     ctx.execution.nuke_state.in_progress.set(true);
     if force_close {
         ctx.execution
@@ -653,10 +666,6 @@ async fn run_kill_switch_inner(
     if !generation.current(ctx) {
         failure_reasons.push(STALE_ACCOUNT.into());
     }
-
-    ctx.execution
-        .risk_gate
-        .set_paused_in_memory(true, Some(&ctx.node.risk_engine));
 
     // A pending submission can become visible only after the venue sweep.
     let twap_pending = ctx.cancel_pending_twap(scope);

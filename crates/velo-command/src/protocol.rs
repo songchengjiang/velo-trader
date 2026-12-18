@@ -468,6 +468,8 @@ pub struct RecoveryStatus {
     pub native_unconfirmed_count: u32,
     #[serde(default)]
     pub orphan_open_order_count: u32,
+    #[serde(default)]
+    pub unverified_fault_orders: usize,
     pub account_configured: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub funding_unsettled: bool,
