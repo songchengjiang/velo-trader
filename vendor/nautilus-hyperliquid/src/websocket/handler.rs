@@ -640,16 +640,15 @@ impl FeedHandler {
                                         continue;
                                     }
 
-                                    let ts_init = self.clock.get_time_ns();
-
                                     // A raw frame can wait behind other work until a replacement
                                     // socket is active. Never restamp it as new market data.
                                     // Private executions and post replies must still drain.
-                                    if matches!(&msg, HyperliquidWsMessage::Bbo { .. }
+                                    let market_frame = matches!(&msg, HyperliquidWsMessage::Bbo { .. }
                                         | HyperliquidWsMessage::Trades { .. }
                                         | HyperliquidWsMessage::Candle { .. }
                                         | HyperliquidWsMessage::L2 { .. }
-                                        | HyperliquidWsMessage::L2Book { .. })
+                                        | HyperliquidWsMessage::L2Book { .. });
+                                    if market_frame
                                         && self.client.as_ref().is_some_and(|client| client.connection_epoch() != epoch)
                                     {
                                         continue;
@@ -663,7 +662,7 @@ impl FeedHandler {
                                     }
 
                                     if let HyperliquidWsMessage::L2 { data } = msg {
-                                        if let Some(message) = self.handle_compact_book(data, ts_init) {
+                                        if let Some(message) = self.handle_compact_book(data, received) {
                                             return Some(message);
                                         }
                                         continue;
@@ -682,7 +681,7 @@ impl FeedHandler {
                                         &self.instruments,
                                         &self.cloid_cache,
                                         self.account_id,
-                                        ts_init,
+                                        if market_frame { received } else { self.clock.get_time_ns() },
                                         &self.asset_context_subs,
                                         &self.trade_subs,
                                         &self.depth_subs,
@@ -866,7 +865,16 @@ impl FeedHandler {
 
         let result = (|| -> anyhow::Result<Option<NautilusWsMessage>> {
             match data {
-                WsCompactBookData::Snapshot(book) => stream.book = Some(CompactBook::new(book)),
+                WsCompactBookData::Snapshot(book) => {
+                    anyhow::ensure!(
+                        stream
+                            .book
+                            .as_ref()
+                            .is_none_or(|prev| book.time >= prev.data.time),
+                        "Compact book snapshot time regressed"
+                    );
+                    stream.book = Some(CompactBook::new(book));
+                }
                 WsCompactBookData::Update(update) => {
                     let Some(book) = &mut stream.book else {
                         return Ok(None);
@@ -2921,6 +2929,84 @@ pub(super) mod tests {
             UnixNanos::from(1_795_656_900_000_000_000),
             ts_init,
         )
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn public_frames_keep_socket_time_after_queueing() {
+        let mut handler = compact_handler();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        handler.raw_rx = rx;
+        let received = UnixNanos::from(1_700_000_000_123_000_000);
+        let book = one_level_book();
+        let bbo = json!({"coin":"BTC","time":book.time,"bbo":[
+            book.levels[0][0],book.levels[1][0]
+        ]});
+        for frame in [
+            json!({"channel":"bbo","data":bbo}),
+            json!({"channel":"l2Book","data":book}),
+        ] {
+            tx.send((0, received, Message::Text(frame.to_string().into())))
+                .unwrap();
+        }
+        drop(tx);
+        assert!(
+            matches!(handler.next().await, Some(NautilusWsMessage::Quote(q))
+            if q.ts_init == received && q.ts_event != received)
+        );
+        assert!(
+            matches!(handler.next().await, Some(NautilusWsMessage::Deltas(d))
+            if d.ts_init == received && d.deltas.iter().all(|row| row.ts_init == received))
+        );
+    }
+
+    #[rstest]
+    #[case::update(false)]
+    #[case::snapshot(true)]
+    #[tokio::test]
+    async fn compact_time_regression_invalidates_the_baseline(#[case] snapshot: bool) {
+        use super::super::messages::WsCompactBookData;
+
+        let mut handler = compact_handler();
+        let sub = SubscriptionRequest::L2 {
+            coin: "BTC".into(),
+            n_sig_figs: None,
+            mantissa: None,
+        };
+        handler.subscriptions.mark_subscribe("l2:BTC");
+        handler.prepare_compact_request(&HyperliquidWsRequest::Subscribe {
+            subscription: sub.clone(),
+        });
+        handler.confirm_compact_request(&sub, "subscribe");
+        let mut book = one_level_book();
+        let t = UnixNanos::default();
+        assert!(matches!(
+            handler.handle_compact_book(WsCompactBookData::Snapshot(book.clone()), t),
+            Some(NautilusWsMessage::CompactBook { .. })
+        ));
+        let delta = |time: u64| {
+            WsCompactBookData::Update(
+                serde_json::from_value(json!({
+                    "c":"BTC","t":time,"r":[[],[]],"l":[[],[]],
+                }))
+                .unwrap(),
+            )
+        };
+        book.time -= 1;
+        let late = if snapshot {
+            WsCompactBookData::Snapshot(book.clone())
+        } else {
+            delta(book.time)
+        };
+        assert!(matches!(
+            handler.handle_compact_book(late, t),
+            Some(NautilusWsMessage::BookInvalid { .. })
+        ));
+        assert!(
+            handler
+                .handle_compact_book(delta(book.time + 2), t)
+                .is_none()
+        );
     }
 
     #[rstest]

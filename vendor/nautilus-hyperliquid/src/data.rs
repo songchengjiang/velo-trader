@@ -759,23 +759,28 @@ impl HyperliquidDataClient {
                                         continue;
                                     }
 
-                                    record_stream_receive(
-                                        &stream_health,
-                                        MarketDataChannel::Deltas,
-                                        deltas.instrument_id,
-                                        deltas.ts_event,
-                                    );
                                     book_sync.record_compact(
                                         deltas.instrument_id,
                                         is_snapshot,
                                         Instant::now(),
                                         |publish_deltas, publish_depth| {
-                                            if publish_deltas
-                                                && let Err(e) = data_sender.send(DataEvent::Data(
+                                            // A retired subscription or an update without a
+                                            // synchronized baseline cannot refresh this feed.
+                                            if publish_deltas || (publish_depth && depth.is_some()) {
+                                                velo_gates.mark_instrument_fresh(deltas.instrument_id);
+                                            }
+                                            if publish_deltas {
+                                                record_stream_receive(
+                                                    &stream_health,
+                                                    MarketDataChannel::Deltas,
+                                                    deltas.instrument_id,
+                                                    deltas.ts_event,
+                                                );
+                                                if let Err(e) = data_sender.send(DataEvent::Data(
                                                     Data::BookDeltas(Box::new(deltas)),
-                                                ))
-                                            {
-                                                log::error!("Failed to send compact book snapshot: {e}");
+                                                )) {
+                                                    log::error!("Failed to send compact book snapshot: {e}");
+                                                }
                                             }
 
                                             if publish_depth && let Some(depth) = depth {

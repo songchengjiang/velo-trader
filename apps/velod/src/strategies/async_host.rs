@@ -142,7 +142,7 @@ impl AsyncHost {
 
     pub(super) async fn callback_step_batch(
         &mut self,
-        batch: &StepBatch,
+        batch: StepBatch,
         state_version: Option<u64>,
     ) -> io::Result<(Vec<StrategyTradeAction>, Vec<String>)> {
         let stamp = self.driver.next_stamp(
@@ -153,7 +153,7 @@ impl AsyncHost {
         let outcome = self
             .step(StrategyStepEnvelope {
                 stamp,
-                request: batch.clone(),
+                request: batch,
             })
             .await?;
         Ok((outcome.actions, outcome.logs))

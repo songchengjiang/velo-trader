@@ -62,6 +62,9 @@ struct Pending {
 #[derive(Default)]
 pub struct RunMetrics {
     pub queue: Histogram,
+    pub quote_receive_to_step: Histogram,
+    pub book_receive_to_step: Histogram,
+    pub receive_to_step_done: Histogram,
     pub callback: Histogram,
     pub cold_query: Histogram,
     pub admission: Histogram,
@@ -142,6 +145,9 @@ impl RunMetrics {
     pub fn snapshot(&self) -> StrategyMetrics {
         let latency = [
             ("queue", &self.queue),
+            ("quote_receive_to_step", &self.quote_receive_to_step),
+            ("book_receive_to_step", &self.book_receive_to_step),
+            ("receive_to_step_done", &self.receive_to_step_done),
             ("callback", &self.callback),
             ("cold_query", &self.cold_query),
             ("admission", &self.admission),

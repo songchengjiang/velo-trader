@@ -54,7 +54,9 @@ TS 策略通过 `on_order_event` 接收接受、触发、成交、取消、提�
 
 适配器产生的原生行情按接收顺序进入 Nautilus `DataEngine`。`velo-runner` 策略宿主在启动时通过 `Ready` 帧报告策略定义的行情回调与指标订阅，`VeloStrategyBridge` 在 `LiveNode` 内按需订阅并通过非阻塞 `try_send` 推送至 `VeloStrategySupervisor` 转发给子进程，确保慢消费者绝不阻塞 `LiveNode` 主循环；某实例落后超限时转入 `faulted`，其他实例继续运行。在线行情断开时通过 `market_gate` 及时反映。CLI 的报价与账户查询读取 Nautilus `Cache` 与场所扩展。[同构桥接](../../crates/velo-engine/src/bridge.rs) · [二进制线协议](../../crates/velo-command/src/strategy_wire.rs) · [策略监督器](../../apps/velod/src/strategy_supervisor.rs)
 
-`--book-feed` 选择 `l2Book` 或 `l2`，默认 `l2Book`。适配器把 `l2` 的快照和增量重建为完整的 L2 价位快照，与 `l2Book` 一样交给 `DataEngine` 的托管盘口。实现 `on_bar` 的策略通过 `strat start` 的 `candle` 参数订阅一个周期，同一策略可以用多个实例分别订阅不同周期。同品种同周期的订阅由实例共用，最后一个实例退出后从交易所取消。适配器在收盘后交付 `Bar`，交易所的开盘时刻保留在 `ts_event`。[启动参数和回调用法](../../README.md#策略行情)
+联网服务默认使用 `--book-feed l2`，可显式选择 `--book-feed l2Book`。适配器先取得完整快照，再按到达顺序应用增量，向 `DataEngine` 交付以 `CLEAR` 开始的完整 L2 价位数据。同一毫秒内的多次更新依次生效。时间戳回退、删除索引越界或重连后，需要重新取得基线。增量消息没有可独立校验的连续序号，无法仅凭时间戳排除所有缺帧。
+
+实现 `on_bar` 的策略通过 `strat start` 的 `candle` 参数订阅一个周期，同一策略可以用多个实例分别订阅不同周期。同品种同周期的订阅由实例共用，最后一个实例退出后从交易所取消。适配器在收盘后交付 `Bar`，交易所的开盘时刻保留在 `ts_event`。[启动参数和回调用法](../../README.md#策略行情)
 
 ### 运行与下单
 

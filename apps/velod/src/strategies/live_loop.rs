@@ -39,7 +39,7 @@ use velo_engine_core::{
         BridgeLiveWaiters, BridgeMarketEvent, BridgeSubscriptions, BridgeTelemetry, MarketMailbox,
         VeloStrategyBridge,
     },
-    role_gate::RoleGate,
+    role_gate::{PendingProgress, RoleGate},
     strategy_staging::StagedStrategy,
 };
 use velod::paper_sim::{offline_paper_fixture_ticks, parse_candle_bar_type};
@@ -576,6 +576,38 @@ fn retain_current_feed(batch: &mut StepBatch, reset: bool, accept: impl Fn(u64) 
     }
 }
 
+// Only the live mailbox carries socket timestamps. Count one sample per input
+// batch, using the oldest receive time when the batch contains multiple ticks.
+fn receive_lag(
+    batch: &StepBatch,
+    metrics: &velo_engine_core::strategy_metrics::RunMetrics,
+    now_ns: u64,
+) -> Option<Duration> {
+    let elapsed = |received: u64| {
+        now_ns
+            .checked_sub(received)
+            .filter(|_| received != 0)
+            .map(Duration::from_nanos)
+    };
+    let quote = batch
+        .quotes
+        .iter()
+        .filter_map(|q| elapsed(q.ts_init.as_u64()))
+        .max();
+    let book = batch
+        .book_deltas
+        .iter()
+        .filter_map(|b| elapsed(b.ts_init.as_u64()))
+        .max();
+    if let Some(lag) = quote {
+        metrics.quote_receive_to_step.record(lag);
+    }
+    if let Some(lag) = book {
+        metrics.book_receive_to_step.record(lag);
+    }
+    quote.max(book)
+}
+
 struct LiveLoop<'a> {
     host: AsyncHost,
     processes_quotes: bool,
@@ -729,37 +761,39 @@ impl LiveLoop<'_> {
         for q in &batch.quotes {
             self.host.last_quotes.insert(q.instrument_id, *q);
         }
-        let started = std::time::Instant::now();
         let metrics = &self.telemetry.metrics;
+        let started = std::time::Instant::now();
+        let mut received = None;
         if from_feed
             && let MarketFeedStream::Mailbox { mailbox } = &self.feed
             && let Some((lag, depth)) = mailbox.frame_backlog()
         {
             metrics.queue.record(lag);
             metrics.queue_high_water.fetch_max(depth, Ordering::Relaxed);
+            if q_cnt + b_cnt > 0 {
+                let local_ns = get_atomic_clock_realtime().get_time_ns().as_u64();
+                let at = std::time::Instant::now();
+                received = receive_lag(&batch, metrics, local_ns).map(|lag| (at, lag));
+            }
             if q_cnt + t_cnt + b_cnt + bar_cnt > 0 || !batch.book_snapshots.is_empty() {
                 self.host.ingress = started.checked_sub(lag);
             }
         }
-        let reply = self.host.callback_step_batch(&batch, state_version).await;
+        let progress = self
+            .host
+            .role_gate
+            .as_ref()
+            .map(|_| PendingProgress::from(&batch));
+        let reply = self.host.callback_step_batch(batch, state_version).await;
         metrics.callback.record(started.elapsed());
         let (trades, step_logs) = reply?;
-        if let Some(gate) = &self.host.role_gate {
-            for &gap in &batch.gaps {
-                gate.gap(gap);
-            }
-            for d in &batch.book_deltas {
-                gate.book(d);
-            }
-            for q in &batch.quotes {
-                gate.quote(q);
-            }
-            for t in &batch.trades {
-                gate.trade(t);
-            }
-            for b in &batch.bars {
-                gate.bar(b);
-            }
+        if let Some((at, lag)) = received {
+            metrics
+                .receive_to_step_done
+                .record(lag.saturating_add(at.elapsed()));
+        }
+        if let (Some(gate), Some(progress)) = (&self.host.role_gate, progress) {
+            gate.commit(progress);
         }
         // Quotes delivered solely to refresh ctx.query are not strategy inputs.
         if self.processes_quotes && q_cnt > 0 {
@@ -885,6 +919,36 @@ impl MarketFeedStream {
 #[cfg(test)]
 mod market_tests {
     use super::*;
+
+    #[test]
+    fn receive_metrics_use_local_times_and_skip_missing_or_future_stamps() {
+        use nautilus_model::data::{OrderBookDelta, OrderBookDeltas};
+        let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let metrics = velo_engine_core::strategy_metrics::RunMetrics::default();
+        let mut batch = StepBatch::default();
+        let mut q = super::super::execution::offline_paper_fixture_default_quote(id);
+        for t in [0_u64, 60_000] {
+            q.ts_init = t.into();
+            batch.quotes.push(q);
+        }
+        assert_eq!(receive_lag(&batch, &metrics, 50_000), None);
+        for t in [45_000_u64, 40_000] {
+            q.ts_init = t.into();
+            batch.quotes.push(q);
+        }
+        let clear = OrderBookDelta::clear(id, 1, 500.into(), 30_000.into());
+        batch
+            .book_deltas
+            .push(OrderBookDeltas::new(id, vec![clear]));
+        assert_eq!(
+            receive_lag(&batch, &metrics, 50_000),
+            Some(Duration::from_micros(20))
+        );
+        let m = metrics.snapshot();
+        assert_eq!(m.latency["quote_receive_to_step"].count, 1);
+        assert_eq!(m.latency["quote_receive_to_step"].max_us, 10);
+        assert_eq!(m.latency["book_receive_to_step"].max_us, 20);
+    }
 
     #[test]
     fn single_market_reconnect_drops_queued_quotes_and_clears_the_view_once() {

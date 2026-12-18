@@ -55,6 +55,9 @@ impl CompactBook {
 
     pub(super) fn apply(&mut self, update: WsCompactBookUpdate) -> anyhow::Result<()> {
         anyhow::ensure!(update.coin == self.data.coin, "Compact book coin mismatch");
+        // Dropping an indexed update would leave later removals pointing at the
+        // wrong levels. Invalidate the baseline and request a fresh snapshot.
+        anyhow::ensure!(update.time >= self.data.time, "Compact book time regressed");
 
         // Validate both sides before any deletion changes their indexing
         for (levels, indices) in self.data.levels.iter().zip(&update.removed) {
@@ -72,13 +75,17 @@ impl CompactBook {
             .zip(update.levels)
             .enumerate()
         {
-            indices.sort_unstable();
-            let mut index = 0;
-            levels.retain(|_| {
-                let keep = indices.binary_search(&index).is_err();
-                index += 1;
-                keep
-            });
+            if !indices.is_empty() {
+                indices.sort_unstable();
+                indices.dedup();
+                let mut removals = indices.into_iter().peekable();
+                let mut index = 0;
+                levels.retain(|_| {
+                    let keep = removals.next_if_eq(&index).is_none();
+                    index += 1;
+                    keep
+                });
+            }
 
             for level in upserts {
                 let position = levels.binary_search_by(|entry| {
@@ -171,6 +178,18 @@ mod tests {
         );
         assert!(book.data.levels.iter().flatten().all(|level| level.n == 0));
         assert_eq!(book.data.time, 101);
+    }
+
+    #[rstest]
+    fn removes_unsorted_repeated_indices_from_the_original_side() {
+        let mut book = CompactBook::new(snapshot());
+        book.apply(
+            serde_json::from_str(r#"{"c":"BTC","t":101,"r":[[2,0,2],[]],"l":[[],[]]}"#).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(book.data.levels[0].len(), 1);
+        assert_eq!(book.data.levels[0][0].px, dec!(99));
+        assert_eq!(book.data.levels[1].len(), 3);
     }
 
     #[rstest]

@@ -33,11 +33,15 @@ risk status
 
 ## 策略指标
 
-`strat status <run_id>` 返回当前运行的累计分段统计。各阶段由本机单调时钟计时，单位为微秒。P50、P95、P99 用 2 的幂次分桶上界估计，并以最大实测值为上限。只有具备相应事件的订单才计入样本。
+`strat status <run_id>` 返回当前运行的累计分段统计，单位为微秒。P50、P95、P99 用 2 的幂次分桶上界估计，并以最大实测值为上限。只有具备相应事件的订单才计入订单样本。
+
+联网报价和盘口的 `ts_init` 取自 WebSocket 读回调。收包至策略处理前的时长用同一台机器上的时间戳相减，跳过零值和未来时间戳。系统校时可能影响这段统计。后续阶段使用单调时钟。每批按输入类型取最早的有效接收时间，定时器和仅更新本地视图的盘口快照不单独贡献收包样本。
 
 | 字段 | 口径 |
 | --- | --- |
 | `queue`、`queue_high_water` | 有序队列中等待出队的时长、出队时观察到的最大队列长度 |
+| `quote_receive_to_step`、`book_receive_to_step` | 本机收到报价、盘口数据至准备调用策略，含适配器解码和队列等待 |
+| `receive_to_step_done` | 收到本批最早的报价或盘口数据至成功取得策略处理结果，不含随后下发交易指令的时间 |
 | `callback`、`cold_query` | 一次 TS 帧往返的总时长，以及宿主处理冷查询的时长。前者包含后者 |
 | `ingress_to_dispatch`、`admission` | 行情帧入队至开始下发，以及本地规划、准入和提交调用耗时 |
 | `dispatch_to_submit`、`submit_to_accept` | 本地下发至 Submitted，Submitted 至 Accepted |

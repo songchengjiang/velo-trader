@@ -16,10 +16,19 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BookFeedMode {
     /// Full snapshot L2 feed (e.g. Hyperliquid `l2Book`).
-    #[default]
     Snapshot,
     /// Compact incremental L2 feed (e.g. Hyperliquid `l2`).
+    #[default]
     Compact,
+}
+
+impl std::fmt::Display for BookFeedMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Snapshot => "l2Book",
+            Self::Compact => "l2",
+        })
+    }
 }
 
 impl std::str::FromStr for BookFeedMode {

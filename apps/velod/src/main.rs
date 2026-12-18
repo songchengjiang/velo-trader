@@ -70,8 +70,8 @@ struct Args {
     /// Maximum Nautilus RiskEngine order modification rate as `<limit>/<HH:MM:SS>` (default 100/00:00:01; env: VELO_MAX_ORDER_MODIFY_RATE).
     #[arg(long, value_parser = validate_order_rate_limit)]
     max_order_modify_rate: Option<String>,
-    /// Order book L2 feed mode (`l2Book` snapshots or compact `l2`).
-    #[arg(long, default_value = "l2Book")]
+    /// Order book feed (compact `l2` updates or `l2Book` snapshots).
+    #[arg(long, default_value_t)]
     book_feed: BookFeedMode,
     /// Opening order notional limit in the market's quote currency.
     #[arg(long, conflicts_with = "offline", value_parser = positive_decimal)]
@@ -447,11 +447,7 @@ fn run(args: Args) -> Result<(), RunError> {
         execute_enabled: live_exec,
         dms_timeout_secs,
         offline: args.offline,
-        book_feed: match args.book_feed {
-            BookFeedMode::Snapshot => "l2Book",
-            BookFeedMode::Compact => "l2",
-        }
-        .to_owned(),
+        book_feed: args.book_feed.to_string(),
         log_path: std::env::var_os("VELO_DAEMON_LOG_PATH")
             .as_deref()
             .and_then(lossy_log_path),
@@ -779,6 +775,26 @@ fn received_signal(event: Option<()>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_books_by_default_with_explicit_snapshot_opt_out() {
+        assert_eq!(
+            HyperliquidLiveOptions::default().book_feed,
+            BookFeedMode::Compact
+        );
+        for env in ["paper", "testnet", "mainnet"] {
+            let base = ["velod", "--environment", env];
+            assert_eq!(
+                Args::try_parse_from(base).unwrap().book_feed.to_string(),
+                "l2"
+            );
+            for (arg, canonical) in [("l2", "l2"), ("l2Book", "l2Book"), ("snapshot", "l2Book")] {
+                let args =
+                    Args::try_parse_from(base.into_iter().chain(["--book-feed", arg])).unwrap();
+                assert_eq!(args.book_feed.to_string(), canonical);
+            }
+        }
+    }
 
     #[test]
     fn live_dms_defaults_off_and_rejects_short_timeouts() {

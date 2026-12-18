@@ -19,10 +19,77 @@ use nautilus_model::{
 use velo_command::{
     binding::{Feed, RolePlan},
     protocol::CommandError,
-    strategy_step::InputGap,
+    strategy_step::{InputGap, StepBatch},
 };
 
 use crate::bridge::BridgeSubscriptions;
+
+// A snapshot resets the sequence. For incremental books, check continuity
+// within the frame now and against the preceding visible frame on commit.
+enum BookStart {
+    Snapshot,
+    Continuation(u64),
+    Invalid,
+}
+
+struct BookProgress {
+    id: InstrumentId,
+    time: u64,
+    sequence: u64,
+    start: BookStart,
+}
+
+fn follows(previous: u64, next: u64) -> bool {
+    (previous..=previous.saturating_add(1)).contains(&next)
+}
+
+impl From<&OrderBookDeltas> for BookProgress {
+    fn from(d: &OrderBookDeltas) -> Self {
+        let start = if RecordFlag::F_SNAPSHOT.matches(d.flags)
+            || d.deltas
+                .first()
+                .is_some_and(|l| l.action == BookAction::Clear)
+        {
+            BookStart::Snapshot
+        } else if let Some(first) = d.deltas.first()
+            && d.deltas
+                .windows(2)
+                .all(|pair| follows(pair[0].sequence, pair[1].sequence))
+        {
+            BookStart::Continuation(first.sequence)
+        } else {
+            BookStart::Invalid
+        };
+        Self {
+            id: d.instrument_id,
+            time: d.ts_event.as_u64(),
+            sequence: d.sequence,
+            start,
+        }
+    }
+}
+
+/// Inputs retained until an isolated strategy acknowledges its frame.
+/// No prices, sizes or depth images from the order book cross back to the gate.
+pub struct PendingProgress {
+    gaps: Vec<Feed>,
+    books: Vec<BookProgress>,
+    quotes: Vec<QuoteTick>,
+    trades: Vec<TradeTick>,
+    bars: Vec<Bar>,
+}
+
+impl From<&StepBatch> for PendingProgress {
+    fn from(batch: &StepBatch) -> Self {
+        Self {
+            gaps: batch.gaps.clone(),
+            books: batch.book_deltas.iter().map(BookProgress::from).collect(),
+            quotes: batch.quotes.clone(),
+            trades: batch.trades.clone(),
+            bars: batch.bars.clone(),
+        }
+    }
+}
 
 #[derive(Debug, Default)]
 struct Progress {
@@ -239,29 +306,41 @@ impl RoleGate {
     }
 
     pub fn book(&self, d: &OrderBookDeltas) {
-        self.update(
-            (d.instrument_id, InputGap::BookDeltas),
-            d.ts_event.as_u64(),
-            |p| {
-                let snapshot = RecordFlag::F_SNAPSHOT.matches(d.flags)
-                    || d.deltas
-                        .first()
-                        .is_some_and(|l| l.action == BookAction::Clear);
-                if !snapshot {
-                    let Some(mut seq) = p.books.remove(&d.instrument_id) else {
-                        return false;
-                    };
-                    for l in &d.deltas {
-                        if !(seq..=seq.saturating_add(1)).contains(&l.sequence) {
-                            return false;
-                        }
-                        seq = l.sequence;
-                    }
+        self.apply_book(BookProgress::from(d));
+    }
+
+    fn apply_book(&self, book: BookProgress) {
+        self.update((book.id, InputGap::BookDeltas), book.time, |p| {
+            if !matches!(book.start, BookStart::Snapshot) {
+                let previous = p.books.remove(&book.id);
+                let BookStart::Continuation(first) = book.start else {
+                    return false;
+                };
+                if !previous.is_some_and(|seq| follows(seq, first)) {
+                    return false;
                 }
-                p.books.insert(d.instrument_id, d.sequence);
-                true
-            },
-        );
+            }
+            p.books.insert(book.id, book.sequence);
+            true
+        });
+    }
+
+    pub fn commit(&self, pending: PendingProgress) {
+        for gap in pending.gaps {
+            self.gap(gap);
+        }
+        for book in pending.books {
+            self.apply_book(book);
+        }
+        for q in &pending.quotes {
+            self.quote(q);
+        }
+        for t in &pending.trades {
+            self.trade(t);
+        }
+        for b in &pending.bars {
+            self.bar(b);
+        }
     }
 
     pub fn bar(&self, b: &Bar) {
@@ -494,6 +573,64 @@ mod tests {
         let bt: BarType = "BTC-USD-PERP.HYPERLIQUID-1-MINUTE-LAST-EXTERNAL".into();
         let p = Price::from("10");
         Bar::new(bt, p, p, p, p, Quantity::from("1"), ts.into(), ts.into())
+    }
+
+    #[test]
+    fn staged_books_only_advance_on_commit_and_require_continuous_sequences() {
+        use nautilus_model::{
+            data::{BookOrder, OrderBookDelta},
+            enums::OrderSide,
+        };
+        let gate = make_gate();
+        let id = InstrumentId::from(BTC);
+        let snapshot = |seq: u64| {
+            let clear = OrderBookDelta::clear(id, seq, seq.into(), seq.into());
+            OrderBookDeltas::new(id, vec![clear])
+        };
+        let updates = |seqs: &[u64]| {
+            let order = BookOrder {
+                side: Some(OrderSide::Buy),
+                price: Price::from("100"),
+                size: Quantity::from("1"),
+                order_id: 0,
+            };
+            let rows = seqs.iter().map(|&seq| {
+                OrderBookDelta::new(
+                    id,
+                    BookAction::Update,
+                    order,
+                    0,
+                    seq,
+                    seq.into(),
+                    seq.into(),
+                )
+            });
+            OrderBookDeltas::new(id, rows.collect())
+        };
+        let stage = |books| {
+            PendingProgress::from(&StepBatch {
+                book_deltas: books,
+                ..Default::default()
+            })
+        };
+        let pending = stage(vec![snapshot(2), updates(&[2, 3, 3, 4])]);
+        assert_eq!(gate.visible_clock(), 0);
+        gate.commit(pending);
+        assert_eq!(gate.visible_clock(), 4);
+        // The baseline is tested at commit, even if a gap arrived in flight.
+        let pending = stage(vec![updates(&[5])]);
+        gate.gap((id, InputGap::BookDeltas));
+        gate.commit(pending);
+        assert_eq!(gate.visible_clock(), 0);
+        for seqs in [&[8, 10][..], &[9][..], &[8, 7][..]] {
+            gate.book(&snapshot(7));
+            gate.commit(stage(vec![updates(seqs)]));
+            assert_eq!(gate.visible_clock(), 0);
+            gate.book(&updates(&[8]));
+            assert_eq!(gate.visible_clock(), 0);
+        }
+        gate.commit(stage(vec![snapshot(12)]));
+        assert_eq!(gate.visible_clock(), 12);
     }
 
     #[test]

@@ -101,7 +101,7 @@ impl Default for HyperliquidLiveOptions {
             account_profile: AccountProfile::default(),
             connect_execution: true,
             ws_action_limit: DEFAULT_WS_ACTION_LIMIT,
-            book_feed: BookFeedMode::Snapshot,
+            book_feed: BookFeedMode::default(),
             base_url_http: None,
             base_url_ws: None,
             base_url_exchange: None,

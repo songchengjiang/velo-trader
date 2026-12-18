@@ -150,8 +150,8 @@ fn is_reconnectable(err: &io::Error) -> bool {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum BookFeedArg {
-    #[default]
     Snapshot,
+    #[default]
     Compact,
 }
 
@@ -219,7 +219,7 @@ pub struct StartArgs {
     #[arg(long)]
     pub max_order_modify_rate: Option<String>,
 
-    /// Order book L2 feed mode (`l2Book` or `l2`).
+    /// Order book feed for a new daemon (default `l2`, or `l2Book` snapshots).
     #[arg(long)]
     pub book_feed: Option<BookFeedArg>,
 
@@ -806,6 +806,20 @@ fn check_daemon_compatibility(spec: &StartArgs, info: &DaemonInfo) -> io::Result
             ),
         ));
     }
+    if let Some(feed) = spec.book_feed
+        && info.book_feed != feed.as_str()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "velod ({}) is using --book-feed {} (pid={}). Restart it to use --book-feed {}.",
+                spec.environment,
+                info.book_feed,
+                info.pid,
+                feed.as_str()
+            ),
+        ));
+    }
     if spec.live && info.dms_timeout_secs != Some(spec.dms_timeout_secs.unwrap_or(0)) {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -1056,6 +1070,28 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         assert!(Instant::now() >= deadline);
+    }
+
+    #[test]
+    fn only_an_explicit_book_feed_has_to_match_on_attach() {
+        let mut spec = auto_start_spec(Environment::Testnet);
+        let mut info: DaemonInfo = serde_json::from_value(serde_json::json!({
+            "pid": 42, "environment": "testnet", "execute_enabled": false,
+            "offline": false, "book_feed": "l2Book"
+        }))
+        .unwrap();
+        for actual in ["l2Book", "l2"] {
+            info.book_feed = actual.into();
+            spec.book_feed = None;
+            check_daemon_compatibility(&spec, &info).unwrap();
+            for feed in [BookFeedArg::Compact, BookFeedArg::Snapshot] {
+                spec.book_feed = Some(feed);
+                assert_eq!(
+                    check_daemon_compatibility(&spec, &info).is_ok(),
+                    feed.as_str() == actual
+                );
+            }
+        }
     }
 
     #[test]
