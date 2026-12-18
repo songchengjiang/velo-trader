@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-gate="$(dirname "$0")/check-production-dependencies.sh"
+gate="$(cd "$(dirname "$0")" && pwd)/check-production-dependencies.sh"
 
 # Shadow Cargo in the child Bash so every failure exercises the complete gate.
 cargo() {
@@ -128,3 +128,48 @@ done
 check_case 'a repeated direct edge still fails in the live adapter' velo-venues 0 \
   $'0 velo-venues v0.1.0\n1 velo-venues-core v0.1.0\n2 nautilus-backtest v0.69.0\n1 nautilus-backtest v0.69.0 (*)' 1 \
   'velo-venues -> nautilus-backtest'
+
+# Only the entry point enables these edges. The standalone member trees stay clean.
+venues='velo-venues v0.1.0 (D:/source with spaces/velo-venues)'
+storage='velo-storage v0.1.0 (D:/source with spaces/velo-storage)'
+check_case 'velod enables optional direct MessagePack in venues' velod 0 \
+  "$(printf '%s\n' '0 velod v0.1.0' '1 nautilus-core v0.69.0' '2 rmp-serde v1.3.1' \
+    "1 $venues" '2 rmp-serde v1.3.1 (*)')" 1 \
+  'velod -> velo-venues -> rmp-serde'
+check_case 'velod enables optional live in storage, both nodes folded' velod 0 \
+  "$(printf '%s\n' '0 velod v0.1.0' '1 nautilus-live v0.69.0' '2 nautilus-network v0.69.0' \
+    '1 wrapper v1.0.0' "2 $storage" '3 nautilus-live v0.69.0 (*)' "1 $storage (*)")" 1 \
+  'velod -> velo-storage -> nautilus-live'
+check_case 'storage reaches a forbidden descendant expanded under a sibling' velod 0 \
+  "$(printf '0 velod v0.1.0\n1 shared v1.0.0\n2 nautilus-network v0.69.0\n1 %s\n2 shared v1.0.0 (*)' "$storage")" 1 \
+  'velod -> velo-storage -> shared -> nautilus-network'
+check_case 'nested CLI protocol still rejects direct MessagePack' velo-cli 0 \
+  $'0 velo-cli v0.1.0\n1 velo-command v0.1.0 (D:/source with spaces/velo-command)\n2 rmp-serde v1.3.1' 1 \
+  'velo-cli -> velo-command -> rmp-serde'
+check_case 'nested engine core still rejects transitive parquet' velod 0 \
+  $'0 velod v0.1.0\n1 velo-engine-core v0.1.0 (D:/source with spaces/velo-engine-core)\n2 helper v1.0.0\n3 parquet v60.2.0' 1 \
+  'velod -> velo-engine-core -> helper -> parquet'
+
+check_case 'versions, sources and sibling branches have distinct edges' velod 0 \
+  "$(printf '%s\n' '0 velod v0.1.0' '1 shared v2.0.0' '2 nautilus-live v0.69.0' \
+    '1 shared v1.0.0 (D:/one)' '2 nautilus-network v0.69.0' '1 shared v1.0.0 (D:/two)' \
+    "1 $storage" '2 shared v1.0.0 (D:/two) (*)' '2 shared v1.0.0' \
+    '1 velo-storage v0.2.0' '2 nautilus-live v0.69.0 (*)' '1 v8 v142.2.0')" 0 'velod passed'
+check_case 'nested venues allow upstream MessagePack and shared simulation' velod 0 \
+  "$(printf '%s\r\n' '0 velod v0.1.0' '1 nautilus-core v0.69.0' '2 rmp-serde v1.3.1' \
+    '1 velo-venues-core v0.1.0 (D:/source with spaces/velo-venues-core)' '2 nautilus-backtest v0.69.0' \
+    "1 $venues" '2 nautilus-core v0.69.0 (*)' '2 velo-venues-core v0.1.0 (D:/source with spaces/velo-venues-core) (*)')" 0 'velod passed'
+check_case 'velod can enable TS in default backtest' velod 0 \
+  $'0 velod v0.1.0\n1 velo-backtest v0.1.0 (D:/source with spaces/velo-backtest)\n2 velo-ts-runtime v0.1.0 (D:/source with spaces/velo-ts-runtime)\n3 v8 v142.2.0' 0 \
+  'velod passed'
+
+# A package can be present in the lockfile without being in a normal tree.
+scratch=$(mktemp -d)
+trap 'rm -f "$scratch/Cargo.lock"; rmdir "$scratch"' EXIT
+(
+  cd "$scratch"
+  for dep in rusqlite smart-orders; do
+    printf '[[package]]\r\nname = "%s"\r\nversion = "1.0.0"\r\n' "$dep" > Cargo.lock
+    check_case "lockfile-only $dep" '' 0 '' 1 "Forbidden package in Cargo.lock: $dep"
+  done
+)
