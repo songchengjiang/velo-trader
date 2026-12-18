@@ -2,22 +2,16 @@
 
 use std::{
     collections::BTreeMap,
-    fs::{self, File},
-    io::{self, Write},
+    fs, io,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
 };
 
 use anyhow::{Context, Result};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use velo_command::{
-    data_dir::{current_ipc_namespace, ensure_private_dir, velo_data_dir},
-    ipc::namespace_hash,
-    protocol::Environment,
-};
+use velo_command::{ipc::namespace_hash, protocol::Environment};
 
-static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+use crate::config_file::{config_path, write_atomic};
 
 /// Per-strategy risk limit overrides persisted alongside account limits.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -242,13 +236,7 @@ impl RiskConfigStore {
 
     /// Resolves `<velo_data_dir>/config/risk-<env>[.<ns_hash>].json`.
     pub fn for_environment(environment: Environment) -> Result<Self> {
-        let data_dir = velo_data_dir().context("failed to resolve Velo data directory")?;
-        let ns = current_ipc_namespace().context("invalid VELO_IPC_NAMESPACE")?;
-        Ok(Self::new(Self::path_in(
-            &data_dir,
-            environment,
-            ns.as_deref(),
-        )?))
+        Ok(Self::new(config_path("risk", environment)?))
     }
 
     /// Computes the deterministic config file path under `data_dir`.
@@ -257,15 +245,7 @@ impl RiskConfigStore {
         environment: Environment,
         namespace: Option<&str>,
     ) -> Result<PathBuf> {
-        let suffix = namespace
-            .filter(|ns| !ns.is_empty())
-            .map(|ns| namespace_hash(ns).map(|h| format!(".{h}")))
-            .transpose()
-            .context("invalid VELO_IPC_NAMESPACE")?
-            .unwrap_or_default();
-        Ok(data_dir
-            .join("config")
-            .join(format!("risk-{environment}{suffix}.json")))
+        crate::config_file::config_path_in(data_dir, "risk", environment, namespace)
     }
 
     /// Returns the backing config file path.
@@ -297,7 +277,7 @@ impl RiskConfigStore {
     /// Atomically persists `cfg` via `.tmp.<pid>.<seq>` + `sync_all()` + `rename()`.
     pub fn save(&self, cfg: &PersistedRiskConfig) -> Result<()> {
         cfg.validate().map_err(anyhow::Error::msg)?;
-        Self::write_atomic(&self.path, cfg)
+        write_atomic(&self.path, cfg)
     }
 
     #[must_use]
@@ -325,46 +305,7 @@ impl RiskConfigStore {
 
     pub fn save_checkpoint(&self, state: &RiskCheckpoint) -> Result<()> {
         state.validate()?;
-        Self::write_atomic(&self.checkpoint_path(), state)
-    }
-
-    fn write_atomic(path: &Path, cfg: &impl Serialize) -> Result<()> {
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        ensure_private_dir(parent)
-            .with_context(|| format!("failed to create config directory {}", parent.display()))?;
-
-        let file_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("risk.json");
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
-        let bytes = serde_json::to_vec_pretty(cfg).context("failed to serialize risk config")?;
-
-        let result = (|| -> Result<()> {
-            let mut file = File::create(&tmp_path).with_context(|| {
-                format!(
-                    "failed to create temporary risk config {}",
-                    tmp_path.display()
-                )
-            })?;
-            file.write_all(&bytes)
-                .and_then(|()| file.sync_all())
-                .with_context(|| format!("failed to write {}", tmp_path.display()))?;
-            drop(file);
-            fs::rename(&tmp_path, path)
-                .with_context(|| format!("failed to atomically replace {}", path.display()))?;
-            #[cfg(unix)]
-            File::open(parent)?.sync_all()?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&tmp_path);
-        }
-        result
+        write_atomic(&self.checkpoint_path(), state)
     }
 }
 

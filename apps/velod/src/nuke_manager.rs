@@ -57,8 +57,16 @@ struct AccountGeneration {
 impl AccountGeneration {
     fn capture(ctx: &LiveNodeContext) -> Self {
         Self {
-            connection: ctx.connection_gate.as_ref().map(|g| g.state().generation),
-            recovery: ctx.recovery_gate.as_ref().map(|g| g.state().generation),
+            connection: ctx
+                .venue
+                .connection_gate
+                .as_ref()
+                .map(|g| g.state().generation),
+            recovery: ctx
+                .venue
+                .recovery_gate
+                .as_ref()
+                .map(|g| g.state().generation),
         }
     }
 
@@ -142,7 +150,7 @@ impl NukeManagerState {
     fn finish_removals(&self, ctx: &LiveNodeContext, failures: &mut Vec<String>) {
         if let Some(ids) = self.deferred_removals.take() {
             for id in ids {
-                if let Err(e) = ctx.controller.borrow_mut().remove_strategy(&id) {
+                if let Err(e) = ctx.node.controller.borrow_mut().remove_strategy(&id) {
                     failures.push(format!("remove frozen strategy {id}: {e}"));
                 }
             }
@@ -217,7 +225,7 @@ impl NukeManagerState {
         else {
             return;
         };
-        let cache = ctx.cache.borrow();
+        let cache = ctx.node.cache.borrow();
         let Some(order) = cache.order(&cid).filter(|o| o.is_closed()) else {
             return;
         };
@@ -302,18 +310,19 @@ pub async fn execute_kill_switch(
     scope: Option<InstrumentId>,
     force_close: bool,
 ) -> Result<NukeReport, CommandError> {
-    let _guard = ctx.nuke_state.run_lock.lock().await;
+    let _guard = ctx.execution.nuke_state.run_lock.lock().await;
     struct Reset<'a>(&'a LiveNodeContext);
     impl Drop for Reset<'_> {
         fn drop(&mut self) {
-            let state = &self.0.nuke_state;
+            let state = &self.0.execution.nuke_state;
             state.finish_removals(self.0, &mut Vec::new());
             state.in_progress.set(false);
         }
     }
-    ctx.nuke_state.in_progress.set(true);
+    ctx.execution.nuke_state.in_progress.set(true);
     if force_close {
-        ctx.nuke_state
+        ctx.execution
+            .nuke_state
             .deferred_removals
             .replace(Some(HashSet::new()));
     }
@@ -336,7 +345,7 @@ impl CancelSweep {
         } = self;
         let mut by_inst = HashMap::<InstrumentId, Vec<CancelOrder>>::new();
         let ts_now = get_atomic_clock_realtime().get_time_ns();
-        let cache = ctx.cache.borrow();
+        let cache = ctx.node.cache.borrow();
         let open = cache.orders_open(None, scope.as_ref(), None, None, None);
         let unresolved = !open.is_empty()
             || !cache
@@ -645,13 +654,14 @@ async fn run_kill_switch_inner(
         failure_reasons.push(STALE_ACCOUNT.into());
     }
 
-    ctx.risk_gate
-        .set_paused_in_memory(true, Some(&ctx.risk_engine));
+    ctx.execution
+        .risk_gate
+        .set_paused_in_memory(true, Some(&ctx.node.risk_engine));
 
     // A pending submission can become visible only after the venue sweep.
     let twap_pending = ctx.cancel_pending_twap(scope);
     let tracked_twaps = ctx.tracked_twap_ids(scope);
-    let participants = ctx.nuke_state.live_participants();
+    let participants = ctx.execution.nuke_state.live_participants();
     let frozen_participants: Vec<NukeParticipantSummary> = join_all(
         participants
             .iter()
@@ -675,11 +685,11 @@ async fn run_kill_switch_inner(
             VENUE_QUERY_TIMEOUT
         };
     sweep.dispatch(ctx, scope);
-    if ctx.live_execution_enabled
-        && let Some(adapter) = &ctx.adapter
+    if ctx.venue.live_execution_enabled
+        && let Some(adapter) = &ctx.venue.adapter
     {
         let instruments: Vec<InstrumentAny> = {
-            let c = ctx.cache.borrow();
+            let c = ctx.node.cache.borrow();
             match scope {
                 Some(id) => c.instrument(&id).cloned().into_iter().collect(),
                 None => c
@@ -819,12 +829,16 @@ async fn run_kill_switch_inner(
             let deadline = Instant::now() + CANCEL_CONFIRM_WAIT;
             while Instant::now() < deadline
                 && submitted_closes.iter().any(|(_, cid, ..)| {
-                    ctx.cache.borrow().order(cid).is_none_or(|o| !o.is_closed())
+                    ctx.node
+                        .cache
+                        .borrow()
+                        .order(cid)
+                        .is_none_or(|o| !o.is_closed())
                 })
             {
                 sleep(Duration::from_millis(25)).await;
             }
-            let cache = ctx.cache.borrow();
+            let cache = ctx.node.cache.borrow();
             for (pos, cid, inst_id, side_s, req_qty) in submitted_closes {
                 let attempt = &mut close_attempts[pos];
                 if let Some(ord) = cache.order(&cid) {
@@ -882,7 +896,9 @@ async fn run_kill_switch_inner(
         }
     }
     sweep.dispatch(ctx, scope);
-    ctx.nuke_state.finish_removals(ctx, &mut failure_reasons);
+    ctx.execution
+        .nuke_state
+        .finish_removals(ctx, &mut failure_reasons);
     if !generation.current(ctx) && !failure_reasons.iter().any(|e| e == STALE_ACCOUNT) {
         failure_reasons.push(STALE_ACCOUNT.into());
     }
@@ -890,7 +906,7 @@ async fn run_kill_switch_inner(
         failure_reasons.push(UNCONFIRMED_TWAP.into());
     }
     let mut canceled_orders = sweep.orders;
-    let cache = ctx.cache.borrow();
+    let cache = ctx.node.cache.borrow();
     let inflight = cache.orders_inflight(None, scope.as_ref(), None, None, None);
     for order in &inflight {
         if order.status() == nautilus_model::enums::OrderStatus::Submitted {
@@ -927,7 +943,8 @@ async fn run_kill_switch_inner(
     if pending && force_close && failure_reasons.is_empty() {
         failure_reasons.push("cancel confirmation missing".into());
     }
-    ctx.audit_log
+    ctx.execution
+        .audit_log
         .record(AuditRecord::now(AuditEvent::KillSwitch {
             scope: scope.map(|id| id.to_string()),
             force_close,
@@ -970,8 +987,8 @@ async fn run_kill_switch_inner(
         residual_positions,
         failure_reasons,
     };
-    ctx.nuke_state.report_generation.set(generation);
-    *ctx.nuke_state.latest_report.borrow_mut() = Some(report.clone());
+    ctx.execution.nuke_state.report_generation.set(generation);
+    *ctx.execution.nuke_state.latest_report.borrow_mut() = Some(report.clone());
     Ok(report)
 }
 
@@ -1005,10 +1022,11 @@ async fn read_close_snapshot(
     if !generation.current(ctx) {
         return Err(STALE_ACCOUNT.into());
     }
-    if !ctx.live_execution_enabled || ctx.adapter.is_none() {
+    if !ctx.venue.live_execution_enabled || ctx.venue.adapter.is_none() {
         return Ok(None); // Paper or offline test node.
     }
     let handle = ctx
+        .venue
         .adapter
         .as_ref()
         .and_then(|a| a.execution_handle())
@@ -1069,7 +1087,7 @@ async fn collect_close_targets(
             return Vec::new();
         }
     };
-    let cache = ctx.cache.borrow();
+    let cache = ctx.node.cache.borrow();
     let positions = cache.positions_open_refs(
         Some(&ctx.primary_venue),
         scope.as_ref(),
@@ -1145,7 +1163,7 @@ fn submit_reduce_only_close(
     owner: StrategyId,
     position_id: PositionId,
 ) -> Result<ClientOrderId, CommandError> {
-    let quote = ctx.cache.borrow().quote(&inst.id()).copied();
+    let quote = ctx.node.cache.borrow().quote(&inst.id()).copied();
     let cmd = Command::Close {
         amount: None,
         symbol: Some(inst.id().to_string()),

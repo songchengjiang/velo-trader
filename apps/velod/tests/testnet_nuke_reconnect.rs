@@ -66,7 +66,7 @@ async fn ready(ctx: &LiveNodeContext) -> Result<()> {
 // Require an authoritative, complete all-DEX snapshot as well as the local
 // cache. Only the explicitly named, wholly unfilled BTC ALO is eligible.
 async fn verify(ctx: &LiveNodeContext, account: &str, expected: Option<&str>) -> Result<()> {
-    let adapter = ctx.adapter.as_ref().context("no adapter")?;
+    let adapter = ctx.venue.adapter.as_ref().context("no adapter")?;
     let h = adapter.execution_handle().context("no execution handle")?;
     ensure!(
         h.account_address.eq_ignore_ascii_case(account),
@@ -189,6 +189,7 @@ impl EmergencyStopParticipant for ReconnectOnFreeze {
         };
         let h = self
             .ctx
+            .venue
             .adapter
             .as_ref()
             .unwrap()
@@ -197,7 +198,7 @@ impl EmergencyStopParticipant for ReconnectOnFreeze {
         let gate = &h.gates.connection;
         let old = gate.state().generation;
         let mut changes = gate.subscribe();
-        let paused = self.ctx.is_nuke_in_progress() && self.ctx.risk_gate.is_paused();
+        let paused = self.ctx.is_nuke_in_progress() && self.ctx.execution.risk_gate.is_paused();
         // LiveNode dispatches this endpoint to SocketControl's registered
         // WebSocketReconnectHandle. The adapter's request_reconnect() only
         // updates ConnectionMode, bypassing the transport's disconnect sink.
@@ -239,10 +240,13 @@ async fn exercise(ctx: LiveNodeContext, account: String, oid: Option<String>) ->
     ctx.wait_until_running(Duration::from_secs(75)).await?;
     ready(&ctx).await?;
     verify(&ctx, &account, oid.as_deref()).await?;
-    ensure!(!ctx.risk_gate.is_paused(), "unexpected initial pause");
+    ensure!(
+        !ctx.execution.risk_gate.is_paused(),
+        "unexpected initial pause"
+    );
     let btc = InstrumentId::from(BTC);
-    let adapter = ctx.adapter.as_ref().unwrap();
-    let gate = ctx.connection_gate.as_ref().unwrap();
+    let adapter = ctx.venue.adapter.as_ref().unwrap();
+    let gate = ctx.venue.connection_gate.as_ref().unwrap();
     let before = gate.state().generation;
     emit(json!({"stage":"preflight","oid":oid,"generation":before,"positions":0,"active_twaps":0}));
     let probe = Rc::new(ReconnectOnFreeze {
@@ -265,7 +269,7 @@ async fn exercise(ctx: LiveNodeContext, account: String, oid: Option<String>) ->
         && stale
         && report.verified_at_ms.is_none()
         && report.latched
-        && ctx.risk_gate.is_paused()
+        && ctx.execution.risk_gate.is_paused()
         && report.close_attempts.is_empty()
         && report.instrument_scope.as_deref() == Some(BTC)
         && report.force_close_all
@@ -282,7 +286,9 @@ async fn exercise(ctx: LiveNodeContext, account: String, oid: Option<String>) ->
     drop(probe);
     ready(&ctx).await?;
     ensure!(
-        gate.state().ready && gate.state().generation != before && ctx.risk_gate.is_paused(),
+        gate.state().ready
+            && gate.state().generation != before
+            && ctx.execution.risk_gate.is_paused(),
         "recovery did not preserve the halt"
     );
     emit(
@@ -305,7 +311,7 @@ async fn exercise(ctx: LiveNodeContext, account: String, oid: Option<String>) ->
                     && cached.account_id == ctx.account_id
                     && !cached.order_status.is_closed()
                     && cached.filled_qty.is_zero()
-                    && ctx.risk_gate.is_paused(),
+                    && ctx.execution.risk_gate.is_paused(),
                 "cached cancel target changed"
             );
             // Use the same engine dispatch and event confirmation as 'cancel -s BTC'.
@@ -376,18 +382,27 @@ async fn exercise(ctx: LiveNodeContext, account: String, oid: Option<String>) ->
         // and fall back to hundreds of individual REST calls. Wait only after
         // confirming cancellation on both sides, never on the emergency path.
         let generation = gate.state().generation;
-        ensure!(ctx.risk_gate.is_paused(), "pause lost before final check");
+        ensure!(
+            ctx.execution.risk_gate.is_paused(),
+            "pause lost before final check"
+        );
         emit(json!({"stage":"snapshot_cooldown","seconds":65,"generation":generation}));
         sleep(Duration::from_secs(65)).await;
         ensure!(
-            gate.state().generation == generation && ctx.risk_gate.is_paused(),
+            gate.state().generation == generation && ctx.execution.risk_gate.is_paused(),
             "account connection or pause changed during settlement"
         );
     }
     ready(&ctx).await?;
     verify(&ctx, &account, None).await?;
     ensure!(
-        ctx.risk_gate.is_paused() && ctx.risk_gate.status().total_open_notional.is_zero(),
+        ctx.execution.risk_gate.is_paused()
+            && ctx
+                .execution
+                .risk_gate
+                .status()
+                .total_open_notional
+                .is_zero(),
         "missing pause or residual reservation"
     );
     emit(

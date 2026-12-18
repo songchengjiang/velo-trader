@@ -272,12 +272,10 @@ impl VeloRiskGuard {
             if prior.side == side {
                 continue;
             }
-            let mut leaves = prior.remaining_qty;
-            if let Some(chain) = inner.amendments.get(cid) {
-                for version in &chain.possible {
-                    leaves = leaves.max(version.leaves);
-                }
-            }
+            let leaves = inner
+                .amendments
+                .get(cid)
+                .map_or(prior.remaining_qty, AmendChain::max_remaining);
             // One leg's unconfirmed shrink must not finance another leg's increase.
             requested +=
                 (leaves - replacing.get(cid).copied().unwrap_or_default()).max(Decimal::ZERO);

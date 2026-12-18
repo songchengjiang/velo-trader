@@ -156,3 +156,4 @@ async fn expired_mailbox_revokes_even_without_new_input_or_a_worker_reply() {
 }
 
 mod emergency;
+mod history;

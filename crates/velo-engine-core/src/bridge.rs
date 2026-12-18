@@ -41,7 +41,10 @@ mod orders;
 mod step;
 mod subscriptions;
 use subscriptions::Stream;
-pub use subscriptions::{BridgeSubscriptions, MarketInputs, SubscriptionPlan};
+pub use subscriptions::{
+    BridgeSubscriptions, CompiledSession, MarketInputs, SessionConfig, SessionDelivery,
+    SubscriptionPlan,
+};
 
 // Preserve the public import paths of the transport and handler contracts.
 pub use crate::execution::{

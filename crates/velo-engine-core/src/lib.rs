@@ -11,10 +11,12 @@ pub mod execution;
 pub mod manual_desk;
 pub mod order_planner;
 pub mod params;
+pub mod projections;
 pub mod risk_guard;
 pub mod role_gate;
 pub mod strategy_metrics;
 pub mod strategy_staging;
+pub mod strategy_status;
 
 pub use execution::TsExecutionDriver;
 pub use velo_storage::{

@@ -375,7 +375,11 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
         host.run_hosted(|ctx| async move {
             timeout(Duration::from_secs(10), async {
                 while !ctx.is_running()
-                    || ctx.recovery_gate.as_ref().is_some_and(|g| !g.state().ready)
+                    || ctx
+                        .venue
+                        .recovery_gate
+                        .as_ref()
+                        .is_some_and(|g| !g.state().ready)
                 {
                     tokio::time::sleep(Duration::from_millis(15)).await;
                 }
@@ -412,7 +416,7 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
                 }
                 .with_quote_depth(),
                 driver_a,
-                ctx.risk_gate.clone(),
+                ctx.execution.risk_gate.clone(),
                 tel_a.clone(),
             );
 
@@ -437,7 +441,7 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
                 }
                 .with_quote_depth(),
                 driver_b,
-                ctx.risk_gate.clone(),
+                ctx.execution.risk_gate.clone(),
                 tel_b.clone(),
             );
 
@@ -463,12 +467,12 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
                     ..Default::default()
                 }),
                 MailboxDriver::new(mb_e.clone()),
-                ctx.risk_gate.clone(),
+                ctx.execution.risk_gate.clone(),
                 tel_e.clone(),
             );
 
             {
-                let ctrl = ctx.controller.borrow();
+                let ctrl = ctx.node.controller.borrow();
                 ctrl.create_strategy(bridge_a, true).unwrap();
                 ctrl.create_strategy(bridge_b, true).unwrap();
                 ctrl.create_strategy(bridge_e, true).unwrap();
@@ -606,17 +610,17 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
             ));
 
             // Direct bridge submissions bypass the host's normal admission step.
-            let quote = ctx.cache.borrow().quote(&btc_id).copied().unwrap();
+            let quote = ctx.node.cache.borrow().quote(&btc_id).copied().unwrap();
             let mut params = None;
-            ctx.market_gate
+            ctx.venue
+                .market_gate
                 .as_ref()
                 .unwrap()
                 .bind_opening_quote(
-                    ctx.opening_gate.as_ref().unwrap(),
+                    ctx.venue.opening_gate.as_ref().unwrap(),
                     &mut params,
                     quote.ts_init,
-                    quote.ts_event,
-                    ctx.risk_gate.price_freshness_budget(),
+                    ctx.execution.risk_gate.opening_quote_deadline(&quote),
                 )
                 .unwrap();
             let rx_a = {
@@ -689,7 +693,7 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
 
             // Hot-remove Strategy A1 via Controller while Strategy B1 stays alive!
             {
-                let ctrl = ctx.controller.borrow();
+                let ctrl = ctx.node.controller.borrow();
                 ctrl.stop_strategy(&sid_a).unwrap();
                 ctrl.remove_strategy(&sid_a).unwrap();
             }
@@ -723,7 +727,7 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
 
             // Hot-remove remaining strategies cleanly
             {
-                let ctrl = ctx.controller.borrow();
+                let ctrl = ctx.node.controller.borrow();
                 ctrl.stop_strategy(&sid_b).unwrap();
                 ctrl.remove_strategy(&sid_b).unwrap();
                 ctrl.stop_strategy(&sid_e).unwrap();

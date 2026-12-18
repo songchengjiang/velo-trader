@@ -3,9 +3,9 @@
 use super::{DriverContext, ExecutionNotice, MarketEvent, StrategyEventSink};
 use crate::execution::StrategyBinding;
 use crate::{
-    backtest_strategy_core::order_to_status_report,
     bridge::VeloStrategyBridge,
     manual_desk::{ManualActionAck, ManualDeskWaiters, ManualOrderAck},
+    projections::order_to_status_report,
 };
 use nautilus_common::actor::DataActorNative;
 use nautilus_core::Params;
@@ -329,7 +329,7 @@ impl AckState {
             closed: filled || order.is_closed(),
             report: order
                 .account_id()
-                .and_then(|account| order_to_status_report(&order, account)),
+                .map(|account| order_to_status_report(&order, account)),
         }
     }
 }

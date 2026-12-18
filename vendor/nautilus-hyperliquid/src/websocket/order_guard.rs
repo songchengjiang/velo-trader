@@ -89,7 +89,8 @@ pub struct OrderGate {
 
 impl OrderGate {
     /// Pin both the account's opening generation and the connection on which
-    /// this quote arrived. Neither a resume nor a reconnect renews a command.
+    /// this quote arrived. Carry the caller's absolute expiry through both
+    /// queues. Neither a resume nor a reconnect renews a command.
     ///
     /// # Errors
     ///
@@ -99,16 +100,13 @@ impl OrderGate {
         opening: &Self,
         params: &mut Option<Params>,
         received: UnixNanos,
-        event: UnixNanos,
-        budget: Option<Duration>,
+        deadline: Option<UnixNanos>,
     ) -> Result<(), OrderDenial> {
         let market = self.state();
         if !market.ready || received.as_u64() < market.opened_ns {
             return Err(OrderDenial::MarketDisconnected);
         }
-        let deadline_ns = budget
-            .and_then(|b| u64::try_from(b.as_nanos()).ok())
-            .map_or(u64::MAX, |ns| event.as_u64().saturating_add(ns));
+        let deadline_ns = deadline.map_or(u64::MAX, |at| at.as_u64());
         let mut entries = params
             .as_ref()
             .map(Params::to_shared_map)
@@ -464,7 +462,7 @@ fn account_resume_cannot_reauthorize_a_queued_opening_or_batch() {
     let admit = || {
         let mut params = None;
         market
-            .bind_opening_quote(&gates.opening, &mut params, quote, quote, None)
+            .bind_opening_quote(&gates.opening, &mut params, quote, None)
             .unwrap();
         params
     };
@@ -510,7 +508,7 @@ fn opening_requires_the_admitted_market_generation_even_after_reconnect() {
     let at = nautilus_core::time::get_atomic_clock_realtime().get_time_ns();
     let mut params = None;
     market
-        .bind_opening_quote(&gates.opening, &mut params, at, at, None)
+        .bind_opening_quote(&gates.opening, &mut params, at, None)
         .unwrap();
     let acquire = || gates.acquire_command_guard([(sid, at, params.as_ref())]);
     let queued = acquire().unwrap();
@@ -537,22 +535,15 @@ async fn mixed_openings_expire_on_the_earliest_original_quote_deadline() {
     gates.mark_recovery_ready();
     let sid = StrategyId::from("RUN-1");
     let at = nautilus_core::time::get_atomic_clock_realtime().get_time_ns();
-    let bind = |age_secs: u64| {
+    let bind = |deadline: UnixNanos| {
         let mut params = None;
-        let event = UnixNanos::from(at.as_u64() - age_secs * 1_000_000_000);
         market
-            .bind_opening_quote(
-                &gates.opening,
-                &mut params,
-                at,
-                event,
-                Some(Duration::from_secs(10)),
-            )
+            .bind_opening_quote(&gates.opening, &mut params, at, Some(deadline))
             .unwrap();
         params
     };
-    let early = bind(6);
-    let later = bind(1);
+    let early = bind(UnixNanos::from(at.as_u64() + 4_000_000_000));
+    let later = bind(UnixNanos::from(at.as_u64() + 9_000_000_000));
     let batch = gates
         .acquire_command_guard([(sid, at, early.as_ref()), (sid, at, later.as_ref())])
         .unwrap();
@@ -562,7 +553,7 @@ async fn mixed_openings_expire_on_the_earliest_original_quote_deadline() {
     tokio::time::advance(Duration::from_secs(5)).await;
     assert_eq!(batch.check(), Err(OrderDenial::QuoteStale));
     assert!(fresh.check().is_ok());
-    let stale = bind(11);
+    let stale = bind(UnixNanos::from(at.as_u64() - 1_000_000_000));
     assert!(matches!(
         gates.acquire_command_guard([(sid, at, stale.as_ref())]),
         Err(OrderDenial::QuoteStale)

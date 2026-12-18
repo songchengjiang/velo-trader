@@ -121,11 +121,12 @@ async fn amend_and_cancel(
         panic!("missing cancellation {event:?}");
     };
     assert_eq!(canceled.client_order_id, id);
-    assert!(ctx.cache.borrow().order(&id).unwrap().is_closed());
+    assert!(ctx.node.cache.borrow().order(&id).unwrap().is_closed());
 }
 
 fn balance(ctx: &LiveNodeContext) -> Decimal {
-    ctx.cache
+    ctx.node
+        .cache
         .borrow()
         .account(&ctx.account_id)
         .unwrap()
@@ -181,7 +182,7 @@ async fn exchange_report(
         "crossMarginSummary":{"accountValue":value,"totalRawUsd":raw.to_string(),
             "totalNtlPos":notional.to_string(),"totalMarginUsed": if long {"100.002"} else {"0"}}
     }));
-    let adapter = ctx.adapter.as_ref().unwrap();
+    let adapter = ctx.venue.adapter.as_ref().unwrap();
     timeout(Duration::from_secs(5), async {
         loop {
             if let Some(reported) = adapter.latest_equity_usdc()
@@ -210,10 +211,12 @@ async fn round_trip(ctx: &LiveNodeContext, live: Option<&MockLiveState>, event_m
     let instrument = InstrumentId::from(BTC);
     timeout(WAIT, async {
         while ctx
+            .venue
             .recovery_gate
             .as_ref()
             .is_some_and(|gate| !gate.state().ready)
-            || (!ctx.live_execution_enabled && ctx.cache.borrow().quote(&instrument).is_none())
+            || (!ctx.venue.live_execution_enabled
+                && ctx.node.cache.borrow().quote(&instrument).is_none())
         {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -221,9 +224,10 @@ async fn round_trip(ctx: &LiveNodeContext, live: Option<&MockLiveState>, event_m
     .await
     .unwrap();
     let btc = ctx.resolve_instrument("BTC").unwrap();
-    if ctx.live_execution_enabled {
+    if ctx.venue.live_execution_enabled {
         let now = nautilus_core::time::get_atomic_clock_realtime().get_time_ns();
-        ctx.cache
+        ctx.node
+            .cache
             .borrow_mut()
             .add_quote(QuoteTick::new(
                 instrument,
@@ -236,7 +240,7 @@ async fn round_trip(ctx: &LiveNodeContext, live: Option<&MockLiveState>, event_m
             ))
             .unwrap();
     }
-    let quote = ctx.cache.borrow().quote(&instrument).copied().unwrap();
+    let quote = ctx.node.cache.borrow().quote(&instrument).copied().unwrap();
     assert_eq!(
         (quote.bid_price, quote.ask_price),
         (Price::from("50000.0"), Price::from("50001.0"))
@@ -343,13 +347,15 @@ async fn round_trip(ctx: &LiveNodeContext, live: Option<&MockLiveState>, event_m
         }
     }
     assert!(
-        ctx.cache
+        ctx.node
+            .cache
             .borrow()
             .positions_open(None, Some(&instrument), Some(&sid), None, None)
             .is_empty()
     );
     assert!(
-        ctx.cache
+        ctx.node
+            .cache
             .borrow()
             .orders_open(None, Some(&instrument), Some(&sid), None, None)
             .is_empty()

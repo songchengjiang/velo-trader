@@ -1,6 +1,7 @@
 //! Native order dispatch. Every command is checked at the send boundary.
 use super::VeloStrategyBridge;
 use crate::execution::{BufferedStrategyCommand, CommandRejection, ExecutionNotice, ReadyCommand};
+use crate::order_planner::OrderPlanner;
 use nautilus_common::actor::DataActorNative;
 use nautilus_core::Params;
 use nautilus_model::{
@@ -13,11 +14,16 @@ use velo_command::protocol::CommandError;
 
 impl VeloStrategyBridge {
     fn owns_order(&self, id: InstrumentId, cid: ClientOrderId) -> bool {
+        // Resolve ownership again at dispatch. The decision may have waited
+        // behind a simulated delay or a live strategy callback.
         self.plan.inputs(id).is_some()
-            && DataActorNative::cache_rc(self)
-                .borrow()
-                .order(&cid)
-                .is_some_and(|o| o.instrument_id() == id && o.strategy_id() == self.strategy_id)
+            && OrderPlanner::strategy_order(
+                &DataActorNative::cache_rc(self).borrow(),
+                self.strategy_id,
+                id,
+                cid,
+            )
+            .is_ok()
     }
 
     pub fn submit_strategy_order_ff(

@@ -1,5 +1,6 @@
 //! Nautilus `LiveNode` host running on a single-threaded `tokio::task::LocalSet`.
 
+mod actors;
 mod builder;
 mod context;
 mod fault_orders;
@@ -28,7 +29,7 @@ use nautilus_model::{
 };
 use nautilus_portfolio::portfolio::Portfolio;
 use nautilus_risk::engine::RiskEngine;
-use nautilus_system::{controller::Controller, trader::Trader};
+use nautilus_system::controller::Controller;
 use rust_decimal::Decimal;
 use tokio::time::{Instant, timeout};
 use velo_command::protocol::{CancelResult, CommandError, ExchangeResult};
@@ -37,15 +38,16 @@ use velo_venues::{
 };
 
 use crate::{
-    manual_desk::{ManualDeskWaiters, ManualOrderAck},
+    manual_desk::ManualOrderAck,
     risk_guard::{ProposedRiskOrder, VeloRiskGuard},
 };
 
+pub(crate) use actors::with_manual_desk;
 pub use lifecycle::HostedLiveNode;
 pub use market::ManualMarket;
 pub(crate) use reconciliation::compute_effective_reconcile_grace;
 pub use velo_command::protocol::{DEFAULT_ORDER_RATE_LIMIT, validate_order_rate_limit};
-pub use velo_engine_core::backtest_strategy_core::{instrument_to_info, order_to_status_report};
+pub use velo_engine_core::projections::{instrument_to_info, order_to_status_report};
 
 const ORDER_ACK_TIMEOUT: Duration = Duration::from_secs(15);
 const VENUE_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -89,36 +91,62 @@ pub struct LiveNodeContext {
     pub trader_id: TraderId,
     pub primary_venue: Venue,
     pub account_id: AccountId,
+    pub node: Rc<NautilusHandles>,
+    pub execution: ExecutionControls,
+    pub venue: VenueRuntime,
+    market: Rc<MarketFeedState>,
+    timeouts: HostTimeouts,
+}
+
+/// Nautilus handles are thread-local. Keep all borrows inside synchronous operations.
+pub struct NautilusHandles {
     pub node_handle: LiveNodeHandle,
     pub controller: Rc<RefCell<Controller>>,
-    pub trader: Rc<RefCell<Trader>>,
     pub cache: Rc<RefCell<Cache>>,
     pub portfolio: Rc<RefCell<Portfolio>>,
     pub risk_engine: Rc<RefCell<RiskEngine>>,
     pub exec_engine: Rc<RefCell<ExecutionEngine>>,
     pub data_engine: Rc<RefCell<DataEngine>>,
-    pub manual_waiters: ManualDeskWaiters,
+    clock: Rc<RefCell<dyn nautilus_common::clock::Clock>>,
+}
+
+/// The same risk gate, revision and recovery controls are shared by every actor on this node.
+#[derive(Clone)]
+pub struct ExecutionControls {
     pub risk_gate: VeloRiskGuard,
     pub audit_log: velo_storage::AuditLog,
     pub quote_audit: Rc<tokio::sync::OnceCell<velo_storage::AuditLog>>,
+    reconcile_lock: Rc<tokio::sync::Mutex<()>>,
+    twaps: Rc<RefCell<twap::TwapBook>>,
+    state_version: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    execution_revision: Rc<std::cell::Cell<u64>>,
+    last_reconcile_error: Rc<RefCell<Option<String>>>,
+    fault_orders: Rc<RefCell<fault_orders::FaultOrders>>,
+    pub(crate) nuke_state: Rc<crate::nuke_manager::NukeManagerState>,
+}
+
+/// Venue connections and their admission gates live for the duration of a host.
+#[derive(Clone)]
+pub struct VenueRuntime {
     pub adapter: Option<Arc<HyperliquidAdapter>>,
     pub connection_gate: Option<OrderGate>,
     pub recovery_gate: Option<OrderGate>,
     pub opening_gate: Option<OrderGate>,
     pub market_gate: Option<OrderGate>,
     pub live_execution_enabled: bool,
+    paper_funding_unsettled: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+/// Quote tracking and manual subscriptions belong to this feed session.
+struct MarketFeedState {
     paper_manual_quotes: bool,
     manual_markets: market::ManualMarkets,
     book_receipts: market::BookReceipts,
-    paper_funding_unsettled: Option<Arc<std::sync::atomic::AtomicBool>>,
-    reconcile_lock: Rc<tokio::sync::Mutex<()>>,
-    twaps: Rc<RefCell<twap::TwapBook>>,
-    clock: Rc<RefCell<dyn nautilus_common::clock::Clock>>,
-    state_version: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    execution_revision: Rc<std::cell::Cell<u64>>,
-    last_reconcile_error: Rc<RefCell<Option<String>>>,
-    fault_orders: Rc<RefCell<fault_orders::FaultOrders>>,
-    pub(crate) nuke_state: Rc<crate::nuke_manager::NukeManagerState>,
+}
+
+/// Startup and emergency-operation deadlines, separate from the trading state.
+#[derive(Clone)]
+struct HostTimeouts {
     initial_reconcile_grace: Duration,
     startup_deadline: Option<Instant>,
     nuke_inline_wait: Duration,

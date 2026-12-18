@@ -545,7 +545,7 @@ fn run(args: Args) -> Result<(), RunError> {
             };
             if !extra.is_empty() {
                 host.ctx
-                    .risk_gate
+                    .execution.risk_gate
                     .configure(extra, None)
                     .map_err(|e| RunError::InvalidConfig(e.message))?;
             }
@@ -631,7 +631,7 @@ fn run(args: Args) -> Result<(), RunError> {
                 };
                 if !extra.is_empty() {
                     host.ctx
-                        .risk_gate
+                        .execution.risk_gate
                         .configure(extra, None)
                         .map_err(|e| RunError::InvalidConfig(e.message))?;
                 }

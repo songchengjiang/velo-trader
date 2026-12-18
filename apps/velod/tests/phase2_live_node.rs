@@ -27,7 +27,7 @@ use velod::{
 
 async fn wait_for_quote(ctx: &velod::live_host::LiveNodeContext, id: InstrumentId) {
     tokio::time::timeout(Duration::from_secs(5), async {
-        while ctx.cache.borrow().quote(&id).is_none() {
+        while ctx.node.cache.borrow().quote(&id).is_none() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -129,7 +129,7 @@ fn live_node_manual_typed_commands_order_amend_cancel_book_and_risk_crud() {
                 panic!("expected Nuke report");
             };
             assert_eq!(report.state, NukeTaskState::CompletedLatched);
-            assert!(ctx.risk_gate.is_paused());
+            assert!(ctx.execution.risk_gate.is_paused());
 
             // Opening order blocked while halted; resume restores trading.
             let blocked = ctx.execute_manual_command(&limit_cmd, None).await.unwrap_err();
@@ -137,7 +137,7 @@ fn live_node_manual_typed_commands_order_amend_cancel_book_and_risk_crud() {
 
             let resume_cmd = Command::parse_repl("resume").unwrap();
             ctx.execute_manual_command(&resume_cmd, None).await.unwrap();
-            assert!(!ctx.risk_gate.is_paused());
+            assert!(!ctx.execution.risk_gate.is_paused());
 
             let clear_cmd = Command::parse_repl("risk clear").unwrap();
             let clear_res = ctx.execute_manual_command(&clear_cmd, None).await.unwrap();
@@ -252,8 +252,9 @@ fn live_node_records_order_lifecycle_audit_events_and_triggers_fill_equity_halt(
         )
         .unwrap();
         let audit_log = AuditLog::open(&audit_path).unwrap();
-        host.ctx.audit_log = audit_log.clone();
+        host.ctx.execution.audit_log = audit_log.clone();
         host.ctx
+            .execution
             .risk_gate
             .configure(
                 RiskLimitUpdate {
@@ -263,7 +264,10 @@ fn live_node_records_order_lifecycle_audit_events_and_triggers_fill_equity_halt(
                 None,
             )
             .unwrap();
-        host.ctx.risk_gate.on_equity_update(Decimal::from(100_000));
+        host.ctx
+            .execution
+            .risk_gate
+            .on_equity_update(Decimal::from(100_000));
 
         host.run_hosted(move |ctx| async move {
             ctx.wait_until_running(Duration::from_secs(5)).await?;
@@ -295,13 +299,13 @@ fn live_node_records_order_lifecycle_audit_events_and_triggers_fill_equity_halt(
 
             // The fill itself must trip both gates, before another order arrives.
             tokio::time::timeout(Duration::from_secs(3), async {
-                while !ctx.risk_gate.is_paused() {
+                while !ctx.execution.risk_gate.is_paused() {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             })
             .await?;
             assert_eq!(
-                ctx.risk_engine.borrow().trading_state(),
+                ctx.node.risk_engine.borrow().trading_state(),
                 nautilus_model::enums::TradingState::Reducing
             );
 
@@ -314,7 +318,7 @@ fn live_node_records_order_lifecycle_audit_events_and_triggers_fill_equity_halt(
                 .await
                 .unwrap_err();
             assert_eq!(breach.code, "risk_breach_halted", "{breach:?}");
-            assert!(ctx.risk_gate.is_paused());
+            assert!(ctx.execution.risk_gate.is_paused());
             Ok(())
         })
         .await
@@ -379,6 +383,7 @@ fn paper_mark_alone_trips_daily_loss_and_native_reducing_before_next_order() {
         )
         .unwrap();
         host.ctx
+            .execution
             .risk_gate
             .configure(
                 RiskLimitUpdate {
@@ -388,7 +393,10 @@ fn paper_mark_alone_trips_daily_loss_and_native_reducing_before_next_order() {
                 None,
             )
             .unwrap();
-        host.ctx.risk_gate.on_equity_update(100_000.into());
+        host.ctx
+            .execution
+            .risk_gate
+            .on_equity_update(100_000.into());
         host.run_hosted(move |ctx| async move {
             let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
             ctx.wait_until_running(Duration::from_secs(5)).await?;
@@ -397,7 +405,7 @@ fn paper_mark_alone_trips_daily_loss_and_native_reducing_before_next_order() {
                 .await
                 .unwrap();
             tokio::time::timeout(Duration::from_secs(3), async {
-                while ctx.cache.borrow().positions_open_count(
+                while ctx.node.cache.borrow().positions_open_count(
                     None,
                     Some(&id),
                     None,
@@ -409,7 +417,7 @@ fn paper_mark_alone_trips_daily_loss_and_native_reducing_before_next_order() {
                 }
             })
             .await?;
-            assert!(!ctx.risk_gate.is_paused());
+            assert!(!ctx.execution.risk_gate.is_paused());
             let ts = get_atomic_clock_realtime().get_time_ns();
             msgbus::publish_mark_price(
                 msgbus::switchboard::get_mark_price_topic(id),
@@ -417,11 +425,11 @@ fn paper_mark_alone_trips_daily_loss_and_native_reducing_before_next_order() {
             );
             // Synchronous assertion: neither an AccountState nor a second
             // order may be needed for the two gates to close.
-            let status = ctx.risk_gate.status();
+            let status = ctx.execution.risk_gate.status();
             assert!(status.current_equity.unwrap() < Decimal::from(99_990));
             assert!(status.paused);
             assert_eq!(
-                ctx.risk_engine.borrow().trading_state(),
+                ctx.node.risk_engine.borrow().trading_state(),
                 TradingState::Reducing
             );
             Ok(())

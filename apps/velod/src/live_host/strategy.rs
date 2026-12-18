@@ -1,16 +1,12 @@
 use std::collections::HashMap;
 
-use nautilus_common::actor::registry::try_get_actor_unchecked;
 use nautilus_core::{Params, time::get_atomic_clock_realtime};
 use nautilus_model::{
-    accounts::Account,
-    enums::{OrderSide, PositionSide},
     identifiers::{ClientOrderId, InstrumentId, StrategyId},
     instruments::{Instrument, InstrumentAny},
     orders::Order,
     types::{Price, Quantity},
 };
-use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
 use velo_command::{protocol::CommandError, strategy::StrategyTrade};
 
@@ -18,6 +14,7 @@ use crate::{
     bridge::VeloStrategyBridge,
     order_planner::{
         OrderPlanner, PlanContext, PlannedAmendLeg, PlannedStrategyTrade, PlannedSubmission,
+        StrategySizing,
     },
     params::PARAMS_EXPIRES_AFTER_MS,
     risk_guard::ProposedRiskOrder,
@@ -31,8 +28,6 @@ struct PreparedAmendLeg {
     price: Option<Price>,
 }
 
-struct CachedSizing(Option<Decimal>, Option<(OrderSide, Decimal)>);
-
 fn ttl_params(ttl_ms: Option<u64>) -> Option<Params> {
     let ttl = ttl_ms.filter(|&v| v > 0)?;
     let expires = get_atomic_clock_realtime()
@@ -45,53 +40,20 @@ fn ttl_params(ttl_ms: Option<u64>) -> Option<Params> {
 }
 
 impl LiveNodeContext {
-    fn cached_strategy_sizing(
-        &self,
-        instrument: &InstrumentAny,
-        strategy_id: StrategyId,
-    ) -> CachedSizing {
-        let currency = instrument.quote_currency();
-        let cache = self.cache.borrow();
-        let balance = cache
-            .account(&self.account_id)
-            .and_then(|a| a.balance_free(Some(currency)))
-            .map(|m| m.as_decimal());
-        let local = cache
-            .positions_open_refs(
-                Some(&self.primary_venue),
-                Some(&instrument.id()),
-                Some(&strategy_id),
-                Some(&self.account_id),
-                None,
-            )
-            .into_iter()
-            .find(|p| !p.quantity.is_zero())
-            .map(|p| {
-                let side = if p.side == PositionSide::Short {
-                    OrderSide::Sell
-                } else {
-                    OrderSide::Buy
-                };
-                (side, p.quantity.as_decimal().abs())
-            });
-        CachedSizing(balance, local)
-    }
-
     fn with_strategy_bridge<T>(
         &self,
         strategy_id: StrategyId,
         risk: &[ProposedRiskOrder],
         f: impl FnOnce(&mut VeloStrategyBridge) -> Result<T, CommandError>,
     ) -> Result<T, CommandError> {
-        let Some(mut bridge) = try_get_actor_unchecked::<VeloStrategyBridge>(&strategy_id.inner())
-        else {
-            release_risk_orders(&self.risk_gate, risk);
-            return Err(CommandError::new(
-                "strategy_not_found",
-                "Strategy bridge is not active",
-            ));
-        };
-        f(&mut bridge).inspect_err(|_| release_risk_orders(&self.risk_gate, risk))
+        super::actors::strategy(strategy_id, f)
+            .unwrap_or_else(|| {
+                Err(CommandError::new(
+                    "strategy_not_found",
+                    "Strategy bridge is not active",
+                ))
+            })
+            .inspect_err(|_| release_risk_orders(&self.execution.risk_gate, risk))
     }
 
     fn prepare_batch_modify(
@@ -101,37 +63,17 @@ impl LiveNodeContext {
         legs: &[PlannedAmendLeg],
         params: &mut Option<Params>,
     ) -> Result<Vec<PreparedAmendLeg>, CommandError> {
-        let cache = self.cache.borrow();
+        let cache = self.node.cache.borrow();
         let mut prepared = Vec::with_capacity(legs.len());
         let mut risk_legs = Vec::with_capacity(legs.len());
         let mut opens_exposure = false;
         for leg in legs {
-            let order = cache.order(&leg.client_order_id).ok_or_else(|| {
-                CommandError::new(
-                    "order_not_found",
-                    format!("Order {} not found", leg.client_order_id),
-                )
-            })?;
-            if order.strategy_id() != strategy_id {
-                return Err(CommandError::new(
-                    "unauthorized_order",
-                    format!(
-                        "Order {} is not owned by strategy {strategy_id}",
-                        leg.client_order_id
-                    ),
-                ));
-            }
-            if order.instrument_id() != instrument.id() {
-                return Err(CommandError::new(
-                    "instrument_mismatch",
-                    format!(
-                        "Order {} belongs to {}, not {}",
-                        leg.client_order_id,
-                        order.instrument_id(),
-                        instrument.id()
-                    ),
-                ));
-            }
+            let order = OrderPlanner::strategy_order(
+                &cache,
+                strategy_id,
+                instrument.id(),
+                leg.client_order_id,
+            )?;
             opens_exposure |= !order.is_reduce_only();
             let plan = OrderPlanner::resolve_amendment(&order, leg.price, leg.remaining_quantity)?;
             risk_legs.push((
@@ -145,7 +87,7 @@ impl LiveNodeContext {
                 price: plan.price,
             });
         }
-        self.risk_gate.check_strategy_amendments(
+        self.execution.risk_gate.check_strategy_amendments(
             &cache,
             strategy_id,
             instrument.id(),
@@ -160,7 +102,9 @@ impl LiveNodeContext {
             self.bind_opening_quote(params, amend_quote)?;
         }
         let book = self.order_book_freshness(instrument.id(), amend_quote);
-        self.risk_gate.admit_batch_amend(&risk_legs, Some(&book))?;
+        self.execution
+            .risk_gate
+            .admit_batch_amend(&risk_legs, Some(&book))?;
         Ok(prepared)
     }
 
@@ -175,22 +119,17 @@ impl LiveNodeContext {
         self.require_running()?;
         self.ensure_fault_cleanup_complete(strategy_id)?;
         trade.check_target(instrument.id())?;
-        let is_submission = !matches!(
-            trade,
-            StrategyTrade::Cancel { .. }
-                | StrategyTrade::BatchCancel { .. }
-                | StrategyTrade::CancelAll { .. }
-                | StrategyTrade::CancelAllOwned {}
-                | StrategyTrade::Amend { .. }
-                | StrategyTrade::BatchModify { .. }
-        );
-        let quote = is_submission
-            .then(|| self.cached_quote(instrument))
-            .transpose()?;
-        let CachedSizing(balance, position) = if is_submission {
-            self.cached_strategy_sizing(instrument, strategy_id)
+        let (quote, sizing) = if OrderPlanner::is_strategy_submission(trade) {
+            let quote = self.cached_quote(instrument)?;
+            let sizing = StrategySizing::from_cache(
+                &self.node.cache.borrow(),
+                strategy_id,
+                instrument,
+                Some((self.primary_venue, self.account_id)),
+            );
+            (Some(quote), sizing)
         } else {
-            CachedSizing(None, None)
+            (None, StrategySizing::default())
         };
         let planned = OrderPlanner::plan_strategy_trade(
             trade,
@@ -200,8 +139,8 @@ impl LiveNodeContext {
                 instrument,
                 quote,
                 mark_price: None,
-                available_quote_balance: balance,
-                open_position_qty: position,
+                available_quote_balance: sizing.available_quote_balance,
+                open_position_qty: sizing.open_position_qty,
                 ts_init: get_atomic_clock_realtime().get_time_ns(),
             },
         )?;
@@ -213,8 +152,8 @@ impl LiveNodeContext {
                     mut params,
                     risk,
                 } => {
-                    let pos_id = self.risk_gate.strategy_exit_position(
-                        &self.cache.borrow(),
+                    let pos_id = self.execution.risk_gate.strategy_exit_position(
+                        &self.node.cache.borrow(),
                         strategy_id,
                         instrument.id(),
                         Some(&self.account_id),
@@ -238,8 +177,8 @@ impl LiveNodeContext {
                     mut params,
                     risk,
                 } => {
-                    let pos_id = self.risk_gate.strategy_exit_position(
-                        &self.cache.borrow(),
+                    let pos_id = self.execution.risk_gate.strategy_exit_position(
+                        &self.node.cache.borrow(),
                         strategy_id,
                         instrument.id(),
                         Some(&self.account_id),
@@ -260,7 +199,7 @@ impl LiveNodeContext {
                 }
             },
             PlannedStrategyTrade::Cancel { client_order_id } => {
-                self.risk_gate.admit_cancel(1)?;
+                self.execution.risk_gate.admit_cancel(1)?;
                 self.with_strategy_bridge(strategy_id, &[], |b| {
                     b.cancel_strategy_order_ff(instrument.id(), client_order_id, None)
                         .map_err(|e| CommandError::new("cancel_failed", e.to_string()))
@@ -269,7 +208,9 @@ impl LiveNodeContext {
             PlannedStrategyTrade::BatchCancel { client_order_ids }
                 if !client_order_ids.is_empty() =>
             {
-                self.risk_gate.admit_cancel(client_order_ids.len())?;
+                self.execution
+                    .risk_gate
+                    .admit_cancel(client_order_ids.len())?;
                 self.with_strategy_bridge(strategy_id, &[], |b| {
                     b.cancel_strategy_orders_ff(instrument.id(), client_order_ids, None)
                         .map_err(|e| CommandError::new("cancel_failed", e.to_string()))
@@ -279,6 +220,7 @@ impl LiveNodeContext {
             PlannedStrategyTrade::CancelAll => {
                 let id = instrument.id();
                 let open_cids: Vec<ClientOrderId> = self
+                    .node
                     .cache
                     .borrow()
                     .orders_open(
@@ -292,7 +234,7 @@ impl LiveNodeContext {
                     .map(|o| o.client_order_id())
                     .collect();
                 if !open_cids.is_empty() {
-                    self.risk_gate.admit_cancel(open_cids.len())?;
+                    self.execution.risk_gate.admit_cancel(open_cids.len())?;
                     self.with_strategy_bridge(strategy_id, &[], |b| {
                         let _ = b.cancel_strategy_orders_ff(id, open_cids, None);
                         Ok(())
@@ -302,7 +244,7 @@ impl LiveNodeContext {
             PlannedStrategyTrade::CancelAllOwned => {
                 let mut by_inst: HashMap<InstrumentId, Vec<ClientOrderId>> = HashMap::new();
                 let mut total = 0usize;
-                for o in self.cache.borrow().orders_open(
+                for o in self.node.cache.borrow().orders_open(
                     None,
                     None,
                     Some(&strategy_id),
@@ -316,7 +258,7 @@ impl LiveNodeContext {
                     total += 1;
                 }
                 if total > 0 {
-                    self.risk_gate.admit_cancel(total)?;
+                    self.execution.risk_gate.admit_cancel(total)?;
                     self.with_strategy_bridge(strategy_id, &[], |b| {
                         for (inst_id, cids) in by_inst {
                             let _ = b.cancel_strategy_orders_ff(inst_id, cids, None);
@@ -354,7 +296,9 @@ impl LiveNodeContext {
                 })
                 .inspect_err(|_| {
                     for leg in &prepared {
-                        self.risk_gate.withdraw_amend(&leg.client_order_id);
+                        self.execution
+                            .risk_gate
+                            .withdraw_amend(&leg.client_order_id);
                     }
                 })?;
             }
@@ -372,7 +316,9 @@ impl LiveNodeContext {
                 })
                 .inspect_err(|_| {
                     for leg in &prepared {
-                        self.risk_gate.withdraw_amend(&leg.client_order_id);
+                        self.execution
+                            .risk_gate
+                            .withdraw_amend(&leg.client_order_id);
                     }
                 })?;
             }

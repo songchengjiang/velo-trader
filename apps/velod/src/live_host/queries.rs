@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, HashSet},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
@@ -8,22 +8,22 @@ use nautilus_model::{
     accounts::{Account, AccountAny},
     data::QuoteTick,
     enums::PositionSide,
-    events::{AccountState, OrderEventAny},
-    identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
+    events::AccountState,
+    identifiers::InstrumentId,
     instruments::{Instrument, InstrumentAny},
     orderbook::OrderBook,
-    orders::{Order, OrderAny, OrderCore},
     reports::{FillReport, OrderStatusReport, PositionStatusReport},
-    types::{Money, Quantity},
+    types::Quantity,
 };
 use velo_command::protocol::{
     BookLevel, BookSnapshotResult, CommandError, InstrumentInfo, InstrumentPage, PositionDetails,
 };
 
-use super::{LiveNodeContext, instrument_to_info, order_to_status_report, venue_query};
+use super::{LiveNodeContext, instrument_to_info, venue_query};
+use velo_engine_core::{projections::AccountScope, risk_guard::quote_budget_remaining};
 
 fn quote_is_fresh(quote: &QuoteTick, now_ns: u64, budget: Duration) -> bool {
-    u128::from(now_ns.saturating_sub(quote.ts_event.as_u64())) <= budget.as_nanos()
+    quote_budget_remaining(quote, now_ns, budget).is_some()
 }
 
 /// Never combine prices from one stream with sizes or timestamps from the
@@ -81,7 +81,7 @@ fn prefer_book(book: &OrderBook, quote: Option<&QuoteTick>) -> bool {
 impl LiveNodeContext {
     /// Resolves an instrument by exact `InstrumentId` or symbol (e.g. `"BTC"` or `"BTC-USD-PERP"`).
     pub fn resolve_instrument(&self, query: &str) -> Result<InstrumentAny, CommandError> {
-        let (cache, trimmed) = (self.cache.borrow(), query.trim());
+        let (cache, trimmed) = (self.node.cache.borrow(), query.trim());
         if let Ok(id) = trimmed.parse::<InstrumentId>()
             && let Some(inst) = cache.instrument(&id)
         {
@@ -106,12 +106,13 @@ impl LiveNodeContext {
     }
 
     pub(super) fn current_top(&self, id: InstrumentId) -> Option<QuoteTick> {
-        let cache = self.cache.borrow();
-        let gate = self.market_gate.as_ref().map(|g| g.state());
+        let cache = self.node.cache.borrow();
+        let gate = self.venue.market_gate.as_ref().map(|g| g.state());
         let current =
             |received: UnixNanos| gate.is_none_or(|g| g.ready && received.as_u64() >= g.opened_ns);
         let quote = cache.quote(&id).copied().filter(|q| current(q.ts_init));
         let book = self
+            .market
             .book_receipts
             .borrow()
             .get(&id)
@@ -138,7 +139,7 @@ impl LiveNodeContext {
     }
 
     pub(super) fn check_cached_quote(&self, quote: QuoteTick) -> Result<QuoteTick, CommandError> {
-        if let Some(budget) = self.risk_gate.price_freshness_budget()
+        if let Some(budget) = self.execution.risk_gate.price_freshness_budget()
             && !quote_is_fresh(
                 &quote,
                 get_atomic_clock_realtime().get_time_ns().as_u64(),
@@ -157,6 +158,7 @@ impl LiveNodeContext {
         let now = get_atomic_clock_realtime().get_time_ns().as_u64();
         quote.ts_event.as_u64() <= now
             && self
+                .execution
                 .risk_gate
                 .price_freshness_budget()
                 .is_none_or(|b| quote_is_fresh(quote, now, b))
@@ -166,13 +168,17 @@ impl LiveNodeContext {
     pub async fn query_quote(&self, instrument: &InstrumentAny) -> Result<QuoteTick, CommandError> {
         let cached = self.current_top(instrument.id());
         if let Some(quote) = cached
-            && self.risk_gate.price_freshness_budget().is_none_or(|b| {
-                quote_is_fresh(
-                    &quote,
-                    get_atomic_clock_realtime().get_time_ns().as_u64(),
-                    b,
-                )
-            })
+            && self
+                .execution
+                .risk_gate
+                .price_freshness_budget()
+                .is_none_or(|b| {
+                    quote_is_fresh(
+                        &quote,
+                        get_atomic_clock_realtime().get_time_ns().as_u64(),
+                        b,
+                    )
+                })
         {
             return Ok(quote);
         }
@@ -183,15 +189,17 @@ impl LiveNodeContext {
         {
             return Ok(newer);
         }
-        let _ = self.cache.borrow_mut().add_quote(quote);
+        let _ = self.node.cache.borrow_mut().add_quote(quote);
         // REST bypasses the market-data bus. Apply its winning snapshot
         // before returning to either order or amendment admission.
-        if self.live_execution_enabled
+        if self.venue.live_execution_enabled
             && quote.instrument_id == instrument.id()
             && self.fresh_for_valuation(&quote)
-            && self.risk_gate.on_quote(&quote)
+            && self.execution.risk_gate.on_quote(&quote)
         {
-            self.risk_gate.sync_to_risk_engine(&self.risk_engine);
+            self.execution
+                .risk_gate
+                .sync_to_risk_engine(&self.node.risk_engine);
         }
         Ok(quote)
     }
@@ -201,7 +209,9 @@ impl LiveNodeContext {
         instrument: &InstrumentAny,
     ) -> Result<QuoteTick, CommandError> {
         venue_query(
-            self.require_adapter()?.query_quote(instrument),
+            self.venue
+                .require_adapter(self.primary_venue)?
+                .query_quote(instrument),
             "market_data_unavailable",
             "Quote query timed out",
         )
@@ -214,7 +224,11 @@ impl LiveNodeContext {
         instrument: &InstrumentAny,
         depth: usize,
     ) -> Result<BookSnapshotResult, CommandError> {
-        let (id, depth, cache) = (instrument.id(), depth.clamp(1, 50), self.cache.borrow());
+        let (id, depth, cache) = (
+            instrument.id(),
+            depth.clamp(1, 50),
+            self.node.cache.borrow(),
+        );
         let quote = cache.quote(&id);
         if let Some(book) = cache.order_book(&id)
             && prefer_book(book, quote)
@@ -260,20 +274,10 @@ impl LiveNodeContext {
     /// A disconnected generation can still have positions in Cache. Never
     /// interpret stale or not-yet-reconciled state as the current account.
     pub fn require_current_account(&self) -> Result<(), CommandError> {
-        if self.live_execution_enabled
-            && (self.risk_gate.reconcile_blocking()
-                || self
-                    .connection_gate
-                    .as_ref()
-                    .is_some_and(|g| !g.state().ready)
-                || self
-                    .recovery_gate
-                    .as_ref()
-                    .is_some_and(|g| !g.state().ready)
-                || self
-                    .opening_gate
-                    .as_ref()
-                    .is_some_and(|g| !g.account_snapshot_current()))
+        if self.venue.live_execution_enabled
+            && (self.execution.risk_gate.reconcile_blocking()
+                || self.venue.disconnected()
+                || !self.venue.recovery_ready())
         {
             return Err(CommandError::new(
                 "recovery_in_progress",
@@ -285,7 +289,7 @@ impl LiveNodeContext {
 
     pub fn query_account_from_cache(&self) -> Result<AccountState, CommandError> {
         self.require_current_account()?;
-        let cache = self.cache.borrow();
+        let cache = self.node.cache.borrow();
         let account = cache.account(&self.account_id).ok_or_else(|| {
             CommandError::new(
                 "account_not_configured",
@@ -313,7 +317,7 @@ impl LiveNodeContext {
     ) -> Result<Vec<PositionStatusReport>, CommandError> {
         self.require_current_account()?;
         let ts = get_atomic_clock_realtime().get_time_ns();
-        let cache = self.cache.borrow();
+        let cache = self.node.cache.borrow();
         let positions = cache.positions_open_refs(
             Some(&self.primary_venue),
             instrument_id.as_ref(),
@@ -326,12 +330,12 @@ impl LiveNodeContext {
         for p in positions {
             // Nautilus may split ownership across strategies. Hyperliquid closes
             // the account net, so never submit separate closes for opposing legs.
-            let row: &mut PositionStatusReport = if self.live_execution_enabled
+            let row: &mut PositionStatusReport = if self.venue.live_execution_enabled
                 && let Some(&idx) = indices.get(&p.instrument_id)
             {
                 &mut rows[idx]
             } else {
-                if self.live_execution_enabled {
+                if self.venue.live_execution_enabled {
                     indices.insert(p.instrument_id, rows.len());
                 }
                 rows.push(PositionStatusReport::new(
@@ -380,7 +384,7 @@ impl LiveNodeContext {
             .manual_market(id)
             .is_none_or(|market| market.mark_ready());
         let (mark_price, margin_used, leverage, has_account) = {
-            let cache = self.cache.borrow();
+            let cache = self.node.cache.borrow();
             let mark = cache
                 .mark_price(&id)
                 .filter(|_| mark_ready)
@@ -397,7 +401,7 @@ impl LiveNodeContext {
             }
         };
         let unrealized_pnl = if has_account && mark_ready {
-            self.portfolio.borrow_mut().unrealized_pnl_for_account(
+            self.node.portfolio.borrow_mut().unrealized_pnl_for_account(
                 &id,
                 mark_price,
                 Some(&self.account_id),
@@ -418,6 +422,7 @@ impl LiveNodeContext {
 
     pub fn query_instruments_from_cache(&self, page: u32) -> InstrumentPage {
         let mut all: Vec<InstrumentInfo> = self
+            .node
             .cache
             .borrow()
             .instruments(&self.primary_venue, None)
@@ -440,42 +445,23 @@ impl LiveNodeContext {
         }
     }
 
+    fn account_scope(&self, instrument: Option<InstrumentId>) -> AccountScope<'static> {
+        AccountScope {
+            account: self.account_id,
+            venue: self.primary_venue,
+            instrument,
+            binding: None,
+        }
+    }
+
     pub fn query_open_orders_from_cache(
         &self,
         instrument_id: Option<InstrumentId>,
     ) -> Result<Vec<OrderStatusReport>, CommandError> {
         self.require_current_account()?;
         Ok(self
-            .cache
-            .borrow()
-            .orders_open_refs(
-                Some(&self.primary_venue),
-                instrument_id.as_ref(),
-                None,
-                Some(&self.account_id),
-                None,
-            )
-            .into_iter()
-            .filter_map(|o| order_to_status_report(&o, self.account_id))
-            .collect())
-    }
-
-    fn check_account_row(
-        &self,
-        account: AccountId,
-        id: InstrumentId,
-        filter: Option<InstrumentId>,
-    ) -> Result<(), CommandError> {
-        if account != self.account_id
-            || id.venue != self.primary_venue
-            || filter.is_some_and(|s| s != id)
-        {
-            return Err(CommandError::new(
-                "invalid_snapshot",
-                format!("Unexpected account or instrument for {id}"),
-            ));
-        }
-        Ok(())
+            .account_scope(instrument_id)
+            .open_orders(&self.node.cache.borrow()))
     }
 
     pub fn query_order_status(
@@ -484,10 +470,9 @@ impl LiveNodeContext {
         scope: Option<InstrumentId>,
     ) -> Result<Option<OrderStatusReport>, CommandError> {
         self.require_current_account()?;
-        let cache = self.cache.borrow();
-        let cid = ClientOrderId::from(id);
         let mapped = if id.starts_with("0x") {
-            self.adapter
+            self.venue
+                .adapter
                 .as_ref()
                 .and_then(|a| a.execution_handle())
                 .and_then(|h| {
@@ -497,23 +482,8 @@ impl LiveNodeContext {
         } else {
             None
         };
-        let order = cache
-            .order(&cid)
-            .or_else(|| mapped.and_then(|key| cache.order(&key)))
-            .or_else(|| {
-                cache
-                    .client_order_id(&VenueOrderId::from(id))
-                    .and_then(|key| cache.order(key))
-            });
-        let Some(order) = order else {
-            return Ok(None);
-        };
-        self.check_account_row(
-            order.account_id().unwrap_or(self.account_id),
-            order.instrument_id(),
-            scope,
-        )?;
-        Ok(order_to_status_report(&order, self.account_id))
+        self.account_scope(scope)
+            .order(&self.node.cache.borrow(), id, mapped)
     }
 
     pub async fn query_funding_history(
@@ -523,7 +493,8 @@ impl LiveNodeContext {
         end: Option<u64>,
     ) -> Result<Vec<velo_command::protocol::FundingPayment>, CommandError> {
         let rows = venue_query(
-            self.require_adapter()?
+            self.venue
+                .require_adapter(self.primary_venue)?
                 .query_funding_history(instrument, start, end),
             "exchange_query_timeout",
             "Funding query timed out",
@@ -546,17 +517,20 @@ impl LiveNodeContext {
         start: Option<u64>,
         end: Option<u64>,
     ) -> Result<Vec<FillReport>, CommandError> {
-        if !self.live_execution_enabled {
+        if !self.venue.live_execution_enabled {
             return self.query_fills_from_cache(scope, start, end, None);
         }
         let mut rows = venue_query(
-            self.require_adapter()?.query_fills(scope, start, end),
+            self.venue
+                .require_adapter(self.primary_venue)?
+                .query_fills(scope, start, end),
             "exchange_query_timeout",
             "Fill query timed out",
         )
         .await?;
         for fill in &rows {
-            self.check_account_row(fill.account_id, fill.instrument_id, scope)?;
+            self.account_scope(scope)
+                .check_row(fill.account_id, fill.instrument_id)?;
         }
         let mut seen = HashSet::new();
         rows.retain(|r| {
@@ -578,100 +552,13 @@ impl LiveNodeContext {
         strategy_budget: Option<Duration>,
     ) -> Result<Vec<FillReport>, CommandError> {
         self.require_current_account()?;
-        // A strategy query runs synchronously on the node's LocalSet. Keep
-        // the scan short even if the worker has several seconds left.
-        let deadline = strategy_budget.map(|d| Instant::now() + d.min(Duration::from_millis(10)));
-        let cache = self.cache.borrow();
-        let mut fills = Vec::new();
-        let mut scanned = 0;
-        check_fill_scan(deadline, scanned, 0)?;
-        for id in cache.iter_client_order_ids(
-            Some(&self.primary_venue),
-            instrument_id.as_ref(),
-            None,
-            None,
-        ) {
-            scanned += 1;
-            check_fill_scan(deadline, scanned, fills.len())?;
-            let Some(order) = cache.order_ref(&id) else {
-                continue;
-            };
-            let events = order_events(&order);
-            scanned += events.len();
-            check_fill_scan(deadline, scanned, fills.len())?;
-            for event in events {
-                if let OrderEventAny::Filled(f) = event
-                    && f.account_id == self.account_id
-                {
-                    let ts_ms = f.ts_event.as_millis();
-                    if start_ms.is_some_and(|s| ts_ms < s) || end_ms.is_some_and(|e| ts_ms > e) {
-                        continue;
-                    }
-                    check_fill_scan(deadline, scanned, fills.len() + 1)?;
-                    let commission = f.commission.unwrap_or_else(|| Money::new(0.0, f.currency));
-                    fills.push(FillReport::new(
-                        f.account_id,
-                        f.instrument_id,
-                        f.venue_order_id,
-                        f.trade_id,
-                        f.order_side,
-                        f.last_qty,
-                        f.last_px,
-                        commission,
-                        f.liquidity_side,
-                        Some(f.client_order_id),
-                        None,
-                        f.ts_event,
-                        f.ts_init,
-                        None,
-                    ));
-                }
-            }
-        }
-        fills.sort_by_key(|f| f.ts_event);
-        check_fill_scan(deadline, scanned, fills.len())?;
-        Ok(fills)
+        self.account_scope(instrument_id).fills(
+            &self.node.cache.borrow(),
+            start_ms,
+            end_ms,
+            strategy_budget,
+        )
     }
-}
-
-// Order::events() allocates a Vec of references for the entire order. Borrow
-// the underlying slice so a single long amendment chain cannot bypass the cap.
-fn order_events(order: &OrderAny) -> &[OrderEventAny] {
-    let core: &OrderCore = match order {
-        OrderAny::Limit(o) => o,
-        OrderAny::LimitIfTouched(o) => o,
-        OrderAny::Market(o) => o,
-        OrderAny::MarketIfTouched(o) => o,
-        OrderAny::MarketToLimit(o) => o,
-        OrderAny::StopLimit(o) => o,
-        OrderAny::StopMarket(o) => o,
-        OrderAny::TrailingStopLimit(o) => o,
-        OrderAny::TrailingStopMarket(o) => o,
-    };
-    core.events()
-}
-
-fn check_fill_scan(
-    deadline: Option<Instant>,
-    scanned: usize,
-    rows: usize,
-) -> Result<(), CommandError> {
-    let Some(deadline) = deadline else {
-        return Ok(()); // manual Paper query
-    };
-    if Instant::now() >= deadline {
-        return Err(CommandError::new(
-            "strategy_query_timeout",
-            "Strategy fill scan timed out",
-        ));
-    }
-    if scanned > 16_384 || rows > 512 {
-        return Err(CommandError::new(
-            "strategy_query_limit",
-            "Strategy fills exceeded 16384 scanned orders and events or 512 results",
-        ));
-    }
-    Ok(())
 }
 
 #[test]
@@ -725,17 +612,4 @@ fn manual_book_uses_bbo_when_depth_lags_or_same_time_top_disagrees() {
         best_top(Some(quote), Some((&book, 105.into()))),
         Some(quote)
     );
-}
-
-#[test]
-fn strategy_fill_scan_rejects_oversized_history_without_truncating_manual_queries() {
-    let deadline = Some(Instant::now() + Duration::from_secs(10));
-    assert!(check_fill_scan(deadline, 16_384, 512).is_ok());
-    for (work, rows) in [(16_385, 0), (600, 513)] {
-        assert_eq!(
-            check_fill_scan(deadline, work, rows).unwrap_err().code,
-            "strategy_query_limit"
-        );
-    }
-    assert!(check_fill_scan(None, 20_000, 2_000).is_ok());
 }

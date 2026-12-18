@@ -64,25 +64,29 @@ fn subscribe_order_audit_and_equity(
     RiskSyncGuard,
 ) {
     let (audit, risk, cache, acct_id) = (
-        ctx.audit_log.clone(),
-        ctx.risk_gate.clone(),
-        std::rc::Rc::clone(&ctx.cache),
+        ctx.execution.audit_log.clone(),
+        ctx.execution.risk_gate.clone(),
+        std::rc::Rc::clone(&ctx.node.cache),
         ctx.account_id,
     );
     risk.set_global_event_sync(true);
     let (q, m) = (ctx.clone(), ctx.clone());
     let quote_fn = TypedHandler::from(move |tick: &QuoteTick| {
-        if q.risk_gate.on_quote(tick) {
-            q.risk_gate.sync_to_risk_engine(&q.risk_engine);
+        if q.execution.risk_gate.on_quote(tick) {
+            q.execution
+                .risk_gate
+                .sync_to_risk_engine(&q.node.risk_engine);
         }
     });
     let mark_fn = TypedHandler::from(move |tick: &MarkPriceUpdate| {
-        if m.risk_gate.on_mark(
+        if m.execution.risk_gate.on_mark(
             tick.instrument_id,
             tick.value.as_decimal(),
             tick.ts_event.as_u64(),
         ) {
-            m.risk_gate.sync_to_risk_engine(&m.risk_engine);
+            m.execution
+                .risk_gate
+                .sync_to_risk_engine(&m.node.risk_engine);
         }
     });
     msgbus::subscribe_quotes(QUOTES.into(), quote_fn.clone(), Some(1));
@@ -90,28 +94,36 @@ fn subscribe_order_audit_and_equity(
     let depth = ctx.clone();
     let book_fn = TypedHandler::from(move |book: &OrderBookDeltas| {
         depth
+            .market
             .book_receipts
             .borrow_mut()
             .insert(book.instrument_id, (book.ts_event, book.ts_init));
         // Use the same connection and BBO tie-break as order admission.
         // Do not replay a cached BBO on a CLEAR or a lagging L2 update.
-        if depth.risk_gate.has_positions()
+        if depth.execution.risk_gate.has_positions()
             && let Some(top) = depth.current_top(book.instrument_id)
             && top.ts_event == book.ts_event
             && top.ts_init == book.ts_init
-            && depth.risk_gate.on_quote(&top)
+            && depth.execution.risk_gate.on_quote(&top)
         {
-            depth.risk_gate.sync_to_risk_engine(&depth.risk_engine);
+            depth
+                .execution
+                .risk_gate
+                .sync_to_risk_engine(&depth.node.risk_engine);
         }
     });
     msgbus::subscribe_book_deltas(BOOKS.into(), book_fn.clone(), Some(1));
     let risk_guard = RiskSyncGuard(risk.clone(), quote_fn, mark_fn, book_fn);
     let (ctx_fill, ctx_acct) = (ctx.clone(), ctx.clone());
     let order_handler = TypedHandler::from(move |event: &OrderEventAny| {
-        ctx_fill.state_version.fetch_add(1, Ordering::AcqRel);
         ctx_fill
+            .execution
+            .state_version
+            .fetch_add(1, Ordering::AcqRel);
+        ctx_fill
+            .execution
             .execution_revision
-            .set(ctx_fill.execution_revision.get().wrapping_add(1));
+            .set(ctx_fill.execution.execution_revision.get().wrapping_add(1));
         ctx_fill.observe_fault_order(event);
         match event {
             OrderEventAny::Submitted(e) => {
@@ -136,10 +148,10 @@ fn subscribe_order_audit_and_equity(
             }
             OrderEventAny::Accepted(e) => {
                 risk.on_order_accepted(&e.client_order_id);
-                if ctx_fill.live_execution_enabled
+                if ctx_fill.venue.live_execution_enabled
                     && e.account_id == acct_id
                     && e.instrument_id.venue == ctx_fill.primary_venue
-                    && let Some(adapter) = ctx_fill.adapter.as_ref()
+                    && let Some(adapter) = ctx_fill.venue.adapter.as_ref()
                 {
                     let result = cache
                         .borrow()
@@ -148,13 +160,13 @@ fn subscribe_order_audit_and_equity(
                         .and_then(|order| risk.observe_accepted_order(&order));
                     if let Err(reason) = result {
                         risk.set_reconcile_blocking(true);
-                        *ctx_fill.last_reconcile_error.borrow_mut() = Some(reason);
+                        *ctx_fill.execution.last_reconcile_error.borrow_mut() = Some(reason);
                         if let Some(handle) = adapter.execution_handle() {
                             handle.gates.account_activity.notify_one();
                         }
                     }
                 }
-                ctx_fill.nuke_state.cancel_late_ack(
+                ctx_fill.execution.nuke_state.cancel_late_ack(
                     &ctx_fill,
                     e.strategy_id,
                     e.instrument_id,
@@ -171,23 +183,28 @@ fn subscribe_order_audit_and_equity(
                 if e.account_id != acct_id || e.instrument_id.venue != ctx_fill.primary_venue {
                     return;
                 }
-                if ctx_fill.live_execution_enabled && ctx_fill.require_current_account().is_ok() {
+                if ctx_fill.venue.live_execution_enabled
+                    && ctx_fill.require_current_account().is_ok()
+                {
                     let top = ctx_fill
                         .current_top(e.instrument_id)
                         .filter(|q| ctx_fill.fresh_for_valuation(q));
                     if risk.on_live_fill_with_quote(&cache.borrow(), e, top.as_ref()) {
                         if risk.reconcile_blocking() {
-                            *ctx_fill.last_reconcile_error.borrow_mut() = Some(format!(
+                            *ctx_fill.execution.last_reconcile_error.borrow_mut() = Some(format!(
                                 "Fill {} for {} did not match the cached position change; verifying account",
                                 e.trade_id, e.instrument_id
                             ));
-                            if let Some(handle) =
-                                ctx_fill.adapter.as_ref().and_then(|a| a.execution_handle())
+                            if let Some(handle) = ctx_fill
+                                .venue
+                                .adapter
+                                .as_ref()
+                                .and_then(|a| a.execution_handle())
                             {
                                 handle.gates.account_activity.notify_one();
                             }
                         }
-                        risk.sync_to_risk_engine(&ctx_fill.risk_engine);
+                        risk.sync_to_risk_engine(&ctx_fill.node.risk_engine);
                     }
                 } else {
                     risk.on_cached_fill(&cache.borrow(), e);
@@ -200,7 +217,7 @@ fn subscribe_order_audit_and_equity(
                     last_px: e.last_px.to_string(),
                     liquidity: Some(format!("{:?}", e.liquidity_side).to_lowercase()),
                 }));
-                if !ctx_fill.live_execution_enabled {
+                if !ctx_fill.venue.live_execution_enabled {
                     let c = ctx_fill.clone();
                     let ts = e.ts_event.as_millis();
                     tokio::task::spawn_local(async move {
@@ -251,7 +268,7 @@ fn subscribe_order_audit_and_equity(
             OrderEventAny::ModifyDenied(e) => risk.reject_amend(&e.client_order_id, e.causation_id),
             OrderEventAny::Updated(e) => {
                 if let Some(vid) = e.venue_order_id {
-                    ctx_fill.nuke_state.cancel_late_ack(
+                    ctx_fill.execution.nuke_state.cancel_late_ack(
                         &ctx_fill,
                         e.strategy_id,
                         e.instrument_id,
@@ -276,13 +293,17 @@ fn subscribe_order_audit_and_equity(
                 | OrderEventAny::Expired(_)
         ) {
             ctx_fill
+                .execution
                 .nuke_state
                 .confirm_late_terminal(&ctx_fill, event.client_order_id());
         }
     });
     let account_handler = TypedHandler::from(move |state: &AccountState| {
         if state.account_id == acct_id {
-            ctx_acct.state_version.fetch_add(1, Ordering::AcqRel);
+            ctx_acct
+                .execution
+                .state_version
+                .fetch_add(1, Ordering::AcqRel);
             let (c, st) = (ctx_acct.clone(), state.clone());
             tokio::task::spawn_local(async move {
                 c.update_risk_equity(Some(&st), st.ts_event.as_millis());
@@ -337,6 +358,7 @@ fn claim_new_instruments(
     claimed: &mut HashSet<InstrumentId>,
 ) {
     let new_ids: Vec<InstrumentId> = ctx
+        .node
         .cache
         .borrow()
         .instruments(&ctx.primary_venue, None)
@@ -345,7 +367,7 @@ fn claim_new_instruments(
         .filter(|id| !claimed.contains(id))
         .collect();
     if !new_ids.is_empty() {
-        let mut cache = ctx.cache.borrow_mut();
+        let mut cache = ctx.node.cache.borrow_mut();
         for id in new_ids {
             if cache.external_order_claim(&id).is_none() {
                 let _ = cache.register_external_order_claims(manual_sid, &[id]);
@@ -372,24 +394,24 @@ fn spawn_ready_watcher(
                 () = wait_watcher_cancel(&mut cancel_rx) => break,
                 () = tokio::time::sleep(Duration::from_millis(1)) => {
                     claim_new_instruments(&ready_ctx, manual_sid, &mut claimed);
-                    let state = ready_ctx.node_handle.state();
+                    let state = ready_ctx.node.node_handle.state();
                     if state != NodeState::Running {
                         if is_stopping(state) { break; }
                         continue;
                     }
-                    let recovery_lease = ready_ctx.recovery_gate.as_ref().map(|g| (g, g.state().generation));
-                    changes = ready_ctx.connection_gate.as_ref().map(velo_venues::OrderGate::subscribe);
+                    let recovery_lease = ready_ctx.venue.recovery_gate.as_ref().map(|g| (g, g.state().generation));
+                    changes = ready_ctx.venue.connection_gate.as_ref().map(velo_venues::OrderGate::subscribe);
                     // Fail-closed: arm reconciliation latch before any `.await` or readiness signal.
-                    if ready_ctx.live_execution_enabled {
-                        if ready_ctx.adapter.is_some() { ready_ctx.risk_gate.set_reconcile_blocking(true); }
-                        if ready_ctx.risk_gate.reconcile_blocking() {
-                            *ready_ctx.last_reconcile_error.borrow_mut() = Some("Initial account reconciliation in progress".to_owned());
+                    if ready_ctx.venue.live_execution_enabled {
+                        if ready_ctx.venue.adapter.is_some() { ready_ctx.execution.risk_gate.set_reconcile_blocking(true); }
+                        if ready_ctx.execution.risk_gate.reconcile_blocking() {
+                            *ready_ctx.execution.last_reconcile_error.borrow_mut() = Some("Initial account reconciliation in progress".to_owned());
                         }
                     }
-                    ready_ctx.risk_gate.sync_to_risk_engine(&ready_ctx.risk_engine);
+                    ready_ctx.execution.risk_gate.sync_to_risk_engine(&ready_ctx.node.risk_engine);
 
-                    let mut pending_reconcile = if ready_ctx.live_execution_enabled {
-                        let grace = compute_effective_reconcile_grace(ready_ctx.initial_reconcile_grace, ready_ctx.startup_deadline, Instant::now());
+                    let mut pending_reconcile = if ready_ctx.venue.live_execution_enabled {
+                        let grace = compute_effective_reconcile_grace(ready_ctx.timeouts.initial_reconcile_grace, ready_ctx.timeouts.startup_deadline, Instant::now());
                         let mut fut = Box::pin(ready_ctx.reconcile_account_recovery());
                         if grace.is_zero() {
                             Some(fut)
@@ -403,7 +425,7 @@ fn spawn_ready_watcher(
                             match res { Some(true) => break, None => None, Some(false) => Some(fut) }
                         }
                     } else { None };
-                    if !ready_ctx.risk_gate.reconcile_blocking()
+                    if !ready_ctx.execution.risk_gate.reconcile_blocking()
                         && let Some((gate, generation)) = recovery_lease
                     {
                         gate.open(generation);
@@ -414,15 +436,15 @@ fn spawn_ready_watcher(
                         if cancelled { break; }
                     }
                     // Bounded exponential-backoff recovery retry until reconciliation succeeds.
-                    if ready_ctx.live_execution_enabled {
+                    if ready_ctx.venue.live_execution_enabled {
                         let mut backoff = Duration::from_millis(200);
-                        while ready_ctx.risk_gate.reconcile_blocking() && !is_stopping(ready_ctx.node_handle.state()) {
+                        while ready_ctx.execution.risk_gate.reconcile_blocking() && !is_stopping(ready_ctx.node.node_handle.state()) {
                             let cancelled = tokio::select! { biased; () = wait_watcher_cancel(&mut cancel_rx) => true, () = tokio::time::sleep(backoff) => false };
-                            if cancelled || is_stopping(ready_ctx.node_handle.state()) { break; }
+                            if cancelled || is_stopping(ready_ctx.node.node_handle.state()) { break; }
                             let attempt = tokio::select! { biased; () = wait_watcher_cancel(&mut cancel_rx) => None, res = ready_ctx.reconcile_account_recovery_if_needed() => Some(res) };
                             match attempt { None | Some(Ok(())) => break, Some(Err(_)) => backoff = (backoff * 2).min(Duration::from_secs(3)) }
                         }
-                        if !ready_ctx.risk_gate.reconcile_blocking()
+                        if !ready_ctx.execution.risk_gate.reconcile_blocking()
                             && let Some((gate, generation)) = recovery_lease
                         {
                             gate.open(generation);
@@ -432,7 +454,7 @@ fn spawn_ready_watcher(
                 }
             }
         }
-        if ready_ctx.live_execution_enabled && ready_ctx.adapter.is_some() {
+        if ready_ctx.venue.live_execution_enabled && ready_ctx.venue.adapter.is_some() {
             tokio::select! {
                 biased;
                 () = wait_watcher_cancel(&mut cancel_rx) => {}
@@ -449,11 +471,16 @@ async fn monitor_live_account(
     ctx: &LiveNodeContext,
     changes: Option<watch::Receiver<velo_venues::OrderGateState>>,
 ) {
-    let (Some(gate), Some(mut changes)) = (ctx.connection_gate.as_ref(), changes) else {
+    let (Some(gate), Some(mut changes)) = (ctx.venue.connection_gate.as_ref(), changes) else {
         return;
     };
     let mut backoff = Duration::from_millis(200);
-    let Some(handle) = ctx.adapter.as_ref().and_then(|a| a.execution_handle()) else {
+    let Some(handle) = ctx
+        .venue
+        .adapter
+        .as_ref()
+        .and_then(|a| a.execution_handle())
+    else {
         return;
     };
     let (mut pending_reconnect_sync, mut retry_at) = (false, Instant::now());
@@ -465,14 +492,14 @@ async fn monitor_live_account(
             biased;
             changed = changes.changed() => {
                 if changed.is_err() { break; }
-                if !ctx.opening_gate.as_ref().is_some_and(|g| g.account_snapshot_current()) {
-                    ctx.risk_gate.set_reconcile_blocking(true);
+                if !ctx.venue.opening_gate.as_ref().is_some_and(|g| g.account_snapshot_current()) {
+                    ctx.execution.risk_gate.set_reconcile_blocking(true);
                     pending_reconnect_sync = true;
                     backoff = Duration::from_millis(200);
                     retry_at = Instant::now();
                 }
             }
-            _ = freshness.tick() => ctx.risk_gate.refresh_liquidation_freshness(),
+            _ = freshness.tick() => ctx.execution.risk_gate.refresh_liquidation_freshness(),
             () = handle.gates.account_activity.notified(), if !pending_reconnect_sync && verify_at.is_none() => {
                 // Allow private fills and account messages to arrive in either order.
                 verify_at = Some(Instant::now() + Duration::from_millis(200));
@@ -480,19 +507,19 @@ async fn monitor_live_account(
             () = tokio::time::sleep_until(verify_at.unwrap_or_else(Instant::now)), if verify_at.is_some() => {
                 verify_at = None;
                 if !pending_reconnect_sync && gate.state().ready
-                    && (ctx.risk_gate.reconcile_blocking()
+                    && (ctx.execution.risk_gate.reconcile_blocking()
                         || !handle.gates.opening.account_snapshot_current()
-                        || handle.gates.take_position_discrepancy(&ctx.cache.borrow(), ctx.account_id, ctx.primary_venue)) {
-                    ctx.risk_gate.set_reconcile_blocking(true);
-                    ctx.risk_gate.sync_to_risk_engine(&ctx.risk_engine);
+                        || handle.gates.take_position_discrepancy(&ctx.node.cache.borrow(), ctx.account_id, ctx.primary_venue)) {
+                    ctx.execution.risk_gate.set_reconcile_blocking(true);
+                    ctx.execution.risk_gate.sync_to_risk_engine(&ctx.node.risk_engine);
                     pending_reconnect_sync = true;
                     backoff = Duration::from_millis(200);
                     retry_at = Instant::now();
                 } else if !pending_reconnect_sync && gate.state().ready
                     && let Some(update) = handle.gates.take_liquidation_snapshot(
-                        &ctx.cache.borrow(), ctx.account_id, ctx.primary_venue,
+                        &ctx.node.cache.borrow(), ctx.account_id, ctx.primary_venue,
                     ) {
-                    ctx.risk_gate.update_liquidation_snapshot(update.prices, update.marks, update.ts_ns);
+                    ctx.execution.risk_gate.update_liquidation_snapshot(update.prices, update.marks, update.ts_ns);
                 }
             }
             () = tokio::time::sleep_until(retry_at), if pending_reconnect_sync && gate.state().ready => {
@@ -550,7 +577,7 @@ impl HostedLiveNode {
                     .join_early_exit("LiveNode stopped before reaching Running state")
                     .await;
             }
-            match ctx.node_handle.state() {
+            match ctx.node.node_handle.state() {
                 NodeState::Running => break,
                 s if is_stopping(s) => {
                     return self
@@ -599,7 +626,7 @@ impl HostedLiveNode {
                 .join_early_exit("LiveNode stopped before completing startup reconciliation")
                 .await;
         }
-        if is_stopping(ctx.node_handle.state()) {
+        if is_stopping(ctx.node.node_handle.state()) {
             return self
                 .join_early_exit("LiveNode stopped before startup completed")
                 .await;
@@ -650,7 +677,7 @@ impl LiveNodeHost {
         let (ctx, ready_ctx, stop_handle) = (
             self.ctx.clone(),
             self.ctx.clone(),
-            self.ctx.node_handle.clone(),
+            self.ctx.node.node_handle.clone(),
         );
         let (cancel_watcher, cancel_rx) = watch::channel(false);
         let (cancel_inner, (abort_startup, mut abort_rx)) =
@@ -673,6 +700,7 @@ impl LiveNodeHost {
             tokio::task::yield_now().await;
             let flushed = self
                 .ctx
+                .execution
                 .risk_gate
                 .flush_risk_state()
                 .map_err(|e| anyhow::anyhow!("{}", e.message));
@@ -711,7 +739,7 @@ impl LiveNodeHost {
         let (ctx, ready_ctx, stop_handle) = (
             self.ctx.clone(),
             self.ctx.clone(),
-            self.ctx.node_handle.clone(),
+            self.ctx.node.node_handle.clone(),
         );
         let (cancel_watcher, cancel_rx) = watch::channel(false);
         let mut watcher = spawn_ready_watcher(ready_ctx, cancel_rx, None);
@@ -723,7 +751,7 @@ impl LiveNodeHost {
                 tokio::task::yield_now().await;
                 drop(host_fut);
                 drop(node_fut);
-                let flushed = self.ctx.risk_gate.flush_risk_state().map_err(|e| anyhow::anyhow!("{}", e.message));
+                let flushed = self.ctx.execution.risk_gate.flush_risk_state().map_err(|e| anyhow::anyhow!("{}", e.message));
                 return node_res.and(flushed);
             }
             host_res = &mut host_fut => host_res,
@@ -735,6 +763,7 @@ impl LiveNodeHost {
         drop(host_fut);
         let flushed = self
             .ctx
+            .execution
             .risk_gate
             .flush_risk_state()
             .map_err(|e| anyhow::anyhow!("{}", e.message));

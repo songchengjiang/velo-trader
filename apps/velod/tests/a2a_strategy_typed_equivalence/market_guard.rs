@@ -18,7 +18,12 @@ fn queued_openings_keep_the_admitted_account_market_and_quote_deadline() {
             host.run_hosted(move |ctx| async move {
                 ctx.wait_until_running(Duration::from_secs(5)).await?;
                 timeout(Duration::from_secs(5), async {
-                    while ctx.recovery_gate.as_ref().is_some_and(|g| !g.state().ready) {
+                    while ctx
+                        .venue
+                        .recovery_gate
+                        .as_ref()
+                        .is_some_and(|g| !g.state().ready)
+                    {
                         tokio::time::sleep(Duration::from_millis(10)).await;
                     }
                 })
@@ -34,7 +39,7 @@ fn queued_openings_keep_the_admitted_account_market_and_quote_deadline() {
                     now_ns,
                     now_ns,
                 );
-                let _ = ctx.cache.borrow_mut().add_quote(quote);
+                let _ = ctx.node.cache.borrow_mut().add_quote(quote);
 
                 let sid = StrategyId::from("VELO-A2A-LIVE");
                 let mb = velod::bridge::MarketMailbox::new(vec![btc.id()]);
@@ -58,7 +63,7 @@ fn queued_openings_keep_the_admitted_account_market_and_quote_deadline() {
                 ))
                 .unwrap();
 
-                let gate = ctx.adapter.as_ref().unwrap().market_gate().unwrap();
+                let gate = ctx.venue.adapter.as_ref().unwrap().market_gate().unwrap();
                 let order = StrategyTrade::Limit {
                     instrument_id: btc.id(),
                     side: OrderSide::Buy,
@@ -88,13 +93,14 @@ fn queued_openings_keep_the_admitted_account_market_and_quote_deadline() {
                     }
                     Invalidation::AccountResume => {
                         let risk = ctx.risk_gate();
-                        risk.set_paused(true, Some(&ctx.risk_engine)).unwrap();
-                        risk.set_paused(false, Some(&ctx.risk_engine)).unwrap();
+                        risk.set_paused(true, Some(&ctx.node.risk_engine)).unwrap();
+                        risk.set_paused(false, Some(&ctx.node.risk_engine)).unwrap();
                     }
                 }
                 timeout(Duration::from_secs(4), async {
                     loop {
                         if ctx
+                            .node
                             .cache
                             .borrow()
                             .orders(None, Some(&btc.id()), Some(&sid), None, None)

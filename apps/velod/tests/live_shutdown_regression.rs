@@ -74,7 +74,7 @@ fn live_node_host_disposes_tls_references_on_drop_and_startup_timeout() {
             max_order_modify_rate: None,
         };
         let host = LiveNodeHost::build(cfg).expect("build LiveNodeHost");
-        let weak_cache = Rc::downgrade(&host.ctx.cache);
+        let weak_cache = Rc::downgrade(&host.ctx.node.cache);
         drop(host);
 
         assert!(weak_cache.upgrade().is_none());
@@ -116,7 +116,7 @@ fn live_node_host_disposes_tls_references_on_drop_and_startup_timeout() {
         let local = LocalSet::new();
         let weak_cache = rt.block_on(local.run_until(async {
             let host = LiveNodeHost::build(cfg).expect("build LiveNodeHost");
-            let weak_cache = Rc::downgrade(&host.ctx.cache);
+            let weak_cache = Rc::downgrade(&host.ctx.node.cache);
             let res = host
                 .run_hosted(|ctx| async move {
                     ctx.wait_until_running(Duration::from_millis(150)).await
@@ -155,7 +155,7 @@ fn live_node_host_disposes_tls_references_on_drop_and_startup_timeout() {
                 None,
             )
             .expect("build paper LiveNodeHost");
-            let weak_cache = Rc::downgrade(&host.ctx.cache);
+            let weak_cache = Rc::downgrade(&host.ctx.node.cache);
             let res = host
                 .run_hosted(|ctx| async move {
                     ctx.wait_until_running(Duration::from_millis(150)).await
@@ -269,7 +269,7 @@ fn rejected_second_live_node_build_preserves_existing_host_message_bus() {
     // Case A: First host built via `LiveNodeHost::build`, then rejected by `build` and `build_paper_with_rates`.
     {
         let first_host = LiveNodeHost::build(make_live_cfg()).expect("build first LiveNodeHost");
-        let first_weak_cache = Rc::downgrade(&first_host.ctx.cache);
+        let first_weak_cache = Rc::downgrade(&first_host.ctx.node.cache);
         let first_bus =
             msgbus::try_get_message_bus().expect("first host must install TLS MessageBus");
         assert!(first_bus.borrow().is_registered(data_process_endpoint));
@@ -313,7 +313,7 @@ fn rejected_second_live_node_build_preserves_existing_host_message_bus() {
             None,
         )
         .expect("build first paper LiveNodeHost");
-        let first_weak_cache = Rc::downgrade(&first_paper.ctx.cache);
+        let first_weak_cache = Rc::downgrade(&first_paper.ctx.node.cache);
         let first_bus =
             msgbus::try_get_message_bus().expect("paper host must install TLS MessageBus");
         assert!(first_bus.borrow().is_registered(data_process_endpoint));

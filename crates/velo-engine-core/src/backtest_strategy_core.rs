@@ -1,29 +1,30 @@
-//! Transport-agnostic backtest/replay strategy order state machine, query evaluation,
-//! and status log buffering shared across `velod` (`replay`) and `velo-backtest` (`backtest`).
-
+//! Historical strategy planning and queries. Shared projections and status live in the core.
 use std::{collections::VecDeque, fmt, sync::Arc};
 
 use nautilus_common::cache::Cache;
-use nautilus_core::{Params, UUID4, UnixNanos};
+use nautilus_core::{Params, UUID4};
 use nautilus_model::{
     accounts::Account,
     data::QuoteTick,
-    enums::{OrderSide, OrderType, PositionSide, PriceType, TimeInForce},
-    events::{AccountState, OrderDenied, OrderEventAny},
-    identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId, TraderId, VenueOrderId},
+    enums::{OrderType, PriceType, TimeInForce},
+    events::AccountState,
+    identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId, TraderId},
     instruments::{Instrument, InstrumentAny},
     orders::{LimitOrder, Order, OrderAny},
-    reports::{FillReport, OrderStatusReport, PositionStatusReport},
-    types::{Money, Price, Quantity},
+    reports::PositionStatusReport,
+    types::{Price, Quantity},
 };
 use serde_json::Value;
 use tokio::sync::watch;
 use velo_command::{
     protocol::{
-        CommandError, DEFAULT_MAX_ADVERSE_PRICE_BPS, DEFAULT_MAX_SPREAD_BPS, InstrumentInfo,
-        InstrumentPage, MarketProduct, RecoveryState, RecoveryStatus, RiskStatus,
+        CommandError, DEFAULT_MAX_ADVERSE_PRICE_BPS, DEFAULT_MAX_SPREAD_BPS, InstrumentPage,
+        RecoveryState, RecoveryStatus, RiskStatus,
     },
-    strategy::{StrategyExecutionEvent, StrategyQuery, StrategyStatus, StrategyTrade},
+    strategy::{
+        StrategyExecutionEvent, StrategyQuery, StrategyStatus, StrategyTrade,
+        normalize_strategy_data,
+    },
     strategy_step::StrategyTradeAction,
 };
 
@@ -33,45 +34,15 @@ use crate::{
         BacktestCommandRejection, BufferedStrategyCommand, DEFAULT_BOOK_SNAPSHOT_DEPTH,
         capture_book_snapshot,
     },
-    order_planner::{OrderPlanner, PlanContext, PlannedStrategyTrade, PlannedSubmission},
+    order_planner::{
+        OrderPlanner, PlanContext, PlannedStrategyTrade, PlannedSubmission, StrategySizing,
+    },
     params::approved_order_price,
+    projections::{AccountScope, instrument_to_info, validate_query_range},
     risk_guard::OrderBookFreshness,
     role_gate::RoleGate,
+    strategy_status::{publish_strategy_status, push_recent_logs, synthetic_order_denied},
 };
-
-pub const MAX_LOGS: usize = 16;
-pub const MAX_MESSAGE_CHARS: usize = 256;
-
-#[must_use]
-pub fn bounded_message(message: &str) -> String {
-    message
-        .chars()
-        .filter(|ch| !ch.is_control())
-        .take(MAX_MESSAGE_CHARS)
-        .collect()
-}
-
-pub fn push_recent_logs(recent: &mut VecDeque<String>, logs: impl IntoIterator<Item = String>) {
-    for message in logs {
-        if recent.len() == MAX_LOGS {
-            recent.pop_front();
-        }
-        recent.push_back(bounded_message(&message));
-    }
-}
-
-pub fn publish_strategy_status(
-    status: &watch::Sender<StrategyStatus>,
-    recent: &mut VecDeque<String>,
-    logs: Vec<String>,
-    update: impl FnOnce(&mut StrategyStatus),
-) {
-    push_recent_logs(recent, logs);
-    status.send_modify(|current| {
-        current.recent_logs = recent.iter().cloned().collect();
-        update(current);
-    });
-}
 
 pub type MarketResolverFn = dyn Fn(&str) -> Option<InstrumentId> + Send + Sync;
 pub type MarketResolver = Arc<MarketResolverFn>;
@@ -344,31 +315,6 @@ impl BacktestStrategyCore {
 }
 
 #[must_use]
-pub fn synthetic_order_denied(
-    strategy_id: StrategyId,
-    instrument_id: InstrumentId,
-    cloid: &str,
-    err: &CommandError,
-    ts_ns: u64,
-) -> StrategyExecutionEvent {
-    let cid = ClientOrderId::from(if cloid.is_empty() {
-        "VELO-DENIED"
-    } else {
-        cloid
-    });
-    StrategyExecutionEvent::OrderDenied(OrderDenied::new(
-        TraderId::from("TRADER-VELO"),
-        strategy_id,
-        instrument_id,
-        cid,
-        format!("{}: {}", err.code, err.message).into(),
-        UUID4::new(),
-        ts_ns.into(),
-        ts_ns.into(),
-    ))
-}
-
-#[must_use]
 pub fn rejections_to_order_denied(
     strategy_id: StrategyId,
     _instrument_id: InstrumentId,
@@ -410,41 +356,31 @@ fn plan_backtest_trades_for_inputs(
     inputs: Option<&HistoricalInputs>,
 ) -> Result<Vec<BufferedStrategyCommand>, CommandError> {
     let inst_id = instrument.id();
-    let (quote, mark_price) = match inputs {
-        Some(inputs) if !inputs.has_quotes() => (
-            None,
-            cache
-                .and_then(|c| inputs.visible_price(c, inst_id, ts_event_ns))
-                .map(|(px, _)| px),
-        ),
-        _ => (
-            cache
-                .and_then(|c| c.quote(&inst_id).copied())
-                .filter(|q| q.ts_init.as_u64() <= ts_event_ns),
-            None,
-        ),
+    let (quote, mark_price, sizing) = if let Some(cache) = cache
+        && OrderPlanner::is_strategy_submission(&trade)
+    {
+        let sizing = StrategySizing::from_cache(cache, strategy_id, instrument, None);
+        match inputs {
+            Some(inputs) if !inputs.has_quotes() => (
+                None,
+                inputs
+                    .visible_price(cache, inst_id, ts_event_ns)
+                    .map(|(px, _)| px),
+                sizing,
+            ),
+            _ => (
+                cache
+                    .quote(&inst_id)
+                    .copied()
+                    .filter(|q| q.ts_init.as_u64() <= ts_event_ns),
+                None,
+                sizing,
+            ),
+        }
+    } else {
+        (None, None, StrategySizing::default())
     };
-    let (avail_balance, open_pos, position_id) = cache
-        .map(|c| {
-            let bal = c
-                .account_for_venue(&inst_id.venue)
-                .and_then(|acc| acc.balance_free(Some(instrument.quote_currency())))
-                .map(|m| m.as_decimal());
-            let pos = c
-                .positions_open(None, Some(&inst_id), Some(&strategy_id), None, None)
-                .into_iter()
-                .find(|p| !p.quantity.is_zero())
-                .map(|p| {
-                    let side = match p.side {
-                        PositionSide::Short => OrderSide::Sell,
-                        _ => OrderSide::Buy,
-                    };
-                    ((side, p.quantity.as_decimal().abs()), p.id)
-                });
-            pos.map_or((bal, None, None), |(qty, pid)| (bal, Some(qty), Some(pid)))
-        })
-        .unwrap_or((None, None, None));
-
+    let position_id = sizing.position_id;
     let planned = OrderPlanner::plan_strategy_trade(
         &trade,
         &PlanContext {
@@ -453,26 +389,30 @@ fn plan_backtest_trades_for_inputs(
             instrument,
             quote,
             mark_price,
-            available_quote_balance: avail_balance,
-            open_position_qty: open_pos,
+            available_quote_balance: sizing.available_quote_balance,
+            open_position_qty: sizing.open_position_qty,
             ts_init: ts_event_ns.into(),
         },
     )?;
 
-    let check_owned = |cid: &ClientOrderId| -> Result<(), CommandError> {
-        if let Some(c) = cache
-            && c.order(cid)
-                .is_none_or(|o| o.instrument_id() != inst_id || o.strategy_id() != strategy_id)
-        {
-            return Err(CommandError::new(
-                "order_not_owned",
-                "Order outside the strategy binding",
-            ));
-        }
-        Ok(())
+    let owned_order = |cid| {
+        cache
+            .map(|cache| {
+                OrderPlanner::strategy_order(cache, strategy_id, inst_id, cid).map_err(|_| {
+                    CommandError::new("order_not_owned", "Order outside the strategy binding")
+                })
+            })
+            .transpose()
+    };
+    let amendment = |cid, price, remaining| -> Result<_, CommandError> {
+        let Some(order) = owned_order(cid)? else {
+            return Ok((remaining, price));
+        };
+        let plan = OrderPlanner::resolve_amendment(&order, price, remaining)?;
+        Ok((Some(plan.total), plan.price))
     };
     let make_cancel = |cid: ClientOrderId| -> Result<BufferedStrategyCommand, CommandError> {
-        check_owned(&cid)?;
+        let _ = owned_order(cid)?;
         Ok(BufferedStrategyCommand::CancelOrder {
             receipt: Default::default(),
             instrument_id: inst_id,
@@ -481,8 +421,7 @@ fn plan_backtest_trades_for_inputs(
     };
     let make_modify =
         |cid: ClientOrderId, price, rem_qty| -> Result<BufferedStrategyCommand, CommandError> {
-            check_owned(&cid)?;
-            let (quantity, price) = resolve_amendment(cache, cid, price, rem_qty)?;
+            let (quantity, price) = amendment(cid, price, rem_qty)?;
             Ok(BufferedStrategyCommand::ModifyOrder {
                 receipt: Default::default(),
                 instrument_id: inst_id,
@@ -517,9 +456,7 @@ fn plan_backtest_trades_for_inputs(
         PlannedStrategyTrade::BatchModify { legs, .. } => {
             let mut updates = Vec::with_capacity(legs.len());
             for l in legs {
-                check_owned(&l.client_order_id)?;
-                let (qty, price) =
-                    resolve_amendment(cache, l.client_order_id, l.price, l.remaining_quantity)?;
+                let (qty, price) = amendment(l.client_order_id, l.price, l.remaining_quantity)?;
                 updates.push((l.client_order_id, qty, price, None));
             }
             Ok(vec![BufferedStrategyCommand::BatchModify {
@@ -588,22 +525,6 @@ fn apply_replay_market_limit(
             .map_err(|e| CommandError::new("invalid_input", e.to_string()))?,
     );
     Ok(())
-}
-
-fn resolve_amendment(
-    cache: Option<&Cache>,
-    cid: ClientOrderId,
-    price: Option<Price>,
-    remaining: Option<Quantity>,
-) -> Result<(Option<Quantity>, Option<Price>), CommandError> {
-    let Some(cache) = cache else {
-        return Ok((remaining, price));
-    };
-    let order = cache
-        .order(&cid)
-        .ok_or_else(|| CommandError::new("order_not_found", format!("Order {cid} not found")))?;
-    let plan = OrderPlanner::resolve_amendment(&order, price, remaining)?;
-    Ok((Some(plan.total), plan.price))
 }
 
 pub fn plan_backtest_trade(
@@ -703,6 +624,12 @@ pub fn answer_backtest_query_with_risk(
             .unwrap_or_else(|| AccountId::from("SIM-001"))
     };
     let filter_id = selector.map(|_| selected.id());
+    let scope = || AccountScope {
+        account: account_id(),
+        venue: selected.id().venue,
+        instrument: filter_id,
+        binding: Some(instruments),
+    };
     let has_inst = |id: InstrumentId| instruments.iter().any(|i| i.id() == id);
 
     let mut data = match query {
@@ -788,67 +715,21 @@ pub fn answer_backtest_query_with_risk(
             serde_json::to_value(positions)
         }
         StrategyQuery::Orders { .. } => {
-            let acc_id = account_id();
-            let orders: Vec<OrderStatusReport> = cache
-                .map(|c| {
-                    c.orders_open(None, filter_id.as_ref(), None, None, None)
-                        .into_iter()
-                        .filter(|o| has_inst(o.instrument_id()))
-                        .filter_map(|o| order_to_status_report(&o, acc_id))
-                        .collect()
-                })
-                .unwrap_or_default();
-            serde_json::to_value(orders)
+            serde_json::to_value(cache.map(|c| scope().open_orders(c)).unwrap_or_default())
         }
         StrategyQuery::Order { id, .. } => {
-            let acc_id = account_id();
-            let found = cache.and_then(|c| {
-                if let Some(o) = c.order(&ClientOrderId::from(id.as_str())) {
-                    return order_to_status_report(&o, acc_id);
-                }
-                let vid = VenueOrderId::from(id.as_str());
-                c.orders(None, None, None, None, None)
-                    .into_iter()
-                    .find(|o| o.venue_order_id() == Some(vid))
-                    .and_then(|o| order_to_status_report(&o, acc_id))
-            });
+            let found = cache
+                .map(|c| scope().order(c, &id, None))
+                .transpose()?
+                .flatten();
             serde_json::to_value(found)
         }
         StrategyQuery::Fills { from_ms, to_ms, .. } => {
             validate_query_range(from_ms, to_ms)?;
-            let mut fills = Vec::new();
-            if let Some(c) = cache {
-                for order in c.orders(None, filter_id.as_ref(), None, None, None) {
-                    if !has_inst(order.instrument_id()) {
-                        continue;
-                    }
-                    for event in order.events() {
-                        if let OrderEventAny::Filled(f) = event {
-                            let ms = f.ts_event.as_millis();
-                            if from_ms.is_some_and(|s| ms < s) || to_ms.is_some_and(|e| ms > e) {
-                                continue;
-                            }
-                            let comm = f.commission.unwrap_or_else(|| Money::new(0.0, f.currency));
-                            fills.push(FillReport::new(
-                                f.account_id,
-                                f.instrument_id,
-                                f.venue_order_id,
-                                f.trade_id,
-                                f.order_side,
-                                f.last_qty,
-                                f.last_px,
-                                comm,
-                                f.liquidity_side,
-                                Some(f.client_order_id),
-                                None,
-                                f.ts_event,
-                                f.ts_init,
-                                None,
-                            ));
-                        }
-                    }
-                }
-            }
+            let fills = cache
+                .map(|c| scope().fills(c, from_ms, to_ms, None))
+                .transpose()?
+                .unwrap_or_default();
             serde_json::to_value(fills)
         }
         StrategyQuery::Status => serde_json::to_value(RecoveryStatus {
@@ -883,118 +764,81 @@ pub fn answer_backtest_query_with_risk(
     Ok(data)
 }
 
-pub(crate) fn order_to_status_report_at(
-    order: &OrderAny,
-    default_account: AccountId,
-    ts_init: UnixNanos,
-) -> OrderStatusReport {
-    let venue_oid = order
-        .venue_order_id()
-        .unwrap_or_else(|| VenueOrderId::from(order.client_order_id().as_str()));
-    let mut report = OrderStatusReport::new(
-        order.account_id().unwrap_or(default_account),
-        order.instrument_id(),
-        Some(order.client_order_id()),
-        venue_oid,
-        Some(order.order_side()),
-        order.order_type(),
-        order.time_in_force(),
-        order.status(),
-        order.quantity(),
-        order.filled_qty(),
-        order.init_event().ts_event,
-        order.ts_last(),
-        ts_init,
-        None,
-    );
-    if let Some(px) = order.price() {
-        report = report.with_price(px);
-    }
-    if let Some(tp) = order.trigger_price() {
-        report = report.with_trigger_price(tp);
-    }
-    if order.is_reduce_only() {
-        report = report.with_reduce_only(true);
-    }
-    if order.is_post_only() {
-        report = report.with_post_only(true);
-    }
-    report
-}
-
-#[must_use]
-pub fn order_to_status_report(
-    order: &OrderAny,
-    default_account: AccountId,
-) -> Option<OrderStatusReport> {
-    Some(order_to_status_report_at(
-        order,
-        default_account,
-        UnixNanos::default(),
-    ))
-}
-
-#[must_use]
-pub fn instrument_to_info(inst: &InstrumentAny) -> InstrumentInfo {
-    let raw_sym = inst.raw_symbol();
-    let raw = raw_sym.as_str();
-    let product = if raw.starts_with('#') {
-        MarketProduct::Outcome
-    } else if matches!(inst, InstrumentAny::CryptoPerpetual(_)) {
-        if raw.contains(':') {
-            MarketProduct::Hip3
-        } else {
-            MarketProduct::Perpetual
-        }
-    } else {
-        MarketProduct::Spot
-    };
-    InstrumentInfo {
-        symbol: raw.to_owned(),
-        instrument: inst.id(),
-        product,
-        price_increment: inst.price_increment(),
-        size_increment: inst.size_increment(),
-    }
-}
-
-pub fn validate_order_id(id: &str) -> Result<(), CommandError> {
-    if id.is_empty() || id.len() > 64 {
-        return Err(CommandError::new(
-            "invalid_argument",
-            "Expected a valid venue or client order ID",
-        ));
-    }
-    Ok(())
-}
-
-pub fn validate_query_range(
-    start_ms: Option<u64>,
-    end_ms: Option<u64>,
-) -> Result<(), CommandError> {
-    let message = match (start_ms, end_ms) {
-        (Some(0), _) | (_, Some(0)) => "Expected a positive Unix timestamp in milliseconds",
-        (None, Some(_)) => "Specify from_ms before to_ms",
-        (Some(start), Some(end)) if start > end => {
-            "The end timestamp must be at or after the start timestamp"
-        }
-        _ => return Ok(()),
-    };
-    Err(CommandError::new("invalid_argument", message))
-}
-
-pub use velo_command::strategy::normalize_strategy_data;
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::backtest_host::return_stats_tests::test_perp_instrument;
     use nautilus_model::{
         data::{Bar, BarType, TradeTick},
-        enums::AggressorSide,
+        enums::{AggressorSide, OrderSide},
         identifiers::TradeId,
         types::Currency,
     };
+
+    #[test]
+    fn amendment_checks_the_bound_order_before_inheriting_its_remaining_size() {
+        let btc = test_perp_instrument("BTC-USD-PERP.HYPERLIQUID", Currency::USDC());
+        let eth = test_perp_instrument("ETH-USD-PERP.HYPERLIQUID", Currency::USDC());
+        let owner = StrategyId::from("STRAT-001");
+        let other = StrategyId::from("STRAT-002");
+        let cid = ClientOrderId::from("TEST-LIMIT");
+        let submit = StrategyTrade::Limit {
+            instrument_id: btc.id(),
+            side: OrderSide::Buy,
+            amount: "0.01".into(),
+            price: "49000".into(),
+            tif: None,
+            reduce_only: false,
+            sl: None,
+            tp: None,
+            ttl_ms: None,
+            client_order_id: Some(cid.to_string()),
+        };
+        let BufferedStrategyCommand::SubmitOrder { order, .. } =
+            plan_backtest_trade(owner, &btc, submit, None, 1).unwrap()
+        else {
+            panic!("expected limit order")
+        };
+        let amend = |sid, inst: &InstrumentAny, cache: Option<&Cache>| {
+            let trade = StrategyTrade::Amend {
+                instrument_id: inst.id(),
+                order_id: cid.to_string(),
+                price: Some("49100".into()),
+                amount: None,
+                ttl_ms: None,
+            };
+            let BufferedStrategyCommand::ModifyOrder { quantity, .. } =
+                plan_backtest_trade(sid, inst, trade, cache, 2)?
+            else {
+                panic!("expected modify")
+            };
+            Ok::<_, CommandError>(quantity)
+        };
+        let mut cache = Cache::default();
+        assert_eq!(amend(owner, &btc, None).unwrap(), None);
+        assert_eq!(
+            amend(owner, &btc, Some(&cache)).unwrap_err().code,
+            "order_not_owned"
+        );
+        let expected = order.quantity();
+        cache.add_order(order, None, None, false).unwrap();
+        assert_eq!(amend(owner, &btc, Some(&cache)).unwrap(), Some(expected));
+        for (sid, inst, code) in [
+            (owner, &eth, "instrument_mismatch"),
+            (other, &btc, "unauthorized_order"),
+        ] {
+            assert_eq!(
+                OrderPlanner::strategy_order(&cache, sid, inst.id(), cid)
+                    .unwrap_err()
+                    .code,
+                code
+            );
+            assert_eq!(
+                amend(sid, inst, Some(&cache)).unwrap_err().code,
+                "order_not_owned"
+            );
+        }
+    }
 
     #[test]
     fn sell_market_bracket_keeps_its_floor_and_native_contingencies() {

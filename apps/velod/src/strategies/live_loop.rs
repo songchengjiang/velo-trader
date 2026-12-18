@@ -25,24 +25,21 @@ use tokio::{
     time::Instant,
 };
 use velo_command::{
-    binding::RolePlan,
     manifest::BarSource,
     strategy::{
         BookSnapshot, StrategyExecutionEvent, StrategyMarketCallbacks, StrategyState,
         StrategyStatus,
     },
-    strategy_step::{
-        InputGap, Session, StepBatch, StepRequest, StrategyTradeAction, build_bar_type_table,
-    },
+    strategy_step::{InputGap, StepBatch, StepRequest, StrategyTradeAction},
 };
 use velo_engine_core::{
-    backtest_strategy_core::{bounded_message, publish_strategy_status, synthetic_order_denied},
     bridge::{
-        BridgeMarketEvent, BridgeSubscriptions, BridgeTelemetry, MailboxDriver, MarketMailbox,
-        VeloStrategyBridge,
+        BridgeMarketEvent, BridgeTelemetry, CompiledSession, MailboxDriver, MarketMailbox,
+        SessionConfig, SessionDelivery, VeloStrategyBridge,
     },
-    role_gate::{PendingProgress, RoleGate},
+    role_gate::PendingProgress,
     strategy_staging::StagedStrategy,
+    strategy_status::{bounded_message, publish_strategy_status, synthetic_order_denied},
 };
 use velod::paper_sim::{offline_paper_fixture_ticks, parse_candle_bar_type_with_source};
 
@@ -82,9 +79,7 @@ pub(super) async fn supervise_async(
 ) -> io::Result<Option<ControlReply>> {
     let (run_id, run_epoch, epoch_gate) = (&run.id, run.generation, run.gate.clone());
     let primary_id = instruments[0].id();
-    let extra_instruments: Vec<_> = instruments.iter().skip(1).map(Instrument::id).collect();
-    let all_instrument_ids: Vec<_> = instruments.iter().map(Instrument::id).collect();
-    let strategy_id = StrategyId::from(format!("VELO-STRAT-{run_id}").as_str());
+    let strategy_id = run.strategy_id();
     let mut attached = false;
     let startup = {
         let start = async {
@@ -110,7 +105,7 @@ pub(super) async fn supervise_async(
             let mut host = AsyncHost::from_handshake(
                 handshake,
                 strategy_id,
-                instruments.clone(),
+                instruments,
                 backend.clone(),
                 run_epoch,
                 Arc::clone(&epoch_gate),
@@ -123,55 +118,56 @@ pub(super) async fn supervise_async(
                 c.run_epoch = run_epoch;
             });
             let init = async {
-                let role_map: BTreeMap<String, InstrumentId> = roles.iter().cloned().collect();
-                let plan = RolePlan::compile(&indicators, &role_map)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-                let (
+                let CompiledSession {
                     session,
-                    bound_bar_type,
+                    bar_type: bound_bar_type,
                     indicator_bars,
-                    bar_type_table,
-                    live_subs,
+                    subscriptions: mut live_subs,
                     subscribed,
-                    mailbox_ids,
-                ) = if let Some(mut plan) = plan {
-                    if bar_type.is_some() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "Role strategies declare bars per role, not via --candle",
-                        ));
-                    }
-                    if bar_source == BarSource::Internal {
-                        plan.map_bars(|bt| {
-                            Ok(BarType::new(
-                                bt.instrument_id(),
-                                bt.spec(),
-                                AggregationSource::Internal,
-                            ))
-                        })
-                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-                    }
-                    let ordered: Vec<InstrumentAny> = plan
-                        .session
-                        .instrument_table
-                        .iter()
-                        .map(|id| {
-                            instruments
-                                .iter()
-                                .find(|i| i.id() == *id)
-                                .cloned()
-                                .ok_or_else(|| {
-                                    io::Error::other(format!("missing bound instrument {id}"))
-                                })
-                        })
-                        .collect::<io::Result<_>>()?;
-                    let mut gate = RoleGate::new(plan, ordered.clone());
+                } = SessionConfig {
+                    delivery: SessionDelivery::Mailbox,
+                    roles,
+                    callbacks,
+                    indicators: &indicators,
+                    execution_callbacks: host.execution_callbacks,
+                    bar_type,
+                }
+                .compile(
+                    &mut host.instruments,
+                    |plan| {
+                        if bar_source == BarSource::Internal {
+                            plan.map_bars(|bt| {
+                                Ok(BarType::new(
+                                    bt.instrument_id(),
+                                    bt.spec(),
+                                    AggregationSource::Internal,
+                                ))
+                            })
+                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+                        }
+                        Ok(())
+                    },
+                    |id, main| {
+                        if indicators.inputs.bar && main.is_none() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "Strategy bar indicator has no timeframe; pass `candle <interval>`",
+                            ));
+                        }
+                        let mut bars = BTreeMap::new();
+                        for tf in &indicators.timeframes {
+                            bars.insert(tf.clone(), indicator_bar(id, tf, bar_source, main)?);
+                        }
+                        Ok((main, bars))
+                    },
+                )?;
+                if let Some(gate) = &mut live_subs.role_gate {
                     gate.bind_generation(run_epoch, Arc::clone(&epoch_gate));
                     if let SupervisorBackend::Live { .. } = &backend {
                         let slot = backend
                             .live_slot()
                             .map_err(|e| io::Error::other(e.message))?;
-                        if let Some(mg) = slot.ctx.market_gate.clone() {
+                        if let Some(mg) = slot.ctx.venue.market_gate.clone() {
                             gate.live_with_clock(move || {
                                 let s = mg.state();
                                 (s.ready, s.generation, s.opened_ns)
@@ -180,92 +176,11 @@ pub(super) async fn supervise_async(
                             gate.live_with_clock(|| (true, 1, 0));
                         }
                     }
-                    let session = gate.plan.session.clone();
-                    let indicator_bars = gate.plan.bars.clone();
-                    let bar_type_table: Vec<BarType> = indicator_bars.values().copied().collect();
-                    let subs =
-                        gate.bridge_subscriptions(callbacks.mark_funding, callbacks.timer_ms);
-                    let sub_flags = StrategyMarketCallbacks {
-                        quote: subs.quotes,
-                        trade: subs.trades,
-                        book_deltas: subs.book_deltas,
-                        bar: !bar_type_table.is_empty(),
-                        mark_funding: callbacks.mark_funding,
-                        timer_ms: callbacks.timer_ms,
-                    };
-                    let ids = session.instrument_table.clone();
-                    host.instruments = ordered;
-                    host.role_gate = Some(gate);
+                    host.role_gate = Some(gate.clone());
+                }
+                if bound_bar_type.is_none() {
                     status.send_modify(|c| c.candle_interval = None);
-                    (
-                        session,
-                        None,
-                        indicator_bars,
-                        bar_type_table,
-                        subs,
-                        sub_flags,
-                        ids,
-                    )
-                } else {
-                    if indicators.inputs.bar && bar_type.is_none() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "Strategy bar indicator has no timeframe; pass `candle <interval>`",
-                        ));
-                    }
-                    let mut indicator_bars = BTreeMap::new();
-                    for tf in indicators.timeframes {
-                        let bt = indicator_bar(primary_id, &tf, bar_source, bar_type)?;
-                        indicator_bars.insert(tf, bt);
-                    }
-                    let subscribed = StrategyMarketCallbacks {
-                        quote: callbacks.quote || indicators.inputs.quote,
-                        trade: callbacks.trade || indicators.inputs.trade,
-                        book_deltas: callbacks.book_deltas || indicators.inputs.book_deltas,
-                        bar: bar_type.is_some() && (callbacks.bar || indicators.inputs.bar),
-                        mark_funding: callbacks.mark_funding,
-                        timer_ms: callbacks.timer_ms,
-                    };
-                    if !subscribed.bar {
-                        status.send_modify(|c| c.candle_interval = None);
-                    }
-                    let bound_bar_type = subscribed.bar.then_some(bar_type).flatten();
-                    let bar_type_table = build_bar_type_table(bound_bar_type, &indicator_bars);
-                    let session_sub = StrategyMarketCallbacks {
-                        // Keep the local quote current for callbacks other than on_quote.
-                        quote: subscribed.quote
-                            || subscribed.trade
-                            || subscribed.book_deltas
-                            || subscribed.mark_funding
-                            || !bar_type_table.is_empty()
-                            || subscribed.timer_ms.is_some()
-                            || host.execution_callbacks,
-                        bar: !bar_type_table.is_empty(),
-                        ..subscribed
-                    };
-                    let session = Session::single(primary_id, session_sub);
-                    let subs = BridgeSubscriptions {
-                        instrument_id: primary_id,
-                        extra_instruments,
-                        quotes: session_sub.quote,
-                        trades: subscribed.trade,
-                        book_deltas: subscribed.book_deltas,
-                        bar_types: bar_type_table.clone(),
-                        mark_funding: subscribed.mark_funding,
-                        timer_ms: subscribed.timer_ms,
-                        role_gate: None,
-                    };
-                    (
-                        session,
-                        bound_bar_type,
-                        indicator_bars,
-                        bar_type_table,
-                        subs,
-                        subscribed,
-                        all_instrument_ids.clone(),
-                    )
-                };
-                let mut fixture_bars = bar_type_table.clone();
+                }
                 // Pin Form A's feed before the snapshot and on_start. Form B
                 // owns the same connection check in its RoleGate.
                 if host.role_gate.is_none()
@@ -275,6 +190,7 @@ pub(super) async fn supervise_async(
                         .live_slot()
                         .map_err(|e| io::Error::other(e.message))?
                         .ctx
+                        .venue
                         .market_gate
                         .map(|gate| (gate.clone(), gate.state()));
                 }
@@ -287,7 +203,7 @@ pub(super) async fn supervise_async(
                         market: Box::new(market),
                         bar_type: bound_bar_type,
                         indicator_bars,
-                        bar_type_table,
+                        bar_type_table: live_subs.bar_types.clone(),
                         initial_params,
                     })
                     .await?;
@@ -297,34 +213,36 @@ pub(super) async fn supervise_async(
                             .live_slot()
                             .map_err(|e| io::Error::other(e.message))?;
                         let mut mailbox = MarketMailbox::strict_ordered(
-                            mailbox_ids,
+                            host.instruments.iter().map(Instrument::id).collect(),
                             epoch_gate.clone(),
                             run_epoch,
                             slot.ctx.state_version(),
                             host.execution_callbacks,
                         );
                         if indicators.conflate_quotes {
-                            let audit = if slot.ctx.audit_log.path().as_os_str().is_empty() {
-                                let env = backend.environment();
-                                slot.ctx
-                                    .quote_audit
-                                    .get_or_try_init(|| async move {
-                                        tokio::task::spawn_blocking(move || {
-                                            velo_storage::AuditLog::for_environment(env)
+                            let audit =
+                                if slot.ctx.execution.audit_log.path().as_os_str().is_empty() {
+                                    let env = backend.environment();
+                                    slot.ctx
+                                        .execution
+                                        .quote_audit
+                                        .get_or_try_init(|| async move {
+                                            tokio::task::spawn_blocking(move || {
+                                                velo_storage::AuditLog::for_environment(env)
+                                            })
+                                            .await
+                                            .map_err(io::Error::other)?
+                                            .map_err(io::Error::other)
                                         })
-                                        .await
-                                        .map_err(io::Error::other)?
-                                        .map_err(io::Error::other)
-                                    })
-                                    .await?
-                                    .clone()
-                            } else {
-                                slot.ctx.audit_log.clone()
-                            };
+                                        .await?
+                                        .clone()
+                                } else {
+                                    slot.ctx.execution.audit_log.clone()
+                                };
                             mailbox.enable_quote_conflation(
                                 strategy_id,
                                 audit,
-                                slot.ctx.market_gate.clone().map(|gate| {
+                                slot.ctx.venue.market_gate.clone().map(|gate| {
                                     Arc::new(move || {
                                         let state = gate.state();
                                         state.ready.then_some(state.generation)
@@ -352,6 +270,7 @@ pub(super) async fn supervise_async(
                     SupervisorBackend::OfflinePaperFixture => {
                         // The three-second fixture never reaches an internal
                         // candle boundary. Its canned bars are external only.
+                        let mut fixture_bars = live_subs.bar_types;
                         fixture_bars.retain(BarType::is_externally_aggregated);
                         let events: VecDeque<_> =
                             offline_paper_fixture_ticks(primary_id, &fixture_bars)
@@ -443,6 +362,7 @@ pub(super) async fn supervise_async(
     publish_strategy_status(lp.status, &mut lp.logs, startup_logs, |c| {
         c.state = StrategyState::Running
     });
+    run.record_status(&lp.status.borrow());
     lp.dispatch_trades(&startup_trades);
     let mut timer = subscribed.timer_ms.map(|ms| {
         let mut iv = tokio::time::interval(Duration::from_millis(ms.max(1)));
@@ -482,7 +402,7 @@ pub(super) async fn supervise_async(
                 _ = &mut stopping => return Ok(None),
                 control = commands.recv() => {
                     let Some(control) = control else { return Ok(None) };
-                    if let Some(reply) = lp.handle_control(control).await? {
+                    if let Some(reply) = lp.handle_control(control, run).await? {
                         return Ok(Some(reply));
                     }
                 }
@@ -652,7 +572,11 @@ struct LiveLoop<'a> {
 }
 
 impl LiveLoop<'_> {
-    async fn handle_control(&mut self, control: Control) -> io::Result<Option<ControlReply>> {
+    async fn handle_control(
+        &mut self,
+        control: Control,
+        run: &RunInterrupt,
+    ) -> io::Result<Option<ControlReply>> {
         let state = self.status.borrow().state;
         match control {
             Control::Lifecycle { action, reply } => {
@@ -686,6 +610,7 @@ impl LiveLoop<'_> {
                     apply_bridge_drops(c, &self.telemetry);
                     apply_run_counters(c, &self.counters);
                 });
+                run.record_status(&self.status.borrow());
                 let _ = reply.send(Ok(self.status.borrow().clone()));
             }
             Control::UpdateParams {
@@ -724,6 +649,7 @@ impl LiveLoop<'_> {
                             apply_bridge_drops(c, &self.telemetry);
                             apply_run_counters(c, &self.counters);
                         });
+                        run.record_status(&self.status.borrow());
                         let _ = reply.send(Ok(self.status.borrow().clone()));
                     }
                     Ok(Err(cmd_err)) => {
@@ -950,6 +876,7 @@ impl MarketFeedStream {
 #[cfg(test)]
 mod market_tests {
     use super::*;
+    use velo_command::strategy_step::build_bar_type_table;
 
     #[test]
     fn live_bar_selection_distinguishes_prices_and_shares_indicator_periods() {

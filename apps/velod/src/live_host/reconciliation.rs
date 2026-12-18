@@ -44,11 +44,11 @@ impl LiveNodeContext {
         params: &mut Option<Params>,
         quote: Option<QuoteTick>,
     ) -> Result<(), CommandError> {
-        if !self.live_execution_enabled {
+        if !self.venue.live_execution_enabled {
             return Ok(());
         }
-        if let Some(market) = &self.market_gate {
-            let opening = self.opening_gate.as_ref().ok_or_else(|| {
+        if let Some(market) = &self.venue.market_gate {
+            let opening = self.venue.opening_gate.as_ref().ok_or_else(|| {
                 CommandError::new("execution_disconnected", "Missing account opening gate")
             })?;
             let quote = quote.ok_or_else(|| {
@@ -59,8 +59,7 @@ impl LiveNodeContext {
                     opening,
                     params,
                     quote.ts_init,
-                    quote.ts_event,
-                    self.risk_gate.price_freshness_budget(),
+                    self.execution.risk_gate.opening_quote_deadline(&quote),
                 )
                 .map_err(|err| CommandError::new(err.code(), err.to_string()))?;
         }
@@ -77,11 +76,7 @@ impl LiveNodeContext {
         leg_count: usize,
     ) -> Result<(), CommandError> {
         let price_checks = extract_opening_price_checks(orders, params.as_ref(), inst, quote);
-        if self
-            .connection_gate
-            .as_ref()
-            .is_some_and(|g| !g.state().ready)
-        {
+        if self.venue.disconnected() {
             return Err(CommandError::new(
                 "execution_disconnected",
                 "Execution client is disconnected; refusing order submission.",
@@ -91,25 +86,23 @@ impl LiveNodeContext {
             self.bind_opening_quote(params, quote)?;
         }
         let book = self.order_book_freshness(inst.id(), quote);
-        self.risk_gate
+        self.execution
+            .risk_gate
             .admit_with_price_guard(risk, &price_checks, Some(&book), leg_count)
     }
 
     pub async fn reconcile_account_recovery(&self) -> Result<(), String> {
-        let Ok(_guard) = self.reconcile_lock.try_lock() else {
+        let Ok(_guard) = self.execution.reconcile_lock.try_lock() else {
             // A concurrent trigger shares the current attempt, including its
             // failure. Only the recovery loop owns the retry/backoff budget.
-            let _completed = self.reconcile_lock.lock().await;
-            if let Some(error) = self.last_reconcile_error.borrow().clone() {
+            let _completed = self.execution.reconcile_lock.lock().await;
+            if let Some(error) = self.execution.last_reconcile_error.borrow().clone() {
                 return Err(error);
             }
-            if self.live_execution_enabled
-                && self.adapter.is_some()
-                && (self.risk_gate.reconcile_blocking()
-                    || self
-                        .opening_gate
-                        .as_ref()
-                        .is_some_and(|gate| !gate.account_snapshot_current()))
+            if self.venue.live_execution_enabled
+                && self.venue.adapter.is_some()
+                && (self.execution.risk_gate.reconcile_blocking()
+                    || !self.venue.account_snapshot_current())
             {
                 return Err("Account recovery has not completed on this connection".into());
             }
@@ -119,23 +112,27 @@ impl LiveNodeContext {
     }
 
     pub(super) async fn reconcile_account_recovery_if_needed(&self) -> Result<(), String> {
-        let _guard = self.reconcile_lock.lock().await;
-        if !self.risk_gate.reconcile_blocking() {
+        let _guard = self.execution.reconcile_lock.lock().await;
+        if !self.execution.risk_gate.reconcile_blocking() {
             return Ok(());
         }
         self.run_account_recovery_locked().await
     }
 
     async fn run_account_recovery_locked(&self) -> Result<(), String> {
-        if !self.live_execution_enabled || self.adapter.is_none() {
-            self.risk_gate.set_reconcile_blocking(false);
+        if !self.venue.live_execution_enabled || self.venue.adapter.is_none() {
+            self.execution.risk_gate.set_reconcile_blocking(false);
             return Ok(());
         }
-        self.risk_gate.set_reconcile_blocking(true);
+        self.execution.risk_gate.set_reconcile_blocking(true);
         let result = self.sync_reconciled_account().await;
-        self.risk_gate.set_reconcile_blocking(result.is_err());
-        self.risk_gate.sync_to_risk_engine(&self.risk_engine);
-        *self.last_reconcile_error.borrow_mut() = result.as_ref().err().cloned();
+        self.execution
+            .risk_gate
+            .set_reconcile_blocking(result.is_err());
+        self.execution
+            .risk_gate
+            .sync_to_risk_engine(&self.node.risk_engine);
+        *self.execution.last_reconcile_error.borrow_mut() = result.as_ref().err().cloned();
         result
     }
 
@@ -144,7 +141,7 @@ impl LiveNodeContext {
     fn project_resting_partial(&self, report: &OrderStatusReport) -> Result<(), String> {
         let oid = report.venue_order_id;
         let event = {
-            let cache = self.cache.borrow();
+            let cache = self.node.cache.borrow();
             let order = cache
                 .client_order_id(&oid)
                 .and_then(|id| cache.order(id))
@@ -172,10 +169,12 @@ impl LiveNodeContext {
         let Some(OrderEventAny::Filled(fill)) = event else {
             return Err(format!("Cannot restore filled quantity for {oid}"));
         };
-        self.exec_engine
+        self.node
+            .exec_engine
             .borrow_mut()
             .project_reconciliation_fill(&fill);
         if self
+            .node
             .cache
             .borrow()
             .order(&fill.client_order_id)
@@ -200,7 +199,7 @@ impl LiveNodeContext {
         let positions = mass.position_reports();
         let mut flat = std::collections::HashMap::new();
         {
-            let cache = self.cache.borrow();
+            let cache = self.node.cache.borrow();
             for p in cache.positions_open_refs(
                 Some(&self.primary_venue),
                 None,
@@ -231,10 +230,13 @@ impl LiveNodeContext {
             }
         }
         mass.add_position_reports(flat.into_values().collect());
-        let mut manager =
-            ExecutionManager::new(self.clock.clone(), self.cache.clone(), Default::default())?;
-        let result = manager.reconcile_execution_mass_status(mass, &self.exec_engine);
-        let engine = self.exec_engine.borrow();
+        let mut manager = ExecutionManager::new(
+            self.node.clock.clone(),
+            self.node.cache.clone(),
+            Default::default(),
+        )?;
+        let result = manager.reconcile_execution_mass_status(mass, &self.node.exec_engine);
+        let engine = self.node.exec_engine.borrow();
         let client = engine
             .get_client(&mass.client_id)
             .ok_or_else(|| anyhow::anyhow!("Unknown execution client"))?;
@@ -260,6 +262,7 @@ impl LiveNodeContext {
             return Err("Waiting for Nautilus startup reconciliation".into());
         }
         let handle = self
+            .venue
             .adapter
             .as_ref()
             .and_then(|a| a.execution_handle())
@@ -279,7 +282,7 @@ impl LiveNodeContext {
         // Account reports and executions can arrive during the very first
         // network read, before the venue stamps its position snapshot.
         let collection_start = nautilus_core::time::get_atomic_clock_realtime().get_time_ns();
-        let revision = self.execution_revision.get();
+        let revision = self.execution.execution_revision.get();
         let private = gates.private_revision();
         // A plan's terminal event must precede the position snapshot that releases its hold.
         let twaps = self.twap_snapshot().await.map_err(|e| e.message)?;
@@ -304,7 +307,7 @@ impl LiveNodeContext {
                         .await?;
                     let open = snapshot.mass.order_reports();
                     let missing = {
-                        let cache = self.cache.borrow();
+                        let cache = self.node.cache.borrow();
                         cache
                             .orders_open_refs(
                                 Some(&self.primary_venue),
@@ -355,7 +358,7 @@ impl LiveNodeContext {
             }
         };
         let mass = &mut snapshot.mass;
-        if !current() || self.execution_revision.get() != revision {
+        if !current() || self.execution.execution_revision.get() != revision {
             return Err("Execution changed during account recovery, retrying".into());
         }
         if mass.venue != self.primary_venue
@@ -370,6 +373,7 @@ impl LiveNodeContext {
         // A reused startup snapshot can predate this collection. Keep a
         // report newer than either boundary only when all values agree.
         let newer = self
+            .node
             .cache
             .borrow()
             .account(&self.account_id)
@@ -388,7 +392,7 @@ impl LiveNodeContext {
             return Err("Account changed during snapshot collection, retrying".into());
         }
         gates
-            .check_overfilled_positions(&self.cache.borrow(), mass, private)
+            .check_overfilled_positions(&self.node.cache.borrow(), mass, private)
             .map_err(|e| e.to_string())?;
         if !startup {
             self.apply_current_snapshot(mass)
@@ -402,10 +406,10 @@ impl LiveNodeContext {
             self.project_resting_partial(&row)?;
         }
         handle
-            .check_reconnect_cache(&self.cache.borrow(), mass)
+            .check_reconnect_cache(&self.node.cache.borrow(), mass)
             .map_err(|e| e.to_string())?;
         if gates.take_position_discrepancy(
-            &self.cache.borrow(),
+            &self.node.cache.borrow(),
             self.account_id,
             self.primary_venue,
         ) {
@@ -415,7 +419,7 @@ impl LiveNodeContext {
             return Err("Private stream changed during account verification".into());
         }
         {
-            let mut cache = self.cache.borrow_mut();
+            let mut cache = self.node.cache.borrow_mut();
             for &mark in &snapshot.marks {
                 if cache
                     .mark_price(&mark.instrument_id)
@@ -426,12 +430,13 @@ impl LiveNodeContext {
             }
         }
         if newer.is_none() {
-            self.portfolio
+            self.node
+                .portfolio
                 .borrow_mut()
                 .update_account(&snapshot.account);
         }
         {
-            let cache = self.cache.borrow();
+            let cache = self.node.cache.borrow();
             if cache
                 .account(&self.account_id)
                 .is_none_or(|a| a.balances().is_empty())
@@ -445,7 +450,7 @@ impl LiveNodeContext {
             }
             // Replace the quantities, valuation marks and equity of this image
             // together. A later cache event has no authority over its prices.
-            self.risk_gate.sync_verified_account(
+            self.execution.risk_gate.sync_verified_account(
                 &cache,
                 &self.primary_venue,
                 &self.account_id,
@@ -462,7 +467,8 @@ impl LiveNodeContext {
         } else if gates.latest_equity_usdc() != Some(snapshot.equity) {
             return Err("Equity changed during account verification, retrying".into());
         }
-        self.risk_gate
+        self.execution
+            .risk_gate
             .set_liquidation_prices(snapshot.liquidation_prices);
         self.apply_twap_snapshot(twaps);
         if !current() {

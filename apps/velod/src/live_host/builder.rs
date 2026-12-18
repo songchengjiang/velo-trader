@@ -206,10 +206,8 @@ fn finalize_node(builder: LiveNodeBuilder, args: FinalizeArgs) -> anyhow::Result
         }
     };
     let manual_waiters = ManualDeskWaiters::new();
-    if let Err(err) = node.add_strategy(VeloManualDesk::new(
-        manual_waiters.clone(),
-        args.risk_gate.clone(),
-    )) {
+    if let Err(err) = node.add_strategy(VeloManualDesk::new(manual_waiters, args.risk_gate.clone()))
+    {
         node.dispose();
         return Err(err);
     }
@@ -228,41 +226,49 @@ fn finalize_node(builder: LiveNodeBuilder, args: FinalizeArgs) -> anyhow::Result
         trader_id: args.trader_id,
         primary_venue: args.venue,
         account_id: args.account_id,
-        node_handle,
-        controller: Rc::new(RefCell::new(Controller::new(trader.clone(), None))),
-        trader,
-        cache: kernel.cache(),
-        portfolio: kernel.portfolio.clone(),
-        risk_engine: kernel.risk_engine.clone(),
-        exec_engine: kernel.exec_engine.clone(),
-        data_engine: kernel.data_engine.clone(),
-        manual_waiters,
-        state_version: args.risk_gate.state_version(),
-        risk_gate: args.risk_gate,
-        audit_log: args.audit_log,
-        quote_audit: Rc::default(),
-        adapter: args.adapter,
-        connection_gate: args.connection_gate,
-        recovery_gate: args.recovery_gate,
-        opening_gate: args.opening_gate,
-        market_gate: args.market_gate,
-        live_execution_enabled: args.live_execution_enabled,
-        paper_manual_quotes: args.paper_manual_quotes,
-        manual_markets: Default::default(),
-        book_receipts: Default::default(),
-        paper_funding_unsettled: None,
-        reconcile_lock: Rc::new(tokio::sync::Mutex::new(())),
-        twaps: Rc::default(),
-        clock: kernel.clock(),
-        execution_revision: Rc::default(),
-        last_reconcile_error: Rc::new(RefCell::new(None)),
-        fault_orders: Rc::default(),
-        nuke_state: Rc::new(crate::nuke_manager::NukeManagerState::new()),
-        initial_reconcile_grace: INITIAL_RECONCILE_GRACE,
-        startup_deadline: None,
-        nuke_inline_wait: crate::nuke_manager::NUKE_INLINE_WAIT,
-        close_batch_budget: velo_command::protocol::CLOSE_BATCH_DEADLINE_BUDGET,
-        close_receipt_wait: CLOSE_RECEIPT_WAIT,
+        node: Rc::new(super::NautilusHandles {
+            node_handle,
+            controller: Rc::new(RefCell::new(Controller::new(trader, None))),
+            cache: kernel.cache(),
+            portfolio: kernel.portfolio.clone(),
+            risk_engine: kernel.risk_engine.clone(),
+            exec_engine: kernel.exec_engine.clone(),
+            data_engine: kernel.data_engine.clone(),
+            clock: kernel.clock(),
+        }),
+        execution: super::ExecutionControls {
+            state_version: args.risk_gate.state_version(),
+            risk_gate: args.risk_gate,
+            audit_log: args.audit_log,
+            quote_audit: Rc::default(),
+            reconcile_lock: Rc::new(tokio::sync::Mutex::new(())),
+            twaps: Rc::default(),
+            execution_revision: Rc::default(),
+            last_reconcile_error: Rc::new(RefCell::new(None)),
+            fault_orders: Rc::default(),
+            nuke_state: Rc::new(crate::nuke_manager::NukeManagerState::new()),
+        },
+        venue: super::VenueRuntime {
+            adapter: args.adapter,
+            connection_gate: args.connection_gate,
+            recovery_gate: args.recovery_gate,
+            opening_gate: args.opening_gate,
+            market_gate: args.market_gate,
+            live_execution_enabled: args.live_execution_enabled,
+            paper_funding_unsettled: None,
+        },
+        market: Rc::new(super::MarketFeedState {
+            paper_manual_quotes: args.paper_manual_quotes,
+            manual_markets: Default::default(),
+            book_receipts: Default::default(),
+        }),
+        timeouts: super::HostTimeouts {
+            initial_reconcile_grace: INITIAL_RECONCILE_GRACE,
+            startup_deadline: None,
+            nuke_inline_wait: crate::nuke_manager::NUKE_INLINE_WAIT,
+            close_batch_budget: velo_command::protocol::CLOSE_BATCH_DEADLINE_BUDGET,
+            close_receipt_wait: CLOSE_RECEIPT_WAIT,
+        },
     };
     Ok(LiveNodeHost { node, ctx })
 }
@@ -340,19 +346,19 @@ impl LiveNodeHost {
     }
 
     pub fn set_initial_reconcile_grace(&mut self, grace: Duration) {
-        self.ctx.initial_reconcile_grace = grace;
+        self.ctx.timeouts.initial_reconcile_grace = grace;
     }
     pub fn set_startup_deadline(&mut self, deadline: Option<Instant>) {
-        self.ctx.startup_deadline = deadline;
+        self.ctx.timeouts.startup_deadline = deadline;
     }
     pub fn set_nuke_inline_wait(&mut self, wait: Duration) {
-        self.ctx.nuke_inline_wait = wait;
+        self.ctx.timeouts.nuke_inline_wait = wait;
     }
     pub fn set_close_batch_budget(&mut self, budget: Duration) {
-        self.ctx.close_batch_budget = budget;
+        self.ctx.timeouts.close_batch_budget = budget;
     }
     pub fn set_close_receipt_wait(&mut self, wait: Duration) {
-        self.ctx.close_receipt_wait = wait;
+        self.ctx.timeouts.close_receipt_wait = wait;
     }
 
     pub fn build_paper(
@@ -500,7 +506,7 @@ impl LiveNodeHost {
                 paper_manual_quotes: true,
             },
         )?;
-        host.ctx.paper_funding_unsettled = Some(unsettled);
+        host.ctx.venue.paper_funding_unsettled = Some(unsettled);
         Ok(host)
     }
 

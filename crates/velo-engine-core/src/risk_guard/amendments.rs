@@ -1,0 +1,419 @@
+//! Confirmed and pending versions of an order share one conservative reservation.
+//! Only an acknowledgement, fill or withdrawal can release the excess.
+use super::policy::{
+    check_batch_cross, check_market_exposure, check_opening_price_and_spread, check_stp_decimal,
+};
+use super::*;
+use nautilus_core::UUID4;
+
+struct AmendVersion {
+    command: Option<UUID4>,
+    price: Price,
+    leaves: Decimal,
+}
+
+pub(super) struct AmendChain {
+    confirmed: OpenOrderEntry,
+    possible: Vec<AmendVersion>,
+}
+
+impl AmendChain {
+    pub(super) fn max_remaining(&self) -> Decimal {
+        self.possible
+            .iter()
+            .fold(self.confirmed.remaining_qty, |qty, v| qty.max(v.leaves))
+    }
+
+    fn reserved(&self) -> OpenOrderEntry {
+        let mut risk = self.confirmed.clone();
+        for v in &self.possible {
+            risk.notional = risk.notional.max(v.leaves * v.price.as_decimal());
+            risk.price = if risk.side == OrderSide::Buy {
+                risk.price.max(v.price)
+            } else {
+                risk.price.min(v.price)
+            };
+        }
+        risk
+    }
+}
+
+impl GateInner {
+    fn publish_amend(&mut self, cid: &ClientOrderId) {
+        let chain = &self.amendments[cid];
+        let reserve = chain.reserved();
+        if chain.possible.is_empty() {
+            self.amendments.remove(cid);
+        }
+        self.ledger.reserve.insert_open_order(*cid, reserve);
+    }
+
+    pub(super) fn restore_open_order(&mut self, order: &OpenOrderSnapshot) {
+        let cid = order.client_order_id;
+        if let Some(chain) = self.amendments.get_mut(&cid) {
+            let rem = order.remaining_qty.abs();
+            chain.confirmed.price = order.price;
+            chain.confirmed.remaining_qty = rem;
+            chain.confirmed.notional = rem * order.price.as_decimal();
+            self.publish_amend(&cid);
+        } else {
+            self.ledger.reserve.insert_open_order(cid, order.entry());
+        }
+    }
+}
+
+impl VeloRiskGuard {
+    pub fn admit_amend(
+        &self,
+        cid: &ClientOrderId,
+        new_px: Option<Price>,
+        new_qty: Option<Decimal>,
+        book: Option<&OrderBookFreshness>,
+    ) -> Result<(), CommandError> {
+        self.admit_batch_amend(&[(*cid, new_px, new_qty)], book)
+    }
+    pub fn admit_batch_amend(
+        &self,
+        legs: &[(ClientOrderId, Option<Price>, Option<Decimal>)],
+        book: Option<&OrderBookFreshness>,
+    ) -> Result<(), CommandError> {
+        let mut inner = self.inner.lock().unwrap();
+        let mut seen = HashSet::with_capacity(legs.len());
+        for &(cid, ..) in legs {
+            if !seen.insert(cid) {
+                return Err(rerr("invalid_argument", "Duplicate order in BatchModify"));
+            }
+            if !inner.ledger.reserve.open_order_notional.contains_key(&cid) {
+                return Err(rerr(
+                    "order_not_found",
+                    format!("Missing reservation for {cid}"),
+                ));
+            }
+        }
+        let active: Vec<_> = legs
+            .iter()
+            .map(|&(cid, new_px, new_qty)| {
+                let ex = &inner.ledger.reserve.open_order_notional[&cid];
+                // The reservation can contain a more aggressive in-flight price. Only the
+                // confirmed version is a valid source for omitted adapter fields.
+                let confirmed = inner.amendments.get(&cid).map_or(ex, |c| &c.confirmed);
+                let px = new_px.unwrap_or(confirmed.price);
+                let qty = new_qty.unwrap_or(confirmed.remaining_qty);
+                (cid, ex.clone(), px, qty, qty * px.as_decimal())
+            })
+            .collect();
+        if active.is_empty() {
+            return Ok(());
+        }
+        if active.iter().any(|(_, ex, ..)| !ex.reduce_only) {
+            self.expire_liquidation_marks(&mut inner);
+            if inner.recovering() {
+                return Err(rerr(
+                    "recovery_in_progress",
+                    "Account reconciliation is in progress; amends are temporarily blocked",
+                ));
+            }
+            self.maybe_drawdown_halt(&mut inner)?;
+        }
+        let (mut mkt_d, mut strat_d, mut acct_d, mut checks) = (
+            HashMap::new(),
+            HashMap::new(),
+            Decimal::ZERO,
+            Vec::with_capacity(active.len()),
+        );
+        for (_, ex, px, qty, ntl) in &active {
+            if *qty <= Decimal::ZERO || px.raw() <= 0 {
+                return Err(rerr(
+                    "invalid_argument",
+                    "Amend requires positive quantity and price",
+                ));
+            }
+            // Exit orders still need a version and a resting price for STP.
+            if ex.reduce_only {
+                continue;
+            }
+            // An unconfirmed shrink cannot finance a different order.
+            let d = (*ntl - ex.notional).max(Decimal::ZERO);
+            if d > Decimal::ZERO || *qty > ex.remaining_qty {
+                inner.liquidation.check()?;
+            }
+            if ex.strategy_id.is_some_and(|sid| {
+                inner
+                    .config
+                    .per_strategy
+                    .get(sid.as_str())
+                    .is_some_and(|s| s.max_market_exposure.is_some() || s.max_daily_loss.is_some())
+            }) && inner.ledger.unattributed.contains(&ex.instrument_id)
+                && d > Decimal::ZERO
+            {
+                return Err(rerr(
+                    "strategy_position_unattributed",
+                    "Unverified strategy exposure",
+                ));
+            }
+            if inner.paused() && d > Decimal::ZERO {
+                return Err(rerr(
+                    "trading_halted",
+                    "Trading is halted; notional-increasing amends are blocked",
+                ));
+            }
+            if let Some(sid) = ex.strategy_id
+                && inner.strategy_paused(sid.as_str())
+                && d > Decimal::ZERO
+            {
+                return Err(rerr(
+                    "strategy_halted",
+                    format!("Strategy {sid} is halted by risk policy"),
+                ));
+            }
+            if let Some(l) = inner.config.max_order_notional
+                && *ntl > l
+            {
+                return Err(rerr(
+                    "risk_limit_exceeded",
+                    format!("Amended order notional {ntl} exceeds limit {l}"),
+                ));
+            }
+            if let Some(sid) = ex.strategy_id
+                && let Some(l) = inner
+                    .config
+                    .per_strategy
+                    .get(sid.as_str())
+                    .and_then(|s| s.max_order_notional)
+                && *ntl > l
+            {
+                return Err(rerr(
+                    "risk_limit_exceeded",
+                    format!("Strategy {sid} amended order notional {ntl} exceeds limit {l}"),
+                ));
+            }
+            *mkt_d.entry(ex.instrument_id).or_insert(Decimal::ZERO) += d;
+            if let Some(sid) = ex.strategy_id {
+                *strat_d.entry(sid).or_insert(Decimal::ZERO) += d;
+            }
+            acct_d += d;
+            checks.push(OpeningPriceCheck {
+                instrument_id: ex.instrument_id,
+                side: ex.side,
+                quantity: *qty,
+                worst_exec_price: px.as_decimal(),
+                reduce_only: false,
+            });
+        }
+        if let Some(f) = book {
+            check_opening_price_and_spread(
+                &inner.config,
+                inner.price_freshness_budget,
+                &checks,
+                f,
+            )?;
+            if !checks.is_empty()
+                && let Some(q) = f.quote
+            {
+                inner
+                    .ledger
+                    .mark_for_admission(q, active.iter().filter_map(|(_, e, ..)| e.strategy_id));
+            }
+        }
+        for (inst, d) in mkt_d {
+            if d > Decimal::ZERO {
+                check_market_exposure(&inner.config, &inner.ledger, inst, d)?;
+            }
+        }
+        for (sid, d) in strat_d {
+            if d > Decimal::ZERO
+                && let Some(l) = inner
+                    .config
+                    .per_strategy
+                    .get(sid.as_str())
+                    .and_then(|s| s.max_market_exposure)
+            {
+                let p = inner.ledger.strategy_exposure(sid) + d;
+                if p > l {
+                    return Err(rerr(
+                        "risk_limit_exceeded",
+                        format!("Strategy {sid} amended exposure {p} exceeds limit {l}"),
+                    ));
+                }
+            }
+        }
+        if acct_d > Decimal::ZERO
+            && let Some(l) = inner.config.max_account_exposure
+            && inner.ledger.account_exposure() + acct_d > l
+        {
+            return Err(rerr(
+                "risk_limit_exceeded",
+                format!(
+                    "Amended account exposure {} exceeds limit {l}",
+                    inner.ledger.account_exposure() + acct_d
+                ),
+            ));
+        }
+        let removed: Vec<_> = active
+            .iter()
+            .filter_map(|(cid, ..)| {
+                inner
+                    .ledger
+                    .reserve
+                    .remove_open_order(cid)
+                    .map(|o| (*cid, o))
+            })
+            .collect();
+        let stp = (|| {
+            let mut prices = HashMap::new();
+            for (_, ex, px, ..) in &active {
+                check_stp_decimal(&inner.ledger, ex.instrument_id, ex.side, px.as_decimal())?;
+                check_batch_cross(&mut prices, ex.instrument_id, ex.side, px.as_decimal())?;
+            }
+            Ok(())
+        })();
+        for (cid, old) in removed {
+            inner.ledger.reserve.insert_open_order(cid, old);
+        }
+        stp?;
+        let now = self.signals.simulated_time();
+        if !checks.is_empty() && !inner.rates.try_submit(checks.len(), now) {
+            return Err(rerr("order_denied", "Order submit rate limit exceeded"));
+        }
+        if !active.is_empty() {
+            self.publish_change();
+        }
+        for (cid, ex, price, leaves, _) in active {
+            let chain = inner.amendments.entry(cid).or_insert_with(|| AmendChain {
+                confirmed: ex,
+                possible: Vec::new(),
+            });
+            chain.possible.push(AmendVersion {
+                command: None,
+                price,
+                leaves,
+            });
+            let reserve = chain.reserved();
+            inner.ledger.reserve.insert_open_order(cid, reserve);
+        }
+        Ok(())
+    }
+
+    pub fn bind_amend(&self, cid: &ClientOrderId, command: UUID4) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(chain) = inner.amendments.get_mut(cid)
+            && !chain.possible.iter().any(|v| v.command == Some(command))
+            && let Some(v) = chain.possible.iter_mut().find(|v| v.command.is_none())
+        {
+            v.command = Some(command);
+        }
+    }
+
+    pub fn reject_amend(&self, cid: &ClientOrderId, command: Option<UUID4>) {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(chain) = inner.amendments.get_mut(cid) else {
+            return;
+        };
+        let pos = match command {
+            Some(id) => chain.possible.iter().position(|v| v.command == Some(id)),
+            None if chain.possible.len() == 1 => Some(0),
+            None => None,
+        };
+        if let Some(pos) = pos {
+            chain.possible.remove(pos);
+            inner.publish_amend(cid);
+            self.publish_change();
+        }
+    }
+
+    /// A synchronous live send failure rolls back the newest unbound plan.
+    pub fn withdraw_amend(&self, cid: &ClientOrderId) {
+        self.withdraw_unbound(cid, false);
+    }
+
+    /// Simulated amendments on the same order leave their queue in FIFO order.
+    pub(crate) fn withdraw_queued_amend(&self, cid: &ClientOrderId) {
+        self.withdraw_unbound(cid, true);
+    }
+
+    fn withdraw_unbound(&self, cid: &ClientOrderId, oldest: bool) {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(chain) = inner.amendments.get_mut(cid) else {
+            return;
+        };
+        let mut pending = chain
+            .possible
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.command.is_none());
+        if let Some((pos, _)) = if oldest {
+            pending.next()
+        } else {
+            pending.next_back()
+        } {
+            chain.possible.remove(pos);
+            inner.publish_amend(cid);
+            self.publish_change();
+        }
+    }
+
+    pub(super) fn apply_remaining(
+        inner: &mut GateInner,
+        cid: &ClientOrderId,
+        fill_qty: Decimal,
+        closed: bool,
+    ) {
+        if closed {
+            inner.amendments.remove(cid);
+            inner.ledger.reserve.remove_open_order(cid);
+        } else if let Some(chain) = inner.amendments.get_mut(cid) {
+            for v in &mut chain.possible {
+                v.leaves = (v.leaves - fill_qty.abs()).max(Decimal::ZERO);
+            }
+            let ex = &mut chain.confirmed;
+            ex.remaining_qty = (ex.remaining_qty - fill_qty.abs()).max(Decimal::ZERO);
+            ex.notional = ex.remaining_qty * ex.price.as_decimal();
+            inner.publish_amend(cid);
+        } else if let Some(mut e) = inner.ledger.reserve.remove_open_order(cid) {
+            e.remaining_qty = (e.remaining_qty - fill_qty.abs()).max(Decimal::ZERO);
+            if e.remaining_qty > Decimal::ZERO {
+                e.notional = e.remaining_qty * e.price.as_decimal();
+                inner.ledger.reserve.insert_open_order(*cid, e);
+            }
+        }
+    }
+
+    pub fn on_order_updated(
+        &self,
+        cid: &ClientOrderId,
+        command: Option<UUID4>,
+        new_px: Option<Price>,
+        new_qty: Option<Decimal>,
+    ) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(chain) = inner.amendments.get_mut(cid) {
+            let pos = chain.possible.iter().position(|v| {
+                if let (Some(id), Some(bound)) = (command, v.command) {
+                    return id == bound;
+                }
+                new_px.is_none_or(|p| p == v.price) && new_qty.is_none_or(|q| q == v.leaves)
+            });
+            let Some(pos) = pos else { return };
+            let v = &chain.possible[pos];
+            let ex = &mut chain.confirmed;
+            ex.price = new_px.unwrap_or(v.price);
+            ex.remaining_qty = new_qty.unwrap_or(v.leaves).max(Decimal::ZERO);
+            ex.notional = ex.price.as_decimal() * ex.remaining_qty;
+            chain.possible.drain(..=pos);
+            inner.publish_amend(cid);
+            self.publish_change();
+        } else if command.is_none()
+            && let Some(mut e) = inner.ledger.reserve.remove_open_order(cid)
+        {
+            if let Some(px) = new_px {
+                e.price = px;
+            }
+            if let Some(qty) = new_qty {
+                e.remaining_qty = qty.max(Decimal::ZERO);
+            }
+            e.notional = e.remaining_qty * e.price.as_decimal();
+            inner.ledger.reserve.insert_open_order(*cid, e);
+            self.publish_change();
+        }
+    }
+}

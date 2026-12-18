@@ -5,6 +5,9 @@ use nautilus_model::{data::BarType, enums::BookType, identifiers::InstrumentId};
 
 use crate::role_gate::RoleGate;
 
+mod session;
+pub use session::{CompiledSession, SessionConfig, SessionDelivery};
+
 /// Inputs consumed by a strategy instance, including indicator and cache updates.
 #[derive(Clone, Debug)]
 pub struct BridgeSubscriptions {

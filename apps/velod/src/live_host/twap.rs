@@ -15,7 +15,7 @@ use velo_command::{
     command::{Amount, Side, TWAP_MAX_MINUTES, TWAP_MIN_MINUTES, TwapArgs, TwapCmd},
     protocol::{CommandError, ExchangeResult, TwapCancel, TwapHistoryEntry, TwapPlaced},
 };
-use velo_engine_core::risk_guard::{OpeningPriceCheck, ProposedRiskOrder};
+use velo_engine_core::risk_guard::{OpeningPriceCheck, ProposedRiskOrder, quote_budget_remaining};
 use velo_storage::{AuditEvent, AuditRecord};
 use velo_venues::{OrderDenial, VenueError, VenueTwap, VenueTwapRequest};
 
@@ -114,8 +114,7 @@ fn check_quote(
             "Invalid TWAP reference quote",
         ));
     }
-    budget
-        .checked_sub(Duration::from_nanos(now - quote.ts_event.as_u64()))
+    quote_budget_remaining(&quote, now, budget)
         .filter(|left| !left.is_zero())
         .ok_or_else(|| CommandError::new("quote_stale", "TWAP reference quote expired"))
 }
@@ -193,15 +192,15 @@ fn proposed(
 
 impl LiveNodeContext {
     pub(crate) fn twap_in_flight(&self) -> bool {
-        self.twaps.borrow().pending.is_some()
+        self.execution.twaps.borrow().pending.is_some()
     }
 
     pub(crate) fn cancel_pending_twap(&self, scope: Option<InstrumentId>) -> bool {
-        self.twaps.borrow_mut().mark_for_cancel(scope)
+        self.execution.twaps.borrow_mut().mark_for_cancel(scope)
     }
 
     fn require_live_twap(&self) -> Result<(), CommandError> {
-        if !self.live_execution_enabled || self.adapter.is_none() {
+        if !self.venue.live_execution_enabled || self.venue.adapter.is_none() {
             return Err(CommandError::new(
                 "unsupported_venue",
                 "Native TWAP requires a live Hyperliquid account",
@@ -213,7 +212,9 @@ impl LiveNodeContext {
     async fn twap_history(&self) -> Result<Vec<VenueTwap>, CommandError> {
         self.require_live_twap()?;
         venue_query(
-            self.require_adapter()?.query_twap_history(),
+            self.venue
+                .require_adapter(self.primary_venue)?
+                .query_twap_history(),
             "exchange_query_timeout",
             "TWAP history timed out",
         )
@@ -230,7 +231,9 @@ impl LiveNodeContext {
         }
         self.require_live_twap()?;
         let history = venue_query(
-            self.require_adapter()?.query_twap_progress(),
+            self.venue
+                .require_adapter(self.primary_venue)?
+                .query_twap_progress(),
             "exchange_query_timeout",
             "TWAP progress query timed out",
         )
@@ -286,14 +289,14 @@ impl LiveNodeContext {
             return Err(invalid("TWAP duration must be 5 to 10080 whole minutes"));
         }
         self.require_current_account()?;
-        let adapter = self.require_adapter()?;
+        let adapter = self.venue.require_adapter(self.primary_venue)?;
         let handle = adapter.execution_handle().ok_or_else(|| {
             CommandError::new("execution_unavailable", "Missing TWAP execution connection")
         })?;
         let quote = self.query_venue_quote(inst).await?;
         // Serialize admission and binding with account snapshots. Never hold a
         // Cache or TWAP book borrow across the exchange acknowledgement.
-        let _lock = self.reconcile_lock.lock().await;
+        let _lock = self.execution.reconcile_lock.lock().await;
         self.require_current_account()?;
         if self.is_nuke_in_progress() {
             return Err(CommandError::new(
@@ -312,7 +315,8 @@ impl LiveNodeContext {
             quote,
             inst.id(),
             book.now_ns,
-            self.risk_gate
+            self.execution
+                .risk_gate
                 .price_freshness_budget()
                 .unwrap_or(Duration::from_secs(10)),
         )?;
@@ -347,14 +351,16 @@ impl LiveNodeContext {
             .acquire_order_guard(!args.reduce_only)
             .and_then(|guard| guard.with_pre_send_deadline(deadline, OrderDenial::QuoteStale))
             .map_err(|e| venue_err_to_cmd(e.into()))?;
-        self.risk_gate
+        self.execution
+            .risk_gate
             .admit_with_price_guard(&[risk], &[check], Some(&book), 1)?;
-        self.twaps.borrow_mut().pending = Some(PendingTwap {
+        self.execution.twaps.borrow_mut().pending = Some(PendingTwap {
             instrument: inst.id(),
             cancel_on_ack: false,
         });
         let audit = |action: &str, id| {
-            self.audit_log
+            self.execution
+                .audit_log
                 .record(AuditRecord::now(AuditEvent::NativeTwap {
                     action: action.to_owned(),
                     attempt_id: Some(cid.to_string()),
@@ -374,15 +380,15 @@ impl LiveNodeContext {
                 if matches!(err, VenueError::OutcomeUnknown { .. }) {
                     audit("unknown", None);
                 } else {
-                    self.twaps.borrow_mut().pending = None;
-                    self.risk_gate.release(&cid);
+                    self.execution.twaps.borrow_mut().pending = None;
+                    self.execution.risk_gate.release(&cid);
                     audit("rejected", None);
                 }
                 return Err(venue_err_to_cmd(err));
             }
         };
         let canceled_during_submission = {
-            let mut book = self.twaps.borrow_mut();
+            let mut book = self.execution.twaps.borrow_mut();
             book.live.insert(id, (cid, inst.id()));
             book.pending.take().is_some_and(|p| p.cancel_on_ack)
         };
@@ -424,7 +430,7 @@ impl LiveNodeContext {
         if id == 0 {
             return Err(invalid("TWAP ID must be positive"));
         }
-        let local = self.twaps.borrow().live.get(&id).copied();
+        let local = self.execution.twaps.borrow().live.get(&id).copied();
         let matches_market = if let Some((_, instrument)) = local {
             instrument == inst.id()
         } else {
@@ -446,12 +452,14 @@ impl LiveNodeContext {
                 "TWAP belongs to another instrument",
             ));
         }
-        self.risk_gate.admit_cancel(1)?;
-        self.require_adapter()?
+        self.execution.risk_gate.admit_cancel(1)?;
+        self.venue
+            .require_adapter(self.primary_venue)?
             .cancel_twap(inst, id)
             .await
             .map_err(venue_err_to_cmd)?;
-        self.audit_log
+        self.execution
+            .audit_log
             .record(AuditRecord::now(AuditEvent::NativeTwapCancel {
                 instrument_id: inst.id().to_string(),
                 twap_id: id,
@@ -465,7 +473,8 @@ impl LiveNodeContext {
     }
 
     pub(crate) fn tracked_twap_ids(&self, scope: Option<InstrumentId>) -> Vec<u64> {
-        self.twaps
+        self.execution
+            .twaps
             .borrow()
             .live
             .iter()
@@ -476,14 +485,19 @@ impl LiveNodeContext {
     }
 
     fn request_twap_sync(&self) {
-        if let Some(handle) = self.adapter.as_ref().and_then(|a| a.execution_handle()) {
-            self.risk_gate.set_reconcile_blocking(true);
+        if let Some(handle) = self
+            .venue
+            .adapter
+            .as_ref()
+            .and_then(|a| a.execution_handle())
+        {
+            self.execution.risk_gate.set_reconcile_blocking(true);
             handle.gates.account_activity.notify_one();
         }
     }
 
     fn observe_twap_history(&self, history: &[VenueTwap]) {
-        if self.twaps.borrow().changed(history) {
+        if self.execution.twaps.borrow().changed(history) {
             self.request_twap_sync();
         }
     }
@@ -491,8 +505,8 @@ impl LiveNodeContext {
     pub(super) async fn monitor_twaps(&self) {
         loop {
             tokio::time::sleep(Duration::from_secs(6)).await;
-            if self.twaps.borrow().live.is_empty()
-                || self.risk_gate.reconcile_blocking()
+            if self.execution.twaps.borrow().live.is_empty()
+                || self.execution.risk_gate.reconcile_blocking()
                 || self.is_nuke_in_progress()
             {
                 continue;
@@ -508,7 +522,13 @@ impl LiveNodeContext {
         let history = self.twap_history().await?;
         let mut restored = Vec::new();
         for row in history.iter().filter(|t| t.is_active()) {
-            if self.twaps.borrow().live.contains_key(&row.twap_id) {
+            if self
+                .execution
+                .twaps
+                .borrow()
+                .live
+                .contains_key(&row.twap_id)
+            {
                 continue;
             }
             let inst = self.resolve_instrument(&row.coin)?;
@@ -521,7 +541,8 @@ impl LiveNodeContext {
                 quote,
                 inst.id(),
                 book.now_ns,
-                self.risk_gate
+                self.execution
+                    .risk_gate
                     .price_freshness_budget()
                     .unwrap_or(Duration::from_secs(10)),
             )?;
@@ -538,16 +559,16 @@ impl LiveNodeContext {
     }
 
     pub(super) fn apply_twap_snapshot(&self, snapshot: TwapSnapshot) {
-        let mut book = self.twaps.borrow_mut();
+        let mut book = self.execution.twaps.borrow_mut();
         for (id, order) in snapshot.restored {
-            self.risk_gate.restore_native_reservation(&order);
+            self.execution.risk_gate.restore_native_reservation(&order);
             book.live
                 .insert(id, (order.client_order_id, order.instrument_id));
         }
         // Absence from a bounded history is never proof of cancellation.
         for row in snapshot.history.into_iter().filter(|t| !t.is_active()) {
             if let Some((cid, _)) = book.live.remove(&row.twap_id) {
-                self.risk_gate.release(&cid);
+                self.execution.risk_gate.release(&cid);
             }
         }
     }

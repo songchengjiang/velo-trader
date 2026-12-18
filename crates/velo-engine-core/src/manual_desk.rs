@@ -28,7 +28,7 @@ use nautilus_trading::{
 };
 use tokio::sync::oneshot;
 
-use crate::{backtest_strategy_core::order_to_status_report, risk_guard::VeloRiskGuard};
+use crate::{projections::order_to_status_report, risk_guard::VeloRiskGuard};
 
 /// Fixed strategy ID for the permanent manual desk inside `LiveNode`.
 pub const MANUAL_DESK_STRATEGY_ID: &str = "VELO-MANUAL-001";
@@ -394,7 +394,7 @@ impl VeloManualDesk {
         let cache = DataActorNative::cache_rc(self);
         let cache = cache.borrow();
         let order = cache.order(&client_order_id)?;
-        order_to_status_report(&order, order.account_id()?)
+        Some(order_to_status_report(&order, order.account_id()?))
     }
 
     fn cleanup_terminal(&self, client_order_id: &ClientOrderId) {

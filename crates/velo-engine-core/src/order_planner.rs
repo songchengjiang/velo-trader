@@ -3,6 +3,9 @@
 
 use std::str::FromStr;
 
+mod strategy_cache;
+pub use strategy_cache::StrategySizing;
+
 use nautilus_core::{Params, UUID4, UnixNanos};
 use nautilus_model::{
     data::QuoteTick,

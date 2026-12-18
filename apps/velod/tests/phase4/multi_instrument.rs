@@ -479,6 +479,84 @@ fn form_b_dependency_rejects_one_leg_without_masking_or_atomic_rollback() {
 }
 
 #[test]
+fn order_lookup_checks_the_returned_instrument_in_paper_and_backtest() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    dataset(root, &["BTC", "ETH"]);
+    let path = root.join("lookup.ts");
+    fs::write(
+        &path,
+        r#"
+        let sent = false, filled, checked = false;
+        export default {
+            roles: [
+                { name: "leader", permission: "observe", inputs: ["quote"] },
+                { name: "maker", permission: "trade", inputs: ["quote"] }
+            ],
+            on_order_event(ctx, ev) {
+                if (ev.type === "OrderFilled") filled = ev;
+            },
+            on_quote(ctx, q) {
+                if (q.instrument_id !== ctx.roles.maker || checked) return;
+                if (!sent) {
+                    sent = true;
+                    ctx.trade.market({instrument:"maker", side:"BUY", amount:"0.01"});
+                    return;
+                }
+                // Read from a subsequent account frame, after the fill is visible.
+                if (!filled) return;
+                const results = [];
+                for (const id of [filled.client_order_id, filled.venue_order_id]) {
+                    for (const role of ["maker", "leader"]) {
+                        try {
+                            results.push(ctx.query.order(id, role)?.instrument_id);
+                        } catch (e) {
+                            if (e.code === "state_version_unavailable") return;
+                            results.push(e.code);
+                        }
+                    }
+                }
+                checked = true;
+                ctx.log(results.join(","));
+            }
+        };
+    "#,
+    )
+    .unwrap();
+    let expected =
+        "ETH-USD-PERP.HYPERLIQUID,invalid_snapshot,ETH-USD-PERP.HYPERLIQUID,invalid_snapshot";
+    let backtest = run_headless_backtest_json(&[
+        "--data-dir",
+        root.to_str().unwrap(),
+        "--strategy",
+        path.to_str().unwrap(),
+        "--bind",
+        "leader=BTC,maker=ETH",
+        "--from",
+        "59000",
+        "--to",
+        "62000",
+        "--latency-ms",
+        "0",
+    ]);
+    assert_eq!(backtest["strategies"][0]["recent_logs"], json!([expected]));
+
+    let daemon = E2eDaemon::spawn(
+        Environment::Paper,
+        &["--offline"],
+        Some(root),
+        &[("VELO_PAPER_SIM", "1")],
+    );
+    let (_, ev) = daemon.cli("strat start lookup --bind leader=BTC,maker=ETH");
+    let run = ev["result"]["exchange"]["data"][0]["run_id"]
+        .as_str()
+        .unwrap();
+    let status = daemon.strategy_until(run, |s| s["recent_logs"][0].is_string());
+    assert_eq!(status["recent_logs"], json!([expected]));
+    daemon.stop();
+}
+
+#[test]
 fn form_b_query_role_precedence_and_indicator_dependency() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

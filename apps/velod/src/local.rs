@@ -114,7 +114,7 @@ pub async fn run_with_node_exit(
         LocalBackend::OfflinePaperFixture => SupervisorBackend::OfflinePaperFixture,
         LocalBackend::OfflineUnavailable => SupervisorBackend::OfflineUnavailable(environment),
     };
-    let supervisor = Rc::new(VeloStrategySupervisor::new(supervisor_backend));
+    let supervisor = Rc::new(VeloStrategySupervisor::with_history(supervisor_backend).await);
     if let LocalBackend::Live { state } = &backend {
         register_supervisor_emergency_participant(&state.borrow().ctx, &supervisor);
     }
@@ -294,7 +294,7 @@ fn effective_daemon_info(base: &RefCell<DaemonInfo>, backend: &LocalBackend) -> 
         ) && slot.execute_enabled;
         info.execute_enabled = live_venue_exec;
         if live_venue_exec || info.environment == Environment::Paper {
-            let cfg = slot.ctx.risk_gate.config();
+            let cfg = slot.ctx.execution.risk_gate.config();
             info.max_order_notional = cfg.max_order_notional;
             info.max_market_exposure = cfg.max_market_exposure;
             info.max_account_exposure = cfg.max_account_exposure;

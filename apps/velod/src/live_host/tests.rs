@@ -50,13 +50,17 @@ fn live_position_queries_use_nautilus_cache_and_reject_stale_snapshots() {
         .unwrap();
         // Use the live command path without an adapter. Any venue read would fail.
         let ctx = &mut host.ctx;
-        ctx.live_execution_enabled = true;
-        assert!(ctx.adapter.is_none());
+        ctx.venue.live_execution_enabled = true;
+        assert!(ctx.venue.adapter.is_none());
         let inst = velo_replay::default_decoder_for_venue(venue)
             .unwrap()
             .instrument()
             .clone();
-        ctx.cache.borrow_mut().add_instrument(inst.clone()).unwrap();
+        ctx.node
+            .cache
+            .borrow_mut()
+            .add_instrument(inst.clone())
+            .unwrap();
         let id = inst.id();
         let ts = get_atomic_clock_realtime().get_time_ns();
         let fill = |account, key: &str, side, qty| {
@@ -85,7 +89,8 @@ fn live_position_queries_use_nautilus_cache_and_reject_stale_snapshots() {
         };
         let add = |account, key, side, qty| {
             let pos = Position::new(&inst, fill(account, key, side, qty));
-            ctx.cache
+            ctx.node
+                .cache
                 .borrow_mut()
                 .add_position_without_order(&pos, OmsType::Netting)
                 .unwrap();
@@ -117,7 +122,7 @@ fn live_position_queries_use_nautilus_cache_and_reject_stale_snapshots() {
             notional: None,
             is_resting_limit: true,
         };
-        risk.sync_account_from_cache(&ctx.cache.borrow(), &venue, &ctx.account_id)
+        risk.sync_account_from_cache(&ctx.node.cache.borrow(), &venue, &ctx.account_id)
             .unwrap();
         risk.admit(&[proposed(1)]).unwrap();
         risk.release(&proposed(1).client_order_id);
@@ -141,7 +146,7 @@ fn live_position_queries_use_nautilus_cache_and_reject_stale_snapshots() {
             ctx.query_positions_from_cache(Some(id)).unwrap()[0].signed_decimal_qty,
             Decimal::ONE
         );
-        ctx.risk_gate.set_reconcile_blocking(true);
+        ctx.execution.risk_gate.set_reconcile_blocking(true);
         assert_eq!(
             ctx.execute_manual_command(&query, None)
                 .await
@@ -151,12 +156,12 @@ fn live_position_queries_use_nautilus_cache_and_reject_stale_snapshots() {
         );
         assert!(ctx.query_open_orders_from_cache(None).is_err());
         assert!(ctx.query_account_from_cache().is_err());
-        ctx.risk_gate.set_reconcile_blocking(false);
+        ctx.execution.risk_gate.set_reconcile_blocking(false);
         let connection = OrderGate::new(velo_venues::OrderDenial::Disconnected);
         let opening = OrderGate::new(velo_venues::OrderDenial::Recovering);
         opening.bind_account_connection(&connection);
-        ctx.connection_gate = Some(connection.clone());
-        ctx.opening_gate = Some(opening.clone());
+        ctx.venue.connection_gate = Some(connection.clone());
+        ctx.venue.opening_gate = Some(opening.clone());
         connection.open(connection.state().generation);
         assert!(ctx.query_positions_from_cache(None).is_err());
         opening.confirm_account_snapshot(connection.state().generation);
@@ -168,7 +173,7 @@ fn live_position_queries_use_nautilus_cache_and_reject_stale_snapshots() {
         opening.confirm_account_snapshot(connection.state().generation);
         add(ctx.account_id, "4", OrderSide::Sell, 1.0);
         assert!(ctx.query_positions_from_cache(None).unwrap().is_empty());
-        risk.sync_account_from_cache(&ctx.cache.borrow(), &venue, &ctx.account_id)
+        risk.sync_account_from_cache(&ctx.node.cache.borrow(), &venue, &ctx.account_id)
             .unwrap();
         risk.admit(&[proposed(4)]).unwrap();
     });
@@ -202,6 +207,7 @@ fn cached_instrument_query_pages_sorted_markets_and_clamps_out_of_range_page() {
             instrument.id = InstrumentId::new(Symbol::from(symbol.as_str()), venue);
             instrument.raw_symbol = Symbol::from(symbol.as_str());
             host.ctx
+                .node
                 .cache
                 .borrow_mut()
                 .add_instrument(InstrumentAny::CryptoPerpetual(instrument))
@@ -256,14 +262,14 @@ fn recovery_waits_for_joined_retry_before_reporting_ready() {
         .unwrap();
         host.run_hosted(|ctx| async move {
             ctx.wait_until_running(Duration::from_secs(5)).await?;
-            let retry = ctx.reconcile_lock.lock().await;
-            *ctx.last_reconcile_error.borrow_mut() = Some("snapshot failed".into());
-            assert!(!ctx.risk_gate.reconcile_blocking());
+            let retry = ctx.execution.reconcile_lock.lock().await;
+            *ctx.execution.last_reconcile_error.borrow_mut() = Some("snapshot failed".into());
+            assert!(!ctx.execution.risk_gate.reconcile_blocking());
             for status in [ctx.recovery_status(), ctx.recovery_status_async().await] {
                 assert_eq!(status.state, RecoveryState::WaitingForReconciliation);
                 assert_eq!(status.last_error.as_deref(), Some("snapshot failed"));
             }
-            *ctx.last_reconcile_error.borrow_mut() = None;
+            *ctx.execution.last_reconcile_error.borrow_mut() = None;
             drop(retry);
             for status in [ctx.recovery_status(), ctx.recovery_status_async().await] {
                 assert_eq!(status.state, RecoveryState::Ready);
@@ -380,8 +386,13 @@ fn strategy_order_amend_batch_fail_fast_without_http_fallback_when_quote_missing
         let inst = InstrumentAny::CryptoPerpetual(eth_perp);
         host.run_hosted(move |ctx| async move {
             ctx.wait_until_running(Duration::from_secs(5)).await?;
-            ctx.cache.borrow_mut().add_instrument(inst.clone()).unwrap();
-            ctx.risk_gate
+            ctx.node
+                .cache
+                .borrow_mut()
+                .add_instrument(inst.clone())
+                .unwrap();
+            ctx.execution
+                .risk_gate
                 .set_price_freshness_budget(Some(Duration::from_secs(5)));
 
             let strategy_id = StrategyId::from("STRAT-NO-HTTP");
@@ -413,7 +424,8 @@ fn strategy_order_amend_batch_fail_fast_without_http_fallback_when_quote_missing
                 nautilus_core::UUID4::new(),
                 get_atomic_clock_realtime().get_time_ns(),
             ));
-            ctx.cache
+            ctx.node
+                .cache
                 .borrow_mut()
                 .add_order(existing, None, None, false)
                 .unwrap();
@@ -475,7 +487,8 @@ fn strategy_order_amend_batch_fail_fast_without_http_fallback_when_quote_missing
                 .get_time_ns()
                 .as_u64()
                 .saturating_sub(60_000_000_000);
-            ctx.cache
+            ctx.node
+                .cache
                 .borrow_mut()
                 .add_quote(QuoteTick::new(
                     inst.id(),
@@ -538,10 +551,10 @@ fn stateless_execute_kill_switch_halts_freezes_cancels_and_audits() {
         let audit_log = AuditLog::open(&audit_path).unwrap();
         host.run_hosted(move |mut ctx| async move {
             ctx.wait_until_running(Duration::from_secs(5)).await?;
-            ctx.audit_log = audit_log;
+            ctx.execution.audit_log = audit_log;
             let btc_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
             tokio::time::timeout(Duration::from_secs(3), async {
-                while ctx.cache.borrow().quote(&btc_id).is_none() {
+                while ctx.node.cache.borrow().quote(&btc_id).is_none() {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             })
@@ -552,7 +565,8 @@ fn stateless_execute_kill_switch_halts_freezes_cancels_and_audits() {
                 .await
                 .unwrap();
             assert!(
-                !ctx.cache
+                !ctx.node
+                    .cache
                     .borrow()
                     .orders_open(None, None, None, None, None)
                     .is_empty()
@@ -564,14 +578,15 @@ fn stateless_execute_kill_switch_halts_freezes_cancels_and_audits() {
             assert_eq!(report.state, NukeTaskState::CompletedLatched);
             assert!(report.verified_at_ms.is_some());
             assert!(
-                ctx.cache
+                ctx.node
+                    .cache
                     .borrow()
                     .orders_open(None, None, None, None, None)
                     .is_empty()
             );
-            assert!(ctx.risk_gate.is_paused());
+            assert!(ctx.execution.risk_gate.is_paused());
             assert!(!report.canceled_orders.is_empty());
-            let _ = std::mem::replace(&mut ctx.audit_log, AuditLog::noop());
+            let _ = std::mem::replace(&mut ctx.execution.audit_log, AuditLog::noop());
             Ok(())
         })
         .await
@@ -619,7 +634,8 @@ fn submit_pending_fixture(
         nautilus_core::UUID4::new(),
         get_atomic_clock_realtime().get_time_ns(),
     ));
-    ctx.cache
+    ctx.node
+        .cache
         .borrow_mut()
         .add_order(existing, None, None, false)
         .unwrap();
@@ -635,7 +651,11 @@ fn submit_pending_fixture(
         now,
         now,
     ));
-    ctx.cache.borrow_mut().update_order(&submitted).unwrap();
+    ctx.node
+        .cache
+        .borrow_mut()
+        .update_order(&submitted)
+        .unwrap();
 }
 #[test]
 fn nuke_waits_for_submitted_orders_and_cancels_late_ack() {
@@ -662,25 +682,31 @@ fn nuke_waits_for_submitted_orders_and_cancels_late_ack() {
         let audit_log = AuditLog::open(&audit_path).unwrap();
         host.run_hosted(move |mut ctx| async move {
             ctx.wait_until_running(Duration::from_secs(5)).await?;
-            ctx.audit_log = audit_log;
+            ctx.execution.audit_log = audit_log;
             use nautilus_model::events::OrderEventAny;
             let inst = velo_replay::default_decoder_for_venue(venue)
                 .unwrap()
                 .instrument()
                 .clone();
-            ctx.cache.borrow_mut().add_instrument(inst.clone()).unwrap();
+            ctx.node
+                .cache
+                .borrow_mut()
+                .add_instrument(inst.clone())
+                .unwrap();
             let strategy_id = StrategyId::from("STRAT-NO-HTTP");
             let cid = ClientOrderId::from("O-NO-HTTP-1");
             submit_pending_fixture(&ctx, &inst, strategy_id, cid);
             assert_eq!(
-                ctx.cache
+                ctx.node
+                    .cache
                     .borrow()
                     .orders_inflight(None, None, None, None, None)
                     .len(),
                 1
             );
             assert!(
-                ctx.cache
+                ctx.node
+                    .cache
                     .borrow()
                     .orders_open(None, None, None, None, None)
                     .is_empty()
@@ -689,7 +715,8 @@ fn nuke_waits_for_submitted_orders_and_cancels_late_ack() {
                 .await
                 .unwrap();
             assert_eq!(
-                ctx.cache
+                ctx.node
+                    .cache
                     .borrow()
                     .orders_inflight(None, None, None, None, None)
                     .len(),
@@ -710,7 +737,7 @@ fn nuke_waits_for_submitted_orders_and_cancels_late_ack() {
                     .await
                     .expect_err("resume must not disable late cancellation");
                 assert_eq!(err.code, "nuke_in_progress");
-                assert!(ctx.risk_gate.is_paused());
+                assert!(ctx.execution.risk_gate.is_paused());
                 assert!(ctx.latest_nuke_report().unwrap().latched);
             };
             assert_resume_blocked().await;
@@ -727,12 +754,18 @@ fn nuke_waits_for_submitted_orders_and_cancels_late_ack() {
                 now,
                 false,
             );
-            ctx.cache
+            ctx.node
+                .cache
                 .borrow_mut()
                 .update_order(&OrderEventAny::Accepted(ack))
                 .unwrap();
-            ctx.nuke_state
-                .cancel_late_ack(&ctx, strategy_id, inst.id(), cid, ack.venue_order_id);
+            ctx.execution.nuke_state.cancel_late_ack(
+                &ctx,
+                strategy_id,
+                inst.id(),
+                cid,
+                ack.venue_order_id,
+            );
             let latest = ctx.latest_nuke_report().unwrap();
             assert_eq!(latest.canceled_orders[0].status, "cancel_sent");
             assert_eq!(
@@ -754,11 +787,12 @@ fn nuke_waits_for_submitted_orders_and_cancels_late_ack() {
                 Some(ctx.account_id),
                 None,
             );
-            ctx.cache
+            ctx.node
+                .cache
                 .borrow_mut()
                 .update_order(&OrderEventAny::Canceled(canceled))
                 .unwrap();
-            ctx.nuke_state.confirm_late_terminal(&ctx, cid);
+            ctx.execution.nuke_state.confirm_late_terminal(&ctx, cid);
             let done = ctx.latest_nuke_report().unwrap();
             assert_eq!(done.state, NukeTaskState::CompletedLatched);
             assert!(done.verified_at_ms.is_some());
@@ -766,7 +800,7 @@ fn nuke_waits_for_submitted_orders_and_cancels_late_ack() {
             ctx.execute_manual_command(&Command::Resume, None)
                 .await
                 .unwrap();
-            assert!(!ctx.risk_gate.is_paused());
+            assert!(!ctx.execution.risk_gate.is_paused());
             assert!(!ctx.latest_nuke_report().unwrap().latched);
             Ok(())
         })
@@ -804,7 +838,11 @@ fn strategy_fault_tracks_late_and_replaced_ids_until_terminal_without_affecting_
                 .unwrap()
                 .instrument()
                 .clone();
-            ctx.cache.borrow_mut().add_instrument(inst.clone()).unwrap();
+            ctx.node
+                .cache
+                .borrow_mut()
+                .add_instrument(inst.clone())
+                .unwrap();
             let id = StrategyId::from("VELO-FAULT-01");
             let peer = StrategyId::from("VELO-HEALTHY-02");
             let manual = StrategyId::from(crate::manual_desk::MANUAL_DESK_STRATEGY_ID);
@@ -839,7 +877,7 @@ fn strategy_fault_tracks_late_and_replaced_ids_until_terminal_without_affecting_
                 ))
             };
             let apply = |ev: OrderEventAny| {
-                ctx.cache.borrow_mut().update_order(&ev).unwrap();
+                ctx.node.cache.borrow_mut().update_order(&ev).unwrap();
                 ctx.observe_fault_order(&ev);
             };
             ctx.observe_fault_order(&accept(peer, cid));
@@ -880,7 +918,7 @@ fn strategy_fault_tracks_late_and_replaced_ids_until_terminal_without_affecting_
             )));
             assert!(ctx.ensure_fault_cleanup_complete(id).is_ok());
             for (owner, key) in [(peer, other), (manual, desk)] {
-                let cache = ctx.cache.borrow();
+                let cache = ctx.node.cache.borrow();
                 let open = cache.orders_inflight(None, None, Some(&owner), None, None);
                 assert_eq!(open.len(), 1);
                 assert_eq!(open[0].client_order_id(), key);

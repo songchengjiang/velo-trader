@@ -17,7 +17,7 @@ use tokio::{sync::Notify, time::timeout};
 use velo_command::protocol::{BookSnapshotResult, CommandError};
 use velo_venues::OrderGate;
 
-use super::{LiveNodeContext, manual::with_manual_desk};
+use super::{LiveNodeContext, with_manual_desk};
 use crate::manual_desk::ManualMarketUpdate;
 
 const FIRST_TICK_TIMEOUT: Duration = Duration::from_secs(6);
@@ -103,7 +103,8 @@ impl Drop for ManualMarket {
 
 impl LiveNodeContext {
     pub(super) fn manual_market(&self, id: InstrumentId) -> Option<Rc<ManualMarket>> {
-        self.manual_markets
+        self.market
+            .manual_markets
             .borrow()
             .get(&id)
             .and_then(Weak::upgrade)
@@ -119,19 +120,21 @@ impl LiveNodeContext {
         // An existing strategy may own the mark stream. The venue adapter emits
         // changed marks only, so the cache may already hold its current value.
         let mark = if self
+            .node
             .data_engine
             .borrow()
             .subscribed_mark_prices()
             .contains(&id)
         {
-            self.cache.borrow().mark_price(&id).map(|m| m.ts_init)
+            self.node.cache.borrow().mark_price(&id).map(|m| m.ts_init)
         } else {
             None
         };
         let market = Rc::new(ManualMarket {
             instrument_id: id,
-            markets: self.manual_markets.clone(),
+            markets: self.market.manual_markets.clone(),
             gate: self
+                .venue
                 .adapter
                 .as_ref()
                 .and_then(|adapter| adapter.market_gate()),
@@ -142,14 +145,15 @@ impl LiveNodeContext {
         });
         let weak = Rc::downgrade(&market);
         with_manual_desk(|desk| {
-            desk.start_manual_stream(id, self.adapter.is_some(), move |event| {
+            desk.start_manual_stream(id, self.venue.adapter.is_some(), move |event| {
                 if let Some(market) = weak.upgrade() {
                     market.observe(event);
                 }
             });
             Ok(())
         })?;
-        self.manual_markets
+        self.market
+            .manual_markets
             .borrow_mut()
             .insert(id, Rc::downgrade(&market));
         Ok(market)
@@ -160,14 +164,14 @@ impl LiveNodeContext {
         &self,
         inst: &InstrumentAny,
     ) -> Result<QuoteTick, CommandError> {
-        if self.adapter.is_none() {
+        if self.venue.adapter.is_none() {
             return self.cached_quote(inst);
         }
         let market = self.subscribe_manual_market(inst.id())?;
         market
             .wait_for("quote", || {
                 let id = inst.id();
-                let cache = self.cache.borrow();
+                let cache = self.node.cache.borrow();
                 let quote = market
                     .current(&market.quote)
                     .and_then(|_| cache.quote(&id).copied());
@@ -187,7 +191,7 @@ impl LiveNodeContext {
         inst: &InstrumentAny,
         depth: usize,
     ) -> Result<BookSnapshotResult, CommandError> {
-        if self.adapter.is_none() {
+        if self.venue.adapter.is_none() {
             return self.query_book_from_cache(inst, depth);
         }
         let market = self.subscribe_manual_market(inst.id())?;

@@ -47,7 +47,13 @@ fn daily_loss_handles_late_debits_newer_depth_and_same_ms_fills() {
             .await;
             host.run_hosted(move |ctx| async move {
                 ctx.wait_until_running(Duration::from_secs(5)).await?;
-                let handle = ctx.adapter.as_ref().unwrap().execution_handle().unwrap();
+                let handle = ctx
+                    .venue
+                    .adapter
+                    .as_ref()
+                    .unwrap()
+                    .execution_handle()
+                    .unwrap();
                 let inst = ctx.resolve_instrument("BTC").unwrap();
                 let id = inst.id();
                 let _owner = ctx.subscribe_manual_market(id).unwrap();
@@ -231,7 +237,13 @@ fn manual_rest_quote_trips_daily_loss_before_the_first_submission() {
             ctx.wait_until_running(Duration::from_secs(5)).await?;
             let inst = ctx.resolve_instrument("BTC").unwrap();
             let gate = ctx.risk_gate();
-            let handle = ctx.adapter.as_ref().unwrap().execution_handle().unwrap();
+            let handle = ctx
+                .venue
+                .adapter
+                .as_ref()
+                .unwrap()
+                .execution_handle()
+                .unwrap();
             timeout(Duration::from_secs(5), async {
                 while !handle.gates.recovery.state().ready {
                     tokio::time::sleep(Duration::from_millis(5)).await;

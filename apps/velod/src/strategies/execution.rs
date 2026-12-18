@@ -12,14 +12,12 @@ use velo_command::{
     protocol::{
         CommandError, Environment, InstrumentPage, RecoveryState, RecoveryStatus, RiskStatus,
     },
-    strategy::{StrategyQuery, StrategyTrade},
+    strategy::{StrategyQuery, StrategyTrade, normalize_strategy_data},
     strategy_step::{Session, StrategyMarketSnapshot, StrategyTradeAction},
 };
 use velo_engine_core::{
-    backtest_strategy_core::{
-        instrument_to_info, normalize_strategy_data, validate_order_id, validate_query_range,
-    },
     bridge::{DEFAULT_BOOK_SNAPSHOT_DEPTH, capture_book_snapshot},
+    projections::{instrument_to_info, validate_order_id, validate_query_range},
     role_gate::RoleGate,
 };
 use velod::order_planner::{OrderPlanner, PlanContext};
@@ -58,12 +56,12 @@ pub(super) fn initial_market(
         SupervisorBackend::Live { .. } => {
             let slot = backend.live_slot()?;
             let ctx = &slot.ctx;
-            market.freshness = ctx.risk_gate.price_freshness_budget();
-            let connection = ctx.market_gate.as_ref().map(|g| g.state());
+            market.freshness = ctx.execution.risk_gate.price_freshness_budget();
+            let connection = ctx.venue.market_gate.as_ref().map(|g| g.state());
             if connection.is_some_and(|s| !s.ready) {
                 return Ok(market);
             }
-            let cache = ctx.cache.borrow();
+            let cache = ctx.node.cache.borrow();
             for (&id, sub) in session.instrument_table.iter().zip(&session.subscriptions) {
                 let wants_quote = session.roles.is_empty() || sub.quote;
                 if !wants_quote && !sub.book_deltas {
@@ -172,7 +170,7 @@ pub(super) fn execute_strategy_query(
                         Some(remaining),
                     )?),
                     StrategyQuery::Status => serde_json::to_value(ctx.recovery_status()),
-                    StrategyQuery::Risk => serde_json::to_value(ctx.risk_gate.status()),
+                    StrategyQuery::Risk => serde_json::to_value(ctx.execution.risk_gate.status()),
                     _ => unreachable!(),
                 }
             }
@@ -329,8 +327,8 @@ mod tests {
         )
         .unwrap();
         let ctx = &mut host.ctx;
-        ctx.live_execution_enabled = true;
-        assert!(ctx.adapter.is_none());
+        ctx.venue.live_execution_enabled = true;
+        assert!(ctx.venue.adapter.is_none());
         let backend = SupervisorBackend::Live {
             environment: Environment::Testnet,
             state: new_shared_live_state(ctx.clone(), true, None),
@@ -340,12 +338,13 @@ mod tests {
             .instrument()
             .clone()];
         let id = instruments[0].id();
-        ctx.cache
+        ctx.node
+            .cache
             .borrow_mut()
             .add_instrument(instruments[0].clone())
             .unwrap();
         let quote = offline_paper_fixture_default_quote(id);
-        ctx.cache.borrow_mut().add_quote(quote).unwrap();
+        ctx.node.cache.borrow_mut().add_quote(quote).unwrap();
         let seed = initial_market(&backend, &instruments, &Session::all(id)).unwrap();
         assert_eq!(seed.instruments[0].instrument, id);
         assert_eq!(seed.quotes, [quote]);
@@ -353,7 +352,7 @@ mod tests {
         let gate = velo_venues::OrderGate::new(velo_venues::OrderDenial::Disconnected);
         gate.open(gate.state().generation);
         if let SupervisorBackend::Live { state, .. } = &backend {
-            state.borrow_mut().ctx.market_gate = Some(gate);
+            state.borrow_mut().ctx.venue.market_gate = Some(gate);
         }
         let reopened = initial_market(&backend, &instruments, &Session::all(id)).unwrap();
         assert!(reopened.quotes.is_empty() && reopened.books.is_empty());
@@ -391,7 +390,7 @@ mod tests {
             .code,
             "invalid_argument"
         );
-        ctx.risk_gate.set_reconcile_blocking(true);
+        ctx.execution.risk_gate.set_reconcile_blocking(true);
         for q in [
             fills,
             StrategyQuery::Balance { instrument: None },

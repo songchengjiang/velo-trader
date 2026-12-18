@@ -1,12 +1,13 @@
 use super::{
     CALLBACK_TIMEOUT, CONTROL_TIMEOUT,
     driver::{ReadyStrategy, spawn_strategy_for_run},
+    history::HistoryWriter,
     live_loop::supervise_async,
     registry::{
-        Control, ControlAction, ControlReply, ManagedRun, RunBars, RunCounters, RunRegistry,
-        SupervisorBackend, apply_bridge_drops, apply_run_counters, error, instrument_required,
-        is_active, looks_like_run_id, matches_target, select_run, send_control,
-        send_control_request, summarize_runs,
+        Control, ControlAction, ControlReply, ManagedRun, RunBars, RunCounters, RunInterrupt,
+        RunRegistry, SupervisorBackend, apply_bridge_drops, apply_run_counters, error,
+        instrument_required, is_active, looks_like_run_id, matches_target, select_run,
+        send_control, send_control_request, summarize_runs,
     },
 };
 use futures_util::future::join_all;
@@ -38,8 +39,8 @@ use velo_command::{
     strategy_workspace::valid_strategy_name,
 };
 use velo_engine_core::{
-    backtest_strategy_core::bounded_message,
     strategy_staging::{resolve_start_workdir, stage_source},
+    strategy_status::bounded_message,
 };
 use velod::{bridge::BridgeTelemetry, paper_sim::parse_candle_bar_type_with_source};
 
@@ -55,6 +56,13 @@ impl VeloStrategySupervisor {
             backend,
             runs: Rc::default(),
         }
+    }
+
+    pub async fn with_history(backend: SupervisorBackend) -> Self {
+        let history = HistoryWriter::open(&backend).await;
+        let supervisor = Self::new(backend);
+        supervisor.runs.borrow_mut().history = history;
+        supervisor
     }
 
     pub async fn shutdown(&self) {
@@ -82,6 +90,10 @@ impl VeloStrategySupervisor {
             for s in supervisors {
                 s.abort();
             }
+        }
+        let history = self.runs.borrow_mut().history.take();
+        if let Some(history) = history {
+            history.close().await;
         }
     }
 
@@ -502,6 +514,7 @@ impl VeloStrategySupervisor {
                 let (telemetry, counters) =
                     (BridgeTelemetry::default(), Arc::new(RunCounters::default()));
                 let (sup_telemetry, sup_counters) = (telemetry.clone(), Arc::clone(&counters));
+                run.record_start(&initial, &roles, bar_source);
 
                 let supervisor = tokio::task::spawn_local(async move {
                     let outcome = supervise_async(
@@ -524,7 +537,7 @@ impl VeloStrategySupervisor {
                         apply_bridge_drops(c, &sup_telemetry);
                         apply_run_counters(c, &sup_counters);
                     });
-                    finish_run(runs_weak, started, status_tx, outcome);
+                    finish_run(runs_weak, &run, status_tx, outcome);
                 });
 
                 self.runs.borrow_mut().entries.push_front(ManagedRun {
@@ -612,10 +625,11 @@ impl VeloStrategySupervisor {
 
 fn finish_run(
     runs: std::rc::Weak<RefCell<RunRegistry>>,
-    started: u128,
+    run: &RunInterrupt,
     status: watch::Sender<StrategyStatus>,
     outcome: io::Result<Option<ControlReply>>,
 ) {
+    let started = run.started;
     match outcome {
         Ok(reply) => {
             status.send_modify(|c| {
@@ -623,6 +637,7 @@ fn finish_run(
                 c.last_error = None;
             });
             let final_status = status.borrow().clone();
+            run.record_status(&final_status);
             if let Some(runs) = runs.upgrade() {
                 runs.borrow_mut().record_stop(started, &final_status, false);
             }
@@ -635,6 +650,7 @@ fn finish_run(
                 c.state = StrategyState::Faulted;
                 c.last_error = Some(bounded_message(&failure.to_string()));
             });
+            run.record_status(&status.borrow());
             if let Some(runs) = runs.upgrade() {
                 runs.borrow_mut().record_finish(started);
             }

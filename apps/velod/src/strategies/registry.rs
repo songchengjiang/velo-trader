@@ -1,6 +1,6 @@
-use super::{CONTROL_TIMEOUT, MAX_FINISHED_RUNS};
+use super::{CONTROL_TIMEOUT, history::HistoryWriter};
 use crate::local::{LiveBackendSlot, SharedLiveState};
-use nautilus_model::identifiers::InstrumentId;
+use nautilus_model::identifiers::{InstrumentId, StrategyId};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -26,7 +26,8 @@ use velo_command::{
         StrategyState, StrategyStatus,
     },
 };
-use velo_engine_core::backtest_strategy_core::bounded_message;
+use velo_engine_core::strategy_status::bounded_message;
+use velo_storage::run_history::{MAX_FINISHED_RUNS, RunHistory};
 use velod::bridge::BridgeTelemetry;
 
 /// Backend binding a [`VeloStrategySupervisor`] to the active trading engine.
@@ -70,6 +71,7 @@ impl SupervisorBackend {
 
 #[derive(Default)]
 pub(super) struct RunRegistry {
+    pub(super) history: Option<HistoryWriter>,
     pub(super) entries: VecDeque<ManagedRun>,
     pub(super) stopped: VecDeque<StoppedRun>,
     pub(super) finished: VecDeque<u128>,
@@ -82,12 +84,41 @@ pub(super) struct RunRegistry {
 }
 
 pub(super) struct RunInterrupt {
+    history: Weak<watch::Sender<RunHistory>>,
     pub(super) started: u128,
     pub(super) id: String,
     pub(super) generation: u64,
     pub(super) gate: Arc<AtomicU64>,
     pub(super) stop: Arc<AtomicBool>,
     pub(super) wake: Notify,
+}
+
+impl RunInterrupt {
+    pub(super) fn strategy_id(&self) -> StrategyId {
+        StrategyId::from(format!("VELO-STRAT-{}", self.id).as_str())
+    }
+
+    pub(super) fn record_start(
+        &self,
+        status: &StrategyStatus,
+        roles: &[(String, InstrumentId)],
+        source: BarSource,
+    ) {
+        if let Some(history) = self.history.upgrade() {
+            let bindings = roles
+                .iter()
+                .map(|(role, id)| (role.clone(), id.to_string()))
+                .collect();
+            history
+                .send_modify(|h| h.start(status, self.strategy_id().to_string(), bindings, source));
+        }
+    }
+
+    pub(super) fn record_status(&self, status: &StrategyStatus) {
+        if let Some(history) = self.history.upgrade() {
+            history.send_modify(|h| h.update(status));
+        }
+    }
 }
 
 impl RunRegistry {
@@ -105,6 +136,11 @@ impl RunRegistry {
         self.last_started = started;
         self.generation = self.generation.wrapping_add(1);
         let run = Rc::new(RunInterrupt {
+            history: self
+                .history
+                .as_ref()
+                .map(HistoryWriter::downgrade)
+                .unwrap_or_default(),
             started,
             id: format!("{}-{started}", std::process::id()),
             generation: self.generation,

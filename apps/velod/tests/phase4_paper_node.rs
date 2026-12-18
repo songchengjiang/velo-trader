@@ -67,7 +67,7 @@ fn paper_live_node_executes_manual_and_strategy_orders_through_simulated_exec_cl
                     // Wait for fixture data client initial instrument + quote to populate Cache
                     let btc_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
                     timeout(Duration::from_secs(3), async {
-                        while ctx.cache.borrow().quote(&btc_id).is_none() {
+                        while ctx.node.cache.borrow().quote(&btc_id).is_none() {
                             tokio::time::sleep(Duration::from_millis(15)).await;
                         }
                     })
@@ -91,7 +91,7 @@ fn paper_live_node_executes_manual_and_strategy_orders_through_simulated_exec_cl
                         );
                     }
                     assert_eq!(msgbus::exact_subscriber_count_quotes(quote_topic), 1);
-                    assert_eq!(ctx.data_engine.borrow().subscribed_quotes(), [btc_id]);
+                    assert_eq!(ctx.node.data_engine.borrow().subscribed_quotes(), [btc_id]);
 
                     // 2. Verify balance & position reflected in Cache/Portfolio
                     let pos_cmd = Command::parse_repl("query positions").unwrap();
@@ -126,10 +126,11 @@ fn paper_live_node_executes_manual_and_strategy_orders_through_simulated_exec_cl
                         }
                         .with_quote_depth(),
                         driver,
-                        ctx.risk_gate.clone(),
+                        ctx.execution.risk_gate.clone(),
                         BridgeTelemetry::default(),
                     );
-                    ctx.controller
+                    ctx.node
+                        .controller
                         .borrow()
                         .create_strategy(bridge, true)
                         .unwrap();
@@ -197,12 +198,12 @@ fn paper_live_node_executes_manual_and_strategy_orders_through_simulated_exec_cl
                     .expect("Paper strategy did not receive PositionOpened");
                     assert!(opened);
 
-                    ctx.controller.borrow().stop_strategy(&sid).unwrap();
-                    ctx.controller.borrow().remove_strategy(&sid).unwrap();
+                    ctx.node.controller.borrow().stop_strategy(&sid).unwrap();
+                    ctx.node.controller.borrow().remove_strategy(&sid).unwrap();
                     assert_eq!(msgbus::exact_subscriber_count_quotes(quote_topic), 1);
-                    let previous = ctx.cache.borrow().quote(&btc_id).unwrap().ts_init;
+                    let previous = ctx.node.cache.borrow().quote(&btc_id).unwrap().ts_init;
                     timeout(Duration::from_secs(3), async {
-                        while ctx.cache.borrow().quote(&btc_id).unwrap().ts_init == previous {
+                        while ctx.node.cache.borrow().quote(&btc_id).unwrap().ts_init == previous {
                             tokio::time::sleep(Duration::from_millis(15)).await;
                         }
                     })
@@ -261,7 +262,7 @@ async fn check_paper_batch_quote_lifetime(ctx: &LiveNodeContext, btc_id: Instrum
     let (bridge, market_mb) = make_bridge(batch_id, false);
     ctx.attach_strategy(bridge).unwrap();
     assert_eq!(msgbus::exact_subscriber_count_quotes(eth_topic), 0);
-    assert_eq!(ctx.data_engine.borrow().subscribed_quotes(), [btc_id]);
+    assert_eq!(ctx.node.data_engine.borrow().subscribed_quotes(), [btc_id]);
 
     let legs = ["2900", "2800"].map(|price| StrategyBatchOrder::Limit {
         side: OrderSide::Buy,
@@ -281,6 +282,7 @@ async fn check_paper_batch_quote_lifetime(ctx: &LiveNodeContext, btc_id: Instrum
     let (first_id, second_id) = timeout(Duration::from_secs(3), async {
         loop {
             let open: Vec<_> = ctx
+                .node
                 .cache
                 .borrow()
                 .orders_open(None, Some(&eth_id), Some(&batch_id), None, None)
@@ -313,14 +315,14 @@ async fn check_paper_batch_quote_lifetime(ctx: &LiveNodeContext, btc_id: Instrum
     ctx.remove_strategy(&batch_id).unwrap();
     assert_eq!(msgbus::exact_subscriber_count_quotes(eth_topic), 1);
     {
-        let cache = ctx.cache.borrow();
+        let cache = ctx.node.cache.borrow();
         assert!(cache.order(&first_id).unwrap().is_open());
         assert!(cache.order(&second_id).unwrap().is_open());
     }
-    let previous = ctx.cache.borrow().quote(&eth_id).unwrap().ts_init;
+    let previous = ctx.node.cache.borrow().quote(&eth_id).unwrap().ts_init;
     let quote = timeout(Duration::from_secs(3), async {
         loop {
-            let quote = *ctx.cache.borrow().quote(&eth_id).unwrap();
+            let quote = *ctx.node.cache.borrow().quote(&eth_id).unwrap();
             if quote.ts_init > previous {
                 break quote;
             }
@@ -338,12 +340,13 @@ async fn check_paper_batch_quote_lifetime(ctx: &LiveNodeContext, btc_id: Instrum
         ts_init: (quote.ts_init.as_u64() + 1).into(),
         ..quote
     };
-    ctx.data_engine
+    ctx.node
+        .data_engine
         .borrow_mut()
         .process_data(Data::Quote(cross));
     timeout(Duration::from_secs(3), async {
         loop {
-            if ctx.cache.borrow().order(&first_id).unwrap().status() == OrderStatus::Filled {
+            if ctx.node.cache.borrow().order(&first_id).unwrap().status() == OrderStatus::Filled {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -351,14 +354,15 @@ async fn check_paper_batch_quote_lifetime(ctx: &LiveNodeContext, btc_id: Instrum
     })
     .await
     .expect("The resting batch order did not fill after removing its strategy");
-    assert!(ctx.cache.borrow().order(&second_id).unwrap().is_open());
+    assert!(ctx.node.cache.borrow().order(&second_id).unwrap().is_open());
 
     // The BTC observer was removed first. For ETH, release the desk first.
     let observer_id = StrategyId::from("VELO-PAPER-OBSERVER");
     let (observer, observer_mb) = make_bridge(observer_id, true);
     ctx.attach_strategy(observer).unwrap();
     assert_eq!(msgbus::exact_subscriber_count_quotes(eth_topic), 2);
-    ctx.controller
+    ctx.node
+        .controller
         .borrow()
         .stop_strategy(&StrategyId::from(MANUAL_DESK_STRATEGY_ID))
         .unwrap();
@@ -380,7 +384,7 @@ async fn check_paper_batch_quote_lifetime(ctx: &LiveNodeContext, btc_id: Instrum
     .expect("Desk cleanup stopped the ETH observer");
     assert_eq!(update.instrument_id, eth_id);
     timeout(Duration::from_secs(3), async {
-        while ctx.data_engine.borrow().subscribed_quotes() != [eth_id] {
+        while ctx.node.data_engine.borrow().subscribed_quotes() != [eth_id] {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -389,7 +393,7 @@ async fn check_paper_batch_quote_lifetime(ctx: &LiveNodeContext, btc_id: Instrum
     ctx.remove_strategy(&observer_id).unwrap();
     assert_eq!(msgbus::exact_subscriber_count_quotes(eth_topic), 0);
     timeout(Duration::from_secs(3), async {
-        while !ctx.data_engine.borrow().subscribed_quotes().is_empty() {
+        while !ctx.node.data_engine.borrow().subscribed_quotes().is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -434,7 +438,7 @@ fn paper_live_node_with_max_market_exposure_allows_within_limit_and_rejects_over
 
                     let btc_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
                     timeout(Duration::from_secs(3), async {
-                        while ctx.cache.borrow().quote(&btc_id).is_none() {
+                        while ctx.node.cache.borrow().quote(&btc_id).is_none() {
                             tokio::time::sleep(Duration::from_millis(15)).await;
                         }
                     })
@@ -477,10 +481,11 @@ fn paper_live_node_with_max_market_exposure_allows_within_limit_and_rejects_over
                         }
                         .with_quote_depth(),
                         MailboxDriver::new(mb),
-                        ctx.risk_gate.clone(),
+                        ctx.execution.risk_gate.clone(),
                         BridgeTelemetry::default(),
                     );
-                    ctx.controller
+                    ctx.node
+                        .controller
                         .borrow()
                         .create_strategy(bridge, true)
                         .unwrap();
@@ -502,6 +507,7 @@ fn paper_live_node_with_max_market_exposure_allows_within_limit_and_rejects_over
                     let (status, filled_qty, qty) = timeout(Duration::from_secs(3), async {
                         loop {
                             let found = ctx
+                                .node
                                 .cache
                                 .borrow()
                                 .orders(None, Some(&btc_id), Some(&sid), None, None)
@@ -528,8 +534,8 @@ fn paper_live_node_with_max_market_exposure_allows_within_limit_and_rejects_over
                         "expected partial fill < quantity, got filled={filled_qty}, qty={qty}"
                     );
 
-                    ctx.controller.borrow().stop_strategy(&sid).unwrap();
-                    ctx.controller.borrow().remove_strategy(&sid).unwrap();
+                    ctx.node.controller.borrow().stop_strategy(&sid).unwrap();
+                    ctx.node.controller.borrow().remove_strategy(&sid).unwrap();
                     Ok(())
                 })
                 .await
@@ -572,7 +578,7 @@ async fn paper_manual_only_confirms_empty_ask_and_fills_on_a_fresh_quote() {
                 let (startup, btc_quote) = timeout(Duration::from_secs(3), async {
                     loop {
                         let quotes = {
-                            let cache = ctx.cache.borrow();
+                            let cache = ctx.node.cache.borrow();
                             cache.quote(&eth).copied().zip(cache.quote(&btc).copied())
                         };
                         if let Some(quotes) = quotes {
@@ -583,7 +589,7 @@ async fn paper_manual_only_confirms_empty_ask_and_fills_on_a_fresh_quote() {
                 })
                 .await
                 .expect("Paper fixture did not publish its startup quotes");
-                assert!(ctx.data_engine.borrow().subscribed_quotes().is_empty());
+                assert!(ctx.node.data_engine.borrow().subscribed_quotes().is_empty());
 
                 // Freeze fixture timers between commands. The blocking task prevents Tokio
                 // from automatically starting another tick while an order waits for a reply.
@@ -609,7 +615,7 @@ async fn paper_manual_only_confirms_empty_ask_and_fills_on_a_fresh_quote() {
                 assert_eq!(resting.order_status, OrderStatus::Accepted);
                 let deadline = std::time::Instant::now() + Duration::from_secs(2);
                 let current = loop {
-                    let quote = *ctx.cache.borrow().quote(&eth).unwrap();
+                    let quote = *ctx.node.cache.borrow().quote(&eth).unwrap();
                     if quote.ts_init > startup.ts_init {
                         break quote;
                     }
@@ -617,7 +623,7 @@ async fn paper_manual_only_confirms_empty_ask_and_fills_on_a_fresh_quote() {
                     tokio::task::yield_now().await;
                 };
                 assert_eq!(current.ask_price, Price::from("3001.00"));
-                assert_eq!(ctx.data_engine.borrow().subscribed_quotes(), [eth]);
+                assert_eq!(ctx.node.data_engine.borrow().subscribed_quotes(), [eth]);
                 assert_eq!(
                     msgbus::exact_subscriber_count_quotes(get_quotes_topic(eth)),
                     1
@@ -671,7 +677,8 @@ async fn paper_manual_only_confirms_empty_ask_and_fills_on_a_fresh_quote() {
                 fresh_btc.ts_event = stale.ts_init;
                 fresh_btc.ts_init = stale.ts_init;
                 for quote in [current, restamped, stale, fresh_btc] {
-                    ctx.data_engine
+                    ctx.node
+                        .data_engine
                         .borrow_mut()
                         .process_data(Data::Quote(quote));
                     assert_empty().await;
@@ -687,7 +694,8 @@ async fn paper_manual_only_confirms_empty_ask_and_fills_on_a_fresh_quote() {
                     ..resized
                 };
                 for (quote, expected) in [(resized, "5.4000"), (next_event, "5.8000")] {
-                    ctx.data_engine
+                    ctx.node
+                        .data_engine
                         .borrow_mut()
                         .process_data(Data::Quote(quote));
                     let deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -926,7 +934,7 @@ fn paper_multi_instrument_hft_mm_batch_modify_and_modify_chain_fire_and_forget()
                     timeout(Duration::from_secs(3), async {
                         loop {
                             let ok = {
-                                let cache = ctx.cache.borrow();
+                                let cache = ctx.node.cache.borrow();
                                 let p1 = cache.order(&cid1).and_then(|o| o.price());
                                 let p2 = cache.order(&cid2).and_then(|o| o.price());
                                 p1 == Some(Price::from("48200.0"))

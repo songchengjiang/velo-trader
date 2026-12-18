@@ -46,7 +46,13 @@ fn both_legs_settle_and_only_a_matching_snapshot_restores_openings() {
             mock_host(None, false, None, None, false, BookFeedMode::Compact).await;
         host.run_hosted(move |ctx| async move {
             ctx.wait_until_running(Duration::from_secs(5)).await?;
-            let handle = ctx.adapter.as_ref().unwrap().execution_handle().unwrap();
+            let handle = ctx
+                .venue
+                .adapter
+                .as_ref()
+                .unwrap()
+                .execution_handle()
+                .unwrap();
             let gates = &handle.gates;
             let tick = || tokio::time::sleep(Duration::from_millis(5));
             timeout(WAIT, async {
@@ -72,6 +78,7 @@ fn both_legs_settle_and_only_a_matching_snapshot_restores_openings() {
             };
             ctx.execute_manual_command(&buy, None).await.unwrap();
             let id = ctx
+                .node
                 .cache
                 .borrow()
                 .orders_open_refs(None, Some(&btc), None, None, None)[0]
@@ -86,6 +93,7 @@ fn both_legs_settle_and_only_a_matching_snapshot_restores_openings() {
             let total = Decimal::new(1165, 5);
             timeout(WAIT, async {
                 while ctx
+                    .node
                     .cache
                     .borrow()
                     .order(&id)
@@ -106,7 +114,7 @@ fn both_legs_settle_and_only_a_matching_snapshot_restores_openings() {
             assert!(ctx.execute_manual_command(&buy, None).await.is_err());
             assert_eq!(state.next_oid.load(Ordering::SeqCst), before);
             let verify = || {
-                let cache = ctx.cache.borrow();
+                let cache = ctx.node.cache.borrow();
                 let order = cache.order(&id).unwrap();
                 assert!(order.is_closed());
                 assert!(order.leaves_qty().is_zero());

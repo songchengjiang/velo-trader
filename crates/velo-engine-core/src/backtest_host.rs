@@ -47,11 +47,11 @@ pub mod funding;
 use funding::{FundingClock, FundingPlan};
 
 use crate::{
-    backtest_strategy_core::order_to_status_report_at,
     bridge::{
         BacktestStepHandler, BacktestStepHandlerFactory, BridgeSubscriptions, BridgeTelemetry,
         DispatchDelays, ReplayDriver, VeloStrategyBridge,
     },
+    projections::order_to_status_report_at,
     risk_guard::VeloRiskGuard,
 };
 

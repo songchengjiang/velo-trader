@@ -1,6 +1,9 @@
 use super::*;
-use nautilus_core::UnixNanos;
+use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::types::Quantity;
+use nautilus_model::{
+    data::MarkPriceUpdate, enums::TimeInForce, identifiers::TradeId, position::Position,
+};
 use std::sync::atomic::{AtomicBool, Ordering};
 use velo_storage::StrategyRiskLimit;
 
@@ -1266,6 +1269,59 @@ fn enforces_stp_open_orders_exposure_and_per_strategy_limits() {
 }
 
 #[test]
+fn opening_deadline_uses_event_time_and_preserves_admission_boundary() {
+    let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+    let gate = VeloRiskGuard::in_memory();
+    let mut quote = test_book(id, "100.00", "100.01").quote.unwrap();
+    quote.ts_init = UnixNanos::from(108);
+    let budget = Duration::from_nanos(10);
+    gate.set_price_freshness_budget(Some(budget));
+    assert_eq!(
+        gate.opening_quote_deadline(&quote),
+        Some(UnixNanos::from(110))
+    );
+    assert_eq!(
+        quote_budget_remaining(&quote, 108, budget),
+        Some(Duration::from_nanos(2))
+    );
+    assert_eq!(
+        quote_budget_remaining(&quote, 110, budget),
+        Some(Duration::ZERO)
+    );
+    assert_eq!(quote_budget_remaining(&quote, 111, budget), None);
+
+    let check = OpeningPriceCheck {
+        instrument_id: id,
+        side: OrderSide::Buy,
+        quantity: Decimal::ONE,
+        worst_exec_price: quote.ask_price.as_decimal(),
+        reduce_only: false,
+    };
+    let admit = |now| {
+        policy::check_opening_price_and_spread(
+            &gate.config(),
+            gate.price_freshness_budget(),
+            &[check],
+            &OrderBookFreshness::healthy(Some(quote), now),
+        )
+    };
+    assert_eq!(admit(99).unwrap_err().code, "quote_invalid");
+    admit(110).unwrap();
+    assert_eq!(admit(111).unwrap_err().code, "quote_stale");
+
+    // Disabled or unrepresentable deadlines must never wrap into the past.
+    for budget in [
+        None,
+        Some(Duration::MAX),
+        Some(Duration::from_nanos(u64::MAX)),
+    ] {
+        gate.set_price_freshness_budget(budget);
+        assert_eq!(gate.opening_quote_deadline(&quote), None);
+        admit(u64::MAX).unwrap();
+    }
+}
+
+#[test]
 fn rejects_wide_missing_and_expired_books_without_reservation() {
     let gate = VeloRiskGuard::in_memory_with_config(PersistedRiskConfig {
         max_spread_bps: Some(200),
@@ -1895,8 +1951,13 @@ fn complete_account_image_values_offsetting_strategy_positions_together() {
     assert!(!status.per_strategy["STRAT-1"].paused);
 }
 
-#[test]
-fn reconnect_settles_strategy_loss_before_replacing_verified_position_marks() {
+fn cache_opening_fill(
+    cache: &mut Cache,
+    inst: &InstrumentAny,
+    account: AccountId,
+    entry: &ProposedRiskOrder,
+    fill_qty: Quantity,
+) -> OrderFilled {
     use nautilus_model::{
         enums::{LiquiditySide, OmsType, OrderType},
         events::{OrderEventAny, OrderSubmitted},
@@ -1904,36 +1965,19 @@ fn reconnect_settles_strategy_loss_before_replacing_verified_position_marks() {
         orders::limit::LimitOrder,
         types::Currency,
     };
-    let market = "BTC-USD-PERP.HYPERLIQUID";
-    let inst =
-        crate::backtest_host::return_stats_tests::test_perp_instrument(market, Currency::USDC());
-    let id = inst.id();
-    let account = AccountId::from("HYPERLIQUID-001");
     let trader = TraderId::from("TRADER-001");
-    let sid = StrategyId::from("STRAT-1");
-    let entry = prop(
-        "LONG-1",
-        market,
-        Some(sid.as_str()),
-        OrderSide::Buy,
-        "100",
-        "1",
-        false,
-    );
+    let sid = entry.strategy_id.unwrap();
+    let id = inst.id();
     let cid = entry.client_order_id;
-    let mut cache = Cache::default();
-    cache.add_instrument(inst.clone()).unwrap();
-    let qty = Quantity::from("1.0000");
-    let px = Price::from("100.00");
     let ts = UnixNanos::from(1_000_000_000u64);
     let order = LimitOrder::new(
         trader,
         sid,
         id,
         cid,
-        OrderSide::Buy,
-        qty,
-        px,
+        entry.side,
+        Quantity::from_decimal(entry.quantity).unwrap(),
+        entry.price,
         TimeInForce::Gtc,
         None,
         false,
@@ -1973,20 +2017,20 @@ fn reconnect_settles_strategy_loss_before_replacing_verified_position_marks() {
         sid,
         id,
         cid,
-        VenueOrderId::from("1"),
+        VenueOrderId::from(cid.as_str()),
         account,
-        TradeId::from("1"),
-        OrderSide::Buy,
+        TradeId::from(cid.as_str()),
+        entry.side,
         OrderType::Limit,
-        qty,
-        px,
+        fill_qty,
+        entry.price,
         Currency::USDC(),
         LiquiditySide::Maker,
         UUID4::new(),
         ts,
         ts,
         false,
-        Some(PositionId::from("1")),
+        Some(PositionId::from(cid.as_str())),
         None,
         None,
     );
@@ -1994,8 +2038,136 @@ fn reconnect_settles_strategy_loss_before_replacing_verified_position_marks() {
         .update_order(&OrderEventAny::Filled(fill.clone()))
         .unwrap();
     cache
-        .add_position(&Position::new(&inst, fill.clone()), OmsType::Netting)
+        .add_position(&Position::new(inst, fill.clone()), OmsType::Netting)
         .unwrap();
+    fill
+}
+
+#[test]
+fn cold_and_incremental_projections_agree_on_offsetting_owners_and_partial_fills() {
+    use crate::order_planner::StrategySizing;
+    use nautilus_model::types::Currency;
+
+    let market = "BTC-USD-PERP.HYPERLIQUID";
+    let inst =
+        crate::backtest_host::return_stats_tests::test_perp_instrument(market, Currency::USDC());
+    let id = inst.id();
+    let account = AccountId::from("HYPERLIQUID-001");
+    let mut cache = Cache::default();
+    cache.add_instrument(inst.clone()).unwrap();
+    let current = VeloRiskGuard::in_memory();
+    let long = prop(
+        "BUY-1",
+        market,
+        Some("STRAT-1"),
+        OrderSide::Buy,
+        "100.00",
+        "3.0000",
+        false,
+    );
+    let short = prop(
+        "SELL-2",
+        market,
+        Some("STRAT-2"),
+        OrderSide::Sell,
+        "101.00",
+        "1.0000",
+        false,
+    );
+    for entry in [&long, &short] {
+        current.admit(std::slice::from_ref(entry)).unwrap();
+        let fill = cache_opening_fill(&mut cache, &inst, account, entry, Quantity::from("1.0000"));
+        current.on_cached_fill(&cache, &fill);
+        current.on_cached_fill(&cache, &fill);
+    }
+    // Even when the account nets to zero, sizing sees the strategy's short
+    // on both execution paths and never crosses an explicit account boundary.
+    let sizing =
+        |scope| StrategySizing::from_cache(&cache, short.strategy_id.unwrap(), &inst, scope);
+    for scope in [None, Some((id.venue, account))] {
+        let view = sizing(scope);
+        assert_eq!(
+            view.open_position_qty,
+            Some((OrderSide::Sell, Decimal::ONE))
+        );
+        assert_eq!(view.position_id, Some(PositionId::from("SELL-2")));
+    }
+    let other = sizing(Some((id.venue, AccountId::from("HYPERLIQUID-002"))));
+    assert_eq!(other.open_position_qty, None);
+    assert_eq!(other.position_id, None);
+
+    let ts = UnixNanos::from(2_000_000_000u64);
+    cache
+        .add_mark_price(MarkPriceUpdate::new(id, Price::from("105.00"), ts, ts))
+        .unwrap();
+    current.on_mark(id, 105.into(), ts.as_u64());
+
+    // With net zero, only the remaining two lots count at account level.
+    // Both strategy limits must still include their own marked positions.
+    let rebuilt = VeloRiskGuard::in_memory();
+    rebuilt
+        .sync_account_from_cache(&cache, &id.venue, &account)
+        .unwrap();
+    for gate in [&current, &rebuilt] {
+        assert!(gate.has_positions());
+        let inner = gate.inner.lock().unwrap();
+        let view = &inner.ledger;
+        assert!(view.unattributed.is_empty());
+        assert!(view.net_position_qty.is_empty());
+        assert_eq!(view.reserve.open_orders_count, 1);
+        assert_eq!(view.reserve.best_resting_buy(id), Some(long.price));
+        assert_eq!(view.account_exposure(), Decimal::from(200));
+        assert_eq!(view.market_exposure(id), Decimal::from(200));
+        assert_eq!(
+            view.strategy_exposure(long.strategy_id.unwrap()),
+            Decimal::from(305)
+        );
+        assert_eq!(
+            view.strategy_exposure(short.strategy_id.unwrap()),
+            Decimal::from(105)
+        );
+    }
+
+    // Reconciliation must keep an unconfirmed increase separate from the
+    // confirmed native remainder and restore the latter on rejection.
+    let cid = long.client_order_id;
+    current
+        .admit_amend(&cid, None, Some(Decimal::from(4)), None)
+        .unwrap();
+    for _ in 0..2 {
+        current
+            .sync_account_from_cache(&cache, &id.venue, &account)
+            .unwrap();
+        assert_eq!(current.status().total_open_notional, Decimal::from(400));
+    }
+    current.reject_amend(&cid, None);
+    assert_eq!(
+        current.status().total_open_notional,
+        rebuilt.status().total_open_notional
+    );
+}
+
+#[test]
+fn reconnect_settles_strategy_loss_before_replacing_verified_position_marks() {
+    use nautilus_model::types::Currency;
+    let market = "BTC-USD-PERP.HYPERLIQUID";
+    let inst =
+        crate::backtest_host::return_stats_tests::test_perp_instrument(market, Currency::USDC());
+    let id = inst.id();
+    let account = AccountId::from("HYPERLIQUID-001");
+    let sid = StrategyId::from("STRAT-1");
+    let entry = prop(
+        "LONG-1",
+        market,
+        Some(sid.as_str()),
+        OrderSide::Buy,
+        "100.00",
+        "1.0000",
+        false,
+    );
+    let mut cache = Cache::default();
+    cache.add_instrument(inst.clone()).unwrap();
+    let fill = cache_opening_fill(&mut cache, &inst, account, &entry, Quantity::from("1.0000"));
     let ts = UnixNanos::from(2_000_000_000u64);
     let mark = MarkPriceUpdate::new(id, Price::from("89.00"), ts, ts);
     cache.add_mark_price(mark).unwrap();

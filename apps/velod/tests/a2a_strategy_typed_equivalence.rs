@@ -1125,6 +1125,7 @@ async fn recv_accepted_signatures(
             match exec_rx.recv().await {
                 Some(StrategyExecutionEvent::OrderAccepted(ev)) => {
                     let order = ctx
+                        .node
                         .cache
                         .borrow()
                         .order(&ev.client_order_id)
@@ -1302,7 +1303,12 @@ fn check_ts_depth(paper: bool, deltas: bool, feed: BookFeedMode) {
         host.run_hosted(move |ctx| async move {
             ctx.wait_until_running(Duration::from_secs(5)).await?;
             timeout(Duration::from_secs(5), async {
-                while ctx.recovery_gate.as_ref().is_some_and(|g| !g.state().ready) {
+                while ctx
+                    .venue
+                    .recovery_gate
+                    .as_ref()
+                    .is_some_and(|g| !g.state().ready)
+                {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             })
@@ -1538,6 +1544,7 @@ fn check_ts_depth(paper: bool, deltas: bool, feed: BookFeedMode) {
                     timeout(Duration::from_secs(4), async {
                         loop {
                             let done = ctx
+                                .node
                                 .cache
                                 .borrow()
                                 .orders(None, Some(&id), None, None, None)
@@ -1551,7 +1558,7 @@ fn check_ts_depth(paper: bool, deltas: bool, feed: BookFeedMode) {
                         }
                     })
                     .await?;
-                    let cache = ctx.cache.borrow();
+                    let cache = ctx.node.cache.borrow();
                     let orders = cache.orders(None, Some(&id), None, None, None);
                     let order = orders
                         .iter()
@@ -1686,7 +1693,13 @@ fn live_strategy_pauses_revoke_pending_openings_without_affecting_siblings() {
         let (host, _dir, http, ws, _) = mock_live_host(None, false, None, None).await;
         host.run_hosted(move |ctx| async move {
             ctx.wait_until_running(Duration::from_secs(5)).await?;
-            let handle = ctx.adapter.as_ref().unwrap().execution_handle().unwrap();
+            let handle = ctx
+                .venue
+                .adapter
+                .as_ref()
+                .unwrap()
+                .execution_handle()
+                .unwrap();
             let gates = &handle.gates;
             timeout(Duration::from_secs(4), async {
                 while !gates.recovery.state().ready {
@@ -1776,7 +1789,7 @@ fn live_manual_market_queries_follow_websocket_cache_without_http() {
                 timeout(Duration::from_secs(3), async {
                     loop {
                         let ready = {
-                            let cache = ctx.cache.borrow();
+                            let cache = ctx.node.cache.borrow();
                             cache
                                 .quote(&btc)
                                 .is_some_and(|q| q.ask_price.as_decimal() == Decimal::from(ask))
@@ -1830,7 +1843,7 @@ fn live_manual_market_queries_follow_websocket_cache_without_http() {
             }
             // Simulate the market connection changing with the previous ticks
             // still in cache. A mark may precede BBO, or BBO may stay silent.
-            let gate = ctx.adapter.as_ref().unwrap().market_gate().unwrap();
+            let gate = ctx.venue.adapter.as_ref().unwrap().market_gate().unwrap();
             gate.close();
             gate.open(gate.state().generation);
             assert!(
@@ -1877,18 +1890,25 @@ fn live_manual_market_queries_follow_websocket_cache_without_http() {
             assert_eq!(top.bid_price.as_decimal(), Decimal::from(50_011));
             assert_eq!(
                 top.ts_event,
-                ctx.cache.borrow().order_book(&btc).unwrap().ts_last
+                ctx.node.cache.borrow().order_book(&btc).unwrap().ts_last
             );
             assert_eq!(state.book_reads.load(Ordering::Relaxed), 0);
             drop(second);
             timeout(Duration::from_secs(3), async {
-                while ctx.data_engine.borrow().subscribed_quotes().contains(&btc)
+                while ctx
+                    .node
+                    .data_engine
+                    .borrow()
+                    .subscribed_quotes()
+                    .contains(&btc)
                     || ctx
+                        .node
                         .data_engine
                         .borrow()
                         .subscribed_mark_prices()
                         .contains(&btc)
                     || ctx
+                        .node
                         .data_engine
                         .borrow()
                         .subscribed_book_deltas()
@@ -1919,7 +1939,7 @@ fn live_startup_uses_current_positions_even_with_one_sided_fill_history() {
             host.run_hosted(move |ctx| async move {
                 ctx.wait_until_running(Duration::from_secs(5)).await?;
                 let ready = timeout(Duration::from_secs(4), async {
-                    while ctx.risk_gate.reconcile_blocking() {
+                    while ctx.execution.risk_gate.reconcile_blocking() {
                         tokio::time::sleep(Duration::from_millis(10)).await;
                     }
                 })
@@ -1936,7 +1956,7 @@ fn live_startup_uses_current_positions_even_with_one_sided_fill_history() {
                     rows.iter().map(|r| r.signed_decimal_qty).sum::<Decimal>(),
                     expected
                 );
-                let cache = ctx.cache.borrow();
+                let cache = ctx.node.cache.borrow();
                 assert!(cache.client_order_id(&VenueOrderId::from("42")).is_none());
                 let orders =
                     cache.orders_open_refs(None, Some(&btc), None, Some(&ctx.account_id), None);
@@ -1958,7 +1978,7 @@ fn live_startup_uses_current_positions_even_with_one_sided_fill_history() {
                 }
                 assert_eq!(state.order_snapshots.load(Ordering::Relaxed), 1);
                 assert_eq!(state.history_reads.load(Ordering::Relaxed), 0);
-                let status = ctx.risk_gate.status();
+                let status = ctx.execution.risk_gate.status();
                 assert_eq!(status.open_orders_count, orders.len());
                 assert_eq!(status.total_open_notional, Decimal::from(49 * orders.len()));
                 Ok(())
@@ -1980,7 +2000,13 @@ fn private_equity_and_public_quotes_value_the_same_position_once() {
         let (host, _dir, http, ws, state) = mock_live_host(Some("0.001"), false, None, None).await;
         host.run_hosted(move |ctx| async move {
             ctx.wait_until_running(Duration::from_secs(5)).await?;
-            let handle = ctx.adapter.as_ref().unwrap().execution_handle().unwrap();
+            let handle = ctx
+                .venue
+                .adapter
+                .as_ref()
+                .unwrap()
+                .execution_handle()
+                .unwrap();
             timeout(Duration::from_secs(4), async {
                 while !handle.gates.recovery.state().ready {
                     tokio::task::yield_now().await;
@@ -2050,7 +2076,13 @@ fn live_recovery_keeps_a_newer_identical_report_but_blocks_account_changes() {
         let (host, _dir, http, ws, _) = mock_live_host(None, false, None, None).await;
         host.run_hosted(move |ctx| async move {
             ctx.wait_until_running(Duration::from_secs(5)).await?;
-            let handle = ctx.adapter.as_ref().unwrap().execution_handle().unwrap();
+            let handle = ctx
+                .venue
+                .adapter
+                .as_ref()
+                .unwrap()
+                .execution_handle()
+                .unwrap();
             let gates = &handle.gates;
             timeout(Duration::from_secs(4), async {
                 while !gates.recovery.state().ready {
@@ -2079,7 +2111,7 @@ fn live_recovery_keeps_a_newer_identical_report_but_blocks_account_changes() {
                     balance.free = balance.total - balance.locked;
                 }
                 gates.set_latest_equity_usdc(reported_equity);
-                ctx.portfolio.borrow_mut().update_account(&newer);
+                ctx.node.portfolio.borrow_mut().update_account(&newer);
                 let result = recovery.await;
                 if locked || reported_equity != equity {
                     assert!(
@@ -2087,7 +2119,7 @@ fn live_recovery_keeps_a_newer_identical_report_but_blocks_account_changes() {
                             .unwrap_err()
                             .contains("Account changed during snapshot")
                     );
-                    assert!(ctx.risk_gate.reconcile_blocking());
+                    assert!(ctx.execution.risk_gate.reconcile_blocking());
                     assert_eq!(
                         ctx.query_account_from_cache().unwrap_err().code,
                         "recovery_in_progress"
@@ -2115,7 +2147,13 @@ fn live_recovery_rejects_conflicting_private_positions_even_with_unchanged_equit
         let (host, _dir, http, ws, state) = mock_live_host(Some("0.001"), false, None, None).await;
         host.run_hosted(move |ctx| async move {
             ctx.wait_until_running(Duration::from_secs(5)).await?;
-            let handle = ctx.adapter.as_ref().unwrap().execution_handle().unwrap();
+            let handle = ctx
+                .venue
+                .adapter
+                .as_ref()
+                .unwrap()
+                .execution_handle()
+                .unwrap();
             let gates = &handle.gates;
             timeout(Duration::from_secs(4), async {
                 while !gates.recovery.state().ready {
@@ -2150,7 +2188,13 @@ fn live_reconnect_waits_for_private_replay_and_refreshes_once() {
         let (host, _dir, http, ws, state) = mock_live_host(Some("0.001"), true, None, None).await;
         host.run_hosted(move |ctx| async move {
             ctx.wait_until_running(Duration::from_secs(5)).await?;
-            let handle = ctx.adapter.as_ref().unwrap().execution_handle().unwrap();
+            let handle = ctx
+                .venue
+                .adapter
+                .as_ref()
+                .unwrap()
+                .execution_handle()
+                .unwrap();
             let gates = &handle.gates;
             timeout(Duration::from_secs(4), async {
                 while !gates.recovery.state().ready {
@@ -2160,7 +2204,7 @@ fn live_reconnect_waits_for_private_replay_and_refreshes_once() {
             .await?;
             assert_eq!(state.order_snapshots.load(Ordering::Relaxed), 1);
             let old_account = ctx.query_account_from_cache().unwrap();
-            let initial = ctx.risk_gate.status().peak_equity;
+            let initial = ctx.execution.risk_gate.status().peak_equity;
             assert_eq!(initial, Some(Decimal::from(100_000)));
             gates.mark_disconnected();
             gates.set_latest_equity_usdc(Decimal::from(900_000));
@@ -2169,7 +2213,7 @@ fn live_reconnect_waits_for_private_replay_and_refreshes_once() {
                 &old_account,
             );
             tokio::task::yield_now().await;
-            assert_eq!(ctx.risk_gate.status().peak_equity, initial);
+            assert_eq!(ctx.execution.risk_gate.status().peak_equity, initial);
             gates.mark_connected();
             assert!(ctx.query_positions_from_cache(None).is_err());
             assert!(ctx.reconcile_account_recovery().await.is_err());
@@ -2184,8 +2228,8 @@ fn live_reconnect_waits_for_private_replay_and_refreshes_once() {
             .await
             .expect("reconnect did not release account reads");
             assert_eq!(state.order_snapshots.load(Ordering::Relaxed), 2);
-            assert_eq!(ctx.risk_gate.status().peak_equity, initial);
-            assert_eq!(ctx.risk_gate.status().current_equity, initial);
+            assert_eq!(ctx.execution.risk_gate.status().peak_equity, initial);
+            assert_eq!(ctx.execution.risk_gate.status().current_equity, initial);
             let (first, second) = tokio::join!(
                 ctx.reconcile_account_recovery(),
                 ctx.reconcile_account_recovery()
@@ -2194,7 +2238,7 @@ fn live_reconnect_waits_for_private_replay_and_refreshes_once() {
             second.unwrap();
             assert_eq!(state.order_snapshots.load(Ordering::Relaxed), 3);
             assert_eq!(
-                ctx.risk_gate.status().total_open_notional,
+                ctx.execution.risk_gate.status().total_open_notional,
                 Decimal::from(49)
             );
             Ok(())
@@ -2228,7 +2272,13 @@ fn force_close_never_uses_a_cached_position_after_an_incomplete_snapshot_or_disc
                 .await?;
                 assert_eq!(ctx.query_positions_from_cache(None).unwrap().len(), 1);
                 if reason == "account_generation" {
-                    let handle = ctx.adapter.as_ref().unwrap().execution_handle().unwrap();
+                    let handle = ctx
+                        .venue
+                        .adapter
+                        .as_ref()
+                        .unwrap()
+                        .execution_handle()
+                        .unwrap();
                     handle.gates.mark_disconnected();
                 } else if reason == "venue_positions_incomplete" {
                     *state.current_qty.lock().unwrap() = Some("malformed");
@@ -2240,7 +2290,7 @@ fn force_close_never_uses_a_cached_position_after_an_incomplete_snapshot_or_disc
                     .unwrap();
                 assert!(report.close_attempts.is_empty(), "{report:?}");
                 assert_eq!(report.state, NukeTaskState::HaltedForManualReview);
-                assert!(report.latched && ctx.risk_gate.is_paused());
+                assert!(report.latched && ctx.execution.risk_gate.is_paused());
                 assert!(report.verified_at_ms.is_none());
                 assert!(
                     report.failure_reasons.iter().any(|e| e.contains(reason)),
@@ -2299,7 +2349,7 @@ fn force_close_retains_frozen_strategy_owners_until_both_positions_are_flat() {
             ctx.wait_until_running(Duration::from_secs(5)).await?;
             let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
             timeout(Duration::from_secs(3), async {
-                while ctx.cache.borrow().quote(&id).is_none() {
+                while ctx.node.cache.borrow().quote(&id).is_none() {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             }).await?;
@@ -2325,7 +2375,7 @@ fn force_close_retains_frozen_strategy_owners_until_both_positions_are_flat() {
                 }, &btc).unwrap();
             }
             timeout(Duration::from_secs(3), async {
-                while ctx.cache.borrow().positions_open(None,Some(&id),None,None,None).len() != 2 {
+                while ctx.node.cache.borrow().positions_open(None,Some(&id),None,None,None).len() != 2 {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             }).await?;
@@ -2335,7 +2385,7 @@ fn force_close_retains_frozen_strategy_owners_until_both_positions_are_flat() {
             assert_eq!(report.state, NukeTaskState::CompletedLatched, "{report:?}");
             assert_eq!(report.close_attempts.len(), 2);
             assert!(report.residual_positions.is_empty());
-            let cache = ctx.cache.borrow();
+            let cache = ctx.node.cache.borrow();
             assert!(cache.positions_open(None, Some(&id), None, None, None).is_empty());
             for owner in OWNERS {
                 let sid = StrategyId::from(owner);
@@ -2358,7 +2408,13 @@ fn missing_external_order_keeps_reservation_until_terminal_status_and_preserves_
         let (host, _dir, http, ws, state) = mock_live_host(Some("0.001"), true, None, None).await;
         host.run_hosted(move |ctx| async move {
             ctx.wait_until_running(Duration::from_secs(5)).await?;
-            let handle = ctx.adapter.as_ref().unwrap().execution_handle().unwrap();
+            let handle = ctx
+                .venue
+                .adapter
+                .as_ref()
+                .unwrap()
+                .execution_handle()
+                .unwrap();
             let gates = &handle.gates;
             timeout(Duration::from_secs(5), async {
                 while !gates.recovery.state().ready {
@@ -2366,8 +2422,9 @@ fn missing_external_order_keeps_reservation_until_terminal_status_and_preserves_
                 }
             })
             .await?;
-            ctx.risk_gate
-                .set_paused_in_memory(true, Some(&ctx.risk_engine));
+            ctx.execution
+                .risk_gate
+                .set_paused_in_memory(true, Some(&ctx.node.risk_engine));
             gates.mark_disconnected();
             state.missing_order.store(1, Ordering::Release);
             gates.mark_connected();
@@ -2385,7 +2442,7 @@ fn missing_external_order_keeps_reservation_until_terminal_status_and_preserves_
             .await
             .expect("missing order must be checked individually");
             assert_eq!(
-                ctx.risk_gate.status().total_open_notional,
+                ctx.execution.risk_gate.status().total_open_notional,
                 Decimal::from(49)
             );
             assert!(ctx.query_positions_from_cache(None).is_err());
@@ -2397,9 +2454,12 @@ fn missing_external_order_keeps_reservation_until_terminal_status_and_preserves_
             })
             .await;
             assert!(ready.is_ok(), "{:?}", ctx.recovery_status().last_error);
-            assert_eq!(ctx.risk_gate.status().open_orders_count, 0);
-            assert_eq!(ctx.risk_gate.status().total_open_notional, Decimal::ZERO);
-            assert!(ctx.risk_gate.is_paused());
+            assert_eq!(ctx.execution.risk_gate.status().open_orders_count, 0);
+            assert_eq!(
+                ctx.execution.risk_gate.status().total_open_notional,
+                Decimal::ZERO
+            );
+            assert!(ctx.execution.risk_gate.is_paused());
             assert!(!gates.opening.state().ready);
             assert!(state.status_reads.load(Ordering::Relaxed) >= 2);
             assert_eq!(state.history_reads.load(Ordering::Relaxed), 0);
@@ -2418,7 +2478,13 @@ fn reconnect_repairs_external_net_changes_without_replaying_resting_partials() {
         let (host, _dir, http, ws, state) = mock_live_host(Some("0.001"), true, None, None).await;
         host.run_hosted(move |ctx| async move {
             ctx.wait_until_running(Duration::from_secs(5)).await?;
-            let handle = ctx.adapter.as_ref().unwrap().execution_handle().unwrap();
+            let handle = ctx
+                .venue
+                .adapter
+                .as_ref()
+                .unwrap()
+                .execution_handle()
+                .unwrap();
             let gates = &handle.gates;
             timeout(Duration::from_secs(5), async {
                 while !gates.recovery.state().ready {
@@ -2452,10 +2518,10 @@ fn reconnect_repairs_external_net_changes_without_replaying_resting_partials() {
                     .sum();
                 assert_eq!(net, Decimal::from_str_exact(qty).unwrap());
                 assert_eq!(
-                    ctx.risk_gate.status().total_open_notional,
+                    ctx.execution.risk_gate.status().total_open_notional,
                     Decimal::from(49)
                 );
-                assert_eq!(ctx.risk_gate.status().open_orders_count, 1);
+                assert_eq!(ctx.execution.risk_gate.status().open_orders_count, 1);
             }
             assert_eq!(state.order_snapshots.load(Ordering::Relaxed), 7);
             assert_eq!(state.history_reads.load(Ordering::Relaxed), 0);
@@ -2490,7 +2556,12 @@ fn three_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                     while !ctx.is_running() {
                         tokio::time::sleep(Duration::from_millis(20)).await;
                     }
-                    while ctx.recovery_gate.as_ref().is_some_and(|g| !g.state().ready) {
+                    while ctx
+                        .venue
+                        .recovery_gate
+                        .as_ref()
+                        .is_some_and(|g| !g.state().ready)
+                    {
                         tokio::time::sleep(Duration::from_millis(20)).await;
                     }
                 })
@@ -2507,7 +2578,7 @@ fn three_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                     now_ns,
                     now_ns,
                 );
-                let _ = ctx.cache.borrow_mut().add_quote(quote);
+                let _ = ctx.node.cache.borrow_mut().add_quote(quote);
 
                 let sid = StrategyId::from("VELO-A2A-LIVE");
                 let mb = velod::bridge::MarketMailbox::new(vec![btc.id()]);
@@ -2618,6 +2689,7 @@ fn three_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                 .unwrap();
                 timeout(Duration::from_secs(3), async {
                     while ctx
+                        .node
                         .cache
                         .borrow()
                         .positions_open(None, Some(&btc.id()), Some(&sid), None, None)
@@ -2631,8 +2703,9 @@ fn three_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                 while exec_rx.try_recv().is_ok() {}
 
                 // Risk admission: paused blocks opening, allows reduce_only!
-                ctx.risk_gate
-                    .set_paused(true, Some(&ctx.risk_engine))
+                ctx.execution
+                    .risk_gate
+                    .set_paused(true, Some(&ctx.node.risk_engine))
                     .unwrap();
                 let open_while_paused = StrategyTrade::Limit {
                     instrument_id: nautilus_model::identifiers::InstrumentId::from(
@@ -2712,7 +2785,7 @@ fn three_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                 ctx.wait_until_running(Duration::from_secs(5)).await?;
                 let btc_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
                 timeout(Duration::from_secs(3), async {
-                    while ctx.cache.borrow().quote(&btc_id).is_none() {
+                    while ctx.node.cache.borrow().quote(&btc_id).is_none() {
                         tokio::time::sleep(Duration::from_millis(15)).await;
                     }
                 })
@@ -2828,6 +2901,7 @@ fn three_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                 .unwrap();
                 timeout(Duration::from_secs(3), async {
                     while ctx
+                        .node
                         .cache
                         .borrow()
                         .positions_open(None, Some(&btc.id()), Some(&sid), None, None)
@@ -2840,8 +2914,9 @@ fn three_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                 .expect("paper fill did not open strategy position");
                 while exec_rx.try_recv().is_ok() {}
 
-                ctx.risk_gate
-                    .set_paused(true, Some(&ctx.risk_engine))
+                ctx.execution
+                    .risk_gate
+                    .set_paused(true, Some(&ctx.node.risk_engine))
                     .unwrap();
                 let open_while_paused = StrategyTrade::Limit {
                     instrument_id: nautilus_model::identifiers::InstrumentId::from(

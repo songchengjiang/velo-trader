@@ -191,7 +191,7 @@ fn exercise_paper_fault(oom: bool) {
             let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
             let quote = timeout(Duration::from_secs(3), async {
                 loop {
-                    if let Some(q) = ctx.cache.borrow().quote(&id).copied() { break q; }
+                    if let Some(q) = ctx.node.cache.borrow().quote(&id).copied() { break q; }
                     sleep(Duration::from_millis(5)).await;
                 }
             }).await?;
@@ -221,7 +221,7 @@ fn exercise_paper_fault(oom: bool) {
                 let status = timeout(Duration::from_secs(3), faulty.wait_for(|s| s.state == StrategyState::Faulted)).await??;
                 assert!(status.last_error.as_deref().is_some_and(|msg| msg.contains("heap") || msg.contains("OOM")), "{status:?}");
                 assert_eq!(supervisor.runs.borrow().entries[1].status.borrow().state, StrategyState::Running);
-                assert_eq!(ctx.cache.borrow().orders_open(None, None, None, None, None).len(), 1);
+                assert_eq!(ctx.node.cache.borrow().orders_open(None, None, None, None, None).len(), 1);
             }
             let ((), report) = tokio::join!(quote_burst(quote, 128), execute_kill_switch(&ctx, None, true));
             let report = report.unwrap();
@@ -229,7 +229,7 @@ fn exercise_paper_fault(oom: bool) {
             assert_eq!(report.frozen_participants[0].frozen_count, if oom { 1 } else { 2 });
             assert_eq!(report.canceled_orders.len(), 1);
             assert!(report.close_attempts.is_empty());
-            assert!(ctx.cache.borrow().orders_open(None, None, None, None, None).is_empty());
+            assert!(ctx.node.cache.borrow().orders_open(None, None, None, None, None).is_empty());
             timeout(Duration::from_secs(3), async {
                 while supervisor.runs.borrow().entries.len() > usize::from(oom) {
                     tokio::task::yield_now().await;

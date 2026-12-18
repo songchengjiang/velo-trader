@@ -149,7 +149,12 @@ fn strategy_cannot_reduce_an_existing_manual_position() {
         host.run_hosted(move |ctx| async move {
             ctx.wait_until_running(Duration::from_secs(5)).await?;
             timeout(Duration::from_secs(5), async {
-                while ctx.recovery_gate.as_ref().is_some_and(|g| !g.state().ready) {
+                while ctx
+                    .venue
+                    .recovery_gate
+                    .as_ref()
+                    .is_some_and(|g| !g.state().ready)
+                {
                     tokio::task::yield_now().await;
                 }
             })
@@ -158,14 +163,15 @@ fn strategy_cannot_reduce_an_existing_manual_position() {
             let id = btc.id();
             let sid = StrategyId::from("STRAT-CHECK");
             {
-                let cache = ctx.cache.borrow();
+                let cache = ctx.node.cache.borrow();
                 let positions = cache.positions_open_refs(None, Some(&id), None, None, None);
                 assert_eq!(positions.len(), 1);
                 assert_ne!(positions[0].strategy_id, sid);
                 assert_eq!(positions[0].quantity.as_decimal(), Decimal::new(1, 3));
             }
             let now = nautilus_core::time::get_atomic_clock_realtime().get_time_ns();
-            ctx.cache
+            ctx.node
+                .cache
                 .borrow_mut()
                 .add_quote(QuoteTick::new(
                     id,
@@ -214,7 +220,7 @@ fn strategy_cannot_reduce_an_existing_manual_position() {
                     .dispatch_strategy_trade_fire_and_forget(sid, &trade, &btc)
                     .unwrap_err();
                 assert_eq!(err.code, "no_open_position");
-                let cache = ctx.cache.borrow();
+                let cache = ctx.node.cache.borrow();
                 assert_eq!(
                     plan_backtest_trade(sid, &btc, trade, Some(&cache), now.as_u64())
                         .err()

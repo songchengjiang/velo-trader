@@ -30,7 +30,8 @@ struct Target {
 impl LiveNodeContext {
     #[cfg(test)]
     pub(super) fn fault_sent(&self, id: StrategyId, cid: ClientOrderId) -> Option<VenueOrderId> {
-        self.fault_orders
+        self.execution
+            .fault_orders
             .borrow()
             .0
             .get(&id)?
@@ -40,7 +41,7 @@ impl LiveNodeContext {
     }
 
     pub(super) fn ensure_fault_cleanup_complete(&self, id: StrategyId) -> Result<(), CommandError> {
-        if let Some(sweep) = self.fault_orders.borrow().0.get(&id) {
+        if let Some(sweep) = self.execution.fault_orders.borrow().0.get(&id) {
             return Err(CommandError::new(
                 "strategy_cleanup_pending",
                 format!(
@@ -56,13 +57,13 @@ impl LiveNodeContext {
     /// Freeze the target set before sending anything. An unacknowledged order is
     /// retained until its venue ID arrives, including an initially unassigned account.
     pub fn cancel_strategy_orders_on_fault(&self, id: StrategyId, generation: u64) -> usize {
-        if let Some(sweep) = self.fault_orders.borrow().0.get(&id) {
+        if let Some(sweep) = self.execution.fault_orders.borrow().0.get(&id) {
             return sweep.targets.len();
         }
         let mut targets = HashMap::new();
         let mut sends = Vec::new();
         {
-            let cache = self.cache.borrow();
+            let cache = self.node.cache.borrow();
             let venue = Some(&self.primary_venue);
             let owner = Some(&id);
             let orders = cache
@@ -91,7 +92,7 @@ impl LiveNodeContext {
         }
         let count = targets.len();
         if count != 0 {
-            self.fault_orders.borrow_mut().0.insert(
+            self.execution.fault_orders.borrow_mut().0.insert(
                 id,
                 Sweep {
                     generation,
@@ -106,7 +107,7 @@ impl LiveNodeContext {
     }
 
     pub(super) fn observe_fault_order(&self, event: &OrderEventAny) {
-        let mut pending = self.fault_orders.borrow_mut();
+        let mut pending = self.execution.fault_orders.borrow_mut();
         if pending.0.is_empty() {
             return;
         }
@@ -126,7 +127,7 @@ impl LiveNodeContext {
         {
             return;
         }
-        let cache = self.cache.borrow();
+        let cache = self.node.cache.borrow();
         let Some(order) = cache.order(&cid) else {
             return;
         };

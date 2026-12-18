@@ -31,7 +31,11 @@ impl Source {
         ctx.require_current_account().ok()?;
         Some(Self {
             revision: ctx.state_version(),
-            generation: ctx.connection_gate.as_ref().map(|g| g.state().generation),
+            generation: ctx
+                .venue
+                .connection_gate
+                .as_ref()
+                .map(|g| g.state().generation),
         })
     }
 }

@@ -1,0 +1,224 @@
+//! Incremental projection after Nautilus commits an execution.
+use super::*;
+
+impl VeloRiskGuard {
+    /// Nautilus has committed both the order and its position before publishing
+    /// OrderFilled. Refresh this instrument only, including zero after a close.
+    /// A duplicate notification therefore cannot add the fill a second time.
+    pub fn on_cached_fill(&self, cache: &Cache, fill: &OrderFilled) {
+        self.project_fill(cache, fill, false, None);
+    }
+
+    /// True if a new halt or an unprojected execution needs host attention.
+    pub fn on_live_fill(&self, cache: &Cache, fill: &OrderFilled) -> bool {
+        self.on_live_fill_with_quote(cache, fill, None)
+    }
+
+    /// The host supplies a fresh top from the current feed connection. When
+    /// flat, market callbacks have no position to mark before the first fill.
+    pub fn on_live_fill_with_quote(
+        &self,
+        cache: &Cache,
+        fill: &OrderFilled,
+        quote: Option<&QuoteTick>,
+    ) -> bool {
+        self.project_fill(cache, fill, true, quote)
+    }
+
+    fn project_fill(
+        &self,
+        cache: &Cache,
+        fill: &OrderFilled,
+        live: bool,
+        quote: Option<&QuoteTick>,
+    ) -> bool {
+        let id = fill.instrument_id;
+        let cid = &fill.client_order_id;
+        let mut inner = self.inner.lock().unwrap();
+        let verify_fill = live && !inner.recovering() && !fill.reconciliation;
+        let check_recovery = inner.reconcile_blocking
+            && !inner.strategy_state.is_empty()
+            && inner.ledger.day_utc_index == Some(fill.ts_event.as_millis() / 1000 / SECS_PER_DAY);
+        let mut unverified = Vec::new();
+        let view = &mut inner.ledger;
+        let mut net = Decimal::ZERO;
+        let mut owned = HashMap::new();
+        let mut proof = view.owners.remove(&id).unwrap_or_default();
+        let mut current = HashMap::new();
+        for p in cache.positions_open_refs(None, Some(&id), None, Some(&fill.account_id), None) {
+            let qty = p.signed_decimal_qty();
+            net += qty;
+            let mut owner = proof.remove(&p.id).unwrap_or_default();
+            if owner.verify(cache, &p) {
+                *owned.entry(p.strategy_id).or_insert(Decimal::ZERO) += qty;
+            }
+            current.insert(p.id, owner);
+        }
+        if !current.is_empty() {
+            view.owners.insert(id, current);
+        }
+        let previous_net = view.net_position_qty.get(&id).copied().unwrap_or_default();
+        let change = net - previous_net;
+        if verify_fill
+            && (change.abs() != fill.last_qty.as_decimal()
+                || (change > Decimal::ZERO) != (fill.order_side == OrderSide::Buy))
+        {
+            // A repeated callback has no net movement, but the position (even
+            // after a close) already contains its trade. A Filled order alone
+            // proves nothing when Nautilus failed to assign the position.
+            let already_applied = change.is_zero()
+                && fill
+                    .position_id
+                    .as_ref()
+                    .and_then(|id| cache.position(id))
+                    .or_else(|| cache.position_for_order_ref(cid))
+                    .is_some_and(|p| {
+                        p.account_id == fill.account_id
+                            && p.instrument_id == id
+                            && p.trade_ids.contains(&fill.trade_id)
+                    });
+            if !already_applied {
+                inner.reconcile_blocking = true;
+                inner.invalidate_openings();
+                inner.close_opening_gates();
+                self.publish_change();
+                return true;
+            }
+        }
+        let px = if let Some(&mark) = view.position_mark_px.get(&id) {
+            mark
+        } else if verify_fill
+            && !change.is_zero()
+            && let Some(q) = quote
+            && q.instrument_id == id
+            && q.bid_price.raw() > 0
+            && q.ask_price >= q.bid_price
+            && view
+                .last_price_ns
+                .get(&id)
+                .is_none_or(|&ts| q.ts_event.as_u64() >= ts)
+        {
+            view.last_price_ns.insert(id, q.ts_event.as_u64());
+            (q.bid_price.as_decimal() + q.ask_price.as_decimal()) / Decimal::TWO
+        } else {
+            fill.last_px.as_decimal()
+        };
+        view.update_position_qty(id, net, px);
+        if let Some(old) = view.holders.remove(&id) {
+            for sid in old {
+                // Nautilus can project an inferred fill before we receive
+                // the final image. Do not lose the previous owner silently.
+                if check_recovery
+                    && owned.get(&sid) != view.strategy_pos_qty.get(&(sid, id))
+                    && (fill.reconciliation
+                        || sid != fill.strategy_id
+                        || (net - previous_net).abs() != fill.last_qty.as_decimal()
+                        || cache.order(cid).is_none_or(|o| {
+                            o.init_event().reconciliation || o.strategy_id() != sid
+                        }))
+                {
+                    unverified.push(sid);
+                }
+                view.update_strategy_position_qty(sid, id, Decimal::ZERO, px);
+            }
+        }
+        for (sid, qty) in owned {
+            view.update_strategy_position_qty(sid, id, qty, px);
+        }
+        view.refresh_ownership(id);
+        self.publish_change();
+        self.signals.refresh_positions(view);
+        for sid in unverified {
+            if self.unverified_strategy_pnl(&mut inner, sid) {
+                self.checkpoint_changed(&mut inner);
+            }
+        }
+        if net != previous_net {
+            inner.liquidation_quantity_changed(id, net);
+        }
+        let perpetual = (live || !inner.strategy_state.is_empty())
+            && matches!(
+                cache.instrument(&id),
+                Some(InstrumentAny::CryptoPerpetual(_))
+            );
+        let halted =
+            live && perpetual && self.revalue_live_fill(&mut inner, fill, net - previous_net, px);
+        let Some(order) = cache.order(cid) else {
+            return halted;
+        };
+        if order.account_id() != Some(fill.account_id) || order.instrument_id() != id {
+            return halted;
+        }
+        self.record_decision(&mut inner, cid, false);
+        if perpetual
+            && !inner.strategy_state.is_empty()
+            && order.strategy_id() == fill.strategy_id
+            && !order.init_event().reconciliation
+        {
+            self.strategy_fill(&mut inner, fill, net - previous_net, px);
+        }
+        let leaves = order.leaves_qty().as_decimal();
+        let previous = inner
+            .ledger
+            .reserve
+            .open_order_notional
+            .get(cid)
+            .map(|o| o.remaining_qty)
+            .unwrap_or_default();
+        Self::apply_remaining(
+            &mut inner,
+            cid,
+            (previous - leaves).max(Decimal::ZERO),
+            order.is_closed() || leaves.is_zero(),
+        );
+        halted
+    }
+
+    // Offline reference used only by differential fixtures.
+    #[cfg(test)]
+    pub fn on_order_filled(
+        &self,
+        cid: &ClientOrderId,
+        id: InstrumentId,
+        side: OrderSide,
+        fill_qty: Decimal,
+        fill_px: Decimal,
+        closed: bool,
+    ) {
+        let mut inner = self.inner.lock().unwrap();
+        let order_sid = inner
+            .ledger
+            .reserve
+            .open_order_notional
+            .get(cid)
+            .and_then(|e| e.strategy_id);
+        let signed = match side {
+            OrderSide::Buy => fill_qty.abs(),
+            OrderSide::Sell => -fill_qty.abs(),
+        };
+        if !signed.is_zero() {
+            let prev = inner
+                .ledger
+                .net_position_qty
+                .get(&id)
+                .copied()
+                .unwrap_or(Decimal::ZERO);
+            inner.ledger.update_position_qty(id, prev + signed, fill_px);
+            inner.liquidation_quantity_changed(id, prev + signed);
+            if let Some(sid) = order_sid {
+                let sp = inner
+                    .ledger
+                    .strategy_pos_qty
+                    .get(&(sid, id))
+                    .copied()
+                    .unwrap_or(Decimal::ZERO);
+                inner
+                    .ledger
+                    .update_strategy_position_qty(sid, id, sp + signed, fill_px);
+            }
+            inner.ledger.refresh_ownership(id);
+        }
+        self.signals.refresh_positions(&inner.ledger);
+        Self::apply_remaining(&mut inner, cid, fill_qty, closed);
+    }
+}

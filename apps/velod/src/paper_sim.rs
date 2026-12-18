@@ -13,13 +13,11 @@ use std::{
     time::Duration,
 };
 
-use crate::manual_desk::{MANUAL_DESK_STRATEGY_ID, VeloManualDesk};
 use async_trait::async_trait;
 #[cfg(test)]
 use nautilus_backtest::config::SimulatedVenueConfig as NautilusSimulatedVenueConfig;
 use nautilus_backtest::{exchange::SimulatedExchange, execution_client::BacktestExecutionClient};
 use nautilus_common::{
-    actor::registry::try_get_actor_unchecked,
     cache::{Cache, CacheView},
     clients::{DataClient, ExecutionClient},
     clock::{Clock, VirtualClock},
@@ -60,7 +58,6 @@ use nautilus_model::{
 };
 use rust_decimal::Decimal;
 use tokio::task::JoinHandle;
-use ustr::Ustr;
 use velo_command::{manifest::BarSource, protocol::CommandError};
 use velo_engine_core::backtest_host::funding::{FundingClock, FundingWindow};
 use velo_venues::SimulatedVenueConfig as VeloSimulatedVenueConfig;
@@ -501,12 +498,12 @@ impl LiveSimulatedPaperClient {
     }
 
     fn schedule_submission_flush(&self, instrument_id: InstrumentId, ts: UnixNanos) {
-        if let Some(mut desk) =
-            try_get_actor_unchecked::<VeloManualDesk>(&Ustr::from(MANUAL_DESK_STRATEGY_ID))
-            && desk.is_running()
-        {
-            desk.pin_paper_quotes(instrument_id);
-        }
+        let _ = crate::live_host::with_manual_desk(|desk| {
+            if desk.is_running() {
+                desk.pin_paper_quotes(instrument_id);
+            }
+            Ok(())
+        });
         self.schedule_flush(Some(instrument_id), ts, self.delays_ms[0]);
     }
 
