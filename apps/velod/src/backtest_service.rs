@@ -1,12 +1,11 @@
 //! Dedicated backtest-only IPC listener. No LiveNode, credentials or venue adapters.
 use sha2::{Digest, Sha256};
 use std::{
-    cell::RefCell,
-    collections::HashSet,
+    collections::{HashMap, HashSet, VecDeque},
     io::{self, Write},
     rc::Rc,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -35,12 +34,99 @@ pub fn run(idle_secs: u64) -> io::Result<()> {
     rt.shutdown_timeout(DRAIN_TIMEOUT);
     result
 }
+// Limit disconnected workers as well as open pipes. A session with any
+// active job is pinned. Only idle sessions compete for rotation, in order
+// of last completion. Inside a session the last 256 terminal IDs are kept.
+const MAX_ACTIVE: usize = 64;
+const MAX_SESSIONS: usize = 256;
+const HISTORY_PER_SESSION: usize = 256;
+
+#[derive(Default, Debug)]
+struct SessionHistory {
+    active: HashSet<u64>,
+    finished: VecDeque<u64>,
+}
+
+#[derive(Default, Debug)]
+struct JobHistory {
+    sessions: HashMap<String, SessionHistory>,
+    idle: VecDeque<String>,
+    active: usize,
+}
+
+#[derive(Debug)]
+struct JobTicket {
+    history: Arc<Mutex<JobHistory>>,
+    session: String,
+    id: u64,
+}
+
+impl JobTicket {
+    // No await between checking the key, reserving resources and publishing
+    // admission. Refusal must neither consume an ID nor evict an idle session.
+    fn admit<T>(
+        history: &Arc<Mutex<JobHistory>>,
+        session: &str,
+        id: u64,
+        reserve: impl FnOnce() -> Result<T, String>,
+    ) -> Result<(Arc<Self>, T), String> {
+        let mut jobs = history.lock().unwrap();
+        if let Some(s) = jobs.sessions.get(session)
+            && (s.active.contains(&id) || s.finished.contains(&id))
+        {
+            return Err("Duplicate backtest request".into());
+        }
+        if jobs.active >= MAX_ACTIVE {
+            return Err("Backtest active job capacity exhausted".into());
+        }
+        let lease = reserve()?;
+        if !jobs.sessions.contains_key(session) && jobs.sessions.len() == MAX_SESSIONS {
+            // MAX_SESSIONS > MAX_ACTIVE guarantees an idle victim.
+            let oldest = jobs.idle.pop_front().expect("idle session");
+            jobs.sessions.remove(&oldest);
+        }
+        jobs.idle.retain(|name| name != session);
+        jobs.sessions
+            .entry(session.into())
+            .or_default()
+            .active
+            .insert(id);
+        jobs.active += 1;
+        Ok((
+            Arc::new(Self {
+                history: history.clone(),
+                session: session.into(),
+                id,
+            }),
+            lease,
+        ))
+    }
+}
+
+impl Drop for JobTicket {
+    fn drop(&mut self) {
+        // Last owner wins even after EOF, failed Accepted/terminal write,
+        // detached blocking work, cancellation, timeout, or worker panic.
+        let mut jobs = self.history.lock().unwrap();
+        let s = jobs.sessions.get_mut(&self.session).unwrap();
+        s.active.remove(&self.id);
+        if s.finished.len() == HISTORY_PER_SESSION {
+            s.finished.pop_front();
+        }
+        s.finished.push_back(self.id);
+        if s.active.is_empty() {
+            jobs.idle.push_back(self.session.clone());
+        }
+        jobs.active -= 1;
+    }
+}
+
 struct State {
     info: DaemonInfo,
     shutdown: watch::Sender<bool>,
     permits: Arc<Semaphore>,
     workers: Arc<velo_backtest::WorkerBudget>,
-    seen: RefCell<HashSet<(String, u64)>>,
+    history: Arc<Mutex<JobHistory>>,
 }
 async fn serve(idle_secs: u64, workers: Arc<velo_backtest::WorkerBudget>) -> io::Result<()> {
     let job_slots = workers.job_slots();
@@ -69,7 +155,7 @@ async fn serve(idle_secs: u64, workers: Arc<velo_backtest::WorkerBudget>) -> io:
         shutdown,
         permits: Arc::new(Semaphore::new(job_slots)),
         workers,
-        seen: RefCell::default(),
+        history: Arc::default(),
     });
     let mut connections = JoinSet::new();
     let mut last = Instant::now();
@@ -85,7 +171,7 @@ async fn serve(idle_secs: u64, workers: Arc<velo_backtest::WorkerBudget>) -> io:
                 if idle_secs>0 && last.elapsed()>=Duration::from_secs(idle_secs){break}
             }
             _=connections.join_next(),if !connections.is_empty()=>{last=Instant::now();}
-            conn=listener.accept(),if connections.len()<64=>{
+            conn=listener.accept(),if connections.len()<MAX_ACTIVE=>{
                 let stream=conn?;
                 let shared=state.clone();
                 connections.spawn_local(async move{let _=session(stream,shared).await;});
@@ -174,18 +260,16 @@ async fn session(mut stream: LocalConnection, state: Rc<State>) -> io::Result<()
     }
     // Even queued requests retain their arguments and a duplex session. Hold
     // its charge through both pipe drain and worker exit (including EOF).
-    let memory = match state.workers.reserve_session(&request, EXPORT_QUEUE) {
-        Ok(lease) => Arc::new(lease),
-        Err(e) => return send(&mut stream, &reject(&e)).await,
-    };
-    let full = state.seen.borrow().len() >= 65536;
-    if full || !state.seen.borrow_mut().insert((request.session_id, job_id)) {
-        return send(
-            &mut stream,
-            &reject("Duplicate request or session history full"),
-        )
-        .await;
-    }
+    let (ticket, memory) =
+        match JobTicket::admit(&state.history, &request.session_id, job_id, || {
+            state
+                .workers
+                .reserve_session(&request, EXPORT_QUEUE)
+                .map(Arc::new)
+        }) {
+            Ok(admitted) => admitted,
+            Err(e) => return send(&mut stream, &reject(&e)).await,
+        };
     send(&mut stream, &JobEvent::BacktestAccepted { job_id }).await?;
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (tx, mut events) = mpsc::channel(EXPORT_QUEUE);
@@ -195,6 +279,7 @@ async fn session(mut stream: LocalConnection, state: Rc<State>) -> io::Result<()
     let permits = state.permits.clone();
     let workers = state.workers.clone();
     let worker_memory = memory.clone();
+    let worker_ticket = ticket.clone();
     let mut worker = tokio::task::spawn(async move {
         let admission = permits.acquire_owned();
         tokio::pin!(admission);
@@ -209,6 +294,7 @@ async fn session(mut stream: LocalConnection, state: Rc<State>) -> io::Result<()
         }
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            let _ticket = worker_ticket;
             let _memory = worker_memory;
             let mut out = ChunkWriter::new(&tx, job_id, StreamKind::Report, &job_stop);
             let mut csv = ChunkWriter::new(&tx, job_id, StreamKind::Trades, &job_stop);
@@ -400,6 +486,51 @@ impl Write for ChunkWriter<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_tickets_survive_pipe_loss_and_rotation() {
+        let history = Arc::default();
+        let accept = |s: &str, id| JobTicket::admit(&history, s, id, || Ok(())).map(|r| r.0);
+        let pipe = accept("pinned", 1).unwrap();
+        let worker = pipe.clone();
+        drop(pipe);
+        drop(accept("pinned", 2).unwrap());
+        for id in 0..=65_536 {
+            drop(accept(&id.to_string(), 1).unwrap());
+            drop(accept("long", id).unwrap());
+        }
+        for (s, id) in [("pinned", 1), ("pinned", 2), ("long", 65_536)] {
+            assert!(accept(s, id).unwrap_err().contains("Duplicate"));
+        }
+        let jobs = history.lock().unwrap();
+        assert_eq!(jobs.active, 1);
+        assert_eq!(jobs.sessions.len(), MAX_SESSIONS);
+        assert_eq!(jobs.idle.len(), MAX_SESSIONS - 1);
+        assert_eq!(jobs.sessions["long"].finished.len(), HISTORY_PER_SESSION);
+        assert!(!jobs.sessions.contains_key("0"));
+        drop(jobs);
+        drop(worker);
+        assert_eq!(history.lock().unwrap().active, 0);
+        assert!(accept("pinned", 1).unwrap_err().contains("Duplicate"));
+        drop(accept("long", 0).unwrap());
+        drop(accept("new", 1).unwrap());
+    }
+
+    #[test]
+    fn duplicate_precedes_capacity_and_refusal_does_not_consume_an_id() {
+        let history = Arc::default();
+        let accept = |id| JobTicket::admit(&history, "s", id, || Ok(()));
+        let tickets: Vec<_> = (1..=MAX_ACTIVE as u64)
+            .map(|id| accept(id).unwrap())
+            .collect();
+        assert!(accept(1).unwrap_err().contains("Duplicate"));
+        assert!(accept(0).unwrap_err().contains("capacity"));
+        drop(tickets);
+        let refused = JobTicket::admit(&history, "s", 0, || Err::<(), _>("memory".into()));
+        assert_eq!(refused.unwrap_err(), "memory");
+        drop(accept(0).unwrap());
+        assert!(accept(0).unwrap_err().contains("Duplicate"));
+    }
 
     #[tokio::test]
     async fn cancel_reaches_worker_while_bulk_frame_cannot_finish() {

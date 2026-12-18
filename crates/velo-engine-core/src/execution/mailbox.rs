@@ -50,9 +50,17 @@ struct StrictOrdered {
 
 #[derive(Debug, Default)]
 struct OrderedQueue {
-    frames: VecDeque<(std::time::Instant, u64, StepBatch)>,
+    frames: VecDeque<OrderedFrame>,
     seq: u64,
     merge_tail: Option<u64>,
+}
+
+#[derive(Debug)]
+struct OrderedFrame {
+    queued: std::time::Instant,
+    seq: u64,
+    version: u64,
+    batch: StepBatch,
 }
 
 type MarketGeneration = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
@@ -91,15 +99,15 @@ impl OrderedQueue {
         if previous.is_none() || connection != previous {
             return false;
         }
-        let Some((_, visible, tail)) = self.frames.back() else {
+        let Some(tail) = self.frames.back() else {
             return false;
         };
         // Ordered producers enqueue one event per frame. The paired book
         // belongs exclusively to that quote and is replaced atomically.
-        let ([before], [after]) = (&tail.quotes[..], &next.quotes[..]) else {
+        let ([before], [after]) = (&tail.batch.quotes[..], &next.quotes[..]) else {
             return false;
         };
-        if *visible != version
+        if tail.version != version
             || before.instrument_id != after.instrument_id
             || after.ts_event < before.ts_event
         {
@@ -130,10 +138,10 @@ impl StrictOrdered {
         );
         self.changed.notify_one();
     }
-    fn expired(queue: &VecDeque<(std::time::Instant, u64, StepBatch)>) -> bool {
+    fn expired(queue: &VecDeque<OrderedFrame>) -> bool {
         queue
             .front()
-            .is_some_and(|(queued, _, _)| queued.elapsed() >= std::time::Duration::from_secs(1))
+            .is_some_and(|frame| frame.queued.elapsed() >= std::time::Duration::from_secs(1))
     }
     fn push(&self, batch: StepBatch) -> Delivery {
         let mut queue = self.queue.lock().unwrap();
@@ -141,6 +149,7 @@ impl StrictOrdered {
             return Delivery::Dropped;
         }
         let version = self.revision.load(Ordering::Acquire);
+        queue.seq += 1;
         if self.paused.load(Ordering::Acquire) {
             if batch.bars.is_empty() && batch.gaps.is_empty() {
                 return Delivery::Queued;
@@ -155,13 +164,15 @@ impl StrictOrdered {
                 self.revoke();
                 return Delivery::Dropped;
             }
-            queue.seq += 1;
             if let Some(policy) = &self.conflation
                 && !batch.quotes.is_empty()
                 && queue.try_merge(policy, self.generation, version, &batch)
             {
                 // Keep the oldest enqueue time so a stream cannot mask lag.
-                queue.frames.back_mut().unwrap().2 = batch;
+                let seq = queue.seq;
+                let tail = queue.frames.back_mut().unwrap();
+                tail.seq = seq;
+                tail.batch = batch;
                 return Delivery::Merged;
             }
             if queue.frames.len() >= 4096 {
@@ -172,9 +183,13 @@ impl StrictOrdered {
         if queue.frames.is_empty() {
             self.changed.notify_one();
         }
-        queue
-            .frames
-            .push_back((std::time::Instant::now(), version, batch));
+        let seq = queue.seq;
+        queue.frames.push_back(OrderedFrame {
+            queued: std::time::Instant::now(),
+            seq,
+            version,
+            batch,
+        });
         Delivery::Queued
     }
     fn drain(&self, batch: &mut StepBatch) -> bool {
@@ -184,15 +199,15 @@ impl StrictOrdered {
             queue.frames.clear();
             return false;
         }
-        let Some((queued, version, frame)) = queue.frames.pop_front() else {
+        let Some(frame) = queue.frames.pop_front() else {
             return false;
         };
         self.last_lag_ns
-            .store(queued.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            .store(frame.queued.elapsed().as_nanos() as u64, Ordering::Relaxed);
         self.last_depth
             .store(1 + queue.frames.len() as u64, Ordering::Relaxed);
-        self.last_version.store(version, Ordering::Release);
-        *batch = frame;
+        self.last_version.store(frame.version, Ordering::Release);
+        *batch = frame.batch;
         true
     }
 }
@@ -272,6 +287,29 @@ impl MarketMailbox {
             q.frames.len()
         })
     }
+    /// Linearize an update with producers and forbid conflation across it.
+    /// Sequence numbers survive pause filtering, unlike a snapshot of depth.
+    pub fn param_barrier(&self) -> (u64, u64) {
+        let ordered = self.ordered.as_ref().expect("ordered ingress");
+        let mut queue = ordered.queue.lock().unwrap();
+        queue.merge_tail = None;
+        (queue.seq, ordered.revision.load(Ordering::Acquire))
+    }
+
+    /// Only the supervisor drains this queue. Producers can only append
+    /// strictly later frames once this predicate becomes true.
+    pub fn reached_barrier(&self, seq: u64) -> bool {
+        self.ordered
+            .as_ref()
+            .expect("ordered ingress")
+            .queue
+            .lock()
+            .unwrap()
+            .frames
+            .front()
+            .is_none_or(|frame| frame.seq > seq)
+    }
+
     pub fn set_paused(&self, paused: bool) {
         if let Some(ordered) = &self.ordered {
             let mut queue = ordered.queue.lock().unwrap();
@@ -280,11 +318,11 @@ impl MarketMailbox {
             if paused {
                 queue
                     .frames
-                    .retain(|(_, _, frame)| !frame.bars.is_empty() || !frame.gaps.is_empty());
+                    .retain(|frame| !frame.batch.bars.is_empty() || !frame.batch.gaps.is_empty());
             } else {
                 let resumed = std::time::Instant::now();
-                for (queued, _, _) in queue.frames.iter_mut() {
-                    *queued = resumed;
+                for frame in &mut queue.frames {
+                    frame.queued = resumed;
                 }
                 ordered.changed.notify_one();
             }
@@ -311,7 +349,7 @@ impl MarketMailbox {
                     }
                     q.frames
                         .front()
-                        .map(|(t, _, _)| *t + std::time::Duration::from_secs(1))
+                        .map(|frame| frame.queued + std::time::Duration::from_secs(1))
                 }
             };
             if let Some(deadline) = next {
@@ -849,5 +887,73 @@ impl StrategyEventSink for MailboxDriver {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod barrier_tests {
+    use super::*;
+
+    #[test]
+    fn adjacent_quotes_can_merge_only_on_the_same_side_of_a_param_barrier() {
+        use nautilus_model::types::{Price, Quantity};
+
+        let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let mut mailbox =
+            MarketMailbox::strict_ordered(vec![id], Arc::default(), 0, Arc::default(), true);
+        let dir = tempfile::tempdir().unwrap();
+        mailbox
+            .enable_quote_conflation(
+                StrategyId::from("VELO-TEST-1"),
+                crate::AuditLog::open(dir.path().join("quotes.jsonl")).unwrap(),
+                None,
+            )
+            .unwrap();
+        let quote = |t: u64| {
+            QuoteTick::new(
+                id,
+                Price::from("100.0"),
+                Price::from("101.0"),
+                Quantity::from("1.0"),
+                Quantity::from("1.0"),
+                t.into(),
+                t.into(),
+            )
+        };
+        assert!(!mailbox.push_quote(quote(1)));
+        assert!(mailbox.push_quote(quote(2)));
+        let (cut, _) = mailbox.param_barrier();
+        assert!(!mailbox.push_quote(quote(3)));
+        assert!(mailbox.push_quote(quote(4)));
+        let mut frame = StepBatch::default();
+        assert!(!mailbox.reached_barrier(cut));
+        assert!(mailbox.drain_into_batch(&mut frame));
+        assert_eq!(frame.quotes, [quote(2)]);
+        assert!(mailbox.reached_barrier(cut));
+        assert!(mailbox.drain_into_batch(&mut frame));
+        assert_eq!(frame.quotes, [quote(4)]);
+    }
+
+    #[test]
+    fn pause_retains_gap_order_across_multiple_parameter_versions() {
+        let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let mailbox =
+            MarketMailbox::strict_ordered(vec![id], Arc::default(), 0, Arc::default(), false);
+        assert!(!mailbox.push_timer(1));
+        let (first, _) = mailbox.param_barrier();
+        mailbox.set_paused(true);
+        mailbox.invalidate_book(id);
+        let (second, _) = mailbox.param_barrier();
+        mailbox.invalidate_book(id);
+        mailbox.clear();
+        assert!(mailbox.reached_barrier(first));
+        assert!(!mailbox.reached_barrier(second));
+        let mut frame = StepBatch::default();
+        assert!(mailbox.drain_into_batch(&mut frame));
+        assert_eq!(frame.gaps, [(id, InputGap::BookDeltas)]);
+        assert!(mailbox.reached_barrier(second));
+        assert!(mailbox.drain_into_batch(&mut frame));
+        assert_eq!(frame.gaps, [(id, InputGap::BookDeltas)]);
+        assert!(!mailbox.drain_into_batch(&mut frame));
     }
 }

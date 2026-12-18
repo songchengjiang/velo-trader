@@ -121,6 +121,18 @@ impl ReplayDriver {
             return;
         }
         self.drain_startup(ctx);
+        let timer = self.timer(ctx, ts_ns);
+        self.deliver(ctx, ts_ns, timer, populate);
+        self.deliver_rejections(ctx, ts_ns);
+    }
+
+    fn deliver(
+        &mut self,
+        ctx: &DriverContext<'_>,
+        ts_ns: u64,
+        timer_now_ms: Option<u64>,
+        populate: impl FnOnce(&Cache, &mut BacktestStepInput),
+    ) {
         let mut input = BacktestStepInput {
             ts_event_ns: ts_ns,
             execution_events: std::mem::take(&mut self.pending_exec_events),
@@ -131,7 +143,7 @@ impl ReplayDriver {
             trade: None,
             bar: None,
             mark_funding: None,
-            timer_now_ms: self.timer(ctx, ts_ns),
+            timer_now_ms,
         };
         let output = {
             let cache_rc = ctx.core.cache_rc();
@@ -139,7 +151,15 @@ impl ReplayDriver {
             populate(&cache, &mut input);
             self.handler.on_step_with_cache(input, &cache)
         };
+        // Only schedule here. Actual dispatch waits for a later eligible
+        // market event, after both the Cache and ReplayPort borrows end.
         self.reserve(ctx, ts_ns, output);
+    }
+
+    fn deliver_rejections(&mut self, ctx: &DriverContext<'_>, ts_ns: u64) {
+        if !self.pending_command_rejections.is_empty() && self.handler.step_on_execution() {
+            self.deliver(ctx, ts_ns, None, |_, _| {});
+        }
     }
 }
 
@@ -379,7 +399,7 @@ impl StrategyEventSink for ReplayPort {
         self.0.borrow_mut().on_market(ctx, event)
     }
 
-    fn on_execution(&mut self, _ctx: &DriverContext<'_>, event: ExecutionNotice) {
+    fn on_execution(&mut self, ctx: &DriverContext<'_>, event: ExecutionNotice) {
         let mut session = self.0.borrow_mut();
         if session.faulted {
             return;
@@ -387,7 +407,15 @@ impl StrategyEventSink for ReplayPort {
         match event {
             ExecutionNotice::Report(report) => session.pending_exec_events.push(report),
             ExecutionNotice::Rejected(rejection) => session.on_rejection(rejection),
-            ExecutionNotice::Submitted(_) | ExecutionNotice::PendingUpdate(_) => {}
+            ExecutionNotice::Submitted(_) | ExecutionNotice::PendingUpdate(_) => return,
+        }
+        if ctx.started && session.handler.step_on_execution() {
+            // A second receipt (even at the same timestamp) may already
+            // change positions, orders and fills. Read before returning to
+            // the native engine. Receipt steps never advance the TS timer.
+            let now = ctx.core.clock_rc().borrow().timestamp_ns().as_u64();
+            session.deliver(ctx, now, None, |_, _| {});
+            session.deliver_rejections(ctx, now);
         }
     }
 }
@@ -428,6 +456,27 @@ mod tests {
     fn zero_latency_still_needs_a_later_event() {
         assert_eq!(eligible_at(10, 0), 11);
         assert_eq!(eligible_at(10, 5), 15);
+    }
+
+    #[test]
+    fn replay_timer_skips_empty_intervals_and_never_catches_up_in_a_burst() {
+        let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let mut subs = BridgeSubscriptions::single(id, true, false, false, vec![]);
+        subs.timer_ms = Some(10);
+        let (binding, session) =
+            ReplayDriver::new(Box::new(NoSteps), DispatchDelays::default()).bind();
+        let mut bridge = VeloStrategyBridge::new(
+            StrategyId::from("VELO-TIMER-1"),
+            subs.plan(|_, _| MarketInputs::default()),
+            binding,
+            VeloRiskGuard::in_memory(),
+            BridgeTelemetry::default(),
+        );
+        let ctx = bridge.driver_context();
+        let driver = session.upgrade().unwrap();
+        let mut driver = driver.borrow_mut();
+        let ticks = [1, 5, 105, 105, 114, 115].map(|ms| driver.timer(&ctx, ms * 1_000_000));
+        assert_eq!(ticks, [Some(1), None, Some(105), None, None, Some(115)]);
     }
 
     struct NoSteps;

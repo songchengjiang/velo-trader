@@ -407,6 +407,7 @@ impl SyncDirectDriverFactory {
             _staged: self.staged,
             runtime,
             emitted_trades,
+            awaiting_quote: None,
             tokio_rt: Rc::new(tokio_rt),
             stamp: StepStamp {
                 run_id: session.session_id,
@@ -499,6 +500,7 @@ pub struct SyncDirectDriver {
     _staged: Arc<StagedStrategy>,
     runtime: TsStrategyCore,
     emitted_trades: SharedTrades,
+    awaiting_quote: Option<(InstrumentId, u64)>,
     tokio_rt: Rc<tokio::runtime::Runtime>,
     stamp: StepStamp,
     core: BacktestStrategyCore,
@@ -641,13 +643,23 @@ impl TsExecutionDriver for SyncDirectDriver {
         }
         Ok(StrategyStepOutcome {
             stamp,
-            actions: self.drain_emitted_trades(),
+            // Keep both the action count and byte budget charged while the
+            // native L2 event is waiting for its own paired quote.
+            actions: if self.awaiting_quote.is_some() {
+                Vec::new()
+            } else {
+                self.drain_emitted_trades()
+            },
             logs,
         })
     }
 }
 
 impl BacktestStepHandler for SyncDirectDriver {
+    fn step_on_execution(&self) -> bool {
+        self.execution_callbacks
+    }
+
     fn needs_quote_snapshot(&self) -> bool {
         matches!(self.quote_book, QuoteBook::Eager)
     }
@@ -706,17 +718,62 @@ impl BacktestStepHandler for SyncDirectDriver {
         let mut all_commands = self.core.take_startup_commands();
         let ts = input.ts_event_ns;
         let mut step_logs = Vec::new();
-        let mut events = input.execution_events;
-        if self.execution_callbacks {
-            events.extend(rejections_to_order_denied(
+        // Fills can re-enter during the L2 half of a frame. Run the callback
+        // against the current Cache immediately, but never price its actions
+        // with the previous BBO. Plan them before this frame's quote callback.
+        if let Some((id, at)) = self.awaiting_quote {
+            if ts == at && input.quote.is_some_and(|q| q.instrument_id == id) {
+                self.awaiting_quote = None;
+                match self.plan_emitted(Some(cache), ts, &mut step_logs) {
+                    Ok(commands) => all_commands.extend(commands),
+                    Err(err) => return self.fault_step(all_commands, err),
+                }
+            } else if ts != at || input.quote.is_some() {
+                return self.fault_step(
+                    all_commands,
+                    io::Error::other("Missing paired quote for execution callback"),
+                );
+            }
+        }
+        if self.execution_callbacks
+            && input.quote.is_none()
+            && let Some(event) = input.execution_events.first()
+        {
+            let (_, id) = event.owner();
+            // In a single-market session execution callbacks subscribe to
+            // quotes even without on_quote. Role sessions opt in per market.
+            let has_quotes = self
+                .core
+                .role_gate()
+                .is_none_or(|gate| gate.plan.session.index(id, |inputs| inputs.quote).is_ok());
+            if has_quotes
+                && let Some(book) = cache.order_book(&id)
+                && book.ts_last.as_u64() == ts
+                && cache.quote(&id).is_none_or(|q| {
+                    q.ts_init.as_u64() < ts
+                        || book.best_bid_price() != Some(q.bid_price)
+                        || book.best_ask_price() != Some(q.ask_price)
+                })
+            {
+                self.awaiting_quote = Some((id, ts));
+            }
+        }
+        // The replay port delivers a native report immediately. Any local
+        // admission failures already pending when it arrived precede it.
+        let events = if !self.execution_callbacks {
+            Vec::new()
+        } else if input.rejected_commands.is_empty() {
+            input.execution_events
+        } else {
+            let mut ordered = rejections_to_order_denied(
                 self.core.strategy_id(),
                 self.core.instrument().id(),
                 &input.rejected_commands,
                 ts,
-            ));
-        } else {
-            events.clear();
-        }
+            );
+            ordered.extend(input.execution_events);
+            ordered
+        };
         let cb = self.callbacks;
         let (mut book_inc, mut quote_inc, mut trade_inc, mut bar_inc) = (0, 0, 0, 0);
         // One engine dispatch can carry older receipts, a book/quote pair
@@ -808,6 +865,9 @@ impl BacktestStepHandler for SyncDirectDriver {
         if let Err(e) = result {
             return self.fault_step(all_commands, e);
         }
+        if self.emitted_trades.borrow().actions.is_empty() {
+            self.awaiting_quote = None;
+        }
         if !step_logs.is_empty() || book_inc > 0 || quote_inc > 0 || trade_inc > 0 || bar_inc > 0 {
             self.core.publish_status(&self.status_tx, step_logs, |s| {
                 s.book_updates_processed += book_inc;
@@ -861,6 +921,9 @@ impl SyncDirectDriver {
             return Vec::new();
         }
         self.finished = true;
+        if self.awaiting_quote.take().is_some() {
+            let _ = self.drain_emitted_trades();
+        }
         self.core.clear_startup_commands();
         let fault = |tx: &watch::Sender<StrategyStatus>, msg: &str| {
             tx.send_modify(|s| {
@@ -875,7 +938,7 @@ impl SyncDirectDriver {
                 &trailing_rejections,
                 0,
             );
-            for ev in trailing_exec_events.iter().chain(denials.iter()) {
+            for ev in denials.iter().chain(&trailing_exec_events) {
                 match self.tokio_rt.block_on(self.runtime.invoke_execution(ev)) {
                     Ok(logs) => {
                         let _ = self.drain_emitted_trades();
@@ -934,5 +997,155 @@ impl SyncDirectDriver {
                 Vec::new()
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::*;
+    use std::{
+        sync::atomic::Ordering,
+        time::{Duration, Instant},
+    };
+
+    fn job(
+        mode: &str,
+        source: &str,
+        stop: Arc<AtomicBool>,
+        workers: &crate::WorkerBudget,
+    ) -> (u8, Vec<u8>) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("probe.ts"), source).unwrap();
+        let mut args = vec![
+            mode,
+            "--parquet",
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../apps/cli/tests/fixtures/opt_l2.parquet"
+            ),
+            "--funding-catalog",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/short-funding"),
+            "--strategy",
+            "probe.ts",
+            "--from",
+            "1704083260000",
+            "--to",
+            "1704083290000",
+            "--chunk-frames",
+            "1",
+            "--max-order-notional",
+            "10",
+            "--json",
+        ];
+        if mode == "opt" {
+            args.extend(["--param", "size=1,2,3", "--jobs", "1"]);
+        }
+        let mut out = Vec::new();
+        let code = crate::execute(
+            args.into_iter().map(str::to_owned).collect(),
+            dir.path(),
+            stop,
+            &mut out,
+            &mut io::sink(),
+            workers,
+            &mut Default::default(),
+        )
+        .unwrap();
+        (code, out)
+    }
+
+    #[test]
+    fn ordered_receipts_observe_each_fill_and_schedule_follow_up_only_once() {
+        let (code, out) = job(
+            "run",
+            r#"
+            let sent = false;
+            export default {
+                on_quote(ctx) {
+                    if (sent) return;
+                    sent = true;
+                    for (const amount of ["1.00000", "0.01000", "0.01000"]) {
+                        ctx.trade.market({ side: "BUY", amount, slippage_bps: 300 });
+                    }
+                },
+                on_order_event(ctx, ev) {
+                    if (ev.type === "OrderDenied") ctx.log("denied");
+                    if (ev.type !== "OrderFilled") return;
+                    const fills = ctx.query.fills().length;
+                    ctx.log("fill " + fills);
+                    if (fills === 1) ctx.trade.market({ side: "BUY", amount: "0.01000", slippage_bps: 100 });
+                }
+            };
+        "#,
+            Arc::default(),
+            &crate::WorkerBudget::for_host(1),
+        );
+        let report: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(code, 0, "{report}");
+        assert_eq!(
+            report["strategies"][0]["recent_logs"],
+            serde_json::json!(["denied", "fill 1", "fill 2", "fill 3"]),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn receipt_only_strategy_prices_its_follow_up_with_the_paired_quote() {
+        let (code, out) = job(
+            "run",
+            r#"
+            export default {
+                on_start(ctx) {
+                    ctx.trade.limit({ side: "BUY", amount: "0.01000", price: "102.0" });
+                },
+                on_order_event(ctx, ev) {
+                    if (ev.type !== "OrderFilled") return;
+                    if (ctx.query.fills().length === 1) {
+                        ctx.trade.market({ side: "BUY", amount: "0.01000", slippage_bps: 100 });
+                    }
+                }
+            };
+        "#,
+            Arc::default(),
+            &crate::WorkerBudget::for_host(1),
+        );
+        let report: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(code, 0, "{report}");
+        assert_eq!(report["summary"]["fill_count"], 2, "{report}");
+        assert_eq!(report["strategies"][0]["quotes_processed"], 0);
+    }
+
+    #[test]
+    fn canceled_opt_releases_engine_lane_and_publishes_no_rankings() {
+        let workers = crate::WorkerBudget::for_host(1);
+        let before = workers.memory.free();
+        let lane = crate::budget::lane_bytes(1, 1);
+        let stop = Arc::new(AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            let task = scope.spawn(|| {
+                job(
+                    "opt",
+                    r#"
+                export default {
+                    params: { size: { type: "integer", default: 1, min: 1, max: 3 } },
+                    on_quote() { while (true) {} }
+                };
+            "#,
+                    stop.clone(),
+                    &workers,
+                )
+            });
+            // Wait for actual trial admission, not a sleep or a pre-set flag.
+            let until = Instant::now() + Duration::from_secs(10);
+            while before - workers.memory.free() < lane {
+                assert!(!task.is_finished() && Instant::now() < until);
+                std::thread::yield_now();
+            }
+            stop.store(true, Ordering::Release);
+            let (code, out) = task.join().unwrap();
+            assert_eq!(code, 130);
+            assert!(out.is_empty());
+            assert!(before - workers.memory.free() < lane); // decoded window may stay cached
+        });
     }
 }

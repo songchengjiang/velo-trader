@@ -30,7 +30,7 @@ def count(text):
 
 def production(name):
     return re.fullmatch(r"(apps|crates)/[^/]+/src/.+\.rs", name) and not re.search(
-        r"/tests?[/.]|_tests?\.rs$", name
+        r"/tests?[/.]|_tests?(?:/|\.rs$)", name
     )
 
 

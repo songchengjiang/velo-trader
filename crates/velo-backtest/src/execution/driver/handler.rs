@@ -34,6 +34,12 @@ pub struct BacktestStepOutput {
 }
 
 pub trait BacktestStepHandler: 'static {
+    /// Opt into receipt-only steps while the native event's Cache is still
+    /// current. Native market-driven handlers keep their existing cadence.
+    fn step_on_execution(&self) -> bool {
+        false
+    }
+
     /// Synchronous consumers can defer materializing depth until the quote is read.
     fn needs_quote_snapshot(&self) -> bool {
         true

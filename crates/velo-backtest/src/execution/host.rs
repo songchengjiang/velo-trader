@@ -653,7 +653,13 @@ fn replay_through(
             // just as run_chunk does when the first input is a market tick.
             advance_bar_clock(engine, 0)?;
         }
+        if engine.run_finished().is_some() {
+            return Ok(());
+        }
         advance_bar_clock(engine, ms)?;
+        if engine.run_finished().is_some() {
+            return Ok(());
+        }
         sampler
             .funding
             .advance_backtest(ms, |ts| sampler.begin_timestamp(ts))?;
@@ -968,8 +974,12 @@ fn run_engine_thread(
             )?;
             ran_any_chunk = true;
             check_history()?;
+            was_stopped = stop_flag.load(Ordering::Acquire);
+            if was_stopped || engine.run_finished().is_some() {
+                break;
+            }
         }
-        if aggregate_bars && ran_any_chunk && !was_stopped {
+        if aggregate_bars && ran_any_chunk && !was_stopped && engine.run_finished().is_none() {
             advance_bar_clock(&mut engine, cfg.from_ms)?;
         }
         Ok(())
@@ -978,7 +988,7 @@ fn run_engine_thread(
         run_error = Some(err);
     }
 
-    if run_error.is_none() && !was_stopped {
+    if run_error.is_none() && !was_stopped && engine.run_finished().is_none() {
         loop {
             if stop_flag.load(Ordering::Acquire) {
                 was_stopped = true;
@@ -1026,11 +1036,18 @@ fn run_engine_thread(
             last_time_ms = Some(batch.last_time_ms);
             total_frames += batch.frames;
             progress.set(total_frames, last_time_ms);
+            if engine.run_finished().is_some() {
+                break;
+            }
         }
     }
 
     was_stopped |= stop_flag.load(Ordering::Acquire);
-    if (ran_any_chunk || !boundaries.is_empty()) && !was_stopped && run_error.is_none() {
+    if (ran_any_chunk || !boundaries.is_empty())
+        && !was_stopped
+        && engine.run_finished().is_none()
+        && run_error.is_none()
+    {
         // Even an entirely tick-free slice may own a delayed notification.
         // A bucket seeded during pre-roll can also close in an idle window.
         let finish = (|| -> anyhow::Result<()> {
@@ -1046,7 +1063,10 @@ fn run_engine_thread(
                 Vec::new(),
                 cfg.to_ms.saturating_sub(1),
             )?;
-            if aggregate_bars {
+            if aggregate_bars
+                && !stop_flag.load(Ordering::Acquire)
+                && engine.run_finished().is_none()
+            {
                 advance_bar_clock(&mut engine, cfg.to_ms)?;
             }
             check_history()
@@ -1055,8 +1075,10 @@ fn run_engine_thread(
             run_error = Some(err);
         }
     }
+    was_stopped |= stop_flag.load(Ordering::Acquire);
     if ran_any_chunk
         && !was_stopped
+        && engine.run_finished().is_none()
         && run_error.is_none()
         && let Err(err) = equity
             .funding
@@ -1064,14 +1086,22 @@ fn run_engine_thread(
     {
         run_error = Some(err);
     }
-    if ran_any_chunk {
-        if let Err(err) = engine.end()
-            && run_error.is_none()
-        {
-            run_error = Some(err);
+    was_stopped |= stop_flag.load(Ordering::Acquire);
+    // Streaming run() can already have called end() on native shutdown.
+    let ended_in_run = engine.run_finished().is_some();
+    if ended_in_run {
+        if !was_stopped && run_error.is_none() {
+            run_error = Some(anyhow::anyhow!("Engine ended before replay completed"));
         }
-    } else {
+    } else if !ran_any_chunk && engine.run_started().is_none() {
         finish_unstarted(&mounted, &cfg.risk_gate);
+    } else if was_stopped || run_error.is_some() {
+        // 0.69 end() settles venues and advances to the last inflight
+        // amendment/cancel. Stop just the trader: on_stop withdraws unsent
+        // reservations before the partial snapshot, without advancing time.
+        engine.kernel_mut().stop_trader();
+    } else if let Err(err) = engine.end() {
+        run_error = Some(err);
     }
 
     // end() may itself generate terminal events. If the job exhausted its
@@ -1103,8 +1133,17 @@ fn run_engine_thread(
     final_snap.summary.funding_disabled = equity.funding.disabled;
     final_snap.ledger = std::mem::take(&mut ledger.borrow_mut().events);
     final_snap.attribution = std::mem::take(&mut ledger.borrow_mut().attribution);
-    let summary = final_snap.summary.clone();
-    *snapshot.lock().unwrap() = final_snap;
+    engine.dispose();
+    // If cancellation raced a normal end(), its settlement cannot be
+    // represented as a pre-cancel partial. Discard that snapshot entirely.
+    let summary = if (ended_in_run || !was_stopped) && stop_flag.load(Ordering::Acquire) {
+        was_stopped = true;
+        None
+    } else {
+        let summary = final_snap.summary.clone();
+        *snapshot.lock().unwrap() = final_snap;
+        Some(summary)
+    };
 
     let final_state = if run_error.is_some() {
         BacktestState::Failed
@@ -1118,12 +1157,11 @@ fn run_engine_thread(
         s.state = final_state;
         s.frames = total_frames;
         s.time_ms = last_time_ms;
-        s.summary = Some(summary);
+        s.summary = summary;
         if let Some(err) = error_text {
             s.error = Some(err);
         }
     });
-    engine.dispose();
     match run_error {
         Some(err) => Err(err),
         None => Ok(()),
@@ -1955,6 +1993,159 @@ mod return_stats_tests {
             liquidity_consumption: false,
             queue_position: false,
         }
+    }
+
+    #[test]
+    fn cancel_does_not_settle_inflight_amendment_or_stop_a_concurrent_job() {
+        use crate::{
+            data::{HistoricalDataDecoder, HyperliquidL2ParquetDecoder},
+            execution::{
+                driver::{BacktestStepInput, BacktestStepOutput},
+                strategy::plan_backtest_trade,
+            },
+            replay::ReplayBacktestSource,
+        };
+        use nautilus_common::cache::Cache;
+        use std::sync::{atomic::AtomicUsize, mpsc};
+        use velo_command::strategy::{StrategyExecutionEvent, StrategyTrade};
+
+        struct Amend {
+            instrument: InstrumentAny,
+            strategy: StrategyId,
+            step: usize,
+            stops: Arc<AtomicUsize>,
+        }
+        impl BacktestStepHandler for Amend {
+            fn on_step(&mut self, _: BacktestStepInput) -> BacktestStepOutput {
+                unreachable!()
+            }
+            fn on_step_with_cache(
+                &mut self,
+                input: BacktestStepInput,
+                cache: &Cache,
+            ) -> BacktestStepOutput {
+                if input.quote.is_none() {
+                    return BacktestStepOutput::default();
+                }
+                self.step += 1;
+                let instrument_id = self.instrument.id();
+                let trade = match self.step {
+                    // Rest on step 2. On step 4 an aggressive amendment is
+                    // in the exchange queue and another submit is still local.
+                    1 | 4 => StrategyTrade::Limit {
+                        instrument_id,
+                        side: OrderSide::Buy,
+                        amount: "0.01000".into(),
+                        price: "99.0".into(),
+                        tif: None,
+                        sl: None,
+                        tp: None,
+                        reduce_only: false,
+                        ttl_ms: None,
+                        client_order_id: None,
+                    },
+                    3 => StrategyTrade::Amend {
+                        instrument_id,
+                        order_id: cache.orders(None, None, None, None, None)[0]
+                            .client_order_id()
+                            .to_string(),
+                        price: Some("106.0".into()),
+                        amount: None,
+                        ttl_ms: None,
+                    },
+                    _ => return BacktestStepOutput::default(),
+                };
+                BacktestStepOutput {
+                    commands: vec![
+                        plan_backtest_trade(
+                            self.strategy,
+                            &self.instrument,
+                            trade,
+                            Some(cache),
+                            input.ts_event_ns,
+                        )
+                        .unwrap(),
+                    ],
+                    faulted: None,
+                }
+            }
+            fn on_finish(&mut self, _: Vec<StrategyExecutionEvent>) {
+                self.stops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let (ready, wait) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let deadline = std::time::Duration::from_secs(15);
+        let launch = |job_id, meter| {
+            let balance = Money::from("10000 USDC");
+            let venue = Venue::from("HYPERLIQUID");
+            let mut cfg = test_run_config(venue, balance);
+            let mut sim = test_simulated_venue_spec(venue, balance);
+            sim.latency_update_ms = 10_000;
+            cfg.job_id = job_id;
+            cfg.parquet_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../apps/cli/tests/fixtures/opt_l2.parquet");
+            cfg.from_ms = 1_704_083_260_000;
+            cfg.to_ms = cfg.from_ms + 4000;
+            cfg.chunk_frames = 1;
+            let decoder = HyperliquidL2ParquetDecoder::default_btc_perp().unwrap();
+            let instrument = decoder.instrument().clone();
+            let strategy_id = StrategyId::from("AMEND-001");
+            let stops = Arc::new(AtomicUsize::new(0));
+            cfg.strategies.push(MountedBacktestStrategy {
+                strategy_id,
+                handler: MountedHandler::Ready {
+                    subscriptions: BridgeSubscriptions::single(
+                        instrument.id(),
+                        true,
+                        false,
+                        false,
+                        vec![],
+                    ),
+                    handler: Box::new(Amend {
+                        instrument,
+                        strategy: strategy_id,
+                        step: 0,
+                        stops: stops.clone(),
+                    }),
+                },
+                telemetry: BridgeTelemetry::default(),
+            });
+            let risk = cfg.risk_gate.clone();
+            let source = ReplayBacktestSource::new(decoder).with_funding(false);
+            let job =
+                BacktestHostHandle::spawn_metered(sim, source, cfg, Arc::default(), None, meter)
+                    .unwrap();
+            (job, stops, risk)
+        };
+        let mut count = 0;
+        let (a, stops_a, risk) = launch(
+            1,
+            Some(Box::new(move |_, _| {
+                count += 1;
+                if count == 4 {
+                    ready.send(())?;
+                    resume.recv_timeout(deadline)?;
+                }
+                Ok(())
+            })),
+        );
+        wait.recv_timeout(deadline).unwrap();
+        let (b, stops_b, _) = launch(2, None);
+        a.request_stop_nonblocking();
+        release.send(()).unwrap();
+        let (status, partial) = a.finish();
+        assert_eq!(status.state, BacktestState::Stopped, "{status:?}");
+        assert_eq!(stops_a.load(Ordering::Acquire), 1);
+        assert_eq!(partial.orders.len(), 1, "{partial:?}");
+        assert_eq!(partial.orders[0].order_status, OrderStatus::PendingUpdate);
+        assert_eq!(partial.summary.pending_unsubmitted_commands, 1);
+        assert!(partial.fills.is_empty());
+        assert_eq!(risk.status().open_orders_count, 1);
+        let (status, completed) = b.finish();
+        assert_eq!(status.state, BacktestState::Completed, "{status:?}");
+        assert_eq!(stops_b.load(Ordering::Acquire), 1);
+        assert_eq!(completed.fills.len(), 1, "{completed:?}");
     }
 
     #[test]
