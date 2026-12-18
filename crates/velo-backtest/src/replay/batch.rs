@@ -126,12 +126,15 @@ impl<D: HistoricalDataDecoder> StreamingDataBatcher<D> {
         &self.decoder
     }
 
-    /// Decode up to `chunk_frames` L2 frames and their paired quotes.
+    /// Target `chunk_frames`, keeping the final timestamp intact. A streaming
+    /// run flushes Nautilus timers even when the next run starts at the same time.
     pub fn next_batch(&mut self) -> Result<Option<DataBatch>, ReplayError> {
         let mut batch = DataBatch::for_l2(self.chunk_frames, &self.reader.control)?;
         let mut heap = 0usize;
-        while batch.frames < self.chunk_frames as u64 {
-            let Some(frame) = self.reader.next_frame()? else {
+        loop {
+            let timestamp =
+                (batch.frames >= self.chunk_frames as u64).then_some(batch.last_time_ms);
+            let Some(frame) = self.reader.next_frame_at(timestamp)? else {
                 break;
             };
             let frame = if self.incremental {

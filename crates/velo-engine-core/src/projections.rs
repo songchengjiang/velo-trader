@@ -198,7 +198,9 @@ pub fn order_to_status_report_at(
         order.status(),
         order.quantity(),
         order.filled_qty(),
-        order.init_event().ts_event,
+        // All nine OrderAny variants delegate to OrderCore.ts_init, set
+        // from OrderInitialized.ts_event. init_event() collects the history.
+        order.ts_init(),
         order.ts_last(),
         ts_init,
         None,

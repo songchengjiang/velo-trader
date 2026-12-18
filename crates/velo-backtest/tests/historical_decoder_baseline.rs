@@ -207,10 +207,12 @@ fn incremental_l2_stream_yields_ordered_pairs_to_the_host() {
     write_fixture(&path);
     let reader = ReplayReader::open(&path, 1000, 1002).unwrap();
     let decoder = default_decoder_for_venue("HYPERLIQUID".into()).unwrap();
-    let mut batcher = StreamingDataBatcher::new_incremental(reader, decoder, 2);
+    let mut batcher = StreamingDataBatcher::new_incremental(reader, decoder, 1);
     // Sequence 1 precedes the window. The two rows at t=1000 are distinct.
     let mut sequence = 2;
+    let mut batches = Vec::new();
     while let Some(host) = BacktestDataStream::next_batch(&mut batcher).unwrap() {
+        batches.push((host.first_time_ms, host.last_time_ms, host.frames));
         assert_eq!(host.quote_frames.len(), host.frames as usize);
         assert_eq!(host.data.len(), 2 * host.quote_frames.len());
         for (pair, key) in host.data.as_chunks::<2>().0.iter().zip(host.quote_frames) {
@@ -223,6 +225,7 @@ fn incremental_l2_stream_yields_ordered_pairs_to_the_host() {
         }
     }
     assert_eq!(sequence, 5);
+    assert_eq!(batches, [(1000, 1000, 2), (1001, 1001, 1)]);
 }
 
 #[test]

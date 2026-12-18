@@ -167,11 +167,20 @@ impl Catalog {
         let horizon = from / HOUR_MS * HOUR_MS..to.div_ceil(HOUR_MS) * HOUR_MS;
         let mut outside = Vec::new();
         let mut prior = BTreeMap::<Source, &Shard>::new();
-        for s in &self.entry(id)?.shards {
+        // Visibility has no maximum delay. Inspect earlier oracle indices
+        // first, then read historical rate shards only for carried notices.
+        let shards = &self.entry(id)?.shards;
+        let mut carried_rates = std::collections::BTreeSet::<i64>::new();
+        for s in shards
+            .iter()
+            .filter(|s| s.source == Source::SettlementOracle)
+            .chain(shards.iter().filter(|s| s.source == Source::Funding))
+        {
             self.control.check()?;
-            if !matches!(s.source, Source::Funding | Source::SettlementOracle)
-                || s.from >= horizon.end as i64
-                || s.to <= horizon.start as i64
+            if s.from >= horizon.end as i64
+                || (s.source == Source::Funding
+                    && s.to <= horizon.start as i64
+                    && carried_rates.range(s.from..s.to).next().is_none())
             {
                 continue;
             }
@@ -196,7 +205,7 @@ impl Catalog {
                         "fundingHistory coin or ms timestamp mismatch for {id}"
                     );
                     let period = rate.time / HOUR_MS * HOUR_MS;
-                    if horizon.contains(&period) {
+                    if horizon.contains(&period) || periods.contains_key(&period) {
                         unique(
                             &mut periods.entry(period).or_default().rate,
                             (rate, s.sha256.clone()),
@@ -216,7 +225,13 @@ impl Catalog {
                             && coverage.contains(&row.event_ms),
                         "funding settlement period or ms timestamp mismatch for {id}"
                     );
-                    if horizon.contains(&period) {
+                    if window.contains(&row.rate_visible_ms) {
+                        carried_rates.insert(row.event_ms as i64);
+                    }
+                    if horizon.contains(&period)
+                        || window.contains(&row.visible_ms)
+                        || window.contains(&row.rate_visible_ms)
+                    {
                         unique(
                             &mut periods.entry(period).or_default().oracle,
                             (row, s.sha256.clone()),
@@ -241,7 +256,9 @@ impl Catalog {
                 oracle_price: None,
                 evidence: json!({}),
             };
+            let mut visibility = (time, time);
             if let Some((row, _)) = &pair.oracle {
+                visibility = (row.visible_ms, row.rate_visible_ms);
                 ensure!(
                     row.event_ms == time,
                     "funding event mismatch for {id} period {period}"
@@ -252,7 +269,10 @@ impl Catalog {
                     .context("invalid hourly funding rate")?;
                 // A verified fundingHistory event suffices to exclude the
                 // period. Do not depend on an unused holdout price receipt.
-                if !window.contains(&time) {
+                if !window.contains(&time)
+                    && !window.contains(&visibility.0)
+                    && !window.contains(&visibility.1)
+                {
                     plan.record_time(id.venue, time)?;
                     continue;
                 }
@@ -272,7 +292,11 @@ impl Catalog {
                         && row.visible_ms.max(row.rate_visible_ms) <= u64::MAX / 1_000_000,
                     "invalid funding visibility time"
                 );
-                if !window.contains(&time) {
+                if !window.contains(&time) && !window.contains(&row.visible_ms) {
+                    if settlement.hourly_rate.is_some() && window.contains(&row.rate_visible_ms) {
+                        plan.insert_with_visibility(id, settlement, visibility.0, visibility.1)?;
+                        continue;
+                    }
                     outside.push(row);
                     continue;
                 }
@@ -288,7 +312,7 @@ impl Catalog {
                 settlement.evidence["oracle"] =
                     json!({"table_sha256":hash,"index":row,"receipt":receipt});
             }
-            plan.insert(id, settlement)?;
+            plan.insert_with_visibility(id, settlement, visibility.0, visibility.1)?;
         }
         Ok(outside)
     }

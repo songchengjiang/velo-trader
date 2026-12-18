@@ -334,6 +334,16 @@ impl ReplayReader {
     }
 
     pub fn next_frame(&mut self) -> Result<Option<Frame>, ReplayError> {
+        self.next_frame_at(None)
+    }
+
+    /// With a timestamp, consume only another row of the current group.
+    /// Leave the next group's payload (including any decoding error) for
+    /// the next batch so a completed batch can still be reported.
+    pub(crate) fn next_frame_at(
+        &mut self,
+        timestamp: Option<u64>,
+    ) -> Result<Option<Frame>, ReplayError> {
         self.control.check()?;
         let cols = self.cols;
         while !self.finished {
@@ -349,6 +359,15 @@ impl ReplayReader {
             }
             let batch = self.batch.as_ref().expect("batch loaded");
             let row = self.row;
+            let time = batch
+                .column(cols.time)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .filter(|a| a.is_valid(row))
+                .and_then(|a| u64::try_from(a.value(row)).ok());
+            if timestamp.is_some() && time != timestamp {
+                return Ok(None);
+            }
             self.row += 1;
             self.sequence += 1;
             let sequence = self.sequence;
@@ -356,14 +375,7 @@ impl ReplayReader {
                 sequence,
                 reason: reason.to_owned(),
             };
-            let times = batch
-                .column(cols.time)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .filter(|a| a.is_valid(row))
-                .ok_or_else(|| err("time must be a nonnegative int64"))?;
-            let time = u64::try_from(times.value(row))
-                .map_err(|_| err("time must be a nonnegative int64"))?;
+            let time = time.ok_or_else(|| err("time must be a nonnegative int64"))?;
             if self.previous_time.is_some_and(|p| time < p) {
                 return Err(err("time decreased"));
             }
