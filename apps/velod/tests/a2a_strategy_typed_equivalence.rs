@@ -71,8 +71,12 @@ mod amend_overfill;
 mod job_control;
 #[path = "a2a_strategy_typed_equivalence/live_valuation.rs"]
 mod live_valuation;
+#[path = "a2a_strategy_typed_equivalence/manual_close.rs"]
+mod manual_close;
 #[path = "a2a_strategy_typed_equivalence/market_guard.rs"]
 mod market_guard;
+#[path = "a2a_strategy_typed_equivalence/native_twap.rs"]
+mod native_twap;
 #[path = "a2a_strategy_typed_equivalence/reduce_scope.rs"]
 mod reduce_scope;
 #[path = "phase4/settlement_parity.rs"]
@@ -318,8 +322,12 @@ struct MockLiveState {
     missing_order: AtomicUsize,
     status_reads: AtomicUsize,
     history_reads: AtomicUsize,
+    native_twap: Mutex<native_twap::MockPlans>,
     current_qty: std::sync::Mutex<Option<&'static str>>,
     report_flat: tokio::sync::Notify,
+    spread: AtomicU64,
+    entry_price: Mutex<&'static str>,
+    claimed_fill: tokio::sync::watch::Sender<Value>,
 }
 
 impl MockLiveState {
@@ -451,9 +459,14 @@ async fn spawn_minimal_mock_http(
                             "assetPositions": match *state.current_qty.lock().unwrap() {
                                 None | Some("0") => json!([]),
                                 Some(qty) => json!([{"type":"oneWay", "position":{
-                                    "coin":"BTC", "szi":qty, "entryPx":"50000",
+                                    "coin":"BTC", "szi":qty, "entryPx":*state.entry_price.lock().unwrap(),
                                     "positionValue": match qty.trim_start_matches('-') {
                                         "0.001" => "50",
+                                        "0.0015" => "75",
+                                        "0.004" => "200",
+                                        "0.006" => "300",
+                                        "0.008" => "400",
+                                        "0.010" => "500",
                                         "0.01165" => "582.5",
                                         _ => "100",
                                     },
@@ -500,7 +513,15 @@ async fn spawn_minimal_mock_http(
                             ]
                         }),
                         "spotClearinghouseState" => json!({ "balances": [] }),
-                        "userAbstraction" => json!("disabled"),
+                        "userAbstraction" => {
+                            // AccountSnapshot has collected both orders and positions by now.
+                            let pause = state.native_twap.lock().unwrap().pause.take();
+                            if let Some((ready, resume)) = pause {
+                                ready.send(()).unwrap();
+                                resume.await.unwrap();
+                            }
+                            json!("disabled")
+                        }
                         // Only the closing fill survives in a bounded history window.
                         "historicalOrders" if btc_position.is_some() => json!([{
                             "order":{"coin":"BTC","side":"A","limitPx":"50000","sz":"0.001",
@@ -537,8 +558,21 @@ async fn spawn_minimal_mock_http(
                                 "timestamp":1700000002000u64,"oid":43,"orderType":"Limit","tif":"Gtc"
                             }])
                         }
-                        "frontendOpenOrders" | "openOrders" | "userFills" | "userFillsByTime"
-                        | "historicalOrders" | "twapHistory" | "userFunding" => json!([]),
+                        "frontendOpenOrders" | "openOrders" => {
+                            json!(state.native_twap.lock().unwrap().orders)
+                        }
+                        "userTwapSliceFills" => {
+                            let pause = state.native_twap.lock().unwrap().slice_pause.take();
+                            if let Some((entered, resume)) = pause {
+                                entered.send(()).unwrap();
+                                let _ = resume.await;
+                            }
+                            json!(state.native_twap.lock().unwrap().slices)
+                        }
+                        "userFills" | "userFillsByTime" | "historicalOrders" | "userFunding" => {
+                            json!([])
+                        }
+                        "twapHistory" => native_twap::history(&state, &req_json["user"]),
                         _ => json!({}),
                     }
                 };
@@ -569,6 +603,7 @@ async fn spawn_minimal_mock_ws(
                     return;
                 };
                 let mut settlement = state.settlement.subscribe();
+                let mut claimed_fill = state.claimed_fill.subscribe();
                 let mut quotes = state.btc_quote.subscribe();
                 let mut books = state.btc_book.subscribe();
                 let level = |px: u64| json!({"px":px.to_string(),"sz":"0.50000","n":1});
@@ -585,7 +620,7 @@ async fn spawn_minimal_mock_ws(
                         Ok(()) = quotes.changed(), if btc_streams.contains("bbo") => {
                             let (ask, time) = *quotes.borrow_and_update();
                             let bbo = json!({"channel":"bbo","data":{
-                                "coin":"BTC","time":time,"bbo":[level(ask - 1),level(ask)]
+                                "coin":"BTC","time":time,"bbo":[level(ask - state.spread.load(Ordering::Acquire)),level(ask)]
                             }});
                             ws.send(Message::Text(bbo.to_string().into())).await.unwrap();
                             continue;
@@ -596,7 +631,7 @@ async fn spawn_minimal_mock_ws(
                                 // An out-of-order incremental update invalidates the compact book.
                                 json!({"channel":"l2","data":{"u":{"c":"BTC","t":time,"r":[[],[]],"l":[[],[]]}}})
                             } else {
-                                let bid = if ask == 50_033 { 50_012 } else { ask - 1 };
+                                let bid = if ask == 50_033 { 50_012 } else { ask - state.spread.load(Ordering::Acquire) };
                                 let snapshot = json!({"coin":"BTC","time":time,"levels":[
                                     [level(bid),level(bid - 1)],[level(ask),level(ask + 1)]
                                 ]});
@@ -616,6 +651,13 @@ async fn spawn_minimal_mock_ws(
                                     "dayNtlVlm":"500000","prevDayPx":"50000","markPx":px,
                                     "midPx":px,"funding":"0","openInterest":"1000","oraclePx":px
                                 }
+                            }});
+                            ws.send(Message::Text(frame.to_string().into())).await.unwrap();
+                            continue;
+                        }
+                        Ok(()) = claimed_fill.changed(), if account_user.is_some() => {
+                            let frame = json!({"channel":"userEvents","data":{
+                                "fills":[claimed_fill.borrow_and_update().clone()]
                             }});
                             ws.send(Message::Text(frame.to_string().into())).await.unwrap();
                             continue;
@@ -720,9 +762,35 @@ async fn spawn_minimal_mock_ws(
                                 .unwrap_or(Value::Null);
                             let action_type =
                                 action.get("type").and_then(Value::as_str).unwrap_or("");
+                            if matches!(action_type, "cancel" | "cancelByCloid") {
+                                state.native_twap.lock().unwrap().ordinary_cancels += 1;
+                            }
                             let mut updates = Vec::new();
                             let mut ws_pushes = Vec::new();
                             let response_payload = match action_type {
+                                "twapOrder" => {
+                                    let mut plans = state.native_twap.lock().unwrap();
+                                    let now = nautilus_core::time::get_atomic_clock_realtime()
+                                        .get_time_ms();
+                                    plans.start = Some(now);
+                                    let twap_id = 42 + plans.submits as u64;
+                                    plans.starts.insert(twap_id, now);
+                                    plans.submits += 1;
+                                    if !plans.ack {
+                                        continue;
+                                    }
+                                    json!({"type":"twapOrder","data":{"status":{"running":{"twapId":twap_id}}}})
+                                }
+                                "twapCancel" => {
+                                    let mut plans = state.native_twap.lock().unwrap();
+                                    plans.cancels += 1;
+                                    if let Some(rows) = plans.rows_after_cancel.take() {
+                                        plans.rows = Some(rows);
+                                    } else if plans.terminate_on_cancel {
+                                        plans.rows = Some(vec![(42, "terminated")]);
+                                    }
+                                    json!({"type":"twapCancel", "data":{"status":"success"}})
+                                }
                                 "modify" if state.fill_both_legs.load(Ordering::Acquire) => {
                                     let (first, reply, last) = amend_overfill::replace(
                                         &state,
@@ -781,11 +849,25 @@ async fn spawn_minimal_mock_ws(
                                         let is_ioc =
                                             o.pointer("/t/limit/tif").and_then(Value::as_str)
                                                 == Some("Ioc");
-                                        if is_ioc {
+                                        let fill_limit = {
+                                            let mut p = state.native_twap.lock().unwrap();
+                                            if o["r"].as_bool() == Some(true) && is_ioc {
+                                                p.exits.push(Decimal::from_str_exact(&sz).unwrap());
+                                            }
+                                            !is_ioc && std::mem::take(&mut p.fill_next_limit)
+                                        };
+                                        if is_ioc || fill_limit {
                                             let fill_ms = state.ioc_time_ms.load(Ordering::Acquire);
+                                            // Match the account snapshot's entry price for close recovery.
+                                            let fill_px =
+                                                if state.native_twap.lock().unwrap().echo_orders {
+                                                    "50000"
+                                                } else {
+                                                    &limit_px
+                                                };
                                             let mut filled = json!({
                                                 "totalSz": sz,
-                                                "avgPx": limit_px,
+                                                "avgPx": fill_px,
                                                 "oid": oid,
                                             });
                                             if let Some(ref c) = cloid {
@@ -821,7 +903,7 @@ async fn spawn_minimal_mock_ws(
                                             };
                                             let mut fill_obj = json!({
                                                 "coin": "BTC",
-                                                "px": limit_px,
+                                                "px": fill_px,
                                                 "sz": sz,
                                                 "side": side_str,
                                                 "time": fill_ms,
@@ -863,6 +945,16 @@ async fn spawn_minimal_mock_ws(
                                         }
                                         if state.charge_taker.load(Ordering::Acquire) {
                                             resting_order = Some(order_obj.clone());
+                                        }
+                                        {
+                                            let mut plans = state.native_twap.lock().unwrap();
+                                            if plans.echo_orders {
+                                                let mut report = order_obj.clone();
+                                                report["reduceOnly"] = o["r"].clone();
+                                                report["tif"] = json!("Gtc");
+                                                report["orderType"] = json!("Limit");
+                                                plans.orders.push(report);
+                                            }
                                         }
                                         updates.push(json!({
                                             "order": order_obj,
@@ -1195,8 +1287,12 @@ async fn mock_host(
         missing_order: AtomicUsize::new(0),
         status_reads: AtomicUsize::new(0),
         history_reads: AtomicUsize::new(0),
+        native_twap: Mutex::default(),
         current_qty: std::sync::Mutex::new(btc_position),
         report_flat: tokio::sync::Notify::new(),
+        spread: AtomicU64::new(1),
+        entry_price: Mutex::new("50000"),
+        claimed_fill: tokio::sync::watch::channel(Value::Null).0,
     });
     let (http_addr, http_task) =
         spawn_minimal_mock_http(btc_position, partial_order, state.clone()).await;

@@ -63,7 +63,11 @@ pub(super) struct ExposureView {
     pub(super) net_position_qty: HashMap<InstrumentId, Decimal>,
     attributed_qty: HashMap<InstrumentId, Decimal>,
     pub(super) holders: HashMap<InstrumentId, HashSet<StrategyId>>,
-    pub(super) last_price_ns: HashMap<InstrumentId, u64>,
+    // The fill path seeds this valuation clock from its first usable BBO.
+    // Admission may move exposure ahead of it, never the equity basis.
+    last_price_ns: HashMap<InstrumentId, u64>,
+    last_exposure_price_ns: HashMap<InstrumentId, u64>,
+    admission_px: HashMap<InstrumentId, Decimal>,
     pub(super) position_mark_px: HashMap<InstrumentId, Decimal>,
     position_notional: HashMap<InstrumentId, Decimal>,
     total_position_notional: Decimal,
@@ -96,6 +100,8 @@ impl ExposureView {
         // strategies offsetting one another in the same instrument.
         if !self.net_position_qty.contains_key(&id) && !self.holders.contains_key(&id) {
             self.position_mark_px.remove(&id);
+            self.admission_px.remove(&id);
+            self.last_exposure_price_ns.remove(&id);
         }
         if self.net_position_qty.get(&id).copied().unwrap_or_default()
             == self.attributed_qty.get(&id).copied().unwrap_or_default()
@@ -122,7 +128,7 @@ impl ExposureView {
             return;
         }
         self.net_position_qty.insert(id, new_signed_qty);
-        let ntl = new_signed_qty.abs() * px;
+        let ntl = new_signed_qty.abs() * self.admission_px.get(&id).copied().unwrap_or(px);
         if ntl > Decimal::ZERO {
             self.position_notional.insert(id, ntl);
             self.total_position_notional += ntl;
@@ -168,7 +174,7 @@ impl ExposureView {
                 .copied()
                 .unwrap_or(Decimal::ZERO)
         };
-        let ntl = new_signed.abs() * px;
+        let ntl = new_signed.abs() * self.admission_px.get(&id).copied().unwrap_or(px);
         if ntl > Decimal::ZERO {
             self.strategy_pos_notional.insert(key, ntl);
             *self
@@ -178,31 +184,34 @@ impl ExposureView {
         }
     }
 
-    // Market callbacks only touch owners of this instrument. Admission never scans owners.
-    fn mark_account(&mut self, id: InstrumentId, px: Decimal, ts: u64) -> bool {
-        if px <= Decimal::ZERO || self.last_price_ns.get(&id).is_some_and(|last| ts < *last) {
+    pub(super) fn last_valuation_price_ns(&self, id: &InstrumentId) -> Option<u64> {
+        self.last_price_ns.get(id).copied()
+    }
+
+    // Both price sources reprice every holder of this instrument. In
+    // particular an account-wide TWAP has no submitting strategy ID.
+    fn mark_exposure(&mut self, id: InstrumentId, px: Decimal, ts: u64) -> bool {
+        if px <= Decimal::ZERO
+            || self
+                .last_valuation_price_ns(&id)
+                .is_some_and(|last| ts < last)
+            || self
+                .last_exposure_price_ns
+                .get(&id)
+                .is_some_and(|last| ts < *last)
+        {
             return false;
         }
         let qty = self.net_position_qty.get(&id).copied();
         if qty.is_none() && !self.holders.contains_key(&id) {
             return false;
         }
-        self.last_price_ns.insert(id, ts);
-        if let Some(qty) = qty {
-            let value = qty.abs() * px;
-            let prev = self.position_notional.insert(id, value).unwrap_or_default();
-            self.total_position_notional += value - prev;
+        self.last_exposure_price_ns.insert(id, ts);
+        // Repeated admissions at the same price need no holder scan. New
+        // fills already inherit this price in update_strategy_position_qty.
+        if self.admission_px.get(&id) == Some(&px) {
+            return true;
         }
-        true
-    }
-
-    pub(super) fn mark_market(&mut self, id: InstrumentId, px: Decimal, ts: u64) -> bool {
-        if !self.mark_account(id, px, ts) {
-            return false;
-        }
-        // Admission-only quotes may refresh exposure but cannot consume a
-        // price move before it is delivered to the equity sampler.
-        self.position_mark_px.insert(id, px);
         if let Some(owners) = self.holders.get(&id) {
             for &sid in owners {
                 let key = (sid, id);
@@ -214,6 +223,31 @@ impl ExposureView {
                 *self.strategy_total_pos_notional.entry(sid).or_default() += value - prev;
             }
         }
+        if let Some(qty) = qty {
+            let value = qty.abs() * px;
+            let prev = self.position_notional.insert(id, value).unwrap_or_default();
+            self.total_position_notional += value - prev;
+        }
+        true
+    }
+
+    pub(super) fn mark_market(&mut self, id: InstrumentId, px: Decimal, ts: u64) -> bool {
+        if px <= Decimal::ZERO
+            || self
+                .last_valuation_price_ns(&id)
+                .is_some_and(|last| ts < last)
+            || (!self.net_position_qty.contains_key(&id) && !self.holders.contains_key(&id))
+        {
+            return false;
+        }
+        self.last_price_ns.insert(id, ts);
+        self.position_mark_px.insert(id, px);
+        // A market event between two clocks still revalues P&L. Keep the
+        // newer exposure quote for both this projection and subsequent fills.
+        if !self.mark_exposure(id, px, ts) {
+            return true;
+        }
+        self.admission_px.remove(&id);
         true
     }
 
@@ -221,25 +255,15 @@ impl ExposureView {
     pub(super) fn mark_for_admission(
         &mut self,
         quote: QuoteTick,
-        sids: impl Iterator<Item = StrategyId>,
+        _sids: impl Iterator<Item = StrategyId>,
     ) {
         let id = quote.instrument_id;
         if self.net_position_qty.is_empty() && self.holders.is_empty() {
             return;
         }
         let px = (quote.bid_price.as_decimal() + quote.ask_price.as_decimal()) / Decimal::TWO;
-        if self.mark_account(id, px, quote.ts_event.as_u64()) {
-            for sid in sids {
-                let key = (sid, id);
-                if let Some(qty) = self.strategy_pos_qty.get(&key) {
-                    let value = qty.abs() * px;
-                    let prev = self
-                        .strategy_pos_notional
-                        .insert(key, value)
-                        .unwrap_or_default();
-                    *self.strategy_total_pos_notional.entry(sid).or_default() += value - prev;
-                }
-            }
+        if self.mark_exposure(id, px, quote.ts_event.as_u64()) {
+            self.admission_px.insert(id, px);
         }
     }
 
@@ -281,4 +305,140 @@ impl ExposureView {
             ..Self::default()
         };
     }
+}
+
+#[test]
+fn admission_refreshes_exposure_without_consuming_intermediate_marks_or_account_samples() {
+    let gate = VeloRiskGuard::in_memory();
+    let market = "BTC-USD-PERP.HYPERLIQUID";
+    let id = InstrumentId::from(market);
+    gate.sync_from_snapshot(&[(id, Decimal::ONE, 100.into())], &[]);
+    gate.on_equity_at(1000.into(), 0);
+    gate.on_mark(id, 100.into(), 10);
+    let twap = ProposedRiskOrder {
+        client_order_id: ClientOrderId::from("TWAP-1"),
+        instrument_id: id,
+        strategy_id: None,
+        side: OrderSide::Buy,
+        price: Price::from("120"),
+        quantity: Decimal::ONE,
+        reduce_only: false,
+        notional: None,
+        is_resting_limit: false,
+    };
+    let check = OpeningPriceCheck {
+        instrument_id: id,
+        side: twap.side,
+        quantity: twap.quantity,
+        reduce_only: false,
+        worst_exec_price: 120.into(),
+    };
+    let qty = nautilus_model::types::Quantity::from("1");
+    let quote = QuoteTick::new(id, twap.price, twap.price, qty, qty, 100.into(), 100.into());
+    let book = OrderBookFreshness::healthy(Some(quote), 100);
+    gate.admit_with_price_guard(&[twap], &[check], Some(&book), 1)
+        .unwrap();
+    let exposure = || gate.inner.lock().unwrap().ledger.market_exposure(id);
+    assert_eq!(exposure(), Decimal::from(240));
+    assert_eq!(gate.status().current_equity, Some(1000.into()));
+    gate.on_mark(id, 80.into(), 50);
+    gate.on_mark(id, 90.into(), 40);
+    assert_eq!(gate.status().current_equity, Some(980.into()));
+    assert_eq!(exposure(), Decimal::from(240));
+    assert!(gate.on_account_valuation(975.into(), 60, &HashMap::from([(id, 75.into())])));
+    assert_eq!(gate.status().current_equity, Some(975.into()));
+    assert_eq!(exposure(), Decimal::from(240));
+    gate.on_mark(id, 90.into(), 101);
+    assert_eq!(gate.status().current_equity, Some(990.into()));
+    assert_eq!(exposure(), Decimal::from(210));
+}
+
+#[test]
+fn twap_quote_marks_holder_and_account_before_stale_strategy_admission() {
+    let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+    let sid = StrategyId::from("STRAT-1");
+    let mut cfg = PersistedRiskConfig::default();
+    cfg.per_strategy.insert(
+        sid.to_string(),
+        velo_storage::StrategyRiskLimit {
+            max_market_exposure: Some(50450.into()),
+            ..Default::default()
+        },
+    );
+    let gate = VeloRiskGuard::in_memory_with_config(cfg).unwrap();
+    let order = ProposedRiskOrder {
+        client_order_id: ClientOrderId::from("OPEN"),
+        instrument_id: id,
+        strategy_id: Some(sid),
+        side: OrderSide::Buy,
+        price: Price::from("50000"),
+        quantity: Decimal::ONE,
+        reduce_only: false,
+        notional: None,
+        is_resting_limit: true,
+    };
+    gate.admit(std::slice::from_ref(&order)).unwrap();
+    gate.on_order_filled(
+        &order.client_order_id,
+        id,
+        order.side,
+        Decimal::ONE,
+        50000.into(),
+        true,
+    );
+    gate.on_equity_at(100000.into(), 0);
+    gate.on_mark(id, 50000.into(), 10);
+    let admit = |o: ProposedRiskOrder, ts: u64| {
+        let size = nautilus_model::types::Quantity::from("1");
+        let q = QuoteTick::new(id, o.price, o.price, size, size, ts.into(), ts.into());
+        let check = OpeningPriceCheck {
+            instrument_id: id,
+            side: o.side,
+            quantity: o.quantity,
+            reduce_only: false,
+            worst_exec_price: o.price.as_decimal(),
+        };
+        gate.admit_with_price_guard(
+            &[o],
+            &[check],
+            Some(&OrderBookFreshness::healthy(Some(q), 30)),
+            1,
+        )
+    };
+    let cid = ClientOrderId::from("TWAP");
+    admit(
+        ProposedRiskOrder {
+            client_order_id: cid,
+            strategy_id: None,
+            price: Price::from("50200"),
+            quantity: Decimal::new(2, 3),
+            is_resting_limit: false,
+            ..order
+        },
+        30,
+    )
+    .unwrap();
+    gate.on_mark(id, 50100.into(), 20);
+    assert_eq!(gate.status().current_equity, Some(100100.into()));
+    gate.release(&cid);
+    let (owner, account) = {
+        let guard = gate.inner.lock().unwrap();
+        (
+            guard.ledger.strategy_exposure(sid),
+            guard.ledger.account_exposure(),
+        )
+    };
+    let decision = admit(
+        ProposedRiskOrder {
+            client_order_id: ClientOrderId::from("MORE"),
+            quantity: Decimal::new(8, 3),
+            ..order
+        },
+        10,
+    );
+    eprintln!("holder={owner} account={account} plus 400: {decision:?}");
+    assert_eq!((owner, account), (50200.into(), 50200.into()));
+    let err = decision.unwrap_err();
+    assert_eq!(err.code, "risk_limit_exceeded");
+    assert!(err.message.contains("50600"), "{err}");
 }

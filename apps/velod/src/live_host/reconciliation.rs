@@ -289,7 +289,7 @@ impl LiveNodeContext {
         let revision = self.execution.execution_revision.get();
         let private = gates.private_revision();
         // A plan's terminal event must precede the position snapshot that releases its hold.
-        let twaps = self.twap_snapshot().await.map_err(|e| e.message)?;
+        let mut twaps = self.twap_snapshot().await.map_err(|e| e.message)?;
         let initial = initial.filter(|(_, snapshot)| {
             !twaps.needs_fresh_positions(snapshot.mass.ts_init.as_millis())
         });
@@ -362,6 +362,9 @@ impl LiveNodeContext {
             }
         };
         let mass = &mut snapshot.mass;
+        if !self.twap_snapshot_current(&twaps) {
+            return Err("TWAP progress changed during account verification, retrying".into());
+        }
         if !current() || self.execution.execution_revision.get() != revision {
             return Err("Execution changed during account recovery, retrying".into());
         }
@@ -412,6 +415,9 @@ impl LiveNodeContext {
         handle
             .check_reconnect_cache(&self.node.cache.borrow(), mass)
             .map_err(|e| e.to_string())?;
+        // Include ordinary fills recovered by the same account image before
+        // attributing any remaining signed change to native plans.
+        self.verify_twap_positions(&mut twaps, mass)?;
         if gates.take_position_discrepancy(
             &self.node.cache.borrow(),
             self.account_id,
@@ -448,6 +454,7 @@ impl LiveNodeContext {
                 return Err("Waiting for Nautilus account balances".into());
             }
             if !current()
+                || !self.twap_snapshot_current(&twaps)
                 || (newer.is_some() && gates.latest_equity_usdc() != Some(snapshot.equity))
             {
                 return Err("Account changed during risk initialization".into());
@@ -474,18 +481,22 @@ impl LiveNodeContext {
         self.execution
             .risk_gate
             .set_liquidation_prices(snapshot.liquidation_prices);
-        self.apply_twap_snapshot(twaps);
         if !current() {
             return Err("Execution changed before confirming account snapshot".into());
         }
         // A concurrent corrective cancel can revoke the snapshot while this
         // task is committing it. Keep risk blocked and repeat verification.
-        if !gates.confirm_account_snapshot_if_current(generation, private)
+        if !self.twap_snapshot_current(&twaps)
+            || !gates.confirm_account_snapshot_if_current(generation, private)
             || !current()
+            || !self.twap_snapshot_current(&twaps)
             || !gates.opening.account_snapshot_current()
         {
             return Err("Execution changed while confirming account snapshot".into());
         }
+        // Keep the previous reservations intact on every failed verification.
+        // Opening risk remains blocked until this commit returns.
+        self.apply_twap_snapshot(twaps);
         Ok(())
     }
 }
