@@ -100,3 +100,31 @@ check_case 'no V8 in protocol' velo-command 0 $'0 velo-command v0.1.0\n1 v8 v1.0
 check_case 'no direct MessagePack' velo-command 0 $'0 velo-command v0.1.0\n1 rmp-serde v1.3.0' 1 'velo-command -> rmp-serde'
 check_case 'upstream MessagePack is allowed' velo-command 0 \
   $'0 velo-command v0.1.0\n1 nautilus-core v0.69.0\n2 rmp-serde v1.3.0' 0 'velo-command passed'
+
+check_case 'storage can use the protocol and upstream MessagePack' velo-storage 0 \
+  $'0 velo-storage v0.1.0\n1 velo-command v0.1.0\n2 nautilus-core v0.69.0\n3 rmp-serde v1.3.1' 0 \
+  'velo-storage passed normal dependency checks (4 tree entries)'
+for dep in rusqlite smart-orders velo-venues nautilus-live nautilus-network nautilus-hyperliquid \
+           v8 deno_core velo-ts-runtime velo-backtest nautilus-backtest; do
+  check_case "transitive $dep in storage" velo-storage 0 \
+    "$(printf '0 velo-storage v0.1.0\n1 intermediate v0.1.0\n2 %s v0.1.0' "$dep")" 1 \
+    "velo-storage -> intermediate -> $dep"
+done
+check_case 'no direct MessagePack in storage' velo-storage 0 \
+  $'0 velo-storage v0.1.0\n1 rmp-serde v1.3.1' 1 'velo-storage -> rmp-serde'
+
+check_case 'live adapter can use the SDK and shared simulation types' velo-venues 0 \
+  $'0 velo-venues v0.1.0\n1 nautilus-hyperliquid v0.69.0\n2 rmp-serde v1.3.1\n1 nautilus-live v0.69.0\n1 velo-venues-core v0.1.0\n2 nautilus-backtest v0.69.0' 0 \
+  'velo-venues passed normal dependency checks (6 tree entries)'
+for dep in rusqlite smart-orders v8 deno_core velo-ts-runtime velo-backtest nautilus-backtest rmp-serde; do
+  check_case "direct $dep in live adapter" velo-venues 0 \
+    "$(printf '0 velo-venues v0.1.0\n1 %s v0.1.0' "$dep")" 1 "velo-venues -> $dep"
+done
+for dep in rusqlite smart-orders; do
+  check_case "transitive $dep in live adapter" velo-venues 0 \
+    "$(printf '0 velo-venues v0.1.0\n1 intermediate v0.1.0\n2 %s v0.1.0' "$dep")" 1 \
+    "velo-venues -> intermediate -> $dep"
+done
+check_case 'a repeated direct edge still fails in the live adapter' velo-venues 0 \
+  $'0 velo-venues v0.1.0\n1 velo-venues-core v0.1.0\n2 nautilus-backtest v0.69.0\n1 nautilus-backtest v0.69.0 (*)' 1 \
+  'velo-venues -> nautilus-backtest'

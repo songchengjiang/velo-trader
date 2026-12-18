@@ -2,7 +2,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::PathBuf,
     rc::Rc,
     sync::{
@@ -21,6 +21,7 @@ use nautilus_backtest::{
 };
 use nautilus_common::{
     actor::registry::try_get_actor_unchecked,
+    cache::Cache,
     msgbus::{self, TypedHandler},
 };
 use nautilus_core::{UUID4, UnixNanos};
@@ -1349,6 +1350,36 @@ fn fill_to_report(f: &OrderFilled) -> FillReport {
     )
 }
 
+fn average_hold_ms(cache: &Cache) -> u64 {
+    let mut seen = HashSet::new();
+    let mut total_ms = 0_u128;
+    // NETTING reuses the current ID even when the latest cycle is still open.
+    for current in cache.positions_refs(None, None, None, None, None) {
+        let history = cache.position_trade_snapshots(&current.id);
+        for position in std::iter::once(&*current).chain(&history) {
+            if !position.is_closed() {
+                continue;
+            }
+            // Snapshot IDs have a fresh UUID. Follow Nautilus' ClosedPositionCycle
+            // identity so distinct fills at the same timestamp still count.
+            let last_fill = position
+                .events
+                .last()
+                .map(|fill| fill.event_id)
+                .or_else(|| position.fee_only_fill_id());
+            if seen.insert((
+                current.id,
+                position.ts_opened,
+                last_fill,
+                last_fill.is_none().then_some(position.opening_order_id),
+            )) {
+                total_ms += u128::from(position.duration_ns.as_u64() / 1_000_000);
+            }
+        }
+    }
+    total_ms.checked_div(seen.len() as u128).unwrap_or_default() as u64
+}
+
 #[expect(clippy::too_many_arguments)]
 fn capture_snapshot(
     engine: &BacktestEngine,
@@ -1419,16 +1450,7 @@ fn capture_snapshot(
     orders.sort_by_key(|o| (o.ts_accepted, o.client_order_id));
     fills.sort_by_key(|f| (f.ts_event, f.trade_id));
 
-    let closed = cache.positions_closed(None, None, None, None, None);
-    let avg_hold_ms = if closed.is_empty() {
-        0
-    } else {
-        (closed
-            .iter()
-            .map(|p| u128::from(p.duration_ns.as_u64() / 1_000_000))
-            .sum::<u128>()
-            / closed.len() as u128) as u64
-    };
+    let avg_hold_ms = average_hold_ms(&cache);
     let (order_count, fill_count) = (orders.len() as u64, fills.len() as u64);
     let maker_volume_ratio = if turnover_notional > Decimal::ZERO {
         (maker_notional / turnover_notional).round_dp(6).normalize()
@@ -1558,6 +1580,129 @@ mod return_stats_tests {
     use velo_venues_core::funding::FundingPlan;
 
     mod batch;
+
+    #[test]
+    fn avg_hold_ms_counts_each_closed_netting_cycle_once() -> anyhow::Result<()> {
+        use nautilus_common::{
+            factories::OrderFactory,
+            messages::execution::{SubmitOrder, TradingCommand},
+        };
+        use nautilus_model::types::{Price, Quantity};
+
+        let instrument = test_perp_instrument("BTC-USD-PERP.HYPERLIQUID", Currency::USDC());
+        let id = instrument.id();
+        let balance = Money::new(10_000.0, Currency::USDC());
+        let mut spec = test_simulated_venue_spec(id.venue, balance);
+        spec.book_type = BookType::L1_MBP;
+        let mut engine =
+            BacktestEngine::new(BacktestEngineConfig::builder().bypass_logging(true).build())?;
+        let clock = engine.kernel().clock.clone();
+        let cache = engine.kernel().cache.clone();
+        engine.add_venue(build_backtest_venue_config(&spec, clock.clone(), vec![])?)?;
+        engine.add_instrument(&instrument)?;
+        let trader = engine.trader_id();
+        let mut orders = OrderFactory::new(
+            trader,
+            StrategyId::from("HOLD-001"),
+            None,
+            None,
+            clock,
+            false,
+            true,
+        );
+        let mut trade = |engine: &mut BacktestEngine, seconds: u64, side| -> anyhow::Result<()> {
+            let ts = UnixNanos::from(seconds * 1_000_000_000);
+            let size = Quantity::from("1.0000");
+            let quote = Data::Quote(QuoteTick::new(
+                id,
+                Price::from("99.90"),
+                Price::from("100.10"),
+                size,
+                size,
+                ts,
+                ts,
+            ));
+            run_chunk(engine, vec![quote.clone()], 0)?;
+            let order = orders.market(id, side, size, None, None, None, None, None, None, None);
+            let submit = SubmitOrder::from_order(&order, trader, None, None, UUID4::new(), ts);
+            engine
+                .kernel()
+                .exec_engine
+                .borrow()
+                .execute(TradingCommand::SubmitOrder(submit));
+            // Drain the simulated venue queue without advancing the clock.
+            run_chunk(engine, vec![quote], 0)
+        };
+        let snapshot = |engine: &BacktestEngine| {
+            capture_snapshot(
+                engine,
+                id.venue,
+                &instrument,
+                balance,
+                None,
+                None,
+                0,
+                Decimal::ZERO,
+                &[],
+            )
+        };
+
+        trade(&mut engine, 1, OrderSide::Buy)?;
+        assert_eq!(snapshot(&engine).summary.avg_hold_ms, 0);
+        trade(&mut engine, 11, OrderSide::Sell)?;
+        let first = snapshot(&engine);
+        assert_eq!(first.summary.avg_hold_ms, 10_000);
+        let pid = first.fills[0].venue_position_id.unwrap();
+        assert_eq!(cache.borrow().oms_type(&pid), Some(OmsType::Netting));
+
+        trade(&mut engine, 20, OrderSide::Buy)?;
+        let reopened = snapshot(&engine);
+        assert_eq!(reopened.positions.len(), 1);
+        assert_eq!(reopened.summary.fill_count, 3);
+        assert_eq!(reopened.summary.avg_hold_ms, 10_000);
+        assert!(
+            cache
+                .borrow()
+                .positions_closed(None, None, None, None, None)
+                .is_empty()
+        );
+        let archived = cache.borrow().position_snapshots(Some(&pid), None);
+        assert_eq!(archived.len(), 1);
+        assert_ne!(archived[0].id, pid);
+        assert_eq!(archived[0].duration_ns.as_u64(), 10_000_000_000);
+
+        trade(&mut engine, 50, OrderSide::Sell)?;
+        {
+            let cache = cache.borrow();
+            let closed = cache.positions_closed(None, None, None, None, None);
+            assert_eq!(closed.len(), 1);
+            assert_eq!(closed[0].id, pid);
+            assert_eq!(closed[0].duration_ns.as_u64(), 30_000_000_000);
+        }
+        let flat = snapshot(&engine);
+        assert!(flat.positions.is_empty());
+        assert_eq!(flat.summary.fill_count, 4);
+        assert_eq!(flat.summary.order_to_trade_ratio, Decimal::ONE);
+        assert_eq!(flat.summary.avg_hold_ms, 20_000);
+
+        // Repeated snapshots have unique IDs, even for the very same close.
+        let current = cache.borrow().position_owned(&pid).unwrap();
+        cache.borrow_mut().snapshot_position(&current)?;
+        cache.borrow_mut().snapshot_position(&current)?;
+        assert_eq!(snapshot(&engine).summary.avg_hold_ms, 20_000);
+        trade(&mut engine, 60, OrderSide::Buy)?;
+        let open = cache.borrow().position_owned(&pid).unwrap();
+        cache.borrow_mut().snapshot_position(&open)?;
+        assert_eq!(snapshot(&engine).summary.avg_hold_ms, 20_000);
+
+        // Two distinct round trips can open and close at the same timestamp.
+        trade(&mut engine, 60, OrderSide::Sell)?;
+        trade(&mut engine, 60, OrderSide::Buy)?;
+        trade(&mut engine, 60, OrderSide::Sell)?;
+        assert_eq!(snapshot(&engine).summary.avg_hold_ms, 10_000);
+        engine.dispose();
+        Ok(())
+    }
 
     #[test]
     fn raw_funding_cannot_enable_a_second_settlement_path() {

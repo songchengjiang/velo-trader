@@ -3,8 +3,12 @@ set -euo pipefail
 export LC_ALL=C
 
 check_tree() {
-  local package=$1 forbidden=$2 tree status
+  local package=$1 forbidden=$2 direct='rmp-serde' tree status
   shift 2
+  if [[ ${1-} == --direct ]]; then
+    direct+=" $2"
+    shift 2
+  fi
   # Keep depth for dependency paths, and a separator for names beginning with a digit.
   tree=$(cargo tree --locked --edges normal -p "$package" --prefix depth --format ' {p}' --color never "$@") || {
     status=$?
@@ -16,12 +20,14 @@ check_tree() {
     return 1
   fi
 
-  awk -v root="$package" -v blocked="$forbidden" -v flags="$*" '
+  awk -v root="$package" -v blocked="$forbidden" -v direct="$direct" -v flags="$*" '
     BEGIN {
       package_line = "^(0|[1-9][0-9]*) [[:alnum:]_-]+ v[0-9]+\\.[0-9]+\\.[0-9]+" \
                      "(-[[:alnum:].-]+)?([+][[:alnum:].-]+)?( \\([^[:cntrl:]]+\\))*$"
       count = split(blocked, names, " ")
       for (i = 1; i <= count; i++) forbidden[names[i]] = 1
+      count = split(direct, names, " ")
+      for (i = 1; i <= count; i++) forbidden_direct[names[i]] = 1
     }
     function fail(message) {
       print "::error::" message
@@ -51,7 +57,7 @@ check_tree() {
       visited[id] = 1
 
       stack[depth] = name
-      if ((name in forbidden) || (depth == 1 && name == "rmp-serde")) {
+      if ((name in forbidden) || (depth == 1 && (name in forbidden_direct))) {
         path = stack[0]
         for (i = 1; i <= depth; i++) path = path " -> " stack[i]
         fail("Forbidden normal dependency: " path)
@@ -77,3 +83,6 @@ check_tree velo-backtest "$removed $live_adapters $v8" --no-default-features
 check_tree velo-backtest "$removed $live_adapters"
 check_tree velo-command "$removed $live_adapters $v8 velo-engine-core"
 check_tree velo-ts-runtime "$removed $live_adapters"
+check_tree velo-storage "$removed $live_adapters $v8 velo-backtest nautilus-backtest"
+# The live adapter shares simulation types via velo-venues-core -> nautilus-backtest.
+check_tree velo-venues "$removed" --direct "$v8 velo-backtest nautilus-backtest"
