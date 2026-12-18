@@ -34,7 +34,7 @@ use velo_venues::{
 use velod::{
     Environment, Service, ServiceError,
     live_host::{LiveNodeHost, LiveNodeHostConfig},
-    risk_guard::RiskLimitUpdate,
+    risk_guard::{RiskLimitUpdate, VeloRiskGuard},
 };
 
 use crate::{
@@ -495,7 +495,7 @@ fn run(args: Args) -> Result<(), RunError> {
         .enable_all()
         .build()
         .map_err(RunError::ShutdownSetup)?;
-    let mut listener = {
+    let listener = {
         let _guard = runtime.enter();
         LocalListener::bind(
             &Endpoint::for_environment(args.environment).map_err(RunError::IpcSetup)?,
@@ -511,6 +511,10 @@ fn run(args: Args) -> Result<(), RunError> {
     let reporter = Reporter::start().map_err(RunError::Status)?;
     let reports = reporter.sender();
 
+    // AuditLogInner::drop joins its thread. Keep the original handle outside
+    // all gate/builder paths and drop it before releasing the IPC endpoint.
+    let mut writers = VeloRiskGuard::own_checkpoint_writers(runtime, (None, listener));
+    let (runtime, (service_audit, listener)) = writers.parts();
     let local_set = LocalSet::new();
     let result = runtime.block_on(local_set.run_until(async {
         let shutdown = wait_for_shutdown(
@@ -529,7 +533,7 @@ fn run(args: Args) -> Result<(), RunError> {
         if let Some(backend) = simple_backend {
             report(service.status()).map_err(RunError::Status)?;
             return local::run(
-                &mut listener,
+                listener,
                 args.environment,
                 shutdown,
                 backend,
@@ -610,7 +614,7 @@ fn run(args: Args) -> Result<(), RunError> {
                 .then(|| RiskConfigStore::for_environment(args.environment))
                 .transpose()
                 .map_err(|e| RunError::Execution(args.environment, e.into()))?;
-            let audit_log = args
+            *service_audit = args
                 .live
                 .then(|| AuditLog::for_environment(args.environment))
                 .transpose()
@@ -640,7 +644,7 @@ fn run(args: Args) -> Result<(), RunError> {
                     ..Default::default()
                 },
                 risk_config_store,
-                audit_log,
+                audit_log: service_audit.clone(),
                 max_order_notional: args.live.then_some(args.max_order_notional).flatten(),
                 max_market_exposure: args.live.then_some(args.max_market_exposure).flatten(),
                 max_account_exposure: args.live.then_some(args.max_account_exposure).flatten(),
@@ -669,7 +673,7 @@ fn run(args: Args) -> Result<(), RunError> {
 
         run_hosted_node(
             host,
-            &mut listener,
+            listener,
             args.environment,
             exec_enabled,
             ws_inflight,
@@ -681,16 +685,11 @@ fn run(args: Args) -> Result<(), RunError> {
         .await
     }));
 
-    // Aborted local tasks may own the last risk writer. Keep the blocking
-    // pool available to their destructors and drain it before returning.
-    {
-        let _entered = runtime.enter();
-        drop(local_set);
-    }
-    // Retain the endpoint's exclusive binding until even a timed-out drain
-    // has finished. A restart must not race a late dirty snapshot.
-    drop(runtime);
-    drop(listener);
+    drop(local_set);
+    let drained = writers
+        .shutdown()
+        .map_err(|err| RunError::Execution(args.environment, err.message.into()));
+    let result = result.and(drained);
     let output = reporter.finish(result.is_ok()).map_err(RunError::Status);
     result.and(output)
 }
