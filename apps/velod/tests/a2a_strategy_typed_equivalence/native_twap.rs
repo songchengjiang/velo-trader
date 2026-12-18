@@ -20,6 +20,7 @@ pub(super) struct MockPlans {
     pub ack: bool,
     pub submits: usize,
     pub cancels: usize,
+    pub ordinary_cancels: usize,
     pub pause: Option<(
         tokio::sync::oneshot::Sender<()>,
         tokio::sync::oneshot::Receiver<()>,
@@ -946,7 +947,7 @@ fn ordinary_and_first_parent_cannot_also_cover_second_parent() {
     run_isolated_local_test(|| async {
         let (host, _dir, http, ws, state) =
             mock_live_host(None, false, None, Some(325.into())).await;
-        host.run_hosted(move |ctx|async move{
+        host.run_hosted(move |ctx| async move {
             ready(&ctx).await;
             let id=ctx.resolve_instrument("BTC").unwrap().id();
             let gate=ctx.risk_gate();
@@ -1061,4 +1062,455 @@ fn nuke_confirmation_preserves_candidates_when_slice_query_fails() {
         http.abort();
         ws.abort();
     });
+}
+
+// Register a real order without a CLOID via the same mass-status import as a
+// reconnect. Only the subsequent private userEvents message fills its leaves.
+const CLAIMED: &str = "43";
+
+async fn import_limit(ctx: &LiveNodeContext, state: &MockLiveState, sell: bool, partial: bool) {
+    let id = ctx.resolve_instrument("BTC").unwrap().id();
+    let side = if sell {
+        OrderSide::Sell
+    } else {
+        OrderSide::Buy
+    };
+    let cid = ClientOrderId::from(CLAIMED);
+    if partial {
+        *state.current_qty.lock().unwrap() = Some("0.001");
+        *state.entry_price.lock().unwrap() = "49000";
+    }
+    let ts = get_atomic_clock_realtime().get_time_ms();
+    {
+        let mut p = state.native_twap.lock().unwrap();
+        p.orders.push(json!({"coin":"BTC","side":if sell {"A"}else{"B"},
+            "limitPx":if sell {"50000"}else{"49000"},"sz":if partial {"0.001"}else{"0.002"},
+            "origSz":"0.002","timestamp":ts,"oid":43,"orderType":"Limit","tif":"Gtc","reduceOnly":false}));
+        if sell {
+            p.orders.push(json!({"coin":"BTC","side":"B","limitPx":"40000","sz":"0.001",
+                "origSz":"0.001","timestamp":ts,"oid":44,"orderType":"Limit","tif":"Gtc","reduceOnly":false}));
+        }
+    }
+    let handle = ctx
+        .venue
+        .adapter
+        .as_ref()
+        .unwrap()
+        .execution_handle()
+        .unwrap();
+    handle.gates.mark_disconnected();
+    handle.gates.mark_connected();
+    handle.gates.mark_recovery_ready();
+    ctx.reconcile_account_recovery().await.unwrap();
+    let cache = ctx.node.cache.borrow();
+    let o = cache.order(&cid).expect("missing imported order");
+    assert!(o.is_open() && !o.is_reduce_only());
+    assert_eq!(o.venue_order_id().unwrap().as_str(), CLAIMED);
+    assert_eq!(o.instrument_id(), id);
+    assert_eq!(o.account_id(), Some(ctx.account_id));
+    assert_eq!(
+        o.strategy_id().as_str(),
+        velod::manual_desk::MANUAL_DESK_STRATEGY_ID
+    );
+    assert_eq!(o.order_side(), side);
+    assert_eq!(o.order_type(), OrderType::Limit);
+    assert_eq!(
+        o.price().unwrap().as_decimal(),
+        Decimal::from(if sell { 50000 } else { 49000 })
+    );
+    assert_eq!(o.time_in_force(), TimeInForce::Gtc);
+    assert!(o.init_event().reconciliation);
+    assert!(o.tags().is_none());
+    assert_eq!(
+        o.filled_qty().as_decimal(),
+        if partial {
+            Decimal::new(1, 3)
+        } else {
+            Decimal::ZERO
+        }
+    );
+    let gate = ctx.risk_gate();
+    let holds = gate.close_reservations(id, side);
+    assert_eq!(holds.len(), 1);
+    assert_eq!(holds[0].client_order_id, cid);
+    assert_eq!(holds[0].remaining_qty, o.leaves_qty().as_decimal());
+    eprintln!(
+        "IMPORT side={side:?} cid=oid=43 sid={} recon=true tags={:?} filled={} held={}",
+        o.strategy_id(),
+        o.tags(),
+        o.filled_qty(),
+        gate.status().total_open_notional
+    );
+}
+
+async fn fill_claimed_after_ack(
+    ctx: &LiveNodeContext,
+    state: &MockLiveState,
+    sell: bool,
+    partial: bool,
+) -> ClientOrderId {
+    let id = ctx.resolve_instrument("BTC").unwrap().id();
+    let gate = ctx.risk_gate();
+    let side = if sell {
+        OrderSide::Sell
+    } else {
+        OrderSide::Buy
+    };
+    let command = if sell {
+        "twap sell 0.006 --minutes 5 --reduce-only -s BTC"
+    } else {
+        "twap buy 0.002 --minutes 5 -s BTC"
+    };
+    let reply = ctx
+        .execute_manual_command(&Command::parse_repl(command).unwrap(), None)
+        .await
+        .unwrap();
+    assert!(matches!(reply.exchange,Some(ExchangeResult::TwapPlaced(p)) if p.twap_id==42));
+    let holds = gate.close_reservations(id, side);
+    assert_eq!(holds.len(), 2);
+    let cid = ClientOrderId::from(CLAIMED);
+    let original = holds
+        .iter()
+        .find(|r| r.client_order_id != cid)
+        .unwrap()
+        .client_order_id;
+    let before = gate.status().total_open_notional;
+    if !sell {
+        assert_eq!(before, Decimal::from(if partial { 152 } else { 201 }));
+    }
+    {
+        let mut p = state.native_twap.lock().unwrap();
+        p.orders.retain(|o| o["oid"] != 43);
+    }
+    *state.current_qty.lock().unwrap() = Some(if sell { "0.006" } else { "0.002" });
+    if !sell {
+        *state.entry_price.lock().unwrap() = "49000";
+    }
+    let time = get_atomic_clock_realtime().get_time_ms();
+    state.claimed_fill.send_replace(json!({
+        "coin":"BTC","px":if sell{"50000"}else{"49000"},"sz":if partial{"0.001"}else{"0.002"},
+        "side":if sell{"A"}else{"B"},"time":time,"oid":43,"tid":4301,
+        "startPosition":if sell{"0.008"}else if partial{"0.001"}else{"0"},
+        "dir":if sell{"Close Long"}else{"Open Long"},"closedPnl":"0","hash":"0x43",
+        "crossed":false,"fee":"0.01","feeToken":"USDC"
+    }));
+    timeout(Duration::from_secs(4), async {
+        while !ctx
+            .node
+            .cache
+            .borrow()
+            .order(&cid)
+            .is_some_and(|o| o.is_closed() && o.filled_qty() == o.quantity())
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("OID 43 did not fill from private stream");
+    let cache = ctx.node.cache.borrow();
+    let order = cache.order(&cid).unwrap();
+    let pid = order.position_id().expect("claimed fill PID");
+    let position = cache.position(&pid).unwrap();
+    assert_eq!(position.strategy_id, order.strategy_id());
+    assert_eq!(
+        position.signed_decimal_qty(),
+        Decimal::new(if sell { -2 } else { 2 }, 3)
+    );
+    let event = position.events.last().unwrap();
+    assert_eq!(event.client_order_id, cid);
+    assert_eq!(event.venue_order_id, order.venue_order_id().unwrap());
+    assert_eq!(event.ts_event.as_millis(), time);
+    assert_eq!(event.last_px, order.price().unwrap());
+    assert_eq!(
+        event.last_qty.as_decimal(),
+        Decimal::new(if partial { 1 } else { 2 }, 3)
+    );
+    // The live adapter also reconciles private FillReports against the
+    // imported order. Only the initial partial, if any, was inferred.
+    assert!(event.reconciliation);
+    let inferred =
+        nautilus_execution::reconciliation::inferred_reconciliation_trade_ids(&order).unwrap();
+    assert_eq!(inferred.len(), usize::from(partial));
+    assert!(!inferred.contains(&event.trade_id));
+    let holds = gate.close_reservations(id, side);
+    assert_eq!(holds.len(), 1);
+    assert_eq!(holds[0].client_order_id, original);
+    eprintln!(
+        "PRIVATE side={side:?} cid=43 pid={pid} tid={} fill={} recon={} cumulative={} pre={before} post={}",
+        event.trade_id,
+        event.last_qty,
+        event.reconciliation,
+        order.filled_qty(),
+        gate.status().total_open_notional
+    );
+    let mut p = state.native_twap.lock().unwrap();
+    p.rows = Some(vec![(42, "terminated")]);
+    p.executed = Some("0.002");
+    original
+}
+
+async fn wait_for_limit(state: &MockLiveState) {
+    timeout(Duration::from_secs(3), async {
+        while state.native_twap.lock().unwrap().orders.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("missing limit order on loopback");
+}
+
+fn imported_buy(partial: bool) {
+    run_isolated_local_test(move || async move {
+        let (host, _dir, http, ws, state) =
+            mock_live_host(None, false, None, Some(225.into())).await;
+        host.run_hosted(move |ctx| async move {
+            ready(&ctx).await;
+            let id = ctx.resolve_instrument("BTC").unwrap().id();
+            let _market = ctx.subscribe_manual_market(id).unwrap();
+            state.btc_tick(50000, true);
+            let gate = ctx.risk_gate();
+            {
+                let mut p = state.native_twap.lock().unwrap();
+                p.ack = true;
+                p.echo_orders = true;
+            }
+            import_limit(&ctx, &state, false, partial).await;
+            let original = fill_claimed_after_ack(&ctx, &state, false, partial).await;
+            for _ in 0..2 {
+                let sync = ctx.reconcile_account_recovery().await;
+                let held = gate.status().total_open_notional;
+                let add = open_limit(&ctx, "0.001").await;
+                if add.is_ok() {
+                    wait_for_limit(&state).await;
+                }
+                eprintln!(
+                    "CLAIM_BUY partial={partial} net=0.002 sync={sync:?} held={held} add50={add:?} orders={:?}", state.native_twap.lock().unwrap().orders
+                );
+                assert!(sync.unwrap_err().contains("expected 0.004"));
+                assert_eq!(held, Decimal::from(103));
+                assert_eq!(add.unwrap_err(), "recovery_in_progress");
+                let holds = gate.close_reservations(id, OrderSide::Buy);
+                assert_eq!(holds.len(), 1);
+                assert_eq!(holds[0].client_order_id, original);
+                assert!(state.native_twap.lock().unwrap().orders.is_empty());
+            }
+            *state.current_qty.lock().unwrap() = Some("0.004");
+            *state.entry_price.lock().unwrap() = "49500";
+            for _ in 0..2 {
+                ctx.reconcile_account_recovery().await.unwrap();
+                assert_eq!(gate.status().total_open_notional, Decimal::ZERO);
+                assert!(!gate.reconcile_blocking());
+            }
+            // Center the live BBO at 50000 exactly for the exposure check.
+            state.spread.store(2, Ordering::Release);
+            state.btc_tick(50001, true);
+            timeout(Duration::from_secs(3), async {
+                while !ctx.node.cache.borrow().quote(&id).is_some_and(|q| {
+                    q.bid_price.as_decimal() == Decimal::from(49999)
+                        && q.ask_price.as_decimal() == Decimal::from(50001)
+                }) {
+                    tokio::task::yield_now().await;
+                }
+            }).await?;
+            let large = ctx
+                .execute_manual_command(
+                    &Command::parse_repl("limit buy 0.001 50000 -s BTC").unwrap(),
+                    None,
+                )
+                .await
+                .unwrap_err();
+            let small = open_limit(&ctx, "0.0004").await;
+            eprintln!(
+                "CLAIM_CAUGHT_UP partial={partial} net=0.004 held=0 add50={large:?} add20={small:?}"
+            );
+            assert_eq!(large.code, "risk_market_limit");
+            assert!(large.message.contains("Market exposure 250") && large.message.contains("exceeds limit 225"), "{large}");
+            small.unwrap();
+            wait_for_limit(&state).await;
+            let p = state.native_twap.lock().unwrap();
+            assert_eq!(p.submits, 1);
+            assert_eq!(p.orders.len(), 1);
+            let submitted = Decimal::from_str_exact(p.orders[0]["sz"].as_str().unwrap()).unwrap();
+            assert_eq!(submitted, Decimal::new(4, 4));
+            Ok(())
+        })
+        .await
+        .unwrap();
+        http.abort();
+        ws.abort();
+    });
+}
+
+#[test]
+fn imported_buy_fill_does_not_cover_twap() {
+    imported_buy(false);
+}
+#[test]
+fn imported_buy_counts_only_new_fill_after_partial_import() {
+    imported_buy(true);
+}
+
+async fn check_imported_sell(
+    ctx: LiveNodeContext,
+    state: Arc<MockLiveState>,
+    all: bool,
+    paused: bool,
+) -> anyhow::Result<()> {
+    use nautilus_model::enums::TradingState;
+    use velo_command::protocol::CloseBatchOutcome;
+    ready(&ctx).await;
+    let inst = ctx.resolve_instrument("BTC").unwrap();
+    let id = inst.id();
+    let gate = ctx.risk_gate();
+    let _market = ctx.subscribe_manual_market(id).unwrap();
+    {
+        let mut p = state.native_twap.lock().unwrap();
+        p.ack = true;
+        p.reduction = true;
+        p.echo_orders = true;
+    }
+    state.btc_tick(50000, true);
+    timeout(Duration::from_secs(3), async {
+        while ctx.node.cache.borrow().quote(&id).is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    state
+        .ioc_time_ms
+        .store(get_atomic_clock_realtime().get_time_ms(), Ordering::Release);
+    manual_close::open_strategy(&ctx, &inst, "VELO-FIRST", "0.008", OrderSide::Buy);
+    let sid = StrategyId::from("VELO-FIRST");
+    let (pid, opening) = timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(p) = ctx
+                .node
+                .cache
+                .borrow()
+                .positions_open_refs(None, Some(&id), Some(&sid), Some(&ctx.account_id), None)
+                .first()
+            {
+                assert_eq!(p.signed_decimal_qty(), Decimal::new(8, 3));
+                break (p.id, p.opening_order_id);
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    *state.current_qty.lock().unwrap() = Some("0.008");
+    import_limit(&ctx, &state, true, false).await;
+    let original = fill_claimed_after_ack(&ctx, &state, true, false).await;
+    gate.set_paused_in_memory(paused, Some(&ctx.node.risk_engine));
+    let expected = if paused {
+        TradingState::Reducing
+    } else {
+        TradingState::Active
+    };
+    let close = Command::parse_repl(if all { "close --all" } else { "close -s BTC" }).unwrap();
+    for lag in [true, false] {
+        if !lag {
+            *state.current_qty.lock().unwrap() = Some("0.004");
+        }
+        let sync = ctx.reconcile_account_recovery().await;
+        let held = gate.close_reservations(id, OrderSide::Sell);
+        let err = match ctx.execute_manual_command(&close, None).await {
+            Err(err) => Some(err),
+            Ok(reply) => match reply.exchange {
+                Some(ExchangeResult::CloseBatch(mut batch)) => {
+                    assert_eq!(batch.items.len(), 1);
+                    match batch.items.pop().unwrap().outcome {
+                        CloseBatchOutcome::Failed(e) => Some(e),
+                        CloseBatchOutcome::Submitted(_) => None,
+                        other => panic!("unexpected outcome {other:?}"),
+                    }
+                }
+                Some(ExchangeResult::Order(_)) => None,
+                _ => panic!("unexpected response"),
+            },
+        };
+        if err.is_none() {
+            timeout(Duration::from_secs(3), async {
+                while state.native_twap.lock().unwrap().exits.is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("submitted close did not reach loopback");
+        }
+        let plans = state.native_twap.lock().unwrap();
+        eprintln!(
+            "CLAIM_SELL all={all} paused={paused} lag={lag} sync={sync:?} err={err:?} held={} exits={:?}",
+            held.len(),
+            plans.exits
+        );
+        assert!(
+            plans.exits.is_empty(),
+            "unexpected close: {:?}",
+            plans.exits
+        );
+        assert_eq!(
+            (plans.submits, plans.cancels, plans.ordinary_cancels),
+            (1, 0, 0)
+        );
+        let err = err.expect("expected refusal");
+        if lag {
+            assert!(sync.unwrap_err().contains("expected 0.004"));
+            assert_eq!(err.code, "recovery_in_progress");
+            assert_eq!(held.len(), 1);
+            assert_eq!(held[0].client_order_id, original);
+        } else {
+            sync.unwrap();
+            assert!(held.is_empty());
+            assert_eq!(err.code, "invalid_close_target");
+            assert!(
+                err.message.contains("opposing") && err.message.contains("residual net=0.004"),
+                "{err}"
+            );
+        }
+        let cache = ctx.node.cache.borrow();
+        let owner = cache.position(&pid).unwrap();
+        assert_eq!((owner.strategy_id, owner.opening_order_id), (sid, opening));
+        assert_eq!(owner.signed_decimal_qty(), Decimal::new(8, 3));
+        let manual = cache.order(&ClientOrderId::from(CLAIMED)).unwrap();
+        let short = cache.position(&manual.position_id().unwrap()).unwrap();
+        assert_eq!(short.strategy_id, manual.strategy_id());
+        assert_eq!(
+            short.signed_decimal_qty(),
+            Decimal::new(if lag { -2 } else { -4 }, 3)
+        );
+        assert_eq!(short.opening_order_id, manual.client_order_id());
+        assert!(cache.order(&ClientOrderId::from("44")).unwrap().is_open());
+        assert_eq!(gate.is_paused(), paused);
+        assert_eq!(ctx.node.risk_engine.borrow().trading_state(), expected);
+        assert!(!ctx.is_nuke_in_progress() && ctx.latest_nuke_report().is_none());
+    }
+    Ok(())
+}
+
+fn imported_sell(all: bool, paused: bool) {
+    run_isolated_local_test(move || async move {
+        let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
+        host.run_hosted(move |ctx| check_imported_sell(ctx, state, all, paused))
+            .await
+            .unwrap();
+        http.abort();
+        ws.abort();
+    });
+}
+
+#[test]
+fn imported_sell_blocks_close_active() {
+    imported_sell(false, false);
+}
+#[test]
+fn imported_sell_blocks_close_reducing() {
+    imported_sell(false, true);
+}
+#[test]
+fn imported_sell_blocks_close_all_active() {
+    imported_sell(true, false);
+}
+#[test]
+fn imported_sell_blocks_close_all_reducing() {
+    imported_sell(true, true);
 }

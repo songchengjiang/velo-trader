@@ -325,6 +325,9 @@ struct MockLiveState {
     native_twap: Mutex<native_twap::MockPlans>,
     current_qty: std::sync::Mutex<Option<&'static str>>,
     report_flat: tokio::sync::Notify,
+    spread: AtomicU64,
+    entry_price: Mutex<&'static str>,
+    claimed_fill: tokio::sync::watch::Sender<Value>,
 }
 
 impl MockLiveState {
@@ -456,7 +459,7 @@ async fn spawn_minimal_mock_http(
                             "assetPositions": match *state.current_qty.lock().unwrap() {
                                 None | Some("0") => json!([]),
                                 Some(qty) => json!([{"type":"oneWay", "position":{
-                                    "coin":"BTC", "szi":qty, "entryPx":"50000",
+                                    "coin":"BTC", "szi":qty, "entryPx":*state.entry_price.lock().unwrap(),
                                     "positionValue": match qty.trim_start_matches('-') {
                                         "0.001" => "50",
                                         "0.0015" => "75",
@@ -600,6 +603,7 @@ async fn spawn_minimal_mock_ws(
                     return;
                 };
                 let mut settlement = state.settlement.subscribe();
+                let mut claimed_fill = state.claimed_fill.subscribe();
                 let mut quotes = state.btc_quote.subscribe();
                 let mut books = state.btc_book.subscribe();
                 let level = |px: u64| json!({"px":px.to_string(),"sz":"0.50000","n":1});
@@ -616,7 +620,7 @@ async fn spawn_minimal_mock_ws(
                         Ok(()) = quotes.changed(), if btc_streams.contains("bbo") => {
                             let (ask, time) = *quotes.borrow_and_update();
                             let bbo = json!({"channel":"bbo","data":{
-                                "coin":"BTC","time":time,"bbo":[level(ask - 1),level(ask)]
+                                "coin":"BTC","time":time,"bbo":[level(ask - state.spread.load(Ordering::Acquire)),level(ask)]
                             }});
                             ws.send(Message::Text(bbo.to_string().into())).await.unwrap();
                             continue;
@@ -627,7 +631,7 @@ async fn spawn_minimal_mock_ws(
                                 // An out-of-order incremental update invalidates the compact book.
                                 json!({"channel":"l2","data":{"u":{"c":"BTC","t":time,"r":[[],[]],"l":[[],[]]}}})
                             } else {
-                                let bid = if ask == 50_033 { 50_012 } else { ask - 1 };
+                                let bid = if ask == 50_033 { 50_012 } else { ask - state.spread.load(Ordering::Acquire) };
                                 let snapshot = json!({"coin":"BTC","time":time,"levels":[
                                     [level(bid),level(bid - 1)],[level(ask),level(ask + 1)]
                                 ]});
@@ -647,6 +651,13 @@ async fn spawn_minimal_mock_ws(
                                     "dayNtlVlm":"500000","prevDayPx":"50000","markPx":px,
                                     "midPx":px,"funding":"0","openInterest":"1000","oraclePx":px
                                 }
+                            }});
+                            ws.send(Message::Text(frame.to_string().into())).await.unwrap();
+                            continue;
+                        }
+                        Ok(()) = claimed_fill.changed(), if account_user.is_some() => {
+                            let frame = json!({"channel":"userEvents","data":{
+                                "fills":[claimed_fill.borrow_and_update().clone()]
                             }});
                             ws.send(Message::Text(frame.to_string().into())).await.unwrap();
                             continue;
@@ -751,6 +762,9 @@ async fn spawn_minimal_mock_ws(
                                 .unwrap_or(Value::Null);
                             let action_type =
                                 action.get("type").and_then(Value::as_str).unwrap_or("");
+                            if matches!(action_type, "cancel" | "cancelByCloid") {
+                                state.native_twap.lock().unwrap().ordinary_cancels += 1;
+                            }
                             let mut updates = Vec::new();
                             let mut ws_pushes = Vec::new();
                             let response_payload = match action_type {
@@ -1276,6 +1290,9 @@ async fn mock_host(
         native_twap: Mutex::default(),
         current_qty: std::sync::Mutex::new(btc_position),
         report_flat: tokio::sync::Notify::new(),
+        spread: AtomicU64::new(1),
+        entry_price: Mutex::new("50000"),
+        claimed_fill: tokio::sync::watch::channel(Value::Null).0,
     });
     let (http_addr, http_task) =
         spawn_minimal_mock_http(btc_position, partial_order, state.clone()).await;

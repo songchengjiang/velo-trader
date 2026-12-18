@@ -5,13 +5,19 @@ use std::{
     time::Duration,
 };
 
+use nautilus_common::cache::Cache;
 use nautilus_core::{UUID4, time::get_atomic_clock_realtime};
+use nautilus_execution::reconciliation::{
+    RECONCILIATION_ORDER_TAG, inferred_reconciliation_trade_ids,
+};
 use nautilus_model::{
     data::QuoteTick,
-    enums::OrderSide,
+    enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
+    events::{OrderEventAny, OrderFilled},
     identifiers::{ClientOrderId, InstrumentId, PositionId},
     instruments::{Instrument, InstrumentAny},
-    orders::Order,
+    orders::{Order, OrderAny},
+    position::Position,
     reports::ExecutionMassStatus,
 };
 use rust_decimal::Decimal;
@@ -72,6 +78,76 @@ struct ReductionOwner {
     since_ns: u64,
     adjustment: Decimal,
     last_repair: Option<ClientOrderId>,
+}
+
+// Claimed venue orders also have reconciliation=true, and without a CLOID
+// their CID equals the OID. Even the initial fill can be inferred. Only the
+// native position-repair tag AND a verified synthetic fill exempt an order.
+fn position_repair(order: &OrderAny) -> Result<Option<&OrderFilled>, String> {
+    if !order.init_event().reconciliation
+        || !order
+            .tags()
+            .is_some_and(|tags| tags.iter().any(|t| t.as_str() == RECONCILIATION_ORDER_TAG))
+    {
+        return Ok(None);
+    }
+    let invalid = || {
+        format!(
+            "Cannot verify synthetic position repair {}",
+            order.client_order_id()
+        )
+    };
+    let OrderEventAny::Filled(fill) = order.last_event() else {
+        return Err(invalid());
+    };
+    if order.order_type() != OrderType::Market
+        || order.time_in_force() != TimeInForce::Gtc
+        || order.status() != OrderStatus::Filled
+        || order.is_reduce_only()
+        || order.quantity() != fill.last_qty
+        || order.filled_qty() != fill.last_qty
+        || order.client_order_id() != fill.client_order_id
+        || order.venue_order_id() != Some(fill.venue_order_id)
+        || fill.venue_order_id.as_str() != fill.client_order_id.as_str()
+        || order.account_id() != Some(fill.account_id)
+        || order.instrument_id() != fill.instrument_id
+        || order.strategy_id() != fill.strategy_id
+        || order.order_side() != fill.order_side
+        || order.position_id() != fill.position_id
+        || fill.position_id.is_none()
+        || inferred_reconciliation_trade_ids(order).map_err(|_| invalid())? != [fill.trade_id]
+    {
+        return Err(invalid());
+    }
+    Ok(Some(fill))
+}
+
+impl ReductionOwner {
+    // Check every fill both when recording the offset and before routing
+    // a close. A real manual fill and a later repair can share one PID.
+    fn repair_id(&self, cache: &Cache, p: &Position) -> Option<ClientOrderId> {
+        if p.id == self.pid
+            || p.strategy_id.as_str() != crate::manual_desk::MANUAL_DESK_STRATEGY_ID
+            || p.signed_decimal_qty() != self.adjustment
+            || p.opening_order_id != p.events.first()?.client_order_id
+        {
+            return None;
+        }
+        for e in &p.events {
+            let order = cache.order(&e.client_order_id)?;
+            if e.ts_init.as_u64() < self.since_ns
+                || e.account_id != p.account_id
+                || e.instrument_id != p.instrument_id
+                || e.strategy_id != p.strategy_id
+                || e.position_id != Some(p.id)
+                || (e.order_side == OrderSide::Buy) != self.adjustment.is_sign_positive()
+                || position_repair(&order).ok().flatten() != Some(e)
+            {
+                return None;
+            }
+        }
+        Some(p.events.last()?.client_order_id)
+    }
 }
 
 impl PositionBasis {
@@ -671,49 +747,57 @@ impl LiveNodeContext {
             .acquire_order_guard(!args.reduce_only)
             .and_then(|guard| guard.with_pre_send_deadline(deadline, OrderDenial::QuoteStale))
             .map_err(|e| venue_err_to_cmd(e.into()))?;
+        // Validate the baseline before reserving risk. The private stream
+        // may already have advanced by the time the ACK arrives.
+        let basis = if self
+            .execution
+            .twaps
+            .borrow()
+            .live
+            .values()
+            .any(|h| h.order.instrument_id == inst.id())
+        {
+            None
+        } else {
+            let cache = self.node.cache.borrow();
+            let positions = cache.positions_open_refs(
+                None,
+                Some(&inst.id()),
+                None,
+                Some(&self.account_id),
+                None,
+            );
+            let net = positions.iter().map(|p| p.signed_decimal_qty()).sum();
+            let owner = match positions.as_slice() {
+                [p] if args.reduce_only
+                    && velo_engine_core::risk_guard::verified_position_owner(&cache, p) =>
+                {
+                    Some(ReductionOwner {
+                        pid: p.id,
+                        opening: p.opening_order_id,
+                        since_ns: get_atomic_clock_realtime().get_time_ns().as_u64(),
+                        adjustment: Decimal::ZERO,
+                        last_repair: None,
+                    })
+                }
+                _ => None,
+            };
+            Some(PositionBasis {
+                net,
+                ordinary: self
+                    .ordinary_fills(inst.id())
+                    .map_err(|e| CommandError::new("recovery_in_progress", e))?,
+                owner,
+            })
+        };
         let risk = self.admit_twap(quote, request, &book)?;
         let cid = risk.client_order_id;
-        // Capture this before dispatch: the private stream may already have
-        // moved by the time either the ACK or the first history row arrives.
-        {
-            let mut book = self.execution.twaps.borrow_mut();
-            if !book
-                .live
-                .values()
-                .any(|h| h.order.instrument_id == inst.id())
-            {
-                let cache = self.node.cache.borrow();
-                let positions = cache.positions_open_refs(
-                    None,
-                    Some(&inst.id()),
-                    None,
-                    Some(&self.account_id),
-                    None,
-                );
-                let net = positions.iter().map(|p| p.signed_decimal_qty()).sum();
-                let owner = match positions.as_slice() {
-                    [p] if args.reduce_only
-                        && velo_engine_core::risk_guard::verified_position_owner(&cache, p) =>
-                    {
-                        Some(ReductionOwner {
-                            pid: p.id,
-                            opening: p.opening_order_id,
-                            since_ns: get_atomic_clock_realtime().get_time_ns().as_u64(),
-                            adjustment: Decimal::ZERO,
-                            last_repair: None,
-                        })
-                    }
-                    _ => None,
-                };
-                book.position_basis.insert(
-                    inst.raw_symbol().to_string(),
-                    PositionBasis {
-                        net,
-                        ordinary: self.ordinary_fills(inst.id()),
-                        owner,
-                    },
-                );
-            }
+        if let Some(basis) = basis {
+            self.execution
+                .twaps
+                .borrow_mut()
+                .position_basis
+                .insert(inst.raw_symbol().to_string(), basis);
         }
         self.execution.twaps.borrow_mut().pending = Some(PendingTwap {
             hold: TwapHold {
@@ -1004,25 +1088,24 @@ impl LiveNodeContext {
 
     // Use the cumulative fill on each real order, including closed orders
     // and partials. Nautilus synthetic position repairs are not ordinary trades.
-    fn ordinary_fills(&self, id: InstrumentId) -> HashMap<ClientOrderId, Decimal> {
-        self.node
-            .cache
-            .borrow()
-            .orders_refs(None, Some(&id), None, Some(&self.account_id), None)
-            .into_iter()
-            .filter(|o| !o.init_event().reconciliation && !o.filled_qty().is_zero())
-            .map(|o| {
-                let qty = o.filled_qty().as_decimal();
-                (
-                    o.client_order_id(),
-                    if o.order_side() == OrderSide::Buy {
-                        qty
-                    } else {
-                        -qty
-                    },
-                )
-            })
-            .collect()
+    fn ordinary_fills(&self, id: InstrumentId) -> Result<HashMap<ClientOrderId, Decimal>, String> {
+        let cache = self.node.cache.borrow();
+        let mut fills = HashMap::new();
+        for o in cache.orders_refs(None, Some(&id), None, Some(&self.account_id), None) {
+            if o.filled_qty().is_zero() || position_repair(&o)?.is_some() {
+                continue;
+            }
+            let qty = o.filled_qty().as_decimal();
+            fills.insert(
+                o.client_order_id(),
+                if o.order_side() == OrderSide::Buy {
+                    qty
+                } else {
+                    -qty
+                },
+            );
+        }
+        Ok(fills)
     }
 
     // Nautilus books a net position repair under the manual desk, even for
@@ -1048,23 +1131,7 @@ impl LiveNodeContext {
             || !velo_engine_core::risk_guard::verified_position_owner(&cache, owner)
             || owner.signed_decimal_qty().is_sign_positive() == proof.adjustment.is_sign_positive()
             || owner.quantity.as_decimal() < proof.adjustment.abs()
-            || repair.signed_decimal_qty() != proof.adjustment
-            || repair.strategy_id.as_str() != crate::manual_desk::MANUAL_DESK_STRATEGY_ID
-            || repair.events.last()?.client_order_id != proof.last_repair?
-            || !repair.events.iter().all(|e| {
-                e.ts_init.as_u64() >= proof.since_ns
-                    && e.account_id == self.account_id
-                    && e.instrument_id == id
-                    && e.strategy_id == repair.strategy_id
-                    && e.position_id == Some(repair.id)
-                    && e.venue_order_id.as_str() == e.client_order_id.as_str()
-                    && (e.order_side == OrderSide::Buy) == proof.adjustment.is_sign_positive()
-                    && cache.order(&e.client_order_id).is_some_and(|o| {
-                        o.init_event().reconciliation
-                            && o.instrument_id() == id
-                            && o.account_id() == Some(self.account_id)
-                    })
-            })
+            || proof.repair_id(&cache, repair)? != proof.last_repair?
         {
             return None;
         }
@@ -1106,7 +1173,7 @@ impl LiveNodeContext {
         for (coin, (delta, terminal)) in changes {
             let actual = positions.get(coin).copied().unwrap_or_default();
             let instrument = self.resolve_instrument(coin).map_err(|e| e.message)?.id();
-            let ordinary = self.ordinary_fills(instrument);
+            let ordinary = self.ordinary_fills(instrument)?;
             let Some(prior) = book.position_basis.get(coin) else {
                 // Existing venue plans at startup are already in the initial
                 // account image. Never bootstrap from a known-lagging history.
@@ -1161,8 +1228,7 @@ impl LiveNodeContext {
                             None,
                         )
                         .iter()
-                        .find(|p| p.id != proof.pid && p.signed_decimal_qty() == proof.adjustment)
-                        .and_then(|p| p.events.last().map(|e| e.client_order_id));
+                        .find_map(|p| proof.repair_id(&cache, p));
                 }
                 snapshot.settled.insert(
                     coin.to_owned(),

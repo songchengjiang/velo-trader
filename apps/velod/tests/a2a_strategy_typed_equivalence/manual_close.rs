@@ -201,6 +201,52 @@ fn seed_unverified(ctx: &LiveNodeContext, inst: &InstrumentAny, external: bool) 
         .unwrap();
 }
 
+pub(super) fn open_strategy(
+    ctx: &LiveNodeContext,
+    inst: &InstrumentAny,
+    owner: &str,
+    amount: &str,
+    side: OrderSide,
+) {
+    let id = inst.id();
+    let sid = StrategyId::from(owner);
+    ctx.attach_strategy(VeloStrategyBridge::new(
+        sid,
+        BridgeSubscriptions {
+            instrument_id: id,
+            extra_instruments: vec![],
+            quotes: false,
+            trades: false,
+            book_deltas: false,
+            bar_types: vec![],
+            mark_funding: false,
+            timer_ms: None,
+            role_gate: None,
+        }
+        .with_quote_depth(),
+        MailboxDriver::new(MarketMailbox::new(vec![id])),
+        ctx.risk_gate(),
+        BridgeTelemetry::default(),
+    ))
+    .unwrap();
+    ctx.dispatch_strategy_trade_fire_and_forget(
+        sid,
+        &StrategyTrade::Market {
+            instrument_id: id,
+            side,
+            amount: amount.into(),
+            slippage_bps: None,
+            sl: None,
+            tp: None,
+            reduce_only: false,
+            ttl_ms: None,
+            client_order_id: None,
+        },
+        inst,
+    )
+    .unwrap();
+}
+
 async fn exercise(
     ctx: LiveNodeContext,
     case: Case,
@@ -266,42 +312,7 @@ async fn exercise(
     }
     let mut open = |owner: &str, amount: &str, side| {
         count += 1;
-        let sid = StrategyId::from(owner);
-        ctx.attach_strategy(VeloStrategyBridge::new(
-            sid,
-            BridgeSubscriptions {
-                instrument_id: id,
-                extra_instruments: vec![],
-                quotes: false,
-                trades: false,
-                book_deltas: false,
-                bar_types: vec![],
-                mark_funding: false,
-                timer_ms: None,
-                role_gate: None,
-            }
-            .with_quote_depth(),
-            MailboxDriver::new(MarketMailbox::new(vec![id])),
-            ctx.risk_gate(),
-            BridgeTelemetry::default(),
-        ))
-        .unwrap();
-        ctx.dispatch_strategy_trade_fire_and_forget(
-            sid,
-            &StrategyTrade::Market {
-                instrument_id: id,
-                side,
-                amount: amount.into(),
-                slippage_bps: None,
-                sl: None,
-                tp: None,
-                reduce_only: false,
-                ttl_ms: None,
-                client_order_id: None,
-            },
-            &inst,
-        )
-        .unwrap();
+        open_strategy(&ctx, &inst, owner, amount, side);
     };
     if case != Case::Manual {
         open(
@@ -395,6 +406,46 @@ async fn exercise(
     );
     if partial {
         eprintln!("CLOSE_BEFORE {case:?} paused={paused} all={all} positions={before:?}");
+        if matches!(
+            case,
+            Case::Committed(Commitment::CaughtUp | Commitment::LargerOpening)
+        ) {
+            use nautilus_execution::reconciliation::{
+                RECONCILIATION_ORDER_TAG, inferred_reconciliation_trade_ids,
+            };
+            let cache = ctx.node.cache.borrow();
+            let repair = cache
+                .positions_open_refs(None, Some(&id), None, Some(&ctx.account_id), None)
+                .into_iter()
+                .find(|p| p.strategy_id.as_str() == MANUAL_DESK_STRATEGY_ID)
+                .expect("native position repair");
+            let [fill] = repair.events.as_slice() else {
+                panic!("expected a single position repair")
+            };
+            let o = cache.order(&fill.client_order_id).unwrap();
+            let inferred = inferred_reconciliation_trade_ids(&o).unwrap();
+            eprintln!(
+                "REPAIR pid={} cid={} oid={} tags={:?} type={:?} tif={:?} qty={} init={} fill={} tid={} inferred={inferred:?}",
+                repair.id,
+                fill.client_order_id,
+                fill.venue_order_id,
+                o.tags(),
+                o.order_type(),
+                o.time_in_force(),
+                fill.last_qty,
+                o.init_event().reconciliation,
+                fill.reconciliation,
+                fill.trade_id
+            );
+            assert_eq!(o.client_order_id().as_str(), fill.venue_order_id.as_str());
+            assert_eq!(o.position_id(), Some(repair.id));
+            assert_eq!(o.order_type(), OrderType::Market);
+            assert_eq!(o.time_in_force(), TimeInForce::Gtc);
+            assert!(o.init_event().reconciliation && fill.reconciliation);
+            assert_eq!(o.tags().unwrap()[0].as_str(), RECONCILIATION_ORDER_TAG);
+            assert_eq!(inferred, [fill.trade_id]);
+            assert_eq!(fill.last_qty.as_decimal(), Decimal::new(2, 3));
+        }
         let observed = if case == Case::Committed(Commitment::CaughtUp) {
             6
         } else {
