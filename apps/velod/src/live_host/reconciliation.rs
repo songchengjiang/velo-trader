@@ -362,6 +362,9 @@ impl LiveNodeContext {
             }
         };
         let mass = &mut snapshot.mass;
+        if !self.twap_snapshot_current(&twaps) {
+            return Err("TWAP progress changed during account verification, retrying".into());
+        }
         if !current() || self.execution.execution_revision.get() != revision {
             return Err("Execution changed during account recovery, retrying".into());
         }

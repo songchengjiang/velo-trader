@@ -322,7 +322,7 @@ struct MockLiveState {
     missing_order: AtomicUsize,
     status_reads: AtomicUsize,
     history_reads: AtomicUsize,
-    native_twap: Mutex<Option<(u64, &'static str)>>,
+    native_twap: Mutex<native_twap::MockPlans>,
     current_qty: std::sync::Mutex<Option<&'static str>>,
     report_flat: tokio::sync::Notify,
 }
@@ -542,8 +542,13 @@ async fn spawn_minimal_mock_http(
                                 "timestamp":1700000002000u64,"oid":43,"orderType":"Limit","tif":"Gtc"
                             }])
                         }
-                        "frontendOpenOrders" | "openOrders" | "userFills" | "userFillsByTime"
-                        | "historicalOrders" | "userFunding" => json!([]),
+                        "frontendOpenOrders" | "openOrders" => {
+                            json!(state.native_twap.lock().unwrap().orders)
+                        }
+                        "userTwapSliceFills" => json!(state.native_twap.lock().unwrap().slices),
+                        "userFills" | "userFillsByTime" | "historicalOrders" | "userFunding" => {
+                            json!([])
+                        }
                         "twapHistory" => native_twap::history(&state, &req_json["user"]),
                         _ => json!({}),
                     }
@@ -730,13 +735,16 @@ async fn spawn_minimal_mock_ws(
                             let mut ws_pushes = Vec::new();
                             let response_payload = match action_type {
                                 "twapOrder" => {
-                                    // The venue created the plan but its acknowledgement was lost.
-                                    *state.native_twap.lock().unwrap() = Some((
+                                    let mut plans = state.native_twap.lock().unwrap();
+                                    plans.start = Some(
                                         nautilus_core::time::get_atomic_clock_realtime()
                                             .get_time_ms(),
-                                        "activated",
-                                    ));
-                                    continue;
+                                    );
+                                    plans.submits += 1;
+                                    if !plans.ack {
+                                        continue;
+                                    }
+                                    json!({"type":"twapOrder","data":{"status":{"running":{"twapId":42}}}})
                                 }
                                 "twapCancel" => {
                                     json!({"type":"twapCancel", "data":{"status":"success"}})
@@ -801,9 +809,16 @@ async fn spawn_minimal_mock_ws(
                                                 == Some("Ioc");
                                         if is_ioc {
                                             let fill_ms = state.ioc_time_ms.load(Ordering::Acquire);
+                                            // Match the account snapshot's entry price for close recovery.
+                                            let fill_px =
+                                                if state.native_twap.lock().unwrap().echo_orders {
+                                                    "50000"
+                                                } else {
+                                                    &limit_px
+                                                };
                                             let mut filled = json!({
                                                 "totalSz": sz,
-                                                "avgPx": limit_px,
+                                                "avgPx": fill_px,
                                                 "oid": oid,
                                             });
                                             if let Some(ref c) = cloid {
@@ -839,7 +854,7 @@ async fn spawn_minimal_mock_ws(
                                             };
                                             let mut fill_obj = json!({
                                                 "coin": "BTC",
-                                                "px": limit_px,
+                                                "px": fill_px,
                                                 "sz": sz,
                                                 "side": side_str,
                                                 "time": fill_ms,
@@ -881,6 +896,16 @@ async fn spawn_minimal_mock_ws(
                                         }
                                         if state.charge_taker.load(Ordering::Acquire) {
                                             resting_order = Some(order_obj.clone());
+                                        }
+                                        {
+                                            let mut plans = state.native_twap.lock().unwrap();
+                                            if plans.echo_orders {
+                                                let mut report = order_obj.clone();
+                                                report["reduceOnly"] = o["r"].clone();
+                                                report["tif"] = json!("Gtc");
+                                                report["orderType"] = json!("Limit");
+                                                plans.orders.push(report);
+                                            }
                                         }
                                         updates.push(json!({
                                             "order": order_obj,
@@ -1213,7 +1238,7 @@ async fn mock_host(
         missing_order: AtomicUsize::new(0),
         status_reads: AtomicUsize::new(0),
         history_reads: AtomicUsize::new(0),
-        native_twap: Mutex::new(None),
+        native_twap: Mutex::default(),
         current_qty: std::sync::Mutex::new(btc_position),
         report_flat: tokio::sync::Notify::new(),
     });

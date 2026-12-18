@@ -34,7 +34,11 @@ pub(super) struct TwapBook {
     // through recovery, even when the first venue ID arrives via history.
     pending: Option<PendingTwap>,
     live: HashMap<u64, TwapHold>,
-    terminal: HashMap<u64, u64>,
+    terminal: HashMap<u64, VenueTwap>,
+    // Progress queries include slice fills that bounded history may omit.
+    // Retain the high-water mark across failed account verifications.
+    late_fills: HashMap<u64, VenueTwap>,
+    observation: u64,
 }
 
 struct TwapHold {
@@ -43,6 +47,7 @@ struct TwapHold {
     minutes: u32,
     randomize: bool,
     last: Option<VenueTwap>,
+    local: bool,
 }
 
 impl TwapHold {
@@ -64,12 +69,59 @@ impl TwapHold {
 struct PendingTwap {
     hold: TwapHold,
     before: HashSet<u64>,
+    candidates: HashSet<u64>,
     submitted_ms: u64,
     unknown_ms: Option<u64>,
     cancel_on_ack: bool,
 }
 
+impl PendingTwap {
+    fn candidate(&self, row: &VenueTwap, until: u64) -> bool {
+        row.twap_id != 0
+            && !self.before.contains(&row.twap_id)
+            && (self.submitted_ms..=until).contains(&row.started_at_ms)
+            && self.hold.matches(row)
+    }
+}
+
+fn same_plan(a: &VenueTwap, b: &VenueTwap) -> bool {
+    a.started_at_ms == b.started_at_ms
+        && a.coin == b.coin
+        && a.side == b.side
+        && a.quantity == b.quantity
+        && a.reduce_only == b.reduce_only
+        && a.minutes == b.minutes
+        && a.randomize == b.randomize
+}
+
 impl TwapBook {
+    // Evidence belongs to the attempt. Recording an observation never consumes
+    // the attempt or releases risk, even if the following account read fails.
+    fn observe(&mut self, history: &[VenueTwap]) {
+        for row in history {
+            if let Some(p) = &mut self.pending
+                && p.candidate(
+                    row,
+                    p.unknown_ms
+                        .unwrap_or_else(|| get_atomic_clock_realtime().get_time_ms()),
+                )
+                && p.candidates.insert(row.twap_id)
+            {
+                self.observation += 1;
+            }
+            if let Some(prev) = self
+                .late_fills
+                .get(&row.twap_id)
+                .or_else(|| self.terminal.get(&row.twap_id))
+                && same_plan(prev, row)
+                && row.executed_quantity > prev.executed_quantity
+            {
+                self.late_fills.insert(row.twap_id, row.clone());
+                self.observation += 1;
+            }
+        }
+    }
+
     pub(super) fn unconfirmed_count(&self) -> u32 {
         self.pending.is_some().into()
     }
@@ -91,12 +143,10 @@ impl TwapBook {
         let pending = self.pending.as_ref()?;
         let until = pending.unknown_ms?;
         let mut candidates = history.iter().filter(|row| {
-            row.twap_id != 0
-                && !pending.before.contains(&row.twap_id)
+            pending.candidate(row, until)
+                && pending.candidates.iter().all(|&id| id == row.twap_id)
                 && !self.live.contains_key(&row.twap_id)
                 && !self.terminal.contains_key(&row.twap_id)
-                && (pending.submitted_ms..=until).contains(&row.started_at_ms)
-                && pending.hold.matches(row)
         });
         let row = candidates.next()?;
         candidates
@@ -106,10 +156,11 @@ impl TwapBook {
     }
 
     fn changed(&self, history: &[VenueTwap]) -> bool {
-        self.recovery_binding(history).is_some()
+        !self.late_fills.is_empty()
+            || self.recovery_binding(history).is_some()
             || history.iter().any(|row| {
-                if let Some(&start) = self.terminal.get(&row.twap_id) {
-                    return start != row.started_at_ms;
+                if let Some(prev) = self.terminal.get(&row.twap_id) {
+                    return !same_plan(prev, row);
                 }
                 self.live.get(&row.twap_id).map_or_else(
                     || row.is_active(),
@@ -123,6 +174,7 @@ pub(super) struct TwapSnapshot {
     history: Vec<VenueTwap>,
     restored: HashMap<u64, ProposedRiskOrder>,
     binding: Option<(ClientOrderId, u64)>,
+    observation: u64,
 }
 
 impl TwapSnapshot {
@@ -252,6 +304,64 @@ fn proposed(
 }
 
 impl LiveNodeContext {
+    // Native schedules are absent from the ordinary open-order endpoint.
+    // Check for an external exit that arrived since the last account sync.
+    pub(super) async fn unverified_close_twaps(&self) -> Result<HashSet<String>, CommandError> {
+        if !self.venue.live_execution_enabled || self.venue.adapter.is_none() {
+            return Ok(HashSet::new());
+        }
+        let history = self.twap_history().await?;
+        let mut book = self.execution.twaps.borrow_mut();
+        book.observe(&history);
+        let unverified = history
+            .iter()
+            .filter(|row| {
+                row.reduce_only
+                    && row.is_active()
+                    && !book
+                        .live
+                        .get(&row.twap_id)
+                        .is_some_and(|hold| hold.local && hold.matches(row))
+                    && !book
+                        .terminal
+                        .get(&row.twap_id)
+                        .is_some_and(|prev| same_plan(prev, row))
+            })
+            .map(|r| r.coin.clone())
+            .collect();
+        if !book.late_fills.is_empty() {
+            self.request_twap_sync();
+        }
+        Ok(unverified)
+    }
+
+    pub(super) fn local_reduce_twaps(
+        &self,
+        id: InstrumentId,
+        side: OrderSide,
+    ) -> HashMap<ClientOrderId, Decimal> {
+        let book = self.execution.twaps.borrow();
+        book.live
+            .values()
+            .chain(book.pending.iter().map(|p| &p.hold))
+            .filter(|h| {
+                h.local
+                    && h.order.instrument_id == id
+                    && h.order.side == side
+                    && h.order.reduce_only
+            })
+            .map(|h| {
+                (
+                    h.order.client_order_id,
+                    h.order.quantity
+                        - h.last
+                            .as_ref()
+                            .map_or(Decimal::ZERO, |r| r.executed_quantity),
+                )
+            })
+            .collect()
+    }
+
     pub(crate) fn twap_in_flight(&self) -> bool {
         self.execution.twaps.borrow().pending.is_some()
     }
@@ -396,15 +506,28 @@ impl LiveNodeContext {
                 "Emergency stop in progress",
             ));
         }
-        if self.twap_in_flight() {
+        if let Some(pending) = &self.execution.twaps.borrow().pending {
+            let reason = if pending.candidates.len() > 1 {
+                "Multiple venue plans match this request and its identity remains ambiguous."
+            } else {
+                "Unconfirmed TWAP submission."
+            };
             return Err(CommandError::new(
                 "twap_unconfirmed",
-                "Unconfirmed TWAP submission. Check query twap and positions, then restart the daemon to reconcile. Do not resubmit automatically.",
+                format!("{reason} Check query twap and positions. Do not resubmit automatically."),
             ));
         }
         let history = self.twap_history().await?;
         self.observe_twap_history(&history);
-        let before = history.into_iter().map(|r| r.twap_id).collect();
+        let before = {
+            let book = self.execution.twaps.borrow();
+            history
+                .iter()
+                .map(|r| r.twap_id)
+                .chain(book.live.keys().copied())
+                .chain(book.terminal.keys().copied())
+                .collect()
+        };
         self.require_current_account()?;
         if self.is_nuke_in_progress() {
             return Err(CommandError::new(
@@ -452,9 +575,11 @@ impl LiveNodeContext {
                 minutes: args.minutes,
                 randomize: args.randomize,
                 last: None,
+                local: true,
             },
             before,
             submitted_ms: get_atomic_clock_realtime().get_time_ms(),
+            candidates: HashSet::new(),
             unknown_ms: None,
             cancel_on_ack: false,
         });
@@ -626,6 +751,7 @@ impl LiveNodeContext {
     }
 
     fn observe_twap_history(&self, history: &[VenueTwap]) {
+        self.execution.twaps.borrow_mut().observe(history);
         if self.execution.twaps.borrow().changed(history) {
             self.request_twap_sync();
         }
@@ -655,7 +781,11 @@ impl LiveNodeContext {
         &self,
         history: Vec<VenueTwap>,
     ) -> Result<TwapSnapshot, CommandError> {
-        let binding = self.execution.twaps.borrow().recovery_binding(&history);
+        let (binding, observation) = {
+            let mut book = self.execution.twaps.borrow_mut();
+            book.observe(&history);
+            (book.recovery_binding(&history), book.observation)
+        };
         let mut restored = HashMap::new();
         for row in &history {
             {
@@ -669,8 +799,8 @@ impl LiveNodeContext {
                     }
                     continue;
                 }
-                if let Some(&start) = book.terminal.get(&row.twap_id) {
-                    if row.started_at_ms != start {
+                if let Some(prev) = book.terminal.get(&row.twap_id) {
+                    if !same_plan(prev, row) {
                         return Err(invalid(format!("Reused TWAP ID {}", row.twap_id)));
                     }
                     continue;
@@ -707,7 +837,12 @@ impl LiveNodeContext {
             history,
             restored,
             binding,
+            observation,
         })
+    }
+
+    pub(super) fn twap_snapshot_current(&self, snapshot: &TwapSnapshot) -> bool {
+        self.execution.twaps.borrow().observation == snapshot.observation
     }
 
     // Called under reconcile_lock only after the causal account snapshot was
@@ -739,6 +874,15 @@ impl LiveNodeContext {
                 }));
             book.live.insert(id, hold);
         }
+        // Late progress was observed before this account read. A concurrent
+        // observation invalidates the read before any holds can be released.
+        for (id, progress) in std::mem::take(&mut book.late_fills) {
+            if let Some(prev) = book.terminal.get_mut(&id) {
+                prev.executed_quantity = progress.executed_quantity;
+                prev.executed_notional = progress.executed_notional;
+                prev.updated_at_ms = prev.updated_at_ms.max(progress.updated_at_ms);
+            }
+        }
         for row in snapshot.history {
             let id = row.twap_id;
             if book.terminal.contains_key(&id) {
@@ -750,7 +894,7 @@ impl LiveNodeContext {
                         .risk_gate
                         .release(&hold.order.client_order_id);
                 }
-                book.terminal.insert(id, row.started_at_ms);
+                book.terminal.insert(id, row);
                 continue;
             }
             if let Some(hold) = book.live.get_mut(&id) {
@@ -764,6 +908,7 @@ impl LiveNodeContext {
                         minutes: row.minutes,
                         randomize: row.randomize,
                         last: Some(row),
+                        local: false,
                     },
                 );
             }
@@ -888,9 +1033,11 @@ mod tests {
                 minutes: request.minutes,
                 randomize: request.randomize,
                 last: None,
+                local: true,
             },
             before: HashSet::from([7]),
             submitted_ms: 1000,
+            candidates: HashSet::new(),
             unknown_ms: None,
             cancel_on_ack: false,
         }
@@ -1062,8 +1209,16 @@ mod tests {
         ] {
             assert!(book.recovery_binding(&[other]).is_none());
         }
-        assert!(book.recovery_binding(&[row.clone(), active(9)]).is_none());
-        assert_eq!(book.recovery_binding(&[row, active(7)]).unwrap().1, 8);
+        assert_eq!(
+            book.recovery_binding(&[row.clone(), active(7)]).unwrap().1,
+            8
+        );
+        book.observe(&[row.clone(), active(9)]);
+        assert!(book.recovery_binding(&[row, active(9)]).is_none());
+        // Even a failed account read cannot erase prior ambiguity. Only C
+        // remains in the bounded window and neither A nor B was committed.
+        book.observe(&[active(10)]);
+        assert!(book.recovery_binding(&[active(10)]).is_none());
     }
 
     fn assert_twap_mark_halt(daily: bool) {

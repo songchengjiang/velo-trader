@@ -27,6 +27,117 @@ enum Case {
     External,
     Conflicting,
     Partial,
+    Committed(Commitment),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Commitment {
+    Twap,
+    PartialFill,
+    CancelAck,
+    Terminal,
+    VenueOnly,
+    VenueTwap,
+    SameOwner,
+    OrdinarySell,
+    MultipleOwners,
+    InFlight,
+}
+
+async fn commit(
+    ctx: &LiveNodeContext,
+    state: &MockLiveState,
+    inst: &InstrumentAny,
+    kind: Commitment,
+) {
+    let sid = StrategyId::from("VELO-FIRST");
+    match kind {
+        Commitment::VenueTwap => {
+            state.native_twap.lock().unwrap().start =
+                Some(get_atomic_clock_realtime().get_time_ms());
+        }
+        Commitment::VenueOnly => {
+            state.native_twap.lock().unwrap().orders.push(json!({
+                "coin":"BTC","side":"A","limitPx":"60000","sz":"0.006","origSz":"0.006",
+                "timestamp":1700000002000u64,"oid":333,"orderType":"Limit","tif":"Gtc","reduceOnly":true
+            }));
+        }
+        Commitment::SameOwner | Commitment::OrdinarySell => {
+            ctx.dispatch_strategy_trade_fire_and_forget(
+                sid,
+                &StrategyTrade::Limit {
+                    instrument_id: inst.id(),
+                    side: OrderSide::Sell,
+                    amount: "0.006".into(),
+                    price: "60000".into(),
+                    tif: None,
+                    sl: None,
+                    tp: None,
+                    reduce_only: kind == Commitment::SameOwner,
+                    ttl_ms: None,
+                    client_order_id: None,
+                },
+                inst,
+            )
+            .unwrap();
+            timeout(Duration::from_secs(3), async {
+                while ctx.node.cache.borrow().orders_open_count(
+                    None,
+                    Some(&inst.id()),
+                    Some(&sid),
+                    None,
+                    None,
+                ) != 1
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        Commitment::InFlight => {
+            ctx.risk_gate()
+                .admit(&[velo_engine_core::risk_guard::ProposedRiskOrder {
+                    client_order_id: ClientOrderId::from("PENDING-EXIT"),
+                    instrument_id: inst.id(),
+                    strategy_id: Some(sid),
+                    side: OrderSide::Sell,
+                    price: Price::from("50000"),
+                    quantity: Decimal::new(6, 3),
+                    reduce_only: true,
+                    notional: None,
+                    is_resting_limit: false,
+                }])
+                .unwrap();
+        }
+        _ => {
+            let command = |text| Command::parse_repl(text).unwrap();
+            let placed = ctx
+                .execute_manual_command(
+                    &command("twap sell 0.006 --minutes 5 --reduce-only -s BTC"),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(
+                matches!(placed.exchange,Some(ExchangeResult::TwapPlaced(r)) if r.twap_id==42 && r.reduce_only)
+            );
+            if matches!(kind, Commitment::Twap | Commitment::MultipleOwners) {
+                return;
+            }
+            if kind == Commitment::PartialFill {
+                state.native_twap.lock().unwrap().executed = Some("0.002");
+            } else {
+                ctx.execute_manual_command(&command("twap cancel 42 -s BTC"), None)
+                    .await
+                    .unwrap();
+                if kind == Commitment::Terminal {
+                    state.native_twap.lock().unwrap().rows = Some(vec![(42, "terminated")]);
+                }
+            }
+            ctx.reconcile_account_recovery().await.unwrap();
+        }
+    }
 }
 
 fn seed_unverified(ctx: &LiveNodeContext, inst: &InstrumentAny, external: bool) {
@@ -82,6 +193,12 @@ async fn exercise(
             }
         })
         .await?;
+        if matches!(case, Case::Committed(_)) {
+            let mut plans = state.native_twap.lock().unwrap();
+            plans.echo_orders = true;
+            plans.reduction = true;
+            plans.ack = true;
+        }
         state
             .ioc_time_ms
             .store(get_atomic_clock_realtime().get_time_ms(), Ordering::Release);
@@ -112,7 +229,10 @@ async fn exercise(
         .await
         .unwrap();
     let mut count = 0;
-    if matches!(case, Case::Manual | Case::Mixed | Case::Partial) {
+    if matches!(
+        case,
+        Case::Manual | Case::Mixed | Case::Partial | Case::Committed(Commitment::MultipleOwners)
+    ) {
         ctx.execute_manual_command(&manual("buy 0.01"), Some("BTC"))
             .await
             .unwrap();
@@ -160,7 +280,11 @@ async fn exercise(
     if case != Case::Manual {
         open(
             "VELO-FIRST",
-            "0.02",
+            match case {
+                Case::Committed(Commitment::PartialFill) => "0.008",
+                Case::Committed(_) => "0.010",
+                _ => "0.02",
+            },
             if case == Case::Short {
                 OrderSide::Sell
             } else {
@@ -197,6 +321,9 @@ async fn exercise(
     }
     if let Some(state) = &state {
         *state.current_qty.lock().unwrap() = Some(match case {
+            Case::Committed(Commitment::PartialFill) => "0.008",
+            Case::Committed(Commitment::MultipleOwners) => "0.020",
+            Case::Committed(_) => "0.010",
             Case::Manual => "0.01",
             Case::Strategy => "0.02",
             Case::Short => "-0.02",
@@ -207,6 +334,9 @@ async fn exercise(
         state
             .ioc_time_ms
             .store(get_atomic_clock_realtime().get_time_ms(), Ordering::Release);
+    }
+    if let Case::Committed(kind) = case {
+        commit(&ctx, state.as_ref().unwrap(), &inst, kind).await;
     }
     let gate = ctx.risk_gate();
     gate.set_paused_in_memory(paused, Some(&ctx.node.risk_engine));
@@ -236,7 +366,13 @@ async fn exercise(
     let result = ctx.execute_manual_command(&cmd, None).await;
     let unsafe_group = matches!(
         case,
-        Case::External | Case::Conflicting | Case::Opposing | Case::VenueMismatch
+        Case::External
+            | Case::Conflicting
+            | Case::Opposing
+            | Case::VenueMismatch
+            | Case::Committed(
+                Commitment::VenueOnly | Commitment::VenueTwap | Commitment::MultipleOwners
+            )
     );
     if unsafe_group {
         let e = if all {
@@ -253,6 +389,10 @@ async fn exercise(
         };
         assert_eq!(e.code, "invalid_close_target");
         let (reason, residual) = match case {
+            Case::Committed(Commitment::VenueOnly | Commitment::VenueTwap) => {
+                ("unverified", "0.01")
+            }
+            Case::Committed(Commitment::MultipleOwners) => ("unverified TWAP", "0.02"),
             Case::Opposing => ("opposing", "-0.01"),
             Case::VenueMismatch => ("disagree", "0.005"),
             _ => ("unverified", "0.06"),
@@ -286,7 +426,10 @@ async fn exercise(
     }
     let cache = ctx.node.cache.borrow();
     let orders = cache.orders(None, Some(&id), None, None, None);
-    let closes: Vec<_> = orders.iter().filter(|o| o.is_reduce_only()).collect();
+    let closes: Vec<_> = orders
+        .iter()
+        .filter(|o| o.is_reduce_only() && !o.is_open())
+        .collect();
     if unsafe_group {
         assert!(closes.is_empty());
         assert_eq!(
@@ -308,21 +451,23 @@ async fn exercise(
             );
             assert_eq!(order.filled_qty(), order.quantity());
             assert!(order.quantity() <= qty);
-            if case != Case::Partial {
+            if case != Case::Partial && !matches!(case, Case::Committed(_)) {
                 assert_eq!(order.quantity(), qty);
             }
             total += order.quantity().as_decimal();
         }
         let gross: Decimal = before.values().map(|(_, qty)| qty.as_decimal()).sum();
-        assert_eq!(
-            total,
-            if case == Case::Partial {
-                gross / Decimal::TWO
-            } else {
-                gross
-            }
+        let expected = match case {
+            Case::Partial => gross / Decimal::TWO,
+            Case::Committed(Commitment::Terminal) => gross,
+            Case::Committed(_) => Decimal::new(4, 3),
+            _ => gross,
+        };
+        eprintln!(
+            "{case:?} paused={paused} all={all} gross={gross} submitted={total} expected={expected}"
         );
-        if case != Case::Partial {
+        assert_eq!(total, expected);
+        if expected == gross {
             assert_eq!(
                 cache.positions_open_count(None, Some(&id), None, None, None),
                 0
@@ -331,7 +476,10 @@ async fn exercise(
     }
     assert_eq!(
         cache.orders_open_count(None, Some(&id), None, None, None),
-        1,
+        1 + usize::from(matches!(
+            case,
+            Case::Committed(Commitment::SameOwner | Commitment::OrdinarySell)
+        )),
         "unrelated limit order must remain open"
     );
     assert_eq!(gate.is_paused(), paused);
@@ -391,6 +539,39 @@ fn account_close_routes_each_owner_or_reports_residuals() {
                         }
                     });
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn competing_close_reservations_limit_both_commands_in_active_and_reducing() {
+    for paused in [false, true] {
+        for all in [false, true] {
+            for kind in [
+                Commitment::Twap,
+                Commitment::PartialFill,
+                Commitment::CancelAck,
+                Commitment::Terminal,
+                Commitment::VenueOnly,
+                Commitment::VenueTwap,
+                Commitment::SameOwner,
+                Commitment::OrdinarySell,
+                Commitment::MultipleOwners,
+                Commitment::InFlight,
+            ] {
+                run_isolated_local_test(move || async move {
+                    eprintln!("{kind:?} paused={paused} all={all}");
+                    let (host, _dir, http, ws, state) =
+                        mock_live_host(None, false, None, None).await;
+                    host.run_hosted(move |ctx| {
+                        exercise(ctx, Case::Committed(kind), Some(state), paused, all)
+                    })
+                    .await
+                    .unwrap();
+                    http.abort();
+                    ws.abort();
+                });
             }
         }
     }

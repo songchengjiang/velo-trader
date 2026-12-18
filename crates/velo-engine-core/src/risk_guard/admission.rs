@@ -227,6 +227,32 @@ impl VeloRiskGuard {
         Ok(())
     }
 
+    /// Competing account orders, including native plans and dispatches
+    /// without a cache entry yet. The caller joins cache and venue by CID.
+    pub fn close_reservations(&self, id: InstrumentId, exit: OrderSide) -> Vec<OpenOrderSnapshot> {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .ledger
+            .reserve
+            .open_order_notional
+            .iter()
+            .filter(|(_, e)| e.instrument_id == id && e.side == exit)
+            .map(|(&cid, e)| OpenOrderSnapshot {
+                client_order_id: cid,
+                instrument_id: id,
+                strategy_id: e.strategy_id,
+                side: exit,
+                price: e.price,
+                remaining_qty: inner
+                    .amendments
+                    .get(&cid)
+                    .map_or(e.remaining_qty, AmendChain::max_remaining),
+                reduce_only: e.reduce_only,
+                is_resting_limit: e.is_resting_limit,
+            })
+            .collect()
+    }
+
     /// Whether the host needs to maintain marked exposure for configured limits.
     #[must_use]
     pub fn has_exposure_limits(&self) -> bool {

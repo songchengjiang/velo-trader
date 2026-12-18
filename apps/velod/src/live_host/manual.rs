@@ -1237,6 +1237,163 @@ impl LiveNodeContext {
             .collect()
     }
 
+    // Independent exits may be visible in three places at once. Join by
+    // local order identity and keep the largest possible leaves (including
+    // an unacknowledged amendment). Never charge another owner's position.
+    fn close_capacity(
+        &self,
+        target: &CloseTarget,
+        verified: &HashMap<PositionId, Decimal>,
+        venue_orders: &[OrderStatusReport],
+    ) -> Result<Decimal, String> {
+        let id = target.inst.id();
+        let held = target.side;
+        let exit = if held == OrderSide::Buy {
+            OrderSide::Sell
+        } else {
+            OrderSide::Buy
+        };
+        let cache = self.node.cache.borrow();
+        let account = Some(&self.account_id);
+        let mut positions = HashMap::new();
+        for p in cache.positions_open_refs(None, Some(&id), None, account, None) {
+            // A new fill may shrink this leg, but cannot grant more than
+            // the verified allocation from the original account snapshot.
+            let allocation = verified
+                .get(&p.id)
+                .ok_or_else(|| format!("unverified new PID {}", p.id))?;
+            if positions
+                .insert(
+                    p.strategy_id,
+                    (p.id, p.quantity.as_decimal().min(*allocation)),
+                )
+                .is_some()
+            {
+                return Err(format!("multiple PIDs for {}", p.strategy_id));
+            }
+        }
+        let mut reserved = HashMap::<ClientOrderId, (StrategyId, Decimal)>::new();
+        let mut record = |cid: ClientOrderId,
+                          owner: StrategyId,
+                          qty: Decimal,
+                          reduce_only: bool|
+         -> Result<(), String> {
+            let Some(&(pid, _)) = positions.get(&owner) else {
+                // A proven local opening by a different, flat strategy
+                // does not target any of the positions being closed.
+                if !reduce_only
+                    && !owner.is_external()
+                    && cache.order(&cid).is_some_and(|o| {
+                        !o.is_reduce_only()
+                            && !o.init_event().reconciliation
+                            && o.strategy_id() == owner
+                            && o.instrument_id() == id
+                            && o.account_id() == account.copied()
+                            && o.order_side() == exit
+                            && o.position_id()
+                                .is_none_or(|pid| !verified.contains_key(&pid))
+                            && cache
+                                .position_id(&cid)
+                                .is_none_or(|pid| !verified.contains_key(pid))
+                    })
+                {
+                    return Ok(());
+                }
+                return Err(format!("unverified exit owner for {cid}"));
+            };
+            if let Some(order) = cache.order(&cid)
+                && (order.instrument_id() != id
+                    || order.strategy_id() != owner
+                    || order.order_side() != exit
+                    || order.init_event().reconciliation
+                    || order.account_id().is_some_and(|a| a != self.account_id)
+                    || order.position_id().is_some_and(|p| p != pid)
+                    || cache.position_id(&cid).is_some_and(|&p| p != pid))
+            {
+                return Err(format!("unverified exit identity for {cid}"));
+            }
+            let (sid, max) = reserved.entry(cid).or_insert((owner, qty));
+            if *sid != owner {
+                return Err(format!("conflicting exit owner for {cid}"));
+            }
+            *max = (*max).max(qty);
+            Ok(())
+        };
+        let native = self.local_reduce_twaps(id, exit);
+        for order in self.execution.risk_gate.close_reservations(id, exit) {
+            let cid = order.client_order_id;
+            if let Some(owner) = order.strategy_id {
+                record(cid, owner, order.remaining_qty, order.reduce_only)?;
+            } else if !order.reduce_only || !native.contains_key(&cid) {
+                return Err(format!("unverified account exit {cid}"));
+            }
+        }
+        // Only a known local schedule on a single-owner position can be
+        // assigned without a strategy ID. Its confirmed fills are already
+        // reflected in the verified account quantity.
+        for (cid, qty) in native {
+            if qty.is_zero() {
+                continue;
+            }
+            if positions.len() != 1 {
+                return Err(format!("unverified TWAP allocation for {cid}"));
+            }
+            record(cid, *positions.keys().next().unwrap(), qty, true)?;
+        }
+        for order in cache
+            .orders_open_refs(None, Some(&id), None, account, Some(exit))
+            .into_iter()
+            .chain(cache.orders_inflight_refs(None, Some(&id), None, account, Some(exit)))
+        {
+            record(
+                order.client_order_id(),
+                order.strategy_id(),
+                order.leaves_qty().as_decimal(),
+                order.is_reduce_only(),
+            )?;
+        }
+        for row in venue_orders
+            .iter()
+            .filter(|r| r.instrument_id == id && r.order_side != Some(held))
+        {
+            let oid = row.venue_order_id;
+            let unverified = || format!("unverified venue exit {oid}");
+            let cid = cache.client_order_id(&oid).ok_or_else(unverified)?;
+            let order = cache.order(cid).ok_or_else(unverified)?;
+            if row.account_id != self.account_id
+                || row.order_side != Some(exit)
+                || order.venue_order_id() != Some(oid)
+                || order.is_closed()
+                || order.is_reduce_only() != row.reduce_only
+                || row.filled_qty > row.quantity
+            {
+                return Err(unverified());
+            }
+            record(
+                *cid,
+                order.strategy_id(),
+                row.quantity.as_decimal() - row.filled_qty.as_decimal(),
+                row.reduce_only,
+            )?;
+        }
+        let mut account_free: Decimal = positions.values().map(|(_, qty)| *qty).sum();
+        for (owner, qty) in reserved.into_values() {
+            let (_, left) = positions.get_mut(&owner).expect("verified exit owner");
+            *left -= qty;
+            account_free -= qty;
+            if *left < Decimal::ZERO {
+                return Err(format!("existing exits exceed position for {owner}"));
+            }
+        }
+        let Some(&(pid, owner_free)) = positions.get(&target.owner) else {
+            return Err(format!("missing position for {}", target.owner));
+        };
+        if pid != target.position_id {
+            return Err(format!("conflicting PID for {}", target.owner));
+        }
+        Ok(account_free.min(owner_free))
+    }
+
     fn validate_close_leg(
         &self,
         target: &CloseTarget,
@@ -1411,6 +1568,11 @@ impl LiveNodeContext {
         self.require_current_account()?;
         let generation = AccountGeneration::capture(self);
         let scope = instrument.map(Instrument::id);
+        let unverified_twaps = tokio::select! {
+            biased;
+            () = wait_cancelled(&mut cancel) => return Err(close_disconnected_error()),
+            res = timeout_at(deadline,self.unverified_close_twaps()) => res.map_err(|_|close_deadline_error())??,
+        };
         let venue = tokio::select! {
             biased;
             () = wait_cancelled(&mut cancel) => return Err(close_disconnected_error()),
@@ -1418,7 +1580,8 @@ impl LiveNodeContext {
                 res.map_err(|e| CommandError::new("invalid_snapshot", format!("{e}; residual unknown, no orders submitted")))?,
         };
         let mut items = Vec::new();
-        for (id, group) in self.close_targets(scope, venue) {
+        let (net, orders) = venue.map(|v| (Some(v.net), v.orders)).unwrap_or_default();
+        for (id, group) in self.close_targets(scope, net) {
             let failed = |e| CloseBatchItem {
                 instrument: id,
                 outcome: CloseBatchOutcome::Failed(e),
@@ -1431,6 +1594,14 @@ impl LiveNodeContext {
                 }
             };
             let Some(first) = legs.first() else { continue };
+            if unverified_twaps.contains(first.inst.raw_symbol().as_str()) {
+                let residual: Decimal = legs.iter().map(|leg| leg.qty).sum();
+                items.push(failed(CommandError::new(
+                    "invalid_close_target",
+                    format!("{id}: unverified venue TWAP; residual net={residual}"),
+                )));
+                continue;
+            }
             let cached = self.node.cache.borrow().quote(&id).copied();
             let quote = match cached {
                 Some(q) => Ok(q),
@@ -1488,11 +1659,29 @@ impl LiveNodeContext {
                     }
                 }
             }
+            let verified = legs.iter().map(|leg| (leg.position_id, leg.qty)).collect();
+            let previous_items = items.len();
             for target in &mut legs {
                 if remaining.is_zero() {
                     break;
                 }
-                target.qty = target.qty.min(remaining);
+                // Re-read the ledger after every await, including a prior
+                // leg whose ACK has not arrived. Admission and dispatch below
+                // are synchronous up to the first wait for this leg's ACK.
+                let free = match self.close_capacity(target, &verified, &orders) {
+                    Ok(free) => free,
+                    Err(reason) => {
+                        items.push(failed(CommandError::new(
+                            "invalid_close_target",
+                            format!("{id}: {reason}; residual net={remaining}"),
+                        )));
+                        break;
+                    }
+                };
+                target.qty = target.qty.min(remaining).min(free);
+                if target.qty.is_zero() {
+                    continue;
+                }
                 remaining -= target.qty;
                 let result = if let Some(reason) = close_stop_reason(&cancel, deadline) {
                     Err(reason)
@@ -1525,6 +1714,12 @@ impl LiveNodeContext {
                     instrument: id,
                     outcome,
                 });
+            }
+            if items.len() == previous_items {
+                items.push(failed(CommandError::new(
+                    "invalid_close_target",
+                    format!("{id}: no uncommitted position available; residual net={remaining}"),
+                )));
             }
         }
         Ok(CloseBatchResult::from_items(items))

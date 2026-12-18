@@ -1022,6 +1022,11 @@ impl CloseTarget {
     }
 }
 
+pub(crate) struct CloseSnapshot {
+    pub(crate) net: HashMap<InstrumentId, Decimal>,
+    pub(crate) orders: Vec<nautilus_model::reports::OrderStatusReport>,
+}
+
 // A failed live read can never yield executable targets from Cache. The same
 // account-wide read also verifies cancellations for an emergency sweep only.
 pub(crate) async fn read_close_snapshot(
@@ -1030,7 +1035,7 @@ pub(crate) async fn read_close_snapshot(
     generation: AccountGeneration,
     deadline: Instant,
     require_cancelled: bool,
-) -> Result<Option<HashMap<InstrumentId, Decimal>>, String> {
+) -> Result<Option<CloseSnapshot>, String> {
     if !generation.current(ctx) {
         return Err(STALE_ACCOUNT.into());
     }
@@ -1063,11 +1068,12 @@ pub(crate) async fn read_close_snapshot(
     {
         return Err("venue_positions_incomplete: invalid account snapshot".into());
     }
-    if require_cancelled
-        && mass.order_reports().values().any(|row| {
-            scope.is_none_or(|s| s == row.instrument_id) && !row.order_status.is_closed()
-        })
-    {
+    let orders: Vec<_> = mass
+        .order_reports()
+        .into_values()
+        .filter(|row| scope.is_none_or(|s| s == row.instrument_id) && !row.order_status.is_closed())
+        .collect();
+    if require_cancelled && !orders.is_empty() {
         return Err("unconfirmed venue cancellation".into());
     }
     let mut net = HashMap::new();
@@ -1081,7 +1087,7 @@ pub(crate) async fn read_close_snapshot(
             }
         }
     }
-    Ok(Some(net))
+    Ok(Some(CloseSnapshot { net, orders }))
 }
 
 // A reconstructed trade may route to the manual desk without being owned
@@ -1144,7 +1150,7 @@ async fn collect_close_targets(
         Some(&ctx.account_id),
         None,
     );
-    let mut net = venue.unwrap_or_else(|| {
+    let mut net = venue.map(|v| v.net).unwrap_or_else(|| {
         let mut local = HashMap::new();
         for p in &positions {
             *local.entry(p.instrument_id).or_default() += p.signed_decimal_qty();
