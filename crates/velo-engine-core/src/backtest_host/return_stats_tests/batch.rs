@@ -180,6 +180,47 @@ impl BacktestDataStream for Books {
 struct BuyOnce(StrategyId, InstrumentAny);
 
 #[test]
+fn duplicate_registration_finishes_every_handler_exactly_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountFinish(Arc<AtomicUsize>);
+    impl BacktestStepHandler for CountFinish {
+        fn on_step(&mut self, _: BacktestStepInput) -> BacktestStepOutput {
+            panic!("an aborted startup cannot deliver a market event");
+        }
+        fn on_finish(&mut self, _: Vec<velo_command::strategy::StrategyExecutionEvent>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let venue = Venue::from("HYPERLIQUID");
+    let balance = Money::new(10_000.0, Currency::USDC());
+    let mut cfg = test_run_config(venue, balance);
+    let counters = [0; 3].map(|_| Arc::new(AtomicUsize::new(0)));
+    for (name, count) in ["SAME-1", "SAME-1", "NEXT-2"].into_iter().zip(&counters) {
+        cfg.strategies.push(MountedBacktestStrategy {
+            strategy_id: StrategyId::from(name),
+            handler: MountedHandler::Ready {
+                subscriptions: BridgeSubscriptions::single(
+                    InstrumentId::from(BTC),
+                    true,
+                    false,
+                    false,
+                    vec![],
+                ),
+                handler: Box::new(CountFinish(count.clone())),
+            },
+            telemetry: BridgeTelemetry::default(),
+        });
+    }
+    let books = Books::timed(&[BTC], [(100, [3.; 2]), (200, [3.; 2])]);
+    let mut host =
+        BacktestHostHandle::spawn(test_simulated_venue_spec(venue, balance), books, cfg).unwrap();
+    assert_eq!(host.wait_blocking().state, BacktestState::Failed);
+    assert_eq!(counters.map(|n| n.load(Ordering::SeqCst)), [1, 1, 1]);
+}
+
+#[test]
 fn full_id_is_exact_even_when_another_markets_short_name_matches() {
     let other = test_perp_instrument("btc-USD-PERP.HYPERLIQUID", Currency::USDC());
     assert!(validate_historical_instrument(&other, "BTC").is_ok());

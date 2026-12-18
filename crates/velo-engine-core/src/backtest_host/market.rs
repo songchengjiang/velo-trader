@@ -1,6 +1,7 @@
 //! A raw feed may drive matching and several signal bars. A derived bar
 //! never becomes a source of liquidity or creates another quote.
 use super::SimulatedVenueSpec;
+use crate::bridge::{BridgeSubscriptions, MarketInputs, SubscriptionPlan};
 use anyhow::{Result, ensure};
 use nautilus_model::{
     data::{BarSpecification, BarType},
@@ -28,6 +29,32 @@ pub enum ExecutionFeed {
     Quotes,
     Trades,
     LastBar(BarType),
+}
+
+impl BridgeSubscriptions {
+    /// The host has validated that every bound instrument has a feed. Keep
+    /// execution inputs subscribed even when their callbacks are disabled.
+    pub(crate) fn with_historical_streams(mut self, feeds: &MarketStreams) -> SubscriptionPlan {
+        self.bar_types.retain(|bt| {
+            feeds
+                .get(&bt.instrument_id())
+                .is_some_and(|feed| feed.supports(*bt))
+        });
+        self.compile(|id, requested| {
+            let feed = &feeds[&id];
+            let callbacks = MarketInputs {
+                quotes: requested.quotes && feed.has_quotes(),
+                trades: requested.trades && feed.trades,
+                book_deltas: requested.book_deltas && feed.l2,
+            };
+            let execution = MarketInputs {
+                quotes: feed.has_quotes(),
+                trades: !feed.has_quotes() && feed.trades,
+                book_deltas: feed.l2,
+            };
+            (callbacks, execution, feed.execution_bar())
+        })
+    }
 }
 
 pub fn timeframe(bt: &BarType) -> String {
@@ -227,4 +254,67 @@ pub(super) fn configure_execution(
         "trade execution is disabled for a print-driven market"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quote_and_bar_inputs_filter_callbacks_per_instrument() {
+        let btc = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let eth = InstrumentId::from("ETH-USD-PERP.HYPERLIQUID");
+        let mid = BarType::from("BTC-USD-PERP.HYPERLIQUID-1-MINUTE-MID-INTERNAL");
+        let last = BarType::from("BTC-USD-PERP.HYPERLIQUID-1-MINUTE-LAST-INTERNAL");
+        let close = BarType::from("ETH-USD-PERP.HYPERLIQUID-1-MINUTE-LAST-EXTERNAL");
+        let feeds = MarketStreams::from([
+            (
+                btc,
+                HistoricalInputs {
+                    quotes: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                eth,
+                HistoricalInputs {
+                    bars: vec![close],
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let mut subs = BridgeSubscriptions::single(btc, true, true, true, vec![mid, last, close]);
+        subs.extra_instruments.push(eth);
+        let plan = subs.with_historical_streams(&feeds);
+        assert_eq!(
+            plan.inputs(btc),
+            Some(MarketInputs {
+                quotes: true,
+                ..Default::default()
+            })
+        );
+        assert_eq!(plan.inputs(eth), Some(MarketInputs::default()));
+        assert_eq!(plan.strategy.bar_types, [mid, close]);
+    }
+
+    #[test]
+    fn execution_inputs_do_not_enable_unrequested_callbacks() {
+        let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let close = BarType::from("BTC-USD-PERP.HYPERLIQUID-1-MINUTE-LAST-EXTERNAL");
+        for feed in [
+            HistoricalInputs {
+                quotes: true,
+                ..Default::default()
+            },
+            HistoricalInputs {
+                bars: vec![close],
+                ..Default::default()
+            },
+        ] {
+            let plan = BridgeSubscriptions::single(id, false, false, false, vec![])
+                .with_historical_streams(&MarketStreams::from([(id, feed)]));
+            assert_eq!(plan.inputs(id), Some(MarketInputs::default()));
+            assert!(plan.strategy.bar_types.is_empty());
+        }
+    }
 }

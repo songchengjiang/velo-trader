@@ -1,6 +1,9 @@
 //! Phase 4 integration test verifying `--environment paper` hosted on Nautilus `LiveNode`
 //! with `LiveNodeBuilder::add_simulated_exec_client` (Architecture Decision D5).
 
+#[path = "support/execution_probe.rs"]
+mod execution_probe;
+
 use std::time::Duration;
 
 use nautilus_common::{
@@ -22,7 +25,7 @@ use tokio::{
 };
 use velo_command::{command::Command, protocol::ExchangeResult, strategy::StrategyExecutionEvent};
 use velod::{
-    bridge::{BridgeLiveWaiters, BridgeSubscriptions, BridgeTelemetry, VeloStrategyBridge},
+    bridge::{BridgeSubscriptions, BridgeTelemetry, MailboxDriver, VeloStrategyBridge},
     live_host::{LiveNodeContext, LiveNodeHost},
     manual_desk::MANUAL_DESK_STRATEGY_ID,
 };
@@ -104,8 +107,11 @@ fn paper_live_node_executes_manual_and_strategy_orders_through_simulated_exec_cl
                     // 3. Hot-plug a VeloStrategyBridge via Controller inside Paper LiveNode!
                     let sid = StrategyId::from("VELO-PAPER-S1");
                     let mb = velod::bridge::MarketMailbox::new(vec![btc_id]);
-                    let (exec_tx, mut exec_rx) = mpsc::unbounded_channel();
-                    let bridge = VeloStrategyBridge::new_live(
+                    let (driver, mut exec_rx) =
+                        execution_probe::observe(MailboxDriver::new(mb.clone()));
+                    let (driver, acks) =
+                        velo_engine_core::execution::StrategyOrderAcks::bind(sid, driver);
+                    let bridge = VeloStrategyBridge::new(
                         sid,
                         BridgeSubscriptions {
                             instrument_id: btc_id,
@@ -117,10 +123,9 @@ fn paper_live_node_executes_manual_and_strategy_orders_through_simulated_exec_cl
                             mark_funding: false,
                             timer_ms: None,
                             role_gate: None,
-                        },
-                        mb.clone(),
-                        exec_tx,
-                        BridgeLiveWaiters::new(),
+                        }
+                        .with_quote_depth(),
+                        driver,
                         ctx.risk_gate.clone(),
                         BridgeTelemetry::default(),
                     );
@@ -169,7 +174,8 @@ fn paper_live_node_executes_manual_and_strategy_orders_through_simulated_exec_cl
                     let ack_rx = {
                         let mut b =
                             try_get_actor_unchecked::<VeloStrategyBridge>(&sid.inner()).unwrap();
-                        b.submit_strategy_order(order, None, None, None).unwrap()
+                        acks.submit_strategy_order(&mut b, order, None, None, None)
+                            .unwrap()
                     };
                     let _ = timeout(Duration::from_secs(3), ack_rx)
                         .await
@@ -230,8 +236,7 @@ async fn check_paper_batch_quote_lifetime(ctx: &LiveNodeContext, btc_id: Instrum
     let eth_topic = get_quotes_topic(eth_id);
     let make_bridge = |strategy_id, quotes| {
         let mb = velod::bridge::MarketMailbox::new(vec![eth_id]);
-        let (exec_tx, _) = mpsc::unbounded_channel();
-        let bridge = VeloStrategyBridge::new_live(
+        let bridge = VeloStrategyBridge::new(
             strategy_id,
             BridgeSubscriptions {
                 instrument_id: eth_id,
@@ -243,10 +248,9 @@ async fn check_paper_batch_quote_lifetime(ctx: &LiveNodeContext, btc_id: Instrum
                 mark_funding: false,
                 timer_ms: None,
                 role_gate: None,
-            },
-            mb.clone(),
-            exec_tx,
-            BridgeLiveWaiters::new(),
+            }
+            .with_quote_depth(),
+            MailboxDriver::new(mb.clone()),
             ctx.risk_gate(),
             BridgeTelemetry::default(),
         );
@@ -458,8 +462,7 @@ fn paper_live_node_with_max_market_exposure_allows_within_limit_and_rejects_over
                     //    with `filled_qty == 2.0 < quantity == 2.5`!
                     let sid = StrategyId::from("VELO-PAPER-IOC-BATCH");
                     let mb = velod::bridge::MarketMailbox::new(vec![btc_id]);
-                    let (exec_tx, _exec_rx) = mpsc::unbounded_channel();
-                    let bridge = VeloStrategyBridge::new_live(
+                    let bridge = VeloStrategyBridge::new(
                         sid,
                         BridgeSubscriptions {
                             instrument_id: btc_id,
@@ -471,10 +474,9 @@ fn paper_live_node_with_max_market_exposure_allows_within_limit_and_rejects_over
                             mark_funding: false,
                             timer_ms: None,
                             role_gate: None,
-                        },
-                        mb,
-                        exec_tx,
-                        BridgeLiveWaiters::new(),
+                        }
+                        .with_quote_depth(),
+                        MailboxDriver::new(mb),
                         ctx.risk_gate.clone(),
                         BridgeTelemetry::default(),
                     );
@@ -786,8 +788,8 @@ fn paper_multi_instrument_hft_mm_batch_modify_and_modify_chain_fire_and_forget()
                     // Mount ONE multi-instrument HFT strategy subscribed to BOTH BTC and ETH via MarketMailbox.
                     let sid = StrategyId::from("VELO-PAPER-HFT-MM");
                     let mb = velod::bridge::MarketMailbox::new(vec![btc_id, eth_id]);
-                    let (exec_tx, mut exec_rx) = mpsc::unbounded_channel();
-                    let bridge = VeloStrategyBridge::new_live(
+                    let (driver, mut exec_rx) = execution_probe::observe(MailboxDriver::new(mb.clone()));
+                    let bridge = VeloStrategyBridge::new(
                         sid,
                         BridgeSubscriptions {
                             instrument_id: btc_id,
@@ -799,10 +801,8 @@ fn paper_multi_instrument_hft_mm_batch_modify_and_modify_chain_fire_and_forget()
                             mark_funding: false,
                             timer_ms: Some(50),
                             role_gate: None,
-                        },
-                        mb.clone(),
-                        exec_tx,
-                        BridgeLiveWaiters::new(),
+                        }.with_quote_depth(),
+                        driver,
                         ctx.risk_gate(),
                         BridgeTelemetry::default(),
                     );

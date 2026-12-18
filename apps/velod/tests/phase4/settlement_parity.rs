@@ -66,7 +66,7 @@ async fn amend_and_cancel(
     ctx: &LiveNodeContext,
     sid: StrategyId,
     btc: &InstrumentAny,
-    rx: &mut mpsc::UnboundedReceiver<StrategyExecutionEvent>,
+    rx: &mut mpsc::Receiver<StrategyExecutionEvent>,
 ) {
     let instrument_id = btc.id();
     let dispatch = |trade| {
@@ -242,8 +242,11 @@ async fn round_trip(ctx: &LiveNodeContext, live: Option<&MockLiveState>, event_m
         (Price::from("50000.0"), Price::from("50001.0"))
     );
     let sid = StrategyId::from("VELO-PARITY-01");
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    ctx.attach_strategy(VeloStrategyBridge::new_live(
+    let (driver, mut rx) =
+        execution_probe::observe(MailboxDriver::new(velod::bridge::MarketMailbox::new(vec![
+            instrument,
+        ])));
+    ctx.attach_strategy(VeloStrategyBridge::new(
         sid,
         BridgeSubscriptions {
             instrument_id: instrument,
@@ -255,10 +258,9 @@ async fn round_trip(ctx: &LiveNodeContext, live: Option<&MockLiveState>, event_m
             mark_funding: false,
             timer_ms: None,
             role_gate: None,
-        },
-        velod::bridge::MarketMailbox::new(vec![instrument]),
-        tx,
-        BridgeLiveWaiters::new(),
+        }
+        .with_quote_depth(),
+        driver,
         ctx.risk_gate(),
         BridgeTelemetry::default(),
     ))

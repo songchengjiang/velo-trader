@@ -32,6 +32,12 @@ L2 每帧生成一组配对的深度和顶档报价。独立报价只生成 Quot
 
 ## 决策与执行
 
+[VeloStrategyBridge](../../crates/velo-engine-core/src/bridge.rs) 按订阅计划接收 Nautilus 原生事件。宿主在挂载时提供 [StrategyBinding](../../crates/velo-engine-core/src/execution.rs)，其中的 `StrategyEventSink` 分别通过 `on_market` 和 `on_execution` 接收行情和执行通知。实盘与在线 Paper 使用 [MailboxDriver](../../crates/velo-engine-core/src/execution/mailbox.rs) 有序投递事件，Nautilus 回调无需等待策略线程。
+
+回测与寻优还为每个[回放会话](../../crates/velo-engine-core/src/execution/replay.rs) 绑定引擎内部的 `OrderSchedule`。行情交付前，调度器可用预热事件更新指标，或选出当前行情可执行的到期指令。[订单执行层](../../crates/velo-engine-core/src/bridge/orders.rs) 逐笔复核并通过 Nautilus `Strategy` 派发，再交付当前行情。同步产生的回报在这一步已可见。
+
+两条路径通过 [VeloStrategyBridge::step](../../crates/velo-engine-core/src/bridge/step.rs) 调用 `TsExecutionDriver` 唯一的 `step` 方法。每步接收一份 `StrategyStepEnvelope`。桥接层核对返回结果的运行 ID、代次、序号、时间戳、参数版本和可见状态版本。任一字段与输入不符，宿主就收不到该结果中的委托和日志。
+
 | 选中的行情 | 价格保护和订单执行 |
 | --- | --- |
 | L2 | L2_MBP。沿用顶档双边价格、逐笔成交开关和可选排队模型 |

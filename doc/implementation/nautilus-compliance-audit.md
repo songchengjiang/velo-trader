@@ -1,5 +1,11 @@
 # Nautilus-Native 合规复核与回归记录
 
+## 当前桥接接口
+
+[TsExecutionDriver](../../crates/velo-engine-core/src/execution.rs) 只定义 `step`，由 [AsyncHost](../../apps/velod/src/strategies/async_host.rs) 和 [SyncDirectDriver](../../crates/velo-backtest/src/in_process_ts.rs) 实现。[VeloStrategyBridge::step](../../crates/velo-engine-core/src/bridge/step.rs) 逐项比对输入与返回结果的运行 ID、代次、序号、时间戳、参数版本和可见状态版本，拒绝标识不符的结果。
+
+`StrategyEventSink` 负责原生行情与执行通知，内部 `OrderSchedule` 负责订单调度。实盘与在线 Paper 通过 [MailboxDriver](../../crates/velo-engine-core/src/execution/mailbox.rs) 投递事件，宿主可按需启用 [StrategyOrderAcks](../../crates/velo-engine-core/src/execution/mailbox/acks.rs)。回测与寻优由[回测宿主](../../crates/velo-engine-core/src/backtest_host.rs) 控制各自的 [ReplayDriver](../../crates/velo-engine-core/src/execution/replay.rs) 会话。以下检查点保留当时的验证范围。
+
 ## 2026-12-17 后续整改
 
 本节以 `aad46a2` 为基线。下方的旧检查点及其 JSON 保留当时的结果。以下证据限 Windows 本机，使用隔离 IPC、Paper、历史数据和回环 HTTP / WebSocket。模拟交易所的回报不能证明真实交易所的撮合、网络时延或故障恢复行为。
@@ -20,9 +26,9 @@
 
 ### P2 统一驱动与事件合并
 
-两个驱动使用 [TsExecutionDriver](../../crates/velo-engine-core/src/lib.rs) 和同一种 [StrategyStepEnvelope](../../crates/velo-command/src/strategy_step.rs)。每步携带会话、代次、序号、时间、参数版本和状态版本。历史回放直接执行，实时与 Paper 由独立线程执行。已删除孤立的旧编解码实现和重复的单事件请求分支。
+两个驱动使用 `TsExecutionDriver` 的策略步骤接口和同一种 [StrategyStepEnvelope](../../crates/velo-command/src/strategy_step.rs)。每步携带会话、代次、序号、时间、参数版本和状态版本。历史回放直接执行，实时与 Paper 由独立线程执行。已删除孤立的旧编解码实现和重复的单事件请求分支。
 
-[实时队列](../../crates/velo-engine-core/src/bridge.rs)默认严格保序。仅显式启用 `conflate_quotes` 才允许合并同品种、同连接代次、同状态版本的相邻报价及配对快照。定时器、执行回报、改参和 L2 增量均形成边界。合并保留最早入队时刻，先将相邻序号和时间写入非阻塞审计队列，无法入队就保留原事件。投递失败和合并分别计数。审计入队不等同于持久化成功。
+[实时队列](../../crates/velo-engine-core/src/execution/mailbox.rs)默认严格保序。仅显式启用 `conflate_quotes` 才允许合并同品种、同连接代次、同状态版本的相邻报价及配对快照。定时器、执行回报、改参和 L2 增量均形成边界。合并保留最早入队时刻，先将相邻序号和时间写入非阻塞审计队列，无法入队就保留原事件。投递失败和合并分别计数。审计入队不等同于持久化成功。
 
 ### 验证范围
 
@@ -49,7 +55,7 @@
 | 标记价变化只刷新敞口，未推进权益、回撤与熔断 | 原先单独输入初始权益 100、日亏上限 10、多仓 1、标记价 100 → 80，结果为权益 100 且未暂停。补传权益 80 才暂停。现已将复现用例固化为 `equity_on_mark_without_account_or_fill`。预期同一行情回调即得到权益 80 并暂停。Paper 节点的 `paper_mark_alone_trips_daily_loss_and_native_reducing_before_next_order` 验证原生 RiskEngine 同步进入 `Reducing`。 |
 | 估值来源与重复计费 | 独立的 [valuation.rs](../../crates/velo-engine-core/src/risk_guard/valuation.rs) 使用原生缓存投影的有符号净数量，按有效价差计算线性永续权益变动。账户快照给出绝对值，已覆盖的成交不重复扣费。Live 仅在净仓变化与新成交一致时估算价差与 USDC 手续费。Paper 缺持仓浮盈亏时跳过该次样本。回测沿用多品种同一时刻的联合估值。覆盖多空、无仓位、旧价格、旧账户样本、重复回调、重连冻结和跨日水位。 |
 | 故障后可能漏撤尚未确认的订单 | [fault_orders.rs](../../apps/velod/src/live_host/fault_orders.rs) 固定实例代次与订单集合，跟踪在途、活动和挂单，迟到确认或变更交易所订单号时按 ID 补撤。另一策略与手动订单保持不变。原生缓存确认全部终态前禁止复用同策略 ID。未确认时保持阻断，仍需人工复核。 |
-| 回调阻塞且不再来行情时未及时发现队头过期 | [bridge.rs](../../crates/velo-engine-core/src/bridge.rs) 独立检查 1 秒队头期限，超限即作废代次。[live_loop.rs](../../apps/velod/src/strategies/live_loop.rs) 将定时器放入同一有序队列。已测无新输入时过期、满队列、报价与定时器次序、旧代次拒单。 |
+| 回调阻塞且不再来行情时未及时发现队头过期 | [实时队列](../../crates/velo-engine-core/src/execution/mailbox.rs) 独立检查 1 秒队头期限，超限即作废代次。[live_loop.rs](../../apps/velod/src/strategies/live_loop.rs) 将定时器放入同一有序队列。已测无新输入时过期、满队列、报价与定时器次序、旧代次拒单。 |
 | 作业写入大块时，取消读取被同一写操作拖住 | [backtest_service.rs](../../apps/velod/src/backtest_service.rs) 在写帧期间持续轮询读端，取消直接通知工作线程，确认有独立槽位，写端仍按完整帧串行发送。64 字节双工管道测试故意阻塞大结果写入。[job_control.rs](../../apps/velod/tests/phase4/job_control.rs) 验证暂停读取、并发客户端、取消确认、取消终态、断连及关闭排空。物理管道写满时确认帧仍须等待读者腾出空间。 |
 
 ## 规格逐项核对

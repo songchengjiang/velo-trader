@@ -1,12 +1,9 @@
 //! Resolve the native subscriptions once, independently of how a step runs.
-use std::{collections::HashMap, sync::Arc};
+use std::collections::HashMap;
 
 use nautilus_model::{data::BarType, enums::BookType, identifiers::InstrumentId};
 
-use crate::{
-    backtest_host::{HistoricalInputs, MarketStreams},
-    role_gate::RoleGate,
-};
+use crate::role_gate::RoleGate;
 
 /// Inputs consumed by a strategy instance, including indicator and cache updates.
 #[derive(Clone, Debug)]
@@ -117,45 +114,25 @@ impl BridgeSubscriptions {
         self,
         required: impl Fn(InstrumentId, MarketInputs) -> MarketInputs,
     ) -> SubscriptionPlan {
-        self.compile(None, required)
+        self.compile(|id, requested| (requested, required(id, requested), None))
     }
 
-    pub(crate) fn with_historical_streams(self, feeds: Arc<MarketStreams>) -> SubscriptionPlan {
-        self.compile(Some(feeds), |_, _| MarketInputs::default())
-    }
-
-    fn compile(
-        mut self,
-        historical: Option<Arc<MarketStreams>>,
-        required: impl Fn(InstrumentId, MarketInputs) -> MarketInputs,
+    /// Resolve each binding into visible callbacks, infrastructure feeds and
+    /// an optional infrastructure bar. Only the first reaches strategy code.
+    pub(crate) fn compile(
+        self,
+        resolve: impl Fn(InstrumentId, MarketInputs) -> (MarketInputs, MarketInputs, Option<BarType>),
     ) -> SubscriptionPlan {
         let mut streams = Vec::new();
         let mut primary = MarketInputs::default();
         let mut extra_routes = HashMap::with_capacity(self.extra_instruments.len());
-        if let Some(feeds) = &historical {
-            self.bar_types.retain(|bt| {
-                feeds
-                    .get(&bt.instrument_id())
-                    .is_some_and(|f| f.supports(*bt))
-            });
-        }
         for id in self.all_instruments() {
-            let available = historical.as_ref().map(|feeds| &feeds[&id]);
-            let inputs = MarketInputs {
-                quotes: self.wants_quotes(id) && available.is_none_or(HistoricalInputs::has_quotes),
-                trades: self.wants_trades(id) && available.is_none_or(|f| f.trades),
-                book_deltas: self.wants_book_deltas(id) && available.is_none_or(|f| f.l2),
+            let requested = MarketInputs {
+                quotes: self.wants_quotes(id),
+                trades: self.wants_trades(id),
+                book_deltas: self.wants_book_deltas(id),
             };
-            // Execution and cache maintenance can consume an input even if the
-            // strategy never subscribed to its callback.
-            let extra = match available {
-                Some(f) => MarketInputs {
-                    quotes: f.has_quotes(),
-                    book_deltas: f.l2,
-                    trades: !f.has_quotes() && f.trades,
-                },
-                None => required(id, inputs),
-            };
+            let (inputs, extra, extra_bar) = resolve(id, requested);
             if inputs.book_deltas || extra.book_deltas {
                 streams.push(Stream::ManagedBook(id, BookType::L2_MBP));
             }
@@ -165,7 +142,7 @@ impl BridgeSubscriptions {
             if inputs.trades || extra.trades {
                 streams.push(Stream::Trades(id));
             }
-            if let Some(bt) = available.and_then(HistoricalInputs::execution_bar) {
+            if let Some(bt) = extra_bar {
                 streams.push(Stream::Bar(bt));
             }
             if self.mark_funding {
@@ -187,7 +164,6 @@ impl BridgeSubscriptions {
             streams,
             primary,
             extra_routes,
-            historical,
         }
     }
 
@@ -199,7 +175,7 @@ impl BridgeSubscriptions {
         })
     }
 
-    /// Historical L2 frames drive both the managed book and the paired quote,
+    /// L2 frames drive both the managed book and the paired quote,
     /// even when a strategy only needs its final view in on_stop.
     pub fn with_l2_frames(self) -> SubscriptionPlan {
         self.plan(|_, _| MarketInputs {
@@ -229,25 +205,17 @@ pub(super) enum Stream {
 }
 
 /// One immutable registration list for both attach and detach. Only the
-/// strategy's inputs are consulted during warmup and live event delivery.
+/// strategy's inputs are consulted during warmup and event delivery.
 #[derive(Debug)]
 pub struct SubscriptionPlan {
-    pub(super) strategy: BridgeSubscriptions,
+    pub(crate) strategy: BridgeSubscriptions,
     pub(super) streams: Vec<Stream>,
     primary: MarketInputs,
     extra_routes: HashMap<InstrumentId, MarketInputs>,
-    historical: Option<Arc<MarketStreams>>,
 }
 
 impl SubscriptionPlan {
-    pub(super) fn source(&self, id: InstrumentId) -> Option<&HistoricalInputs> {
-        self.historical.as_ref()?.get(&id)
-    }
-
-    pub(super) fn single_price(&self, id: InstrumentId) -> Option<&HistoricalInputs> {
-        self.source(id).filter(|f| !f.has_quotes())
-    }
-    pub(super) fn inputs(&self, id: InstrumentId) -> Option<MarketInputs> {
+    pub(crate) fn inputs(&self, id: InstrumentId) -> Option<MarketInputs> {
         if id == self.strategy.instrument_id {
             Some(self.primary)
         } else {
@@ -286,9 +254,9 @@ mod tests {
         let roles = RolePlan::compile(&decl, &bindings).unwrap().unwrap();
         let subs = RoleGate::new(roles, vec![]).bridge_subscriptions(false, None);
         let bar = BarType::from("BTC-USD-PERP.HYPERLIQUID-1-MINUTE-LAST-EXTERNAL");
-        let live = subs.clone().with_quote_depth();
-        let historical = subs.with_l2_frames();
-        for plan in [&live, &historical] {
+        let quote_depth = subs.clone().with_quote_depth();
+        let frames = subs.with_l2_frames();
+        for plan in [&quote_depth, &frames] {
             assert_eq!(plan.inputs(btc), Some(MarketInputs::default()));
             assert_eq!(
                 plan.inputs(eth),
@@ -312,21 +280,45 @@ mod tests {
             assert!(plan.streams.contains(&Stream::Bar(bar)));
             assert!(plan.streams.contains(&Stream::Trades(sol)));
         }
-        assert_eq!(live.streams.len(), 4);
+        assert_eq!(quote_depth.streams.len(), 4);
         assert!(
-            live.streams
+            quote_depth
+                .streams
                 .contains(&Stream::ManagedBook(eth, BookType::L2_MBP))
         );
-        assert!(live.streams.contains(&Stream::Quotes(eth)));
+        assert!(quote_depth.streams.contains(&Stream::Quotes(eth)));
         for id in [btc, eth, sol] {
             assert!(
-                historical
+                frames
                     .streams
                     .contains(&Stream::ManagedBook(id, BookType::L2_MBP))
             );
-            assert!(historical.streams.contains(&Stream::Quotes(id)));
+            assert!(frames.streams.contains(&Stream::Quotes(id)));
         }
-        assert_eq!(historical.streams.len(), 8);
+        assert_eq!(frames.streams.len(), 8);
+    }
+
+    #[test]
+    fn infrastructure_bars_register_once_before_funding_and_strategy_bars() {
+        let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let minute = BarType::from("BTC-USD-PERP.HYPERLIQUID-1-MINUTE-LAST-EXTERNAL");
+        let hour = BarType::from("BTC-USD-PERP.HYPERLIQUID-1-HOUR-LAST-EXTERNAL");
+        for bars in [vec![hour], vec![hour, minute]] {
+            let mut subs = BridgeSubscriptions::single(id, false, false, false, bars.clone());
+            subs.mark_funding = true;
+            let plan = subs.compile(|_, inputs| (inputs, MarketInputs::default(), Some(minute)));
+            assert_eq!(plan.strategy.bar_types, bars);
+            assert_eq!(
+                plan.streams,
+                [
+                    Stream::Bar(minute),
+                    Stream::Mark(id),
+                    Stream::Index(id),
+                    Stream::Funding(id),
+                    Stream::Bar(hour),
+                ]
+            );
+        }
     }
 
     #[test]

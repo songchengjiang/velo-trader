@@ -10,6 +10,9 @@
 //! - Nautilus `DataEngine` reference-counted market subscriptions: stopping one BTC strategy
 //!   does NOT interrupt market delivery to the remaining BTC strategy.
 
+#[path = "support/execution_probe.rs"]
+mod execution_probe;
+
 use std::{
     net::SocketAddr,
     sync::{
@@ -41,7 +44,7 @@ use velo_command::strategy::StrategyExecutionEvent;
 use velo_venues::{BookFeedMode, HyperliquidLiveOptions, VenueCredentials, VenueEnvironment};
 use velod::{
     bridge::{
-        BridgeLiveWaiters, BridgeSubscriptions, BridgeTelemetry, MarketInputs, VeloStrategyBridge,
+        BridgeSubscriptions, BridgeTelemetry, MailboxDriver, MarketInputs, VeloStrategyBridge,
     },
     live_host::{LiveNodeHost, LiveNodeHostConfig},
 };
@@ -389,9 +392,12 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
             let sid_e = StrategyId::from("VELO-STRAT-E1");
 
             let mb_a = velod::bridge::MarketMailbox::new(vec![btc_id]);
-            let (exec_tx_a, mut exec_rx_a) = mpsc::unbounded_channel();
+            let (driver_a, mut exec_rx_a) =
+                execution_probe::observe(MailboxDriver::new(mb_a.clone()));
+            let (driver_a, acks_a) =
+                velo_engine_core::execution::StrategyOrderAcks::bind(sid_a, driver_a);
             let tel_a = BridgeTelemetry::default();
-            let bridge_a = VeloStrategyBridge::new_live(
+            let bridge_a = VeloStrategyBridge::new(
                 sid_a,
                 BridgeSubscriptions {
                     instrument_id: btc_id,
@@ -403,18 +409,20 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
                     mark_funding: false,
                     timer_ms: None,
                     role_gate: None,
-                },
-                mb_a.clone(),
-                exec_tx_a,
-                BridgeLiveWaiters::new(),
+                }
+                .with_quote_depth(),
+                driver_a,
                 ctx.risk_gate.clone(),
                 tel_a.clone(),
             );
 
             let mb_b = velod::bridge::MarketMailbox::new(vec![btc_id]);
-            let (exec_tx_b, mut exec_rx_b) = mpsc::unbounded_channel();
+            let (driver_b, mut exec_rx_b) =
+                execution_probe::observe(MailboxDriver::new(mb_b.clone()));
+            let (driver_b, acks_b) =
+                velo_engine_core::execution::StrategyOrderAcks::bind(sid_b, driver_b);
             let tel_b = BridgeTelemetry::default();
-            let bridge_b = VeloStrategyBridge::new_live(
+            let bridge_b = VeloStrategyBridge::new(
                 sid_b,
                 BridgeSubscriptions {
                     instrument_id: btc_id,
@@ -426,19 +434,17 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
                     mark_funding: false,
                     timer_ms: None,
                     role_gate: None,
-                },
-                mb_b.clone(),
-                exec_tx_b,
-                BridgeLiveWaiters::new(),
+                }
+                .with_quote_depth(),
+                driver_b,
                 ctx.risk_gate.clone(),
                 tel_b.clone(),
             );
 
             let mb_e = velod::bridge::MarketMailbox::new(vec![eth_id]);
-            let (exec_tx_e, _exec_rx_e) = mpsc::unbounded_channel();
             let tel_e = BridgeTelemetry::default();
             // ETH requires trades internally but has no strategy trade callback.
-            let bridge_e = VeloStrategyBridge::new_live_with_plan(
+            let bridge_e = VeloStrategyBridge::new(
                 sid_e,
                 BridgeSubscriptions {
                     instrument_id: eth_id,
@@ -456,9 +462,7 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
                     trades: true,
                     ..Default::default()
                 }),
-                mb_e.clone(),
-                exec_tx_e,
-                BridgeLiveWaiters::new(),
+                MailboxDriver::new(mb_e.clone()),
                 ctx.risk_gate.clone(),
                 tel_e.clone(),
             );
@@ -617,15 +621,15 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
             let rx_a = {
                 let mut bridge =
                     try_get_actor_unchecked::<VeloStrategyBridge>(&sid_a.inner()).unwrap();
-                bridge
-                    .submit_strategy_order(order_a, None, None, params.clone())
+                acks_a
+                    .submit_strategy_order(&mut bridge, order_a, None, None, params.clone())
                     .unwrap()
             };
             let rx_b = {
                 let mut bridge =
                     try_get_actor_unchecked::<VeloStrategyBridge>(&sid_b.inner()).unwrap();
-                bridge
-                    .submit_strategy_order(order_b, None, None, params)
+                acks_b
+                    .submit_strategy_order(&mut bridge, order_b, None, None, params)
                     .unwrap()
             };
 

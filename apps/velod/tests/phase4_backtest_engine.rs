@@ -1,5 +1,5 @@
 //! Phase 4 integration tests verifying the shared 3-layer `velo-replay` pipeline,
-//! `BacktestHost` (`BacktestEngine`), and `VeloStrategyBridge (BridgeMode::Backtest)`.
+//! `BacktestHost` (`BacktestEngine`), and `VeloStrategyBridge` with a `ReplayDriver`.
 //!
 //! Proves Architecture Decision D1 & Production Invariants #4, #5:
 //! 1. First-frame consumption (Frame 0) with zero missed frames.

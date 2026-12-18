@@ -51,8 +51,7 @@ fn daily_loss_handles_late_debits_newer_depth_and_same_ms_fills() {
                 let _owner = ctx.subscribe_manual_market(id).unwrap();
                 let gate = ctx.risk_gate();
                 let sid = StrategyId::from("VELO-VALUATION");
-                let (tx, _rx) = mpsc::unbounded_channel();
-                ctx.attach_strategy(VeloStrategyBridge::new_live(
+                ctx.attach_strategy(VeloStrategyBridge::new(
                     sid,
                     BridgeSubscriptions {
                         instrument_id: id,
@@ -64,10 +63,9 @@ fn daily_loss_handles_late_debits_newer_depth_and_same_ms_fills() {
                         mark_funding: false,
                         timer_ms: None,
                         role_gate: None,
-                    },
-                    velod::bridge::MarketMailbox::new(vec![id]),
-                    tx,
-                    BridgeLiveWaiters::new(),
+                    }
+                    .with_quote_depth(),
+                    MailboxDriver::new(velod::bridge::MarketMailbox::new(vec![id])),
                     gate.clone(),
                     BridgeTelemetry::default(),
                 ))

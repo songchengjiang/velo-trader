@@ -18,7 +18,9 @@ use velo_command::{
         Session, StepBatch, StepReply, StepRequest, StrategyStepEnvelope, StrategyTradeAction,
     },
 };
-use velo_engine_core::{StrategyStepOutcome, TsExecutionDriver, role_gate::RoleGate};
+use velo_engine_core::{
+    StrategyStepOutcome, TsExecutionDriver, bridge::VeloStrategyBridge, role_gate::RoleGate,
+};
 use velo_venues::{OrderGate, OrderGateState};
 
 use super::{
@@ -150,12 +152,14 @@ impl AsyncHost {
             state_version.unwrap_or_else(|| self.backend.state_version()),
             batch.event_time_ns().unwrap_or_default(),
         )?;
-        let outcome = self
-            .step(StrategyStepEnvelope {
+        let outcome = VeloStrategyBridge::step(
+            self,
+            StrategyStepEnvelope {
                 stamp,
                 request: batch,
-            })
-            .await?;
+            },
+        )
+        .await?;
         Ok((outcome.actions, outcome.logs))
     }
 

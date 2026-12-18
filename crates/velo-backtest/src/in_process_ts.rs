@@ -37,7 +37,7 @@ use velo_engine_core::{
     bridge::{
         BacktestCommandRejection, BacktestStepHandler, BacktestStepHandlerFactory,
         BacktestStepInput, BacktestStepOutput, BridgeSubscriptions, BufferedStrategyCommand,
-        DEFAULT_BOOK_SNAPSHOT_DEPTH, capture_book_snapshot,
+        DEFAULT_BOOK_SNAPSHOT_DEPTH, VeloStrategyBridge, capture_book_snapshot,
     },
     role_gate::RoleGate,
     strategy_staging::StagedStrategy,
@@ -773,7 +773,10 @@ impl BacktestStepHandler for SyncDirectDriver {
                     state_version: seq,
                     ..self.stamp
                 };
-                let outcome = rt.block_on(self.step(StrategyStepEnvelope { stamp, request }))?;
+                let outcome = rt.block_on(VeloStrategyBridge::step(
+                    self,
+                    StrategyStepEnvelope { stamp, request },
+                ))?;
                 step_logs.extend(outcome.logs);
                 all_commands.extend(self.plan_actions(
                     outcome.actions,

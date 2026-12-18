@@ -151,8 +151,7 @@ fn strategy_cannot_reduce_an_existing_manual_position() {
                     now,
                 ))
                 .unwrap();
-            let (exec_tx, _exec_rx) = mpsc::unbounded_channel();
-            ctx.attach_strategy(VeloStrategyBridge::new_live(
+            ctx.attach_strategy(VeloStrategyBridge::new(
                 sid,
                 BridgeSubscriptions {
                     instrument_id: id,
@@ -164,10 +163,9 @@ fn strategy_cannot_reduce_an_existing_manual_position() {
                     mark_funding: false,
                     timer_ms: None,
                     role_gate: None,
-                },
-                velod::bridge::MarketMailbox::new(vec![id]),
-                exec_tx,
-                BridgeLiveWaiters::new(),
+                }
+                .with_quote_depth(),
+                MailboxDriver::new(velod::bridge::MarketMailbox::new(vec![id])),
                 ctx.risk_gate(),
                 BridgeTelemetry::default(),
             ))

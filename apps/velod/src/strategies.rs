@@ -1,6 +1,6 @@
 //! Unified Nautilus-native TS strategy supervisor (`VeloStrategySupervisor`).
 //!
-//! - **Live & Online Paper**: dynamically attaches/detaches [`VeloStrategyBridge`] (`BridgeMode::Live`)
+//! - **Live & Online Paper**: dynamically attaches/detaches [`VeloStrategyBridge`] with a `MailboxDriver`
 //!   on LiveNode. A bounded, ordered mailbox feeds a dedicated V8 thread per strategy.
 //! - **Offline Paper Fixture (`--environment paper --offline`)**: drives the deterministic 3-tick
 //!   native Nautilus fixture trace (`paper_sim::offline_paper_fixture_ticks`).

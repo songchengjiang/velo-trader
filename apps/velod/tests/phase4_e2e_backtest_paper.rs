@@ -1263,7 +1263,7 @@ export default VeloStrategy({
     let (_, manual_ev) = daemon.cli("buy 0.02 --symbol btc");
     assert_eq!(manual_ev["simulated"], true);
 
-    // 3. Dynamically attach real TS strategy via Controller::create_strategy(VeloStrategyBridge::new_live)
+    // 3. Dynamically attach real TS strategy via Controller::create_strategy with a MailboxDriver.
     let started = Instant::now();
     let (_, start_ev) = daemon.cli("strat start paper_trader --symbol btc");
     let run_id = start_ev["result"]["exchange"]["data"][0]["run_id"]

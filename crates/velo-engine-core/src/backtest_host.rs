@@ -50,7 +50,7 @@ use crate::{
     backtest_strategy_core::order_to_status_report_at,
     bridge::{
         BacktestStepHandler, BacktestStepHandlerFactory, BridgeSubscriptions, BridgeTelemetry,
-        VeloStrategyBridge,
+        DispatchDelays, ReplayDriver, VeloStrategyBridge,
     },
     risk_guard::VeloRiskGuard,
 };
@@ -60,6 +60,7 @@ pub use velo_venues_core::SimulatedVenueConfig as SimulatedVenueSpec;
 pub type SubscriptionValidator =
     Arc<dyn Fn(&BridgeSubscriptions) -> anyhow::Result<()> + Send + Sync>;
 
+pub(crate) mod frames;
 mod market;
 use market::configure_execution;
 pub use market::{ExecutionFeed, HistoricalInputs, MarketStreams, timeframe};
@@ -718,10 +719,24 @@ fn validate_spawn_config(
     Ok(())
 }
 
-fn finish_unstarted(ids: &[StrategyId]) {
-    for id in ids {
-        if let Some(mut b) = try_get_actor_unchecked::<VeloStrategyBridge>(&id.inner()) {
-            b.finish_unstarted_backtest();
+/// A registration belongs to exactly one strategy. Control never becomes a
+/// strategy step and cannot outlive the engine's ownership of the session.
+struct MountedReplay {
+    id: StrategyId,
+    session: std::rc::Weak<RefCell<ReplayDriver>>,
+}
+impl MountedReplay {
+    fn session(&self) -> anyhow::Result<Rc<RefCell<ReplayDriver>>> {
+        self.session
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("detached strategy {}", self.id))
+    }
+}
+
+fn finish_unstarted(mounted: &[MountedReplay], risk: &VeloRiskGuard) {
+    for binding in mounted {
+        if let Some(session) = binding.session.upgrade() {
+            session.borrow_mut().finish_unstarted(risk);
         }
     }
 }
@@ -821,9 +836,9 @@ fn run_engine_thread(
         || sim_cfg.latency_update_ms != 0
         || sim_cfg.latency_cancel_ms != 0;
     let delays = if explicit {
-        crate::bridge::DispatchDelays::new(sim_cfg.latency_insert_ms, 0)
+        DispatchDelays::new(sim_cfg.latency_insert_ms, 0)
     } else {
-        crate::bridge::DispatchDelays::new(cfg.latency_ms, cfg.latency_ms)
+        DispatchDelays::new(cfg.latency_ms, cfg.latency_ms)
     };
     let funding = FundingClock::new(&engine, &cfg, source.as_ref())?;
     let ledger = Rc::clone(&funding.journal);
@@ -861,7 +876,7 @@ fn run_engine_thread(
     let mut telemetries = Vec::with_capacity(cfg.strategies.len());
     let mut initial_interval = 0u64;
     let mut bar_subscriptions = BTreeMap::<InstrumentId, Vec<String>>::new();
-    let mut mounted_strategy_ids = Vec::with_capacity(cfg.strategies.len());
+    let mut mounted = Vec::with_capacity(cfg.strategies.len());
     let mut strategies_iter = cfg.strategies.into_iter();
     while let Some(strat) = strategies_iter.next() {
         let built = build_mounted_handler(strat.handler, &engine, stop_flag, streams.as_ref())
@@ -893,26 +908,41 @@ fn run_engine_thread(
                             .max(nautilus_model::data::bar::get_bar_interval_ns(bt).as_u64());
                     }
                 }
-                let bridge = VeloStrategyBridge::new_backtest_with_delays(
+                let (binding, session) = ReplayDriver::new(handler, delays)
+                    .with_streams(streams.clone())
+                    .bind();
+                let bridge = VeloStrategyBridge::new(
                     strat.strategy_id,
                     match &streams {
-                        Some(feeds) => subs.with_historical_streams(Arc::clone(feeds)),
+                        Some(feeds) => subs.with_historical_streams(feeds),
                         None => subs.with_l2_frames(),
                     },
-                    handler,
-                    delays,
+                    binding,
                     cfg.risk_gate.clone(),
                     strat.telemetry.clone(),
                 );
-                engine.add_strategy(bridge).map(|()| {
-                    telemetries.push(strat.telemetry);
-                    mounted_strategy_ids.push(strat.strategy_id);
-                })
+                // Native registration consumes the actor even on rejection.
+                // Keep this session alive until we know whether it was mounted.
+                let attaching = session.upgrade().expect("new replay binding");
+                match engine.add_strategy(bridge) {
+                    Ok(()) => {
+                        telemetries.push(strat.telemetry);
+                        mounted.push(MountedReplay {
+                            id: strat.strategy_id,
+                            session,
+                        });
+                        Ok(())
+                    }
+                    Err(err) => {
+                        attaching.borrow_mut().finish_unstarted(&cfg.risk_gate);
+                        Err(err)
+                    }
+                }
             }
             Err(err) => Err(err.into()),
         };
         if let Err(err) = mount_res {
-            finish_unstarted(&mounted_strategy_ids);
+            finish_unstarted(&mounted, &cfg.risk_gate);
             for remaining in strategies_iter {
                 match remaining.handler {
                     MountedHandler::Factory(f) => f.abort_startup(),
@@ -980,7 +1010,7 @@ fn run_engine_thread(
         match source.open_stream(&cfg.parquet_path, cfg.from_ms, cfg.to_ms, chunk_size) {
             Ok(stream) => stream,
             Err(err) => {
-                finish_unstarted(&mounted_strategy_ids);
+                finish_unstarted(&mounted, &cfg.risk_gate);
                 engine.dispose();
                 return Err(err);
             }
@@ -1005,10 +1035,8 @@ fn run_engine_thread(
                 batch.last_time_ms < cfg.from_ms,
                 "warmup crossed trading start"
             );
-            for id in &mounted_strategy_ids {
-                try_get_actor_unchecked::<VeloStrategyBridge>(&id.inner())
-                    .ok_or_else(|| anyhow::anyhow!("missing warmup strategy {id}"))?
-                    .begin_warmup();
+            for binding in &mounted {
+                binding.session()?.borrow_mut().begin_warmup();
             }
             run_chunk(
                 &mut engine,
@@ -1046,12 +1074,15 @@ fn run_engine_thread(
                 break;
             }
             if total_frames == 0
-                && let Err(err) = open_trading_window(&mounted_strategy_ids, window_open)
+                && let Err(err) = open_trading_window(&mounted, window_open)
             {
                 run_error = Some(err);
                 break;
             }
-            stage_quote_frames(&mounted_strategy_ids, &batch.quote_frames);
+            if let Err(err) = stage_quote_frames(&mounted, &batch.quote_frames) {
+                run_error = Some(err);
+                break;
+            }
             if let Err(err) = run_chunk(
                 &mut engine,
                 batch.data,
@@ -1077,7 +1108,7 @@ fn run_engine_thread(
         // A bucket seeded during pre-roll may close in an otherwise idle window.
         let finish = (|| -> anyhow::Result<()> {
             if total_frames == 0 {
-                open_trading_window(&mounted_strategy_ids, window_open)?;
+                open_trading_window(&mounted, window_open)?;
             }
             advance_bar_clock(&mut engine, cfg.to_ms)?;
             check_history()
@@ -1100,7 +1131,7 @@ fn run_engine_thread(
             run_error = Some(err);
         }
     } else {
-        finish_unstarted(&mounted_strategy_ids);
+        finish_unstarted(&mounted, &cfg.risk_gate);
     }
 
     // end() may itself generate terminal events. If the job exhausted its
@@ -1159,21 +1190,34 @@ fn run_engine_thread(
     }
 }
 
-fn open_trading_window(ids: &[StrategyId], start: UnixNanos) -> anyhow::Result<()> {
-    for id in ids {
-        try_get_actor_unchecked::<VeloStrategyBridge>(&id.inner())
-            .ok_or_else(|| anyhow::anyhow!("missing strategy {id} at window open"))?
-            .open_trading_window(start)?;
+fn open_trading_window(mounted: &[MountedReplay], start: UnixNanos) -> anyhow::Result<()> {
+    for binding in mounted {
+        let mut actor = try_get_actor_unchecked::<VeloStrategyBridge>(&binding.id.inner())
+            .ok_or_else(|| anyhow::anyhow!("missing strategy {} at window open", binding.id))?;
+        let (_, ctx) = actor.parts();
+        binding
+            .session()?
+            .borrow_mut()
+            .open_trading_window(&ctx, start)?;
     }
     Ok(())
 }
 
-fn stage_quote_frames(ids: &[StrategyId], frames: &[(InstrumentId, u64)]) {
-    for id in ids {
-        if let Some(mut b) = try_get_actor_unchecked::<VeloStrategyBridge>(&id.inner()) {
-            b.stage_quote_frames(frames);
-        }
+fn stage_quote_frames(
+    mounted: &[MountedReplay],
+    frames: &[(InstrumentId, u64)],
+) -> anyhow::Result<()> {
+    for binding in mounted {
+        let mut actor = try_get_actor_unchecked::<VeloStrategyBridge>(&binding.id.inner())
+            .ok_or_else(|| anyhow::anyhow!("missing strategy {} at chunk boundary", binding.id))?;
+        let (_, ctx) = actor.parts();
+        binding
+            .session()?
+            .borrow_mut()
+            .frames
+            .stage(ctx.plan, frames);
     }
+    Ok(())
 }
 
 struct PortfolioSampler {

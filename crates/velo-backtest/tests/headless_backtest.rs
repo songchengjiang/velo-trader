@@ -63,7 +63,7 @@ use velo_engine_core::{
     bridge::{
         BacktestCommandRejection, BacktestStepHandler, BacktestStepHandlerFactory,
         BacktestStepInput, BacktestStepOutput, BridgeSubscriptions, BridgeTelemetry,
-        VeloStrategyBridge,
+        DispatchDelays, ReplayDriver, VeloStrategyBridge,
     },
     risk_guard::VeloRiskGuard,
     strategy_staging::stage_strategy_file,
@@ -1081,11 +1081,10 @@ export default VeloStrategy({
     assert_eq!(subscriptions.timer_ms, None);
     assert_eq!(subscriptions.bar_types, vec![bar_type]);
 
-    let bridge = VeloStrategyBridge::new_backtest(
+    let bridge = VeloStrategyBridge::new(
         StrategyId::from("VELO-BT-ALLCB"),
-        subscriptions,
-        handler,
-        0,
+        subscriptions.with_l2_frames(),
+        ReplayDriver::new(handler, DispatchDelays::new(0, 0)),
         VeloRiskGuard::in_memory(),
         BridgeTelemetry::default(),
     );
@@ -1187,7 +1186,7 @@ fn thread_bridge_provides_cache_queries_in_on_quote_on_trade_and_on_bar() {
 
     impl BacktestStepHandler for ThreadStepHandler {
         fn on_step(&mut self, _input: BacktestStepInput) -> BacktestStepOutput {
-            panic!("VeloStrategyBridge must call on_step_with_cache for quote/trade/bar")
+            panic!("ReplayDriver must call on_step_with_cache for quote/trade/bar")
         }
 
         fn on_step_with_cache(
@@ -1410,11 +1409,10 @@ export default VeloStrategy({
     engine.add_venue(nautilus_venue).unwrap();
     engine.add_instrument(&instrument).unwrap();
 
-    let bridge = VeloStrategyBridge::new_backtest(
+    let bridge = VeloStrategyBridge::new(
         StrategyId::from("VELO-SUB-ALLCB"),
-        subscriptions,
-        Box::new(handler),
-        0,
+        subscriptions.with_l2_frames(),
+        ReplayDriver::new(Box::new(handler), DispatchDelays::new(0, 0)),
         VeloRiskGuard::in_memory(),
         BridgeTelemetry::default(),
     );
@@ -1855,15 +1853,15 @@ fn check_order_action(
         let (handler, subscriptions) = factory
             .build_on_engine_thread(engine.kernel().cache.clone())
             .unwrap();
-        let bridge = VeloStrategyBridge::new_backtest(
+        let latency_ms = if matches!(case, DispatchCase::Delayed) {
+            1500
+        } else {
+            0
+        };
+        let bridge = VeloStrategyBridge::new(
             sid,
-            subscriptions,
-            handler,
-            if matches!(case, DispatchCase::Delayed) {
-                1500
-            } else {
-                0
-            },
+            subscriptions.with_l2_frames(),
+            ReplayDriver::new(handler, DispatchDelays::new(latency_ms, latency_ms)),
             gate.clone(),
             BridgeTelemetry::default(),
         );
@@ -2058,11 +2056,10 @@ export default VeloStrategy({
     let (handler, subscriptions) = factory
         .build_on_engine_thread(engine.kernel().cache.clone())
         .unwrap();
-    let bridge = VeloStrategyBridge::new_backtest(
+    let bridge = VeloStrategyBridge::new(
         StrategyId::from("VELO-BT-FINISH-SETTLE"),
-        subscriptions,
-        handler,
-        0,
+        subscriptions.with_l2_frames(),
+        ReplayDriver::new(handler, DispatchDelays::new(0, 0)),
         VeloRiskGuard::in_memory(),
         BridgeTelemetry::default(),
     );

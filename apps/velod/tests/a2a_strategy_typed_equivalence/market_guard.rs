@@ -28,8 +28,7 @@ fn queued_openings_keep_the_admitted_market_and_quote_deadline() {
 
                 let sid = StrategyId::from("VELO-A2A-LIVE");
                 let mb = velod::bridge::MarketMailbox::new(vec![btc.id()]);
-                let (exec_tx, _exec_rx) = mpsc::unbounded_channel();
-                ctx.attach_strategy(VeloStrategyBridge::new_live(
+                ctx.attach_strategy(VeloStrategyBridge::new(
                     sid,
                     BridgeSubscriptions {
                         instrument_id: btc.id(),
@@ -41,10 +40,9 @@ fn queued_openings_keep_the_admitted_market_and_quote_deadline() {
                         mark_funding: false,
                         timer_ms: None,
                         role_gate: None,
-                    },
-                    mb,
-                    exec_tx,
-                    BridgeLiveWaiters::new(),
+                    }
+                    .with_quote_depth(),
+                    MailboxDriver::new(mb),
                     ctx.risk_gate(),
                     BridgeTelemetry::default(),
                 ))

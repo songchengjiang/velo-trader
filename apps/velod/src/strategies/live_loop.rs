@@ -38,7 +38,7 @@ use velo_command::{
 use velo_engine_core::{
     backtest_strategy_core::{bounded_message, publish_strategy_status, synthetic_order_denied},
     bridge::{
-        BridgeLiveWaiters, BridgeMarketEvent, BridgeSubscriptions, BridgeTelemetry, MarketMailbox,
+        BridgeMarketEvent, BridgeSubscriptions, BridgeTelemetry, MailboxDriver, MarketMailbox,
         VeloStrategyBridge,
     },
     role_gate::{PendingProgress, RoleGate},
@@ -333,12 +333,10 @@ pub(super) async fn supervise_async(
                                 }),
                             )?;
                         }
-                        let bridge = VeloStrategyBridge::new_live_with_plan(
+                        let bridge = VeloStrategyBridge::new(
                             strategy_id,
                             live_subs.with_quote_depth(),
-                            Arc::clone(&mailbox),
-                            None,
-                            BridgeLiveWaiters::new(),
+                            MailboxDriver::new(Arc::clone(&mailbox)),
                             slot.ctx.risk_gate(),
                             telemetry.clone(),
                         );
