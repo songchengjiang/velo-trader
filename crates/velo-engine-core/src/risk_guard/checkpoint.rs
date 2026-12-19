@@ -409,7 +409,11 @@ impl VeloRiskGuard {
         if let Some(checkpoint) = staged
             && !writer.abnormal_exit.load(Ordering::Acquire)
         {
+            #[cfg(debug_assertions)]
+            self.persistence_point("clean-persist");
             checkpoint.publish()?;
+            #[cfg(debug_assertions)]
+            self.persistence_point("clean-replaced");
         }
         Ok(())
     }
