@@ -341,7 +341,13 @@ pub(super) struct OrdinaryFills {
     pub(super) trades: HashMap<FillKey, usize>,
     pub(super) executions: Vec<(FillKey, Decimal)>,
     pub(super) overlap: Decimal,
+    // When archived_through is set, archived_net is the signed endpoint
+    // at that cut. PositionBasis::net also includes the replayable suffix.
     pub(super) archived_through: Option<u64>,
+    pub(super) archived_net: Decimal,
+    // Set only by a send that independently verified its opening against
+    // the entire archived path. A timestamp by itself is not a proof.
+    pub(super) verified_opening: Option<(u64, Decimal)>,
     pub(super) resting: HashSet<ClientOrderId>,
     pub(super) external: HashSet<ClientOrderId>,
     pub(super) unidentified: HashSet<u64>,

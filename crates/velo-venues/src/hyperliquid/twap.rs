@@ -103,10 +103,21 @@ impl VenueTwap {
         response: Value,
         evicted_through: Option<u64>,
     ) -> VenueResult<Option<u64>> {
+        Self::apply_window_observing(history, retained, response, evicted_through, |_| {})
+    }
+
+    fn apply_window_observing(
+        history: &mut [Self],
+        retained: &mut [Self],
+        response: Value,
+        evicted_through: Option<u64>,
+        on_replay: impl FnOnce(u64),
+    ) -> VenueResult<Option<u64>> {
         let (cutoff, unknown) = update_progress(history, retained, response)?;
         if let (Some(floor), Some(id)) = (evicted_through, unknown)
             && id <= floor
         {
+            on_replay(id);
             return Err(invalid_snapshot(
                 "Unrecognized TWAP slice below eviction watermark",
             ));
@@ -265,13 +276,26 @@ impl HyperliquidAdapter {
         retained: &mut [VenueTwap],
         evicted_through: Option<u64>,
     ) -> VenueResult<Option<u64>> {
+        self.query_twap_slice_window_observing(history, retained, evicted_through, |_| {})
+            .await
+    }
+
+    /// Record a possible replay before returning the window error. A caller
+    /// may need to block openings even after this row leaves the next window.
+    pub async fn query_twap_slice_window_observing(
+        &self,
+        history: &mut [VenueTwap],
+        retained: &mut [VenueTwap],
+        evicted_through: Option<u64>,
+        on_replay: impl FnOnce(u64),
+    ) -> VenueResult<Option<u64>> {
         if history.is_empty() && retained.is_empty() && evicted_through.is_none() {
             return Ok(None);
         }
         let handle = self.require_exec_handle()?;
         let response =
             query_account(&handle, HyperliquidInfoRequestType::UserTwapSliceFills).await?;
-        VenueTwap::apply_slice_window(history, retained, response, evicted_through)
+        VenueTwap::apply_window_observing(history, retained, response, evicted_through, on_replay)
     }
 }
 
@@ -557,6 +581,18 @@ mod tests {
             VenueTwap::apply_slice_window(&mut rows, &mut [], json!([child(6, 99)]), Some(6))
                 .is_err()
         );
+        let mut replay = None;
+        assert!(
+            VenueTwap::apply_window_observing(
+                &mut rows,
+                &mut [],
+                json!([child(5, 99), child(8, 101)]),
+                Some(6),
+                |id| replay = Some(id),
+            )
+            .is_err()
+        );
+        assert_eq!(replay, Some(5));
         // A retained out-of-order identity below the eviction floor is still known.
         VenueTwap::apply_slice_window(&mut [], &mut rows, json!([child(7, 99)]), Some(8)).unwrap();
         assert_eq!(rows[0].slices.len(), 1);

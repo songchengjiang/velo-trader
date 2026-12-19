@@ -510,9 +510,28 @@ impl LiveNodeContext {
         children
             .check_archive(&book, coin, &mut ordinary)
             .map_err(|e| CommandError::new("recovery_in_progress", e))?;
-        children
+        let replay = children
             .verify(coin, &mut ordinary, prior)
             .map_err(|e| CommandError::new("recovery_in_progress", e))?;
+        // A fresh submission can separate two replay segments only after
+        // the last archived endpoint has been linked to this opening.
+        // An unexplained cache quantity must never reset the account path.
+        if let Some(basis) = basis
+            && ordinary.archived_through.is_some()
+            && local.earlier.is_empty()
+            && local.submissions.len() == 1
+        {
+            let change = basis
+                .ordinary_delta(&ordinary)
+                .map_err(|e| CommandError::new("recovery_in_progress", e))?;
+            if basis.net + change != net || replay.is_some_and(|path| path.net != net) {
+                return Err(CommandError::new(
+                    "recovery_in_progress",
+                    format!("TWAP fill gap on {coin} before submission at net {net}"),
+                ));
+            }
+            ordinary.verified_opening = Some((at_ms, net));
+        }
         Ok(PositionBasis {
             folded: None,
             net,

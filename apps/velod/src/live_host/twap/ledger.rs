@@ -104,16 +104,37 @@ impl SliceLedger {
             return Ok(());
         };
         current.archived_through = Some(through);
-        let prefix = |fills: &OrdinaryFills| {
+        current.archived_net = prior.archived_net;
+        current.verified_opening = prior.verified_opening;
+        fn prefix<T: Copy + Eq + std::hash::Hash>(
+            rows: &[(FillKey, T)],
+            through: u64,
+        ) -> HashMap<(FillKey, T), usize> {
             let mut counts = HashMap::new();
-            for &entry in &fills.executions {
+            for &entry in rows {
                 if entry.0.time <= through {
-                    *counts.entry(entry).or_insert(0usize) += 1;
+                    *counts.entry(entry).or_default() += 1;
                 }
             }
             counts
-        };
-        if prefix(current) != prefix(prior)
+        }
+        // Preserve every ordinary identity used to prove a later local
+        // opening. New independent orders can report older timestamps;
+        // their totals still enter ordinary_delta, never that old opening.
+        if let Some((at_ms, _)) = prior.verified_opening {
+            let before = at_ms.saturating_sub(1);
+            let now = prefix(&current.executions, before);
+            if prefix(&prior.executions, before)
+                .iter()
+                .any(|(entry, count)| now.get(entry).is_none_or(|n| n < count))
+            {
+                return Err(format!(
+                    "TWAP fill gap on {coin} before verified submission"
+                ));
+            }
+        }
+        if prefix(&current.executions, through) != prefix(&prior.executions, through)
+            || prefix(&current.parent_hints, through) != prefix(&prior.parent_hints, through)
             || book
                 .progress
                 .values()
@@ -480,7 +501,8 @@ impl SliceLedger {
         local: Option<&LocalBoundary>,
     ) -> Result<Option<Replay>, String> {
         let intervals = local.map_or(&[][..], |b| b.intervals.as_slice());
-        if self.executions.is_empty() && intervals.is_empty() {
+        let through = ordinary.archived_through;
+        if self.executions.is_empty() && intervals.is_empty() && through.is_none() {
             return Ok(None);
         }
         let assigned = self.replacements(coin, intervals)?;
@@ -558,10 +580,27 @@ impl SliceLedger {
         // Re-anchoring must not discard them even before the first cut.
         let submissions = local.map_or(&[][..], |b| b.submissions.as_slice());
         let since = submissions.first().map(|s| s.at_ms);
+        // A local send made after a fully archived segment has its own
+        // verified opening (submission_basis). Earlier ordinary timestamps
+        // stay in totals and in the identity multiset: they must not be
+        // inserted a second time before that opening. A late child before
+        // the send requires the full path from the original archive.
+        let opening = submissions.first().filter(|s| {
+            ordinary.verified_opening == Some((s.at_ms, s.net))
+                && through.is_some_and(|cut| cut < s.at_ms)
+                && first_child.is_none_or(|time| time >= s.at_ms)
+        });
         for &(key, start) in &ordinary.executions {
-            if first_child.is_none_or(|first| key.time < first)
-                && since.is_none_or(|time| key.time < time)
-            {
+            // check_archive already matched every ordinary instance at
+            // or before the cut. Later ordinary fills bridge to the first
+            // retained child even without a local submission.
+            if through.map_or_else(
+                || {
+                    first_child.is_none_or(|first| key.time < first)
+                        && since.is_none_or(|time| key.time < time)
+                },
+                |cut| key.time <= cut || opening.is_some_and(|s| key.time < s.at_ms),
+            ) {
                 continue;
             }
             if let Some(count) = copies.get_mut(&(key, start))
@@ -616,7 +655,9 @@ impl SliceLedger {
         let Some(last_ms) = last_ms else {
             return Ok(None);
         };
-        let mut expected = None;
+        // The first remaining group must start at the certified prefix
+        // endpoint, including on an external-only book or a closed cycle.
+        let mut expected = through.map(|_| opening.map_or(ordinary.archived_net, |s| s.net));
         // Each checkpoint belongs at the join between two steps, or
         // at the opening/end of the path. Test every join before allowing
         // credit, including when history starts before the first submit.
@@ -657,7 +698,7 @@ impl SliceLedger {
             }
             Ok(())
         };
-        let mut previous_ms = 0;
+        let mut previous_ms = through.unwrap_or_default();
         let mut last_group = None;
         let mut steps = intervals
             .iter()

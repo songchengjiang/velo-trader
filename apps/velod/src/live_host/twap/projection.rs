@@ -11,24 +11,32 @@ pub(super) struct RestingProjection {
 }
 
 impl TwapBook {
-    // A venue order ID can be reused. Only the event IDs still present
-    // in an open order protect its projections across a certified commit.
+    // A venue order ID can be reused. Retain by event ID, including the
+    // causal proof of an identity substitution still in the cache.
     pub(super) fn prune_projections(&mut self, cache: &Cache, certified: &HashSet<InstrumentId>) {
         if self.projections.is_empty() || certified.is_empty() {
             return;
         }
-        let mut open = HashSet::new();
-        for order in cache.orders_open_refs(None, None, None, None, None) {
+        let mut keep = HashSet::new();
+        for order in cache.orders_refs(None, None, None, None, None) {
+            if !certified.contains(&order.instrument_id()) {
+                continue;
+            }
             if order.is_open() {
                 for event in order.events() {
                     if let OrderEventAny::Filled(fill) = event {
-                        open.insert(fill.event_id);
+                        keep.insert(fill.event_id);
                     }
                 }
+            } else {
+                // For retention only, keep complete compensations even if
+                // native identity is temporarily unavailable at reconnect.
+                // ordinary_fills still requires a real native boundary.
+                keep.extend(self.projection_identities(&order, |_| true));
             }
         }
         self.projections
-            .retain(|id, p| !certified.contains(&p.instrument) || open.contains(id));
+            .retain(|id, p| !certified.contains(&p.instrument) || keep.contains(id));
         self.projections.shrink_to_fit();
     }
 

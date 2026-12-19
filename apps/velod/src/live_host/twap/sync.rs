@@ -8,13 +8,13 @@ struct VerifiedNet {
 
 impl LiveNodeContext {
     pub(super) fn request_twap_sync(&self) {
+        self.execution.risk_gate.set_reconcile_blocking(true);
         if let Some(handle) = self
             .venue
             .adapter
             .as_ref()
             .and_then(|a| a.execution_handle())
         {
-            self.execution.risk_gate.set_reconcile_blocking(true);
             handle.gates.account_activity.notify_one();
         }
     }
@@ -32,12 +32,20 @@ impl LiveNodeContext {
         }
     }
 
-    pub(crate) fn guard_unclaimed_twaps(&self) {
-        if !self.is_nuke_in_progress()
-            && !self.execution.risk_gate.reconcile_blocking()
-            && self.execution.twaps.borrow().has_unclaimed_active()
-        {
+    fn block_twap_conflict(&self) {
+        // The emergency latch already prohibits opening. Do not perturb
+        // account generation while an emergency read is in flight.
+        if !self.is_nuke_in_progress() && !self.execution.risk_gate.reconcile_blocking() {
             self.request_twap_sync();
+        }
+    }
+
+    pub(crate) fn guard_unclaimed_twaps(&self) {
+        let book = self.execution.twaps.borrow();
+        // A possibly evicted parent is deliberately absent from progress.
+        // Check conflicts even after a row disappears or a hold exists.
+        if !book.conflicts.is_empty() || book.has_unclaimed_active() {
+            self.block_twap_conflict();
         }
     }
 
@@ -50,6 +58,8 @@ impl LiveNodeContext {
         self.record_twap_evidence(&history);
         if notify {
             self.request_sync_if_changed(&history);
+        } else {
+            self.guard_unclaimed_twaps();
         }
         self.refresh_twap_slices(adapter, &mut history).await?;
         Ok(history)
@@ -75,11 +85,24 @@ impl LiveNodeContext {
             (retained, book.evicted_through)
         };
         let cutoff = adapter
-            .query_twap_slice_window(history, &mut retained, floor)
-            .await?;
+            .query_twap_slice_window_observing(history, &mut retained, floor, |id| {
+                let mut book = self.execution.twaps.borrow_mut();
+                book.record_replay(id);
+                book.observation += 1;
+                book.slice_read = None;
+            })
+            .await
+            .inspect_err(|err| {
+                if matches!(err, VenueError::InvalidSnapshot { .. }) {
+                    self.block_twap_conflict();
+                }
+            })?;
         let mut book = self.execution.twaps.borrow_mut();
         for row in history.iter().chain(&retained) {
             book.observe_slices(row);
+        }
+        if !book.conflicts.is_empty() {
+            self.block_twap_conflict();
         }
         Ok(SliceWindow::new(
             history,
@@ -588,7 +611,7 @@ impl LiveNodeContext {
                             ordinary_image: Some((actual, ordinary)),
                         },
                     );
-                } else if emergency && basis.ordinary.archived_through.is_some() {
+                } else if basis.ordinary.archived_through.is_some() {
                     return Err(format!("Cannot verify net after TWAP archive on {coin}"));
                 }
                 continue;
@@ -704,6 +727,18 @@ impl LiveNodeContext {
                         }
                         cumulative
                     }
+                }
+                (Some(basis), None) if basis.ordinary.archived_through.is_some() => {
+                    children.check_ambiguity(coin, &ordinary, &basis.ordinary)?;
+                    let path = children.complete_replay(coin, replay.as_ref())?;
+                    let cumulative = basis.net + basis.ordinary_delta(&ordinary)? + delta;
+                    if path.net != cumulative {
+                        return Err(format!(
+                            "TWAP fill gap on {coin}: replay ends at {}, expected {cumulative}",
+                            path.net
+                        ));
+                    }
+                    cumulative
                 }
                 _ if changed => children.complete_replay(coin, replay.as_ref())?.net,
                 _ => actual,

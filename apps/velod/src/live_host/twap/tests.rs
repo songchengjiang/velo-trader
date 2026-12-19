@@ -143,6 +143,7 @@ fn opposing_summaries_need_a_new_unambiguous_boundary_in_either_delivery_order()
         verified_children: 0,
         archived: false,
         archived_last_ms: 0,
+        archived_digest: [0; 32],
     };
     let buy = parent(42, OrderSide::Buy);
     let sell = parent(43, OrderSide::Sell);
@@ -200,6 +201,7 @@ fn summary_amounts_are_eligible_once_and_only_after_venue_creation() {
         verified_children: 0,
         archived: false,
         archived_last_ms: 0,
+        archived_digest: [0; 32],
     };
     let buy1 = parent(11, OrderSide::Buy, 20, unit);
     let buy2 = parent(12, OrderSide::Buy, 40, unit);
@@ -1334,7 +1336,11 @@ fn archived_parent_replays_only_identical_metadata_never_new_children() {
                 "identity" => row.randomize = true,
                 "active" => row.status = "activated".into(),
                 "cumulative" => row.executed_quantity = Decimal::ZERO,
-                _ => row = completed(1),
+                _ => {
+                    row = completed(1);
+                    // Same amount, genuinely new execution identity.
+                    row.slices[0].tid += 1;
+                }
             }
             if conflict == "retained" {
                 ctx.execution.twaps.borrow_mut().observe_slices(&row);
@@ -1757,6 +1763,9 @@ fn archived_ordinary_copy_stays_counted_once_and_new_old_copies_are_rejected() {
         assert_eq!(basis.ordinary_delta(&current).unwrap(), Decimal::ZERO);
         current.executions[0].1 = Decimal::ONE;
         assert!(replay.check_archive(&book, "BTC", &mut current).is_err());
+        let mut no_parent = ordinary();
+        no_parent.parent_hints.clear();
+        assert!(replay.check_archive(&book, "BTC", &mut no_parent).is_err());
         let mut late = ordinary();
         late.executions.push((key, Decimal::ZERO));
         assert!(replay.check_archive(&book, "BTC", &mut late).is_err());
@@ -1839,6 +1848,413 @@ fn a_visible_earlier_child_keeps_the_bridge_to_the_next_window() {
         assert_eq!(
             ctx.execution.twaps.borrow().position_basis["BTC"].net,
             Decimal::new(6, 3)
+        );
+    });
+}
+
+#[test]
+fn archived_endpoint_rejects_a_fresh_start_in_recovery_and_both_nuke_scopes() {
+    for local in [false, true] {
+        with_book(async |ctx, id| {
+            if local {
+                seed_local(ctx);
+            }
+            ctx.apply_twap_snapshot(certify(ctx, id, vec![completed(1)], 2).await);
+            ctx.apply_twap_snapshot(outside_snapshot(ctx, id, 2).await);
+            let mut next = completed(2);
+            next.slices[0].start_position = Decimal::ZERO;
+            let mut gap = stage_history(ctx, vec![next]).await.unwrap();
+            let stale = image(ctx, id, 2);
+            assert!(ctx.verify_twap_positions(&mut gap, &stale).is_err());
+            for scope in [Some(id), None] {
+                for net in [Decimal::new(2, 3), Decimal::new(4, 3)] {
+                    assert!(
+                        ctx.verify_nuke_twaps(
+                            &HashMap::from([(id, net)]),
+                            scope,
+                            ctx.twap_observation()
+                        )
+                        .is_err()
+                    );
+                }
+            }
+            let book = ctx.execution.twaps.borrow();
+            assert_eq!(book.position_basis["BTC"].net, Decimal::new(2, 3));
+            assert!(book.progress[&2].needs_verification());
+        });
+    }
+}
+
+#[test]
+fn partial_archive_starts_a_same_ms_cycle_at_the_prefix_end() {
+    for local in [false, true] {
+        with_book(async |ctx, id| {
+            if local {
+                seed_local(ctx);
+            }
+            let buy = completed(2);
+            let mut sell = completed(3);
+            sell.side = OrderSide::Sell;
+            sell.slices[0].side = sell.side;
+            sell.slices[0].time = buy.slices[0].time;
+            let rows = vec![completed(1), sell.clone(), buy.clone()];
+            ctx.apply_twap_snapshot(certify(ctx, id, rows, 2).await);
+            let mut partial = certify(ctx, id, vec![buy.clone(), sell.clone()], 2).await;
+            outside(&mut partial, Some(2002), 2003);
+            ctx.apply_twap_snapshot(partial);
+            assert!(ctx.execution.twaps.borrow().progress[&1].archived);
+            ctx.apply_twap_snapshot(certify(ctx, id, vec![sell, buy], 2).await);
+            ctx.verify_nuke_twaps(
+                &HashMap::from([(id, Decimal::new(2, 3))]),
+                None,
+                ctx.twap_observation(),
+            )
+            .unwrap();
+        });
+    }
+}
+
+#[test]
+fn partial_archive_replays_only_the_suffix_after_an_ordinary_copy() {
+    with_book(async |ctx, id| {
+        seed_local(ctx);
+        let rows = [completed(1), completed(2), completed(3)];
+        let key = FillKey::child(&rows[0], 0);
+        let fills = || {
+            let mut ordinary = OrdinaryFills::default();
+            ordinary.executions.push((key, Decimal::ZERO));
+            ordinary.trades.insert(key, 1);
+            ordinary.parent_hints.push((key, 1));
+            ordinary.totals.insert(ClientOrderId::from("43"), key.qty);
+            ordinary
+        };
+        let mut snap = certify(ctx, id, rows.to_vec(), 6).await;
+        let mut all = SliceLedger::default();
+        for row in &rows {
+            all.add(row, None).unwrap();
+        }
+        let mut ordinary = fills();
+        all.verify("BTC", &mut ordinary, None).unwrap();
+        snap.settled.get_mut("BTC").unwrap().ordinary = ordinary;
+        ctx.apply_twap_snapshot(snap);
+        let mut book = ctx.execution.twaps.borrow_mut();
+        let scope = HashMap::from([(
+            "BTC".to_owned(),
+            CertifiedCoin {
+                instrument: id,
+                ordinary_image: None,
+            },
+        )]);
+        book.archive(&scope, &SliceWindow::new(&rows[2..], &[], Some(2003), 2004));
+        assert!(book.progress[&2].archived && !book.progress[&3].archived);
+        let basis = &book.position_basis["BTC"];
+        let mut suffix = SliceLedger::default();
+        suffix.add(&rows[2], None).unwrap();
+        let mut now = fills();
+        suffix.check_archive(&book, "BTC", &mut now).unwrap();
+        let replay = suffix
+            .verify("BTC", &mut now, basis.folded_anchor().as_ref())
+            .unwrap()
+            .unwrap();
+        assert_eq!(replay.net, Decimal::new(6, 3));
+        assert_eq!(basis.ordinary_delta(&now).unwrap(), Decimal::ZERO);
+        now.executions.push((key, Decimal::ZERO));
+        assert!(suffix.check_archive(&book, "BTC", &mut now).is_err());
+    });
+}
+
+#[test]
+fn evicted_or_conflicting_first_read_blocks_before_any_early_return() {
+    for evicted in [true, false] {
+        with_book(async |ctx, id| {
+            let gate = ctx.risk_gate();
+            gate.set_reconcile_blocking(false);
+            if evicted {
+                ctx.execution.twaps.borrow_mut().evicted_through = Some(227);
+            } else {
+                ctx.record_twap_evidence(&[completed(67)]);
+            }
+            let mut other = active(67);
+            other.randomize = !other.randomize;
+            ctx.record_twap_evidence(&[other]);
+            ctx.guard_unclaimed_twaps();
+            assert!(gate.reconcile_blocking());
+            gate.set_reconcile_blocking(false);
+            ctx.record_twap_evidence(&[]);
+            ctx.guard_unclaimed_twaps();
+            assert!(gate.reconcile_blocking());
+            for scope in [None, Some(id)] {
+                assert!(
+                    ctx.verify_nuke_twaps(&HashMap::new(), scope, ctx.twap_observation())
+                        .is_err()
+                );
+            }
+        });
+    }
+}
+
+#[test]
+fn archived_exact_children_are_idempotent_but_not_partial_or_mutated_copies() {
+    for field in [
+        "oid", "time", "tid", "side", "qty", "start", "price", "count", "partial",
+    ] {
+        with_book(async |ctx, id| {
+            let mut row = completed(1);
+            let mut child = row.slices[0];
+            child.qty /= Decimal::TWO;
+            row.slices[0] = child;
+            child.tid += 1;
+            child.start_position = child.qty;
+            row.slices.push(child);
+            ctx.apply_twap_snapshot(certify(ctx, id, vec![row.clone()], 2).await);
+            ctx.apply_twap_snapshot(outside_snapshot(ctx, id, 2).await);
+            row.slices.reverse();
+            ctx.execution.twaps.borrow_mut().observe_slices(&row);
+            ctx.apply_twap_snapshot(certify(ctx, id, vec![row.clone()], 2).await);
+            ctx.apply_twap_snapshot(certify(ctx, id, vec![], 2).await);
+            let mut book = ctx.execution.twaps.borrow_mut();
+            assert!(book.conflicts.is_empty());
+            assert_eq!(book.progress[&1].highest.slices.capacity(), 0);
+            assert_eq!(book.position_basis["BTC"].net, Decimal::new(2, 3));
+            match field {
+                "oid" => row.slices[0].oid += 1,
+                "time" => row.slices[0].time += 1,
+                "tid" => row.slices[0].tid += 1,
+                "side" => row.slices[0].side = OrderSide::Sell,
+                "qty" => row.slices[0].qty += Decimal::ONE,
+                "start" => row.slices[0].start_position += Decimal::ONE,
+                "price" => row.slices[0].price += Decimal::ONE,
+                "count" => row.slices.push(child),
+                _ => row.slices.truncate(1),
+            }
+            book.observe_slices(&row);
+            book.observe(&[]);
+            assert!(book.conflicts.contains(&1), "{field}");
+        });
+    }
+}
+
+#[test]
+fn closed_projection_keeps_only_a_report_proving_compensation() {
+    use nautilus_model::events::OrderFillVoided;
+    with_book(async |ctx, id| {
+        let pure = open_projection(ctx, id, 901);
+        close_projection(ctx, &pure);
+        let f = open_projection(ctx, id, 902);
+        let mut native = f.clone();
+        native.event_id = UUID4::new();
+        native.trade_id = TradeId::from("4301");
+        let report = OrderStatusReport::new(
+            ctx.account_id,
+            id,
+            Some(f.client_order_id),
+            f.venue_order_id,
+            Some(f.order_side),
+            OrderType::Limit,
+            TimeInForce::Gtc,
+            OrderStatus::PartiallyFilled,
+            Quantity::from("0.01000"),
+            f.last_qty,
+            f.ts_event,
+            f.ts_event,
+            f.ts_init,
+            None,
+        );
+        let mut void = OrderFillVoided::new(
+            ctx.trader_id,
+            f.strategy_id,
+            id,
+            f.client_order_id,
+            f.venue_order_id,
+            ctx.account_id,
+            "rollback".into(),
+            native.trade_id,
+            f.last_qty,
+            None,
+            f.order_side,
+            f.order_type,
+            f.last_px,
+            f.currency,
+            f.liquidity_side,
+            f.position_id,
+            None,
+            None,
+            UUID4::new(),
+            f.ts_event,
+            f.ts_init,
+            true,
+            true,
+        );
+        void.causation_id = Some(report.report_id);
+        {
+            let mut cache = ctx.node.cache.borrow_mut();
+            cache
+                .update_order(&OrderEventAny::Filled(native.clone()))
+                .unwrap();
+            cache
+                .update_order(&OrderEventAny::FillVoided(void))
+                .unwrap();
+            let mut mass = image(ctx, id, 0);
+            mass.add_order_reports(vec![report]);
+            ctx.execution
+                .twaps
+                .borrow_mut()
+                .record_projection_reports(&cache, &mass);
+        }
+        close_projection(ctx, &f);
+        let check = || {
+            let cache = ctx.node.cache.borrow();
+            let order = cache.order(&f.client_order_id).unwrap();
+            let book = ctx.execution.twaps.borrow();
+            assert_eq!(
+                book.projection_identities(&order, |fill| fill.event_id == native.event_id),
+                HashSet::from([f.event_id, native.event_id])
+            );
+            assert!(book.projection_identities(&order, |_| false).is_empty());
+        };
+        check();
+        for _ in 0..2 {
+            ctx.apply_twap_snapshot(certify(ctx, id, vec![], 2).await);
+            assert!(
+                !ctx.execution
+                    .twaps
+                    .borrow()
+                    .projections
+                    .contains_key(&pure.event_id)
+            );
+            check();
+        }
+    });
+}
+
+#[test]
+fn archived_endpoint_needs_an_exact_bridge_before_the_next_child() {
+    with_book(async |ctx, id| {
+        ctx.apply_twap_snapshot(certify(ctx, id, vec![completed(1)], 2).await);
+        ctx.apply_twap_snapshot(outside_snapshot(ctx, id, 2).await);
+        let mut omitted = stage_history(ctx, vec![]).await.unwrap();
+        assert!(
+            ctx.verify_twap_positions(&mut omitted, &image(ctx, id, 4))
+                .is_err()
+        );
+        assert!(
+            ctx.verify_nuke_twaps(&HashMap::new(), None, ctx.twap_observation())
+                .is_err()
+        );
+        let book = ctx.execution.twaps.borrow();
+        let mut ledger = SliceLedger::default();
+        ledger.add(&completed(3), None).unwrap();
+        let mut ordinary = OrdinaryFills::default();
+        ledger.check_archive(&book, "BTC", &mut ordinary).unwrap();
+        assert!(ledger.verify("BTC", &mut ordinary, None).is_err());
+        let key = FillKey::child(&completed(2), 0);
+        ordinary.executions.push((key, key.qty));
+        ordinary.trades.insert(key, 1);
+        ordinary.totals.insert(ClientOrderId::from("43"), key.qty);
+        ledger.check_archive(&book, "BTC", &mut ordinary).unwrap();
+        let replay = ledger.verify("BTC", &mut ordinary, None).unwrap().unwrap();
+        assert_eq!(replay.net, Decimal::new(6, 3));
+        assert_eq!(
+            book.position_basis["BTC"]
+                .ordinary_delta(&ordinary)
+                .unwrap(),
+            key.qty
+        );
+        ordinary.executions[0].1 = Decimal::ZERO;
+        assert!(ledger.verify("BTC", &mut ordinary, None).is_err());
+    });
+}
+
+#[test]
+fn a_new_submission_cannot_reset_an_archived_net_without_evidence() {
+    with_book(async |ctx, id| {
+        ctx.apply_twap_snapshot(certify(ctx, id, vec![completed(1)], 2).await);
+        ctx.apply_twap_snapshot(outside_snapshot(ctx, id, 2).await);
+        assert!(
+            ctx.submission_basis(id, "BTC", Decimal::ZERO, None, 2004)
+                .is_err()
+        );
+        let basis = ctx
+            .submission_basis(id, "BTC", Decimal::new(2, 3), None, 2004)
+            .unwrap();
+        let mut next = completed(2);
+        next.slices[0].time = 2005;
+        next.slices[0].start_position = Decimal::ZERO;
+        ctx.execution
+            .twaps
+            .borrow_mut()
+            .position_basis
+            .insert("BTC".into(), basis);
+        let mut gap = stage_history(ctx, vec![next]).await.unwrap();
+        assert!(
+            ctx.verify_twap_positions(&mut gap, &image(ctx, id, 4))
+                .is_err()
+        );
+    });
+}
+
+#[test]
+fn local_submission_separates_old_ordinary_timestamps_from_the_retained_child() {
+    with_book(async |ctx, id| {
+        ctx.apply_twap_snapshot(certify(ctx, id, vec![completed(1)], 2).await);
+        ctx.apply_twap_snapshot(outside_snapshot(ctx, id, 2).await);
+        let verified = ctx
+            .submission_basis(id, "BTC", Decimal::new(2, 3), None, 2003)
+            .unwrap();
+        ctx.execution
+            .twaps
+            .borrow_mut()
+            .position_basis
+            .insert("BTC".into(), verified);
+        let book = ctx.execution.twaps.borrow();
+        let buy = FillKey::child(&completed(2), 0);
+        let sell = FillKey {
+            oid: 90001,
+            tid: 90001,
+            side: OrderSide::Sell,
+            ..buy
+        };
+        let mut ordinary = OrdinaryFills::default();
+        for key in [buy, sell] {
+            ordinary.executions.push((key, buy.qty));
+            ordinary.trades.insert(key, 1);
+            ordinary.totals.insert(
+                ClientOrderId::from(key.oid.to_string().as_str()),
+                key.signed(),
+            );
+        }
+        let local = book.position_basis["BTC"].local.as_ref().unwrap();
+        let mut row = completed(2);
+        row.slices[0].oid = 3;
+        row.slices[0].tid = 3;
+        row.slices[0].time = 2004;
+        let mut ledger = SliceLedger::default();
+        ledger.add(&row, Some(local)).unwrap();
+        ledger.check_archive(&book, "BTC", &mut ordinary).unwrap();
+        assert!(ledger.verify("BTC", &mut ordinary, None).is_err());
+        let replay = ledger
+            .verify("BTC", &mut ordinary, Some(local))
+            .unwrap()
+            .unwrap();
+        assert_eq!(replay.net, Decimal::new(4, 3));
+        assert_eq!(ordinary.trades.len(), 2);
+        assert_eq!(ordinary.totals.len(), 2);
+        assert_eq!(ordinary.executions.len(), 2);
+        drop(book);
+        ctx.execution
+            .twaps
+            .borrow_mut()
+            .position_basis
+            .get_mut("BTC")
+            .unwrap()
+            .ordinary
+            .executions
+            .push((buy, buy.qty));
+        ordinary.executions[0].1 = Decimal::ZERO;
+        assert!(
+            ledger
+                .check_archive(&ctx.execution.twaps.borrow(), "BTC", &mut ordinary)
+                .is_err()
         );
     });
 }

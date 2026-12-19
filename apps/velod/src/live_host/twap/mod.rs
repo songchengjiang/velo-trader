@@ -21,6 +21,7 @@ use nautilus_model::{
     reports::{ExecutionMassStatus, OrderStatusReport},
 };
 use rust_decimal::Decimal;
+use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 use velo_command::{
     command::{Amount, Side, TWAP_MAX_MINUTES, TWAP_MIN_MINUTES, TwapArgs, TwapCmd},
@@ -108,6 +109,7 @@ struct PlanProgress {
     verified_children: usize,
     archived: bool,
     archived_last_ms: u64,
+    archived_digest: [u8; 32],
 }
 
 impl PlanProgress {
@@ -117,6 +119,47 @@ impl PlanProgress {
             .iter()
             .map(|s| s.time)
             .fold(row.updated_at_ms.max(self.archived_last_ms), u64::max)
+    }
+
+    // Hash the entire multiset after the adapter has deduplicated wire
+    // retransmissions. Fixed-width fields make the encoding unambiguous.
+    // An absent window is not a claim about the old children. A nonempty
+    // window must prove the complete set, including multiplicity.
+    fn slice_digest(row: &VenueTwap) -> [u8; 32] {
+        let mut slices: Vec<_> = row.slices.iter().collect();
+        slices.sort_unstable_by_key(|s| {
+            (
+                s.time,
+                s.oid,
+                s.tid,
+                s.side as u8,
+                s.qty,
+                s.start_position,
+                s.price,
+            )
+        });
+        let mut digest = Sha256::new();
+        digest.update((slices.len() as u64).to_le_bytes());
+        for s in slices {
+            digest.update(s.time.to_le_bytes());
+            digest.update(s.oid.to_le_bytes());
+            digest.update(s.tid.to_le_bytes());
+            digest.update([s.side as u8]);
+            for value in [s.qty, s.start_position, s.price] {
+                digest.update(value.normalize().serialize());
+            }
+        }
+        digest.finalize().into()
+    }
+
+    fn matches_archive(&self, row: &VenueTwap) -> bool {
+        let prev = &self.highest;
+        same_plan(prev, row)
+            && prev.status == row.status
+            && prev.executed_quantity == row.executed_quantity
+            && prev.executed_notional == row.executed_notional
+            && prev.updated_at_ms == row.updated_at_ms
+            && (row.slices.is_empty() || Self::slice_digest(row) == self.archived_digest)
     }
 
     fn needs_verification(&self) -> bool {
@@ -263,25 +306,20 @@ impl TwapBook {
                         verified_children: 0,
                         archived: false,
                         archived_last_ms: 0,
+                        archived_digest: [0; 32],
                     },
                 );
                 self.observation += 1;
                 continue;
             };
-            let prev = &mut progress.highest;
             if progress.archived {
-                if !same_plan(prev, row)
-                    || prev.status != row.status
-                    || prev.executed_quantity != row.executed_quantity
-                    || prev.executed_notional != row.executed_notional
-                    || prev.updated_at_ms != row.updated_at_ms
-                    || !row.slices.is_empty()
-                {
+                if !progress.matches_archive(row) {
                     self.conflicts.insert(row.twap_id);
                     self.observation += 1;
                 }
                 continue;
             }
+            let prev = &mut progress.highest;
             if !same_plan(prev, row) {
                 // Invalidate an in-flight read without mixing two identities.
                 self.conflicts.insert(row.twap_id);
@@ -481,7 +519,7 @@ impl TwapBook {
             return;
         };
         if progress.archived {
-            if !row.slices.is_empty() {
+            if !progress.matches_archive(row) {
                 self.conflicts.insert(row.twap_id);
                 self.observation += 1;
             }
@@ -656,6 +694,7 @@ impl TwapBook {
             basis.ordinary.archived_through =
                 Some(through.max(basis.ordinary.archived_through.unwrap_or_default()));
             changed.insert(row.coin.clone());
+            p.archived_digest = PlanProgress::slice_digest(row);
             row.slices.clear();
             row.slices.shrink_to_fit();
             p.verified_children = 0;
@@ -673,32 +712,48 @@ impl TwapBook {
                         .retain(|id| self.progress.get(id).is_some_and(|p| !p.archived));
                 }
                 folded.summaries.shrink_to_fit();
-                if !self
-                    .progress
-                    .values()
-                    .any(|p| !p.archived && p.highest.coin == coin)
-                {
-                    folded.opening = Submission {
-                        at_ms: window.observed_ms,
-                        net: basis.net,
-                        cuts: 0,
-                        ordinary_tip: basis.ordinary.tip(basis.net),
-                    };
-                }
             }
             // Both endpoints of ordinary_delta must use the SAME set of
             // children. Keep every ordinary key and rebase only the overlap.
             let mut counts = HashMap::new();
+            let mut suffix = Decimal::ZERO;
             for p in self
                 .progress
                 .values()
                 .filter(|p| !p.archived && p.highest.coin == coin)
             {
+                if p.highest.side == OrderSide::Buy {
+                    suffix += p.covered;
+                } else {
+                    suffix -= p.covered;
+                }
                 for i in 0..p.highest.slices.len() {
                     *counts.entry(FillKey::child(&p.highest, i)).or_default() += 1;
                 }
             }
-            basis.ordinary.match_slices(&counts);
+            // All remaining children are strictly later than this cut.
+            // Undo the signed suffix exactly once. Ordinary copies of its
+            // children contribute to both streams, so add their overlap back.
+            let ordinary = &mut basis.ordinary;
+            ordinary.match_slices(&counts);
+            let through = ordinary.archived_through.expect("new archive");
+            for (key, _) in &ordinary.executions {
+                if key.time > through {
+                    suffix += key.signed();
+                }
+            }
+            ordinary.archived_net = basis.net - (suffix - ordinary.overlap);
+            ordinary.verified_opening = None;
+            if let Some(folded) = &mut basis.folded
+                && folded.opening.at_ms <= through
+            {
+                folded.opening = Submission {
+                    at_ms: through,
+                    net: ordinary.archived_net,
+                    cuts: 0,
+                    ordinary_tip: None,
+                };
+            }
         }
         if archived > MAX_ARCHIVED_TWAPS {
             candidates.sort_unstable();
