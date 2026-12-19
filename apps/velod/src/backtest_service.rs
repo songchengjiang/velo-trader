@@ -14,7 +14,7 @@ use tokio::{
     io::AsyncWrite,
     sync::{Semaphore, mpsc, watch},
     task::JoinSet,
-    time::{Instant, interval, timeout},
+    time::{Instant, interval, timeout, timeout_at},
 };
 use velo_command::{
     ipc::{Endpoint, LocalConnection, LocalListener, read_frame, write_frame},
@@ -27,11 +27,21 @@ const EXPORT_QUEUE: usize = 8;
 pub fn run(idle_secs: u64) -> io::Result<()> {
     // Probe RAM/cgroup limits once, before entering the IPC event loop.
     let workers = Arc::new(velo_backtest::WorkerBudget::for_host(MAX_JOBS));
+    let state = service_state(workers, DRAIN_TIMEOUT);
+    run_service(&state, serve(idle_secs, state.clone()))
+}
+
+fn run_service(state: &State, service: impl Future<Output = io::Result<()>>) -> io::Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let result = rt.block_on(tokio::task::LocalSet::new().run_until(serve(idle_secs, workers)));
-    rt.shutdown_timeout(DRAIN_TIMEOUT);
+    let result = rt.block_on(tokio::task::LocalSet::new().run_until(service));
+    // Blocking workers can outlive their sessions, even on a drain error.
+    // Never start a second grace period when tearing down the runtime.
+    let remaining = state.shutdown.borrow().map_or(Duration::ZERO, |deadline| {
+        deadline.saturating_duration_since(Instant::now())
+    });
+    rt.shutdown_timeout(remaining);
     result
 }
 // Limit disconnected workers as well as open pipes. A session with any
@@ -123,15 +133,24 @@ impl Drop for JobTicket {
 
 struct State {
     info: DaemonInfo,
-    shutdown: watch::Sender<bool>,
+    shutdown: watch::Sender<Option<Instant>>,
+    drain_timeout: Duration,
     permits: Arc<Semaphore>,
     workers: Arc<velo_backtest::WorkerBudget>,
     history: Arc<Mutex<JobHistory>>,
 }
-fn service_state(
-    shutdown: watch::Sender<bool>,
-    workers: Arc<velo_backtest::WorkerBudget>,
-) -> Rc<State> {
+impl State {
+    // The single-threaded listener and its sessions share the first deadline.
+    fn begin_shutdown(&self) -> Instant {
+        if let Some(deadline) = *self.shutdown.borrow() {
+            return deadline;
+        }
+        let deadline = Instant::now() + self.drain_timeout;
+        self.shutdown.send_replace(Some(deadline));
+        deadline
+    }
+}
+fn service_state(workers: Arc<velo_backtest::WorkerBudget>, drain_timeout: Duration) -> Rc<State> {
     let job_slots = workers.job_slots();
     Rc::new(State {
         info: DaemonInfo {
@@ -153,15 +172,15 @@ fn service_state(
             ws_action_inflight: None,
             dms_timeout_secs: None,
         },
-        shutdown,
+        shutdown: watch::channel(None).0,
+        drain_timeout,
         permits: Arc::new(Semaphore::new(job_slots)),
         workers,
         history: Arc::default(),
     })
 }
-async fn serve(idle_secs: u64, workers: Arc<velo_backtest::WorkerBudget>) -> io::Result<()> {
+async fn serve(idle_secs: u64, state: Rc<State>) -> io::Result<()> {
     let listener = LocalListener::bind(&Endpoint::for_environment(Environment::Backtest)?)?;
-    let state = service_state(watch::channel(false).0, workers);
     serve_until(idle_secs, listener, state, shutdown_signal()).await
 }
 
@@ -211,9 +230,9 @@ async fn serve_until(
             }
         }
     };
+    let deadline = state.begin_shutdown();
     drop(listener);
-    state.shutdown.send_replace(true);
-    timeout(DRAIN_TIMEOUT, async {
+    timeout_at(deadline, async {
         while connections.join_next().await.is_some() {}
         let _all = state
             .permits
@@ -233,24 +252,31 @@ async fn send<W: AsyncWrite + Unpin, T: serde::Serialize>(w: &mut W, msg: &T) ->
 }
 async fn session(mut stream: LocalConnection, state: Rc<State>) -> io::Result<()> {
     let mut shutdown = state.shutdown.subscribe();
+    // A connection accepted just before shutdown may only be polled now.
+    if shutdown.borrow().is_some() {
+        return Ok(());
+    }
     let request = loop {
-        let frame = timeout(FRAME_TIMEOUT, read_frame::<_, IpcRequest>(&mut stream))
-            .await
-            .map_err(io::Error::other)?
-            .map_err(io::Error::other)?;
+        let frame = tokio::select! {
+            biased;
+            _ = shutdown.changed() => return Ok(()),
+            result = timeout(FRAME_TIMEOUT, read_frame::<_, IpcRequest>(&mut stream)) =>
+                result.map_err(io::Error::other)?.map_err(io::Error::other)?,
+        };
         match frame {
             None => return Ok(()),
             Some(IpcRequest::Control(ControlRequest::DaemonInfo)) => {
-                send(
-                    &mut stream,
-                    &Reply::DaemonInfo {
-                        info: state.info.clone(),
-                    },
-                )
-                .await?
+                let reply = Reply::DaemonInfo {
+                    info: state.info.clone(),
+                };
+                tokio::select! {
+                    biased;
+                    _ = shutdown.changed() => return Ok(()),
+                    result = send(&mut stream, &reply) => result?,
+                }
             }
             Some(IpcRequest::Control(ControlRequest::Shutdown)) => {
-                state.shutdown.send_replace(true);
+                state.begin_shutdown();
                 return send(&mut stream, &Reply::ShutdownAck).await;
             }
             Some(IpcRequest::Command(_)) => {
@@ -274,7 +300,7 @@ async fn session(mut stream: LocalConnection, state: Rc<State>) -> io::Result<()
         code: 1,
         error: Some(reason.into()),
     };
-    if *shutdown.borrow()
+    if shutdown.borrow().is_some()
         || request.server_instance_id
             != state.info.server_instance_id.as_deref().unwrap_or_default()
         || request.session_id.is_empty()
@@ -324,7 +350,7 @@ async fn session(mut stream: LocalConnection, state: Rc<State>) -> io::Result<()
             }
         };
         // A slot may be released before the session polls shutdown.changed().
-        if *worker_shutdown.borrow() {
+        if worker_shutdown.borrow().is_some() {
             job_stop.store(true, Ordering::Release);
         }
         if job_stop.load(Ordering::Acquire) {
@@ -373,7 +399,7 @@ async fn session(mut stream: LocalConnection, state: Rc<State>) -> io::Result<()
                 biased;
                 _ = shutdown.changed(), if until.is_none() => {
                     stop.store(true, Ordering::Release);
-                    until = Some(Instant::now() + DRAIN_TIMEOUT);
+                    until = *shutdown.borrow();
                 }
                 received = &mut canceled, if !acknowledged => {
                     let at = received.map_err(io::Error::other)?;
@@ -533,10 +559,117 @@ mod tests {
         .unwrap();
         let listener = LocalListener::bind(&endpoint).unwrap();
         let state = service_state(
-            watch::channel(false).0,
             Arc::new(velo_backtest::WorkerBudget::for_host(1)),
+            DRAIN_TIMEOUT,
         );
         (endpoint, listener, state)
+    }
+
+    #[test]
+    fn shutdown_shares_one_deadline_with_runtime_teardown() {
+        use std::{cell::Cell, sync::mpsc, time::Instant as WallClock};
+        let budget = Duration::from_millis(500);
+        let state = service_state(Arc::new(velo_backtest::WorkerBudget::for_host(1)), budget);
+        let (release, held) = mpsc::channel();
+        let (done, released) = mpsc::channel();
+        let start = Cell::new(WallClock::now());
+        let result = run_service(&state, async {
+            let endpoint = Endpoint::with_namespace(
+                Environment::Backtest,
+                &format!("bt-runtime-{}", std::process::id()),
+            )?;
+            let listener = LocalListener::bind(&endpoint)?;
+            let permit = state.permits.clone().acquire_owned().await.unwrap();
+            let (started, ready) = tokio::sync::oneshot::channel();
+            tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                let _ = held.recv_timeout(Duration::from_secs(5));
+                drop(permit);
+                let _ = done.send(());
+            });
+            ready.await.unwrap();
+            serve_until(0, listener, state.clone(), async {
+                // Service uptime must not consume any of the grace period.
+                tokio::time::sleep(budget).await;
+                start.set(WallClock::now());
+                Ok(())
+            })
+            .await
+        });
+        let elapsed = start.get().elapsed();
+        release.send(()).unwrap();
+        released.recv_timeout(Duration::from_secs(2)).unwrap();
+        eprintln!("shutdown through runtime teardown: {elapsed:?} for {budget:?}");
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(
+            elapsed >= budget && elapsed < budget + budget * 3 / 4,
+            "{elapsed:?}"
+        );
+        assert_eq!(state.permits.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn shutdown_ack_closes_idle_and_query_connections_without_waiting_for_frame_timeout() {
+        use velo_command::ipc::{FrameError, connect};
+        let (endpoint, listener, state) = isolated_service("idle");
+        let server = serve_until(0, listener, state.clone(), std::future::pending());
+        let client = async {
+            let info = IpcRequest::Control(ControlRequest::DaemonInfo);
+            let mut idle = connect(&endpoint).await.unwrap();
+            let mut busy = connect(&endpoint).await.unwrap();
+            let mut late = connect(&endpoint).await.unwrap();
+            for peer in [&mut idle, &mut busy, &mut late] {
+                send(peer, &info).await.unwrap();
+                assert!(matches!(
+                    read_frame(peer).await.unwrap(),
+                    Some(Reply::DaemonInfo { .. })
+                ));
+            }
+            let mut control = connect(&endpoint).await.unwrap();
+            let start = Instant::now();
+            send(&mut control, &IpcRequest::Control(ControlRequest::Shutdown))
+                .await
+                .unwrap();
+            assert!(matches!(
+                read_frame(&mut control).await.unwrap(),
+                Some(Reply::ShutdownAck)
+            ));
+            let _ = send(&mut busy, &info).await;
+            let job = JobRequest {
+                server_instance_id: state.info.server_instance_id.clone().unwrap(),
+                session_id: "late".into(),
+                request_id: 7,
+                args: vec!["run".into(), "--help".into()],
+                cwd: std::env::current_dir().unwrap(),
+            };
+            let _ = send(&mut late, &IpcRequest::Backtest(job)).await;
+            for peer in [&mut busy, &mut idle, &mut late] {
+                match read_frame::<_, Reply>(peer).await {
+                    Ok(None) => {}
+                    Err(FrameError::Io(e))
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                        ) => {}
+                    other => panic!("expected a closed connection after ShutdownAck: {other:?}"),
+                }
+            }
+            eprintln!(
+                "ShutdownAck and idle/query disconnect: {:?}",
+                start.elapsed()
+            );
+        };
+        let exercise = async {
+            let (result, ()) = tokio::join!(server, client);
+            result.unwrap();
+            assert!(state.history.lock().unwrap().sessions.is_empty());
+        };
+        timeout(
+            Duration::from_secs(3),
+            tokio::task::LocalSet::new().run_until(exercise),
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -574,7 +707,7 @@ mod tests {
                     event => panic!("unexpected queued result: {event:?}"),
                 }
             }
-            assert!(*state.shutdown.borrow());
+            assert!(state.shutdown.borrow().is_some());
             assert!(connect(&endpoint).await.is_err());
         };
         let exercise = async {
@@ -606,7 +739,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         assert!(start.elapsed() >= DRAIN_TIMEOUT);
-        assert!(*state.shutdown.borrow());
+        assert!(state.shutdown.borrow().is_some());
         assert_eq!(state.permits.available_permits(), 0);
     }
 
@@ -624,7 +757,7 @@ mod tests {
                 // join! polls the listener first, installing both handlers.
                 std::fs::write(marker, b"ready").unwrap();
                 stopped.changed().await.unwrap();
-                assert!(*stopped.borrow());
+                assert!(stopped.borrow().is_some());
                 drop(slot);
             };
             let (result, ()) = tokio::join!(biased; server, release);
@@ -675,12 +808,17 @@ mod tests {
         .unwrap();
         let mut listener = LocalListener::bind(&endpoint).unwrap();
         let state = service_state(
-            watch::channel(false).0,
             Arc::new(velo_backtest::WorkerBudget::for_host(1)),
+            DRAIN_TIMEOUT,
         );
         // Warm the actual service and prove that the same fixture fills an
         // order and finishes seven frames before testing both cancel points.
-        for (id, callback) in [(1, ""), (2, "on_stop"), (3, "on_order_event")] {
+        for (id, callback) in [
+            (1, ""),
+            (2, "on_stop"),
+            (3, "on_order_event"),
+            (4, "on_order_event"),
+        ] {
             let script = r#"export default {
                 on_start(c){c.trade.limit({side:"BUY",amount:"0.01000",price:"102.0"})},
                 on_quote(){}, CALLBACK
@@ -740,9 +878,14 @@ mod tests {
                     match event {
                         JobEvent::BacktestAccepted { job_id } if id != 1 => {
                             tokio::time::sleep(Duration::from_millis(350)).await;
-                            send(&mut peer, &JobControl::Cancel { job_id })
-                                .await
-                                .unwrap();
+                            if id == 4 {
+                                // Shutdown must drain the same running job without a client Cancel.
+                                state.begin_shutdown();
+                            } else {
+                                send(&mut peer, &JobControl::Cancel { job_id })
+                                    .await
+                                    .unwrap();
+                            }
                         }
                         JobEvent::Heartbeat | JobEvent::BacktestAccepted { .. } => {}
                         JobEvent::CancelAck { job_id } if job_id == id && !acknowledged => {
@@ -757,7 +900,7 @@ mod tests {
                             break;
                         }
                         JobEvent::BacktestCanceled { job_id, partial }
-                            if acknowledged && id == job_id =>
+                            if (acknowledged || id == 4) && id == job_id =>
                         {
                             if id == 2 {
                                 assert!(partial.is_none(), "{partial:?}");

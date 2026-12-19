@@ -46,6 +46,18 @@ fn invalid() -> io::Error {
     )
 }
 async fn submit(args: Vec<String>) -> io::Result<i32> {
+    // Windows restores default termination when the last receiver goes away.
+    // Keep the subscription in this scope even after the first recv completes.
+    #[cfg(windows)]
+    let mut interrupts = tokio::signal::windows::ctrl_c()?;
+    #[cfg(windows)]
+    let stop = async {
+        interrupts
+            .recv()
+            .await
+            .ok_or_else(|| io::Error::other("Ctrl-C listener closed"))
+    };
+    #[cfg(not(windows))]
     let stop = tokio::signal::ctrl_c();
     tokio::pin!(stop);
     let info = tokio::select! {
@@ -518,13 +530,18 @@ mod tests {
             let (reader, mut peer) = duplex(1024);
             let (writer, controls) = duplex(1024);
             let _open = (!closed).then_some(controls);
+            let signals = std::cell::Cell::new(0);
+            let repeated = std::future::poll_fn(|_| {
+                signals.set(signals.get() + 1);
+                Poll::Ready(Ok(()))
+            });
             write_frame(&mut peer, &JobEvent::BacktestAccepted { job_id: 1 })
                 .await
                 .unwrap();
             let client = receive(
                 reader,
                 writer,
-                ready(Ok(())),
+                repeated,
                 1,
                 output("opt"),
                 Duration::from_millis(80),
@@ -538,6 +555,11 @@ mod tests {
                     }
                 } => panic!("the drain deadline was extended"),
             }
+            assert_eq!(
+                signals.get(),
+                1,
+                "later interrupts must not restart the drain"
+            );
         }
     }
 
