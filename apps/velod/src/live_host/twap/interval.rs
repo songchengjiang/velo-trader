@@ -348,6 +348,14 @@ pub(super) struct OrdinaryFills {
     // Set only by a send that independently verified its opening against
     // the entire archived path. A timestamp by itself is not a proof.
     pub(super) verified_opening: Option<(u64, Decimal)>,
+    // Keep the exact executions present at that opening at the front of
+    // the existing vector. Only this suffix arrived later. Never duplicate
+    // the account's history per submission or per parent.
+    pub(super) after_opening: usize,
+    pub(super) unresolved_projection: bool,
+    // Transient, emergency verification only. This local full close is
+    // checked against its actual order and the independent final account.
+    pub(super) closing_ioc: Option<FillKey>,
     pub(super) resting: HashSet<ClientOrderId>,
     pub(super) external: HashSet<ClientOrderId>,
     pub(super) unidentified: HashSet<u64>,
@@ -355,6 +363,34 @@ pub(super) struct OrdinaryFills {
 }
 
 impl OrdinaryFills {
+    pub(super) fn match_opening(&mut self, prior: &Self, coin: &str) -> Result<(), String> {
+        let covered = prior.executions.len() - prior.after_opening;
+        let mut counts = HashMap::<_, (usize, usize)>::new();
+        for (index, &entry) in prior.executions.iter().enumerate() {
+            let (opening, total) = counts.entry(entry).or_default();
+            *total += 1;
+            *opening += usize::from(index < covered);
+        }
+        let mut matched = 0;
+        for i in 0..self.executions.len() {
+            if let Some((opening, total)) = counts.get_mut(&self.executions[i]) {
+                *total = total.saturating_sub(1);
+                if *opening > 0 {
+                    *opening -= 1;
+                    self.executions.swap(i, matched);
+                    matched += 1;
+                }
+            }
+        }
+        if counts.values().any(|&(_, n)| n > 0) {
+            return Err(format!(
+                "TWAP fill gap on {coin} before verified submission"
+            ));
+        }
+        self.after_opening = self.executions.len() - matched;
+        Ok(())
+    }
+
     // A private execution can already be in the image while an independent
     // child with the same clock and opening has yet to be reported. Keep
     // the exact witness, never a guess based on size or millisecond alone.

@@ -326,9 +326,7 @@ impl LiveNodeContext {
     pub(super) async fn read_history(&self, closing: bool) -> Result<Vec<VenueTwap>, CommandError> {
         self.require_live_twap()?;
         let history = venue_query(
-            self.venue
-                .require_adapter(self.primary_venue)?
-                .query_twap_history(),
+            self.read_native_history(self.venue.require_adapter(self.primary_venue)?.as_ref()),
             "exchange_query_timeout",
             "TWAP history timed out",
         )
@@ -531,6 +529,7 @@ impl LiveNodeContext {
                 ));
             }
             ordinary.verified_opening = Some((at_ms, net));
+            ordinary.after_opening = 0;
         }
         Ok(PositionBasis {
             folded: None,

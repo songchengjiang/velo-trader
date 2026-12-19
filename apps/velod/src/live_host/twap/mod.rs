@@ -77,6 +77,10 @@ pub(super) struct TwapBook {
     readers: usize,
     overlapping_reads: u64,
     slice_read: Option<SliceRead>,
+    // A failed or cancelled read invalidates even a successful response
+    // that was already in flight. One proven contradiction suffices.
+    failed_reads: u64,
+    invalid_window: Option<u64>,
     conflicts: HashSet<u64>,
     projections: HashMap<UUID4, RestingProjection>,
 }
@@ -326,7 +330,7 @@ impl TwapBook {
                 self.observation += 1;
                 continue;
             }
-            if self.conflicts.remove(&row.twap_id) {
+            if self.invalid_window != Some(row.twap_id) && self.conflicts.remove(&row.twap_id) {
                 self.observation += 1;
             }
             self.observation += merge_slices(prev, row) as u64;
@@ -622,10 +626,12 @@ impl TwapBook {
             let row = &p.highest;
             if self.terminal.contains(&id)
                 && certified.contains_key(&row.coin)
-                && self
-                    .position_basis
-                    .get(&row.coin)
-                    .is_some_and(|basis| basis.local.is_none())
+                && self.position_basis.get(&row.coin).is_some_and(|basis| {
+                    // A resting inference is in the account total but has
+                    // no real execution boundary yet. Do not absorb it
+                    // into the prefix and then demand it a second time.
+                    basis.local.is_none() && (p.archived || !basis.ordinary.unresolved_projection)
+                })
                 && window.outside(p)
             {
                 eligible.insert(id);
@@ -744,6 +750,7 @@ impl TwapBook {
             }
             ordinary.archived_net = basis.net - (suffix - ordinary.overlap);
             ordinary.verified_opening = None;
+            ordinary.after_opening = 0;
             if let Some(folded) = &mut basis.folded
                 && folded.opening.at_ms <= through
             {

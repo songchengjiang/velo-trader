@@ -2258,3 +2258,295 @@ fn local_submission_separates_old_ordinary_timestamps_from_the_retained_child() 
         );
     });
 }
+
+#[test]
+fn new_private_fills_must_connect_even_when_the_venue_clock_precedes_the_send() {
+    with_book(async |ctx, id| {
+        ctx.apply_twap_snapshot(certify(ctx, id, vec![completed(1)], 2).await);
+        ctx.apply_twap_snapshot(outside_snapshot(ctx, id, 2).await);
+        let basis = ctx
+            .submission_basis(id, "BTC", Decimal::new(2, 3), None, 2030)
+            .unwrap();
+        ctx.execution
+            .twaps
+            .borrow_mut()
+            .position_basis
+            .insert("BTC".into(), basis);
+        let book = ctx.execution.twaps.borrow();
+        let local = book.position_basis["BTC"].local.as_ref();
+        let mut pending = active(42);
+        pending.started_at_ms = 2030;
+        let mut ledger = SliceLedger::default();
+        ledger.add(&pending, local).unwrap();
+        for time in [2005, 2030, 2035] {
+            let mut key = FillKey::child(&completed(2), 0);
+            key.time = time;
+            key.oid = 43;
+            key.tid = 4301;
+            let cid = ClientOrderId::from("imported");
+            let mut ordinary = OrdinaryFills::default();
+            ordinary.external.insert(cid);
+            ordinary.totals.insert(cid, key.qty);
+            ordinary.trades.insert(key, 1);
+            ordinary.executions.push((key, Decimal::new(9, 3)));
+            ledger.check_archive(&book, "BTC", &mut ordinary).unwrap();
+            assert!(
+                ledger.verify("BTC", &mut ordinary, local).is_err(),
+                "{time}"
+            );
+            // Keep the disputed execution unchanged. Only a complete
+            // bridge from the last authenticated net may connect it.
+            let bridge = FillKey {
+                time: time - 1,
+                oid: 41,
+                tid: 4101,
+                qty: Decimal::new(7, 3),
+                ..key
+            };
+            let other = ClientOrderId::from("prior-private");
+            ordinary.totals.insert(other, bridge.qty);
+            ordinary.external.insert(other);
+            ordinary.trades.insert(bridge, 1);
+            ordinary.executions.push((bridge, key.qty));
+            ledger.check_archive(&book, "BTC", &mut ordinary).unwrap();
+            assert_eq!(
+                ledger
+                    .verify("BTC", &mut ordinary, local)
+                    .unwrap()
+                    .unwrap()
+                    .net,
+                Decimal::new(11, 3)
+            );
+
+            // Independent control with no missing intermediate trade.
+            ordinary.executions.pop();
+            ordinary.trades.remove(&bridge);
+            ordinary.totals.remove(&other);
+            ordinary.external.remove(&other);
+            ordinary.executions[0].1 = key.qty;
+            ledger.check_archive(&book, "BTC", &mut ordinary).unwrap();
+            let end = ledger.verify("BTC", &mut ordinary, local).unwrap().unwrap();
+            assert_eq!(end.net, key.qty * Decimal::TWO);
+            let mut row = completed(3);
+            row.slices[0].time = 2040;
+            let mut after = SliceLedger::default();
+            after.add(&row, local).unwrap();
+            after.check_archive(&book, "BTC", &mut ordinary).unwrap();
+            assert_eq!(
+                after
+                    .verify("BTC", &mut ordinary, local)
+                    .unwrap()
+                    .unwrap()
+                    .net,
+                Decimal::new(6, 3)
+            );
+        }
+    });
+}
+
+#[test]
+fn certified_instances_are_matched_by_identity_start_and_count_not_send_time() {
+    with_book(async |ctx, id| {
+        ctx.apply_twap_snapshot(certify(ctx, id, vec![completed(1)], 2).await);
+        ctx.apply_twap_snapshot(outside_snapshot(ctx, id, 2).await);
+        let mut basis = ctx
+            .submission_basis(id, "BTC", Decimal::new(2, 3), None, 2003)
+            .unwrap();
+        let mut key = FillKey::child(&completed(2), 0);
+        key.time = 2003;
+        let cid = ClientOrderId::from("43");
+        let qty = key.qty;
+        let opening = qty * Decimal::TWO;
+        basis.net = opening;
+        basis.local.as_mut().unwrap().submissions[0].net = opening;
+        basis.ordinary.verified_opening = Some((2003, opening));
+        basis.ordinary.executions.push((key, qty));
+        basis.ordinary.trades.insert(key, 1);
+        basis.ordinary.totals.insert(cid, qty);
+        ctx.execution
+            .twaps
+            .borrow_mut()
+            .position_basis
+            .insert("BTC".into(), basis);
+        let later = FillKey {
+            oid: 44,
+            tid: 4401,
+            ..key
+        };
+        let mut current = OrdinaryFills {
+            executions: vec![(later, opening), (key, qty)],
+            trades: HashMap::from([(later, 1), (key, 1)]),
+            ..Default::default()
+        };
+        current.totals.insert(cid, qty);
+        current.totals.insert(ClientOrderId::from("44"), qty);
+        let row = completed(4);
+        let mut ledger = SliceLedger::default();
+        ledger.add(&row, None).unwrap();
+        {
+            let book = ctx.execution.twaps.borrow();
+            let local = book.position_basis["BTC"].local.as_ref();
+            ledger.check_archive(&book, "BTC", &mut current).unwrap();
+            // The very same ordinary instance can subsequently acquire
+            // a TWAP parent. Neither stream can spend it twice.
+            let mut copy = completed(2);
+            copy.slices[0].time = key.time;
+            let mut overlap = SliceLedger::default();
+            overlap.add(&copy, local).unwrap();
+            overlap.add(&row, local).unwrap();
+            assert_eq!(
+                overlap
+                    .verify("BTC", &mut current, local)
+                    .unwrap()
+                    .unwrap()
+                    .net,
+                Decimal::new(8, 3)
+            );
+            assert_eq!(current.overlap, qty);
+            copy.slices[0].start_position = Decimal::ZERO;
+            let mut wrong = SliceLedger::default();
+            wrong.add(&copy, local).unwrap();
+            assert!(wrong.verify("BTC", &mut current, local).is_err());
+            assert_eq!(
+                ledger
+                    .verify("BTC", &mut current, local)
+                    .unwrap()
+                    .unwrap()
+                    .net,
+                Decimal::new(8, 3)
+            );
+        }
+        // Carry the new ordinary image across a commit. Later arrivals do
+        // not become part of the opening on the subsequent read.
+        current.executions.reverse();
+        let mut next = OrdinaryFills {
+            executions: current.executions.clone(),
+            trades: current.trades.clone(),
+            totals: current.totals.clone(),
+            ..Default::default()
+        };
+        ledger
+            .check_archive(&ctx.execution.twaps.borrow(), "BTC", &mut current)
+            .unwrap();
+        ctx.execution
+            .twaps
+            .borrow_mut()
+            .position_basis
+            .get_mut("BTC")
+            .unwrap()
+            .ordinary = current;
+        let book = ctx.execution.twaps.borrow();
+        let local = book.position_basis["BTC"].local.as_ref();
+        ledger.check_archive(&book, "BTC", &mut next).unwrap();
+        assert_eq!(
+            ledger.verify("BTC", &mut next, local).unwrap().unwrap().net,
+            Decimal::new(8, 3)
+        );
+        next.executions.push((key, qty));
+        next.trades.insert(key, 2);
+        ledger.check_archive(&book, "BTC", &mut next).unwrap();
+        assert!(ledger.verify("BTC", &mut next, local).is_err());
+        next.executions.retain(|(k, _)| *k != key);
+        assert!(ledger.check_archive(&book, "BTC", &mut next).is_err());
+    });
+}
+
+#[test]
+fn an_unresolved_resting_projection_cannot_move_the_archive_endpoint() {
+    with_book(async |ctx, id| {
+        ctx.apply_twap_snapshot(certify(ctx, id, vec![completed(1)], 2).await);
+        let projected = open_projection(ctx, id, 43);
+        ctx.apply_twap_snapshot(outside_snapshot(ctx, id, 3).await);
+        {
+            let book = ctx.execution.twaps.borrow();
+            assert!(!book.progress[&1].archived);
+            assert!(book.projections.contains_key(&projected.event_id));
+            let mut ledger = SliceLedger::default();
+            ledger.add(&book.progress[&1].highest, None).unwrap();
+            let real = FillKey {
+                oid: 43,
+                time: 2010,
+                tid: 4301,
+                side: OrderSide::Buy,
+                qty: projected.last_qty.as_decimal(),
+            };
+            let mut now = ctx.ordinary_fills(id).unwrap();
+            now.executions.push((real, Decimal::new(3, 3)));
+            now.trades.insert(real, 1);
+            assert!(ledger.verify("BTC", &mut now, None).is_err());
+            now.executions[0].1 = Decimal::new(2, 3);
+            assert_eq!(
+                ledger.verify("BTC", &mut now, None).unwrap().unwrap().net,
+                Decimal::new(3, 3)
+            );
+        }
+        close_projection(ctx, &projected);
+        ctx.apply_twap_snapshot(outside_snapshot(ctx, id, 3).await);
+        let book = ctx.execution.twaps.borrow();
+        assert!(book.progress[&1].archived);
+        assert!(book.projections.is_empty());
+    });
+}
+
+#[test]
+fn rejected_and_cancelled_reads_invalidate_concurrent_reads_and_staged_snapshots() {
+    use super::sync::EvidenceRead;
+    with_book(async |ctx, id| {
+        ctx.apply_twap_snapshot(certify(ctx, id, vec![completed(1)], 2).await);
+        let old = outside_snapshot(ctx, id, 2).await;
+        let overlap = EvidenceRead::begin(ctx);
+        ctx.execution.twaps.borrow_mut().slice_read = Some(SliceRead {
+            visible: HashSet::new(),
+            at: Instant::now(),
+            connection: 1,
+            revision: 1,
+            retried: false,
+        });
+        drop(EvidenceRead::begin(ctx));
+        assert!(ctx.risk_gate().reconcile_blocking());
+        assert!(ctx.execution.twaps.borrow().slice_read.is_none());
+        assert!(!ctx.twap_snapshot_current(&old));
+        assert!(overlap.finish().is_err());
+        ctx.apply_twap_snapshot(old);
+        assert!(!ctx.execution.twaps.borrow().progress[&1].archived);
+        assert!(ctx.execution.twaps.borrow().conflicts.is_empty());
+        // A later successful read is usable when no contradiction was proven.
+        EvidenceRead::begin(ctx).finish().unwrap();
+        ctx.apply_twap_snapshot(outside_snapshot(ctx, id, 2).await);
+        assert!(ctx.execution.twaps.borrow().progress[&1].archived);
+    });
+}
+
+#[test]
+fn rejected_window_contradictions_survive_absence_reconnect_and_old_commits() {
+    for parent in [1, 82] {
+        with_book(async |ctx, id| {
+            ctx.apply_twap_snapshot(certify(ctx, id, vec![completed(1)], 2).await);
+            ctx.apply_twap_snapshot(outside_snapshot(ctx, id, 2).await);
+            let old = certify(ctx, id, vec![], 2).await;
+            ctx.risk_gate().set_reconcile_blocking(false);
+            ctx.record_window_conflict(parent);
+            assert!(ctx.risk_gate().reconcile_blocking());
+            assert!(!ctx.twap_snapshot_current(&old));
+            ctx.apply_twap_snapshot(old);
+            for rows in [vec![], vec![completed(1)], vec![]] {
+                let mut read = stage_history(ctx, rows).await.unwrap();
+                assert!(
+                    ctx.verify_twap_positions(&mut read, &image(ctx, id, 2))
+                        .is_err()
+                );
+                for scope in [Some(id), None] {
+                    assert!(
+                        ctx.verify_nuke_twaps(
+                            &HashMap::from([(id, Decimal::new(2, 3))]),
+                            scope,
+                            ctx.twap_observation()
+                        )
+                        .is_err()
+                    );
+                }
+            }
+            assert!(ctx.execution.twaps.borrow().conflicts.contains(&parent));
+        });
+    }
+}

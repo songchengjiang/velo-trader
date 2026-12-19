@@ -6,6 +6,48 @@ struct VerifiedNet {
     certified: HashMap<String, CertifiedCoin>,
 }
 
+// Dropping a future at the caller's deadline must also leave its inputs
+// dirty. Never allow a concurrent, older success to refresh this cache.
+pub(super) struct EvidenceRead<'a> {
+    ctx: &'a LiveNodeContext,
+    failures: u64,
+    complete: bool,
+}
+
+impl<'a> EvidenceRead<'a> {
+    pub(super) fn begin(ctx: &'a LiveNodeContext) -> Self {
+        Self {
+            ctx,
+            failures: ctx.execution.twaps.borrow().failed_reads,
+            complete: false,
+        }
+    }
+
+    pub(super) fn finish(mut self) -> Result<(), VenueError> {
+        if self.ctx.execution.twaps.borrow().failed_reads != self.failures {
+            return Err(VenueError::InvalidSnapshot {
+                venue: self.ctx.primary_venue,
+                message: "TWAP read overlapped a failed observation".into(),
+            });
+        }
+        self.complete = true;
+        Ok(())
+    }
+}
+
+impl Drop for EvidenceRead<'_> {
+    fn drop(&mut self) {
+        if !self.complete {
+            let mut book = self.ctx.execution.twaps.borrow_mut();
+            book.failed_reads += 1;
+            book.observation += 1;
+            book.slice_read = None;
+            drop(book);
+            self.ctx.block_twap_conflict();
+        }
+    }
+}
+
 impl LiveNodeContext {
     pub(super) fn request_twap_sync(&self) {
         self.execution.risk_gate.set_reconcile_blocking(true);
@@ -49,12 +91,44 @@ impl LiveNodeContext {
         }
     }
 
+    pub(super) fn record_window_conflict(&self, id: u64) {
+        let mut book = self.execution.twaps.borrow_mut();
+        if book.possibly_evicted(id) {
+            book.record_replay(id);
+        } else if book.invalid_window.is_none() {
+            book.invalid_window = Some(id);
+            book.conflicts.insert(id);
+        }
+        book.observation += 1;
+        book.slice_read = None;
+        drop(book);
+        self.block_twap_conflict();
+    }
+
+    pub(super) async fn read_native_history(
+        &self,
+        adapter: &HyperliquidAdapter,
+    ) -> Result<Vec<VenueTwap>, VenueError> {
+        let read = EvidenceRead::begin(self);
+        let history = adapter
+            .query_twap_history_observing(|rows, conflict| {
+                // Valid sibling rows may add evidence, never settle a hold.
+                self.record_twap_evidence(rows);
+                if let Some(id) = conflict {
+                    self.record_window_conflict(id);
+                }
+            })
+            .await?;
+        read.finish()?;
+        Ok(history)
+    }
+
     pub(crate) async fn read_twap_progress(
         &self,
         adapter: &HyperliquidAdapter,
         notify: bool,
     ) -> Result<Vec<VenueTwap>, VenueError> {
-        let mut history = adapter.query_twap_history().await?;
+        let mut history = self.read_native_history(adapter).await?;
         self.record_twap_evidence(&history);
         if notify {
             self.request_sync_if_changed(&history);
@@ -84,19 +158,35 @@ impl LiveNodeContext {
                 .collect::<Vec<_>>();
             (retained, book.evicted_through)
         };
+        let read = EvidenceRead::begin(self);
         let cutoff = adapter
             .query_twap_slice_window_observing(history, &mut retained, floor, |id| {
-                let mut book = self.execution.twaps.borrow_mut();
-                book.record_replay(id);
-                book.observation += 1;
-                book.slice_read = None;
+                self.record_window_conflict(id);
             })
             .await
-            .inspect_err(|err| {
-                if matches!(err, VenueError::InvalidSnapshot { .. }) {
-                    self.block_twap_conflict();
+            .inspect_err(|_| {
+                // A malformed sibling cannot hide a complete, different
+                // archived execution set. Never commit a partial response.
+                let conflict = {
+                    let book = self.execution.twaps.borrow();
+                    history.iter().chain(&retained).find_map(|row| {
+                        let p = book.progress.get(&row.twap_id)?;
+                        if !p.archived || row.slices.is_empty() {
+                            return None;
+                        }
+                        let total = row
+                            .slices
+                            .iter()
+                            .try_fold(Decimal::ZERO, |sum, child| sum.checked_add(child.qty));
+                        (total == Some(p.highest.quantity) && !p.matches_archive(row))
+                            .then_some(row.twap_id)
+                    })
+                };
+                if let Some(id) = conflict {
+                    self.record_window_conflict(id);
                 }
             })?;
+        read.finish()?;
         let mut book = self.execution.twaps.borrow_mut();
         for row in history.iter().chain(&retained) {
             book.observe_slices(row);
@@ -334,6 +424,14 @@ impl LiveNodeContext {
     // events can match children: a voided inference and its replacement are
     // a single economic fill, even when the cumulative quantity is unchanged.
     pub(super) fn ordinary_fills(&self, id: InstrumentId) -> Result<OrdinaryFills, String> {
+        self.collect_ordinary(id, None)
+    }
+
+    fn collect_ordinary(
+        &self,
+        id: InstrumentId,
+        final_close: Option<&PositionBasis>,
+    ) -> Result<OrdinaryFills, String> {
         let cache = self.node.cache.borrow();
         let handle = self
             .venue
@@ -390,6 +488,16 @@ impl LiveNodeContext {
                 {
                     return Err(format!("Conflicting ordinary fill {cid}"));
                 }
+                if o.is_open()
+                    && self
+                        .execution
+                        .twaps
+                        .borrow()
+                        .projections
+                        .contains_key(&f.event_id)
+                {
+                    fills.unresolved_projection = true;
+                }
                 let Ok(oid) = f.venue_order_id.as_str().parse() else {
                     continue;
                 };
@@ -408,6 +516,30 @@ impl LiveNodeContext {
                     side: f.order_side,
                     qty: f.last_qty.as_decimal(),
                 };
+                // A local reduce-only IOC can carry a stale venue clock
+                // and a zero start. The order itself must prove it was sent
+                // later, for the verified owner and the entire residual.
+                // Never apply this to imported trades or to normal recovery.
+                if let Some(basis) = final_close
+                    && let Some((sent, _)) = basis.ordinary.verified_opening
+                    && key.time < sent
+                    && start.is_zero()
+                    && parent.is_none()
+                    && !o.init_event().reconciliation
+                    && o.init_event().ts_init.as_millis() > sent
+                    && o.is_reduce_only()
+                    && o.order_type() == OrderType::Market
+                    && o.time_in_force() == TimeInForce::Ioc
+                    && o.quantity() == f.last_qty
+                    && key.signed() == -basis.net
+                    && basis
+                        .owner
+                        .as_ref()
+                        .is_some_and(|owner| f.position_id == Some(owner.pid))
+                    && !basis.ordinary.totals.contains_key(&cid)
+                {
+                    fills.closing_ioc = Some(key);
+                }
                 if let Some(parent) = parent {
                     fills.parent_hints.push((key, parent));
                 }
@@ -541,6 +673,11 @@ impl LiveNodeContext {
                     .ok_or_else(|| format!("Missing TWAP instrument {id}"))
             })
             .transpose()?;
+        if let Some(id) = book.invalid_window {
+            return Err(format!(
+                "Contradictory TWAP evidence for {id}, manual review required"
+            ));
+        }
         if book.conflicts.iter().any(|id| book.possibly_evicted(*id)) {
             return Err("Possible replay of an evicted TWAP".into());
         }
@@ -591,9 +728,18 @@ impl LiveNodeContext {
             }
             let instrument = self.resolve_instrument(coin).map_err(|e| e.message)?.id();
             let actual = net.get(&instrument).copied().unwrap_or_default();
-            let mut ordinary = self.ordinary_fills(instrument)?;
+            let final_close = prior.filter(|_| emergency && !changed && actual.is_zero());
+            let mut ordinary = self.collect_ordinary(instrument, final_close)?;
             children.check_archive(&book, coin, &mut ordinary)?;
             let replay = children.verify(coin, &mut ordinary, local)?;
+            if let Some(exit) = ordinary.closing_ioc
+                && let Some(basis) = final_close
+                && (ordinary.executions.len() != basis.ordinary.executions.len() + 1
+                    || children.ordinary_changes(basis, &ordinary) != [(exit, Decimal::ZERO)]
+                    || replay.as_ref().is_none_or(|path| path.net != basis.net))
+            {
+                return Err(format!("Cannot link closing TWAP IOC on {coin}"));
+            }
             if !changed && let Some(basis) = prior {
                 // No native delta does not automatically certify a new net.
                 // Only an exact independent ordinary change allows collection.

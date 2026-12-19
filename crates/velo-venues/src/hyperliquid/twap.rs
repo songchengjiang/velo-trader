@@ -113,16 +113,8 @@ impl VenueTwap {
         evicted_through: Option<u64>,
         on_replay: impl FnOnce(u64),
     ) -> VenueResult<Option<u64>> {
-        let (cutoff, unknown) = update_progress(history, retained, response)?;
-        if let (Some(floor), Some(id)) = (evicted_through, unknown)
-            && id <= floor
-        {
-            on_replay(id);
-            return Err(invalid_snapshot(
-                "Unrecognized TWAP slice below eviction watermark",
-            ));
-        }
-        Ok(cutoff)
+        update_progress_observing(history, retained, response, evicted_through, on_replay)
+            .map(|(cutoff, _)| cutoff)
     }
 
     /// Unknown or newly introduced venue states must continue to reserve exposure.
@@ -230,6 +222,18 @@ impl HyperliquidAdapter {
         query_history(&self.require_exec_handle()?).await
     }
 
+    /// On a rejected response, report individually validated rows and any
+    /// provably contradictory identity. Never return a partial window as
+    /// successful history or use it to release reservations.
+    pub async fn query_twap_history_observing(
+        &self,
+        on_invalid: impl FnOnce(&[VenueTwap], Option<u64>),
+    ) -> VenueResult<Vec<VenueTwap>> {
+        let handle = self.require_exec_handle()?;
+        let response = query_account(&handle, HyperliquidInfoRequestType::TwapHistory).await?;
+        latest_twaps_observing(response, &handle.account_address, on_invalid)
+    }
+
     /// A slice can fill even after the terminal history event. Both sources
     /// overlap, and recent slices alone may omit earlier executions.
     pub async fn query_twap_progress(&self) -> VenueResult<Vec<VenueTwap>> {
@@ -280,7 +284,7 @@ impl HyperliquidAdapter {
             .await
     }
 
-    /// Record a possible replay before returning the window error. A caller
+    /// Record a replay or contradiction before returning the window error. A caller
     /// may need to block openings even after this row leaves the next window.
     pub async fn query_twap_slice_window_observing(
         &self,
@@ -339,28 +343,51 @@ fn submitted_id(status: &Value) -> VenueResult<u64> {
 }
 
 fn latest_twaps(response: Value, user: &str) -> VenueResult<Vec<VenueTwap>> {
-    let rows: Vec<WsTwapHistoryData> = serde_json::from_value(response)
-        .map_err(|_| invalid_snapshot("Malformed Hyperliquid TWAP history"))?;
+    latest_twaps_observing(response, user, |_, _| {})
+}
+
+fn latest_twaps_observing(
+    response: Value,
+    user: &str,
+    on_invalid: impl FnOnce(&[VenueTwap], Option<u64>),
+) -> VenueResult<Vec<VenueTwap>> {
+    let Value::Array(rows) = response else {
+        return Err(invalid_snapshot("Malformed Hyperliquid TWAP history"));
+    };
     let now = get_atomic_clock_realtime().get_time_ns();
     let mut latest = HashMap::<u64, VenueTwap>::new();
-    for row in rows {
+    let mut failure = None;
+    let mut conflict = None;
+    // One malformed sibling must not hide a later, independently valid
+    // active parent or an impossible execution total.
+    for raw in rows {
+        let Ok(row) = serde_json::from_value::<WsTwapHistoryData>(raw) else {
+            failure.get_or_insert("Malformed Hyperliquid TWAP history");
+            continue;
+        };
         if !row.state.user.eq_ignore_ascii_case(user) {
-            return Err(invalid_snapshot("TWAP history for a different account"));
+            failure.get_or_insert("TWAP history for a different account");
+            continue;
         }
-        let id = row
-            .twap_id
-            .filter(|&id| id > 0)
-            .ok_or_else(|| invalid_snapshot("Missing or invalid TWAP ID"))?;
-        // Hyperliquid reports event time in seconds and state.timestamp in milliseconds.
-        let event = parse_ws_twap_history_row(&row, user, true, None, now)
-            .map_err(|_| invalid_snapshot("Invalid TWAP timestamp"))?;
+        let Some(id) = row.twap_id.filter(|&id| id > 0) else {
+            failure.get_or_insert("Missing or invalid TWAP ID");
+            continue;
+        };
+        let Ok(event) = parse_ws_twap_history_row(&row, user, true, None, now) else {
+            failure.get_or_insert("Invalid TWAP timestamp");
+            continue;
+        };
         if event.coin.is_empty()
             || event.size <= Decimal::ZERO
             || event.executed_size < Decimal::ZERO
             || event.executed_size > event.size
             || event.executed_notional < Decimal::ZERO
         {
-            return Err(invalid_snapshot("Invalid TWAP market or quantities"));
+            if event.size > Decimal::ZERO && event.executed_size > event.size {
+                conflict.get_or_insert(id);
+            }
+            failure.get_or_insert("Invalid TWAP market or quantities");
+            continue;
         }
         let next = VenueTwap {
             twap_id: id,
@@ -387,7 +414,9 @@ fn latest_twaps(response: Value, user: &str) -> VenueResult<Vec<VenueTwap>> {
                 || prev.randomize != next.randomize
                 || prev.started_at_ms != next.started_at_ms
             {
-                return Err(invalid_snapshot("Conflicting TWAP history for the same ID"));
+                conflict.get_or_insert(id);
+                failure.get_or_insert("Conflicting TWAP history for the same ID");
+                continue;
             }
             // An immediate cancellation can land in the same second as activation.
             let key = |t: &VenueTwap| (t.updated_at_ms, !t.is_active(), t.executed_quantity);
@@ -399,16 +428,62 @@ fn latest_twaps(response: Value, user: &str) -> VenueResult<Vec<VenueTwap>> {
     }
     let mut result: Vec<_> = latest.into_values().collect();
     result.sort_unstable_by_key(|t| Reverse((t.updated_at_ms, t.twap_id)));
+    if let Some(reason) = failure {
+        on_invalid(&result, conflict);
+        return Err(invalid_snapshot(reason));
+    }
     Ok(result)
 }
 
+#[cfg(test)]
 fn update_progress(
     history: &mut [VenueTwap],
     retained: &mut [VenueTwap],
     response: Value,
 ) -> VenueResult<(Option<u64>, Option<u64>)> {
-    let fills: Vec<WsTwapSliceFillData> = serde_json::from_value(response)
-        .map_err(|_| invalid_snapshot("Malformed Hyperliquid TWAP slice fills"))?;
+    update_progress_observing(history, retained, response, None, |_| {})
+}
+
+fn update_progress_observing(
+    history: &mut [VenueTwap],
+    retained: &mut [VenueTwap],
+    response: Value,
+    evicted_through: Option<u64>,
+    on_conflict: impl FnOnce(u64),
+) -> VenueResult<(Option<u64>, Option<u64>)> {
+    let Value::Array(rows) = response else {
+        return Err(invalid_snapshot("Malformed Hyperliquid TWAP slice fills"));
+    };
+    let mut failure = None;
+    let mut fills = Vec::with_capacity(rows.len());
+    for raw in rows {
+        match serde_json::from_value::<WsTwapSliceFillData>(raw) {
+            Ok(row) => fills.push(row),
+            Err(_) => {
+                failure.get_or_insert("Malformed Hyperliquid TWAP slice fills");
+            }
+        }
+    }
+    // Check the whole set before validating any individual plan. This
+    // keeps a low unknown ID visible even beside a bad retained parent.
+    if let Some(floor) = evicted_through {
+        let known: std::collections::HashSet<_> = history
+            .iter()
+            .chain(retained.iter())
+            .map(|row| row.twap_id)
+            .collect();
+        if let Some(id) = fills
+            .iter()
+            .map(|s| s.twap_id)
+            .filter(|id| *id <= floor && !known.contains(id))
+            .min()
+        {
+            on_conflict(id);
+            return Err(invalid_snapshot(
+                "Unrecognized TWAP slice below eviction watermark",
+            ));
+        }
+    }
     let cutoff = (fills.len() >= 2000)
         .then(|| fills.iter().map(|s| s.fill.time).min())
         .flatten();
@@ -426,12 +501,13 @@ fn update_progress(
         let (mut quantity, mut notional, mut last) = (Decimal::ZERO, Decimal::ZERO, 0);
         for slice in slices {
             let fill = &slice.fill;
-            if fill.coin.as_str() != plan.coin
-                || OrderSide::from(fill.side) != plan.side
-                || fill.sz <= Decimal::ZERO
-                || fill.px <= Decimal::ZERO
-            {
+            if fill.coin.as_str() != plan.coin || OrderSide::from(fill.side) != plan.side {
+                on_conflict(plan.twap_id);
                 return Err(invalid_snapshot("Invalid or mismatched TWAP slice fill"));
+            }
+            if fill.sz <= Decimal::ZERO || fill.px <= Decimal::ZERO {
+                failure.get_or_insert("Invalid or mismatched TWAP slice fill");
+                continue;
             }
             // Split fills can share a tid. A single child cannot belong
             // to two parents, even if the nested fill has no twapId.
@@ -444,17 +520,18 @@ fn update_progress(
                 start_position: fill.start_position,
                 price: fill.px,
             };
-            if fill.oid == 0
-                || fill.time == 0
-                || fill.tid == 0
-                || fill.twap_id.as_ref().is_some_and(|id| {
-                    !id.is_null()
-                        && id.as_u64().or_else(|| id.as_str()?.parse().ok()) != Some(plan.twap_id)
-                })
-            {
+            if fill.twap_id.as_ref().is_some_and(|id| {
+                !id.is_null()
+                    && id.as_u64().or_else(|| id.as_str()?.parse().ok()) != Some(plan.twap_id)
+            }) {
+                on_conflict(plan.twap_id);
                 return Err(invalid_snapshot(
                     "Missing or conflicting TWAP child identity",
                 ));
+            }
+            if fill.oid == 0 || fill.time == 0 || fill.tid == 0 {
+                failure.get_or_insert("Missing or conflicting TWAP child identity");
+                continue;
             }
             let key = (
                 plan.coin.clone(),
@@ -465,20 +542,29 @@ fn update_progress(
             );
             if let Some(previous) = seen.insert(key, (slice.twap_id, child)) {
                 if previous != (slice.twap_id, child) {
+                    on_conflict(plan.twap_id);
                     return Err(invalid_snapshot("Conflicting duplicate TWAP slice fill"));
                 }
                 continue;
             }
             plan.slices.push(child);
-            quantity = quantity
+            let Some(sum) = quantity
                 .checked_add(fill.sz)
                 .filter(|&q| q <= plan.quantity)
-                .ok_or_else(|| invalid_snapshot("TWAP fills exceed order quantity"))?;
-            notional = fill
+            else {
+                on_conflict(plan.twap_id);
+                return Err(invalid_snapshot("TWAP fills exceed order quantity"));
+            };
+            quantity = sum;
+            if let Some(value) = fill
                 .px
                 .checked_mul(fill.sz)
                 .and_then(|n| notional.checked_add(n))
-                .ok_or_else(|| invalid_snapshot("TWAP fill notional overflow"))?;
+            {
+                notional = value;
+            } else {
+                failure.get_or_insert("TWAP fill notional overflow");
+            }
             last = last.max(fill.time);
         }
         // The two snapshots overlap. Never add slice totals to reported execution.
@@ -487,6 +573,9 @@ fn update_progress(
             plan.executed_notional = notional;
             plan.updated_at_ms = plan.updated_at_ms.max(last);
         }
+    }
+    if let Some(reason) = failure {
+        return Err(invalid_snapshot(reason));
     }
     history.sort_unstable_by_key(|t| Reverse((t.updated_at_ms, t.twap_id)));
     Ok((cutoff, by_plan.into_keys().min()))
@@ -596,6 +685,88 @@ mod tests {
         // A retained out-of-order identity below the eviction floor is still known.
         VenueTwap::apply_slice_window(&mut [], &mut rows, json!([child(7, 99)]), Some(8)).unwrap();
         assert_eq!(rows[0].slices.len(), 1);
+    }
+
+    #[test]
+    fn failed_windows_report_known_contradictions_even_with_other_invalid_rows() {
+        let mut retained = latest_twaps(json!([event(228, "finished")]), "0xabc").unwrap();
+        let child = |id, oid, side, qty, price| {
+            json!({
+                "twapId": id,"fill":{"coin":"dex:ABC","px":price,"sz":qty,"side":side,
+                "time":2001,"startPosition":"0","dir":"Close Long","closedPnl":"0","hash":"0xabc",
+                "oid":oid,"tid":1,"crossed":true,"fee":"0.02","feeToken":"USDC"}
+            })
+        };
+        let original = child(228, 880, "A", "0.01", "50000");
+        for (a, b, expected) in [
+            (original.clone(), child(228, 880, "A", "0.01", "49000"), 228),
+            (original.clone(), child(228, 881, "A", "0.01", "50000"), 228),
+            (
+                child(100, 880, "A", "0.01", "50000"),
+                child(228, 882, "B", "0.01", "50000"),
+                100,
+            ),
+        ] {
+            for pair in [[&a, &b], [&b, &a]] {
+                let mut proof = None;
+                let bad = VenueTwap::apply_window_observing(
+                    &mut [],
+                    &mut retained,
+                    json!([null, pair[0], pair[1]]),
+                    Some(227),
+                    |id| proof = Some(id),
+                );
+                assert!(bad.is_err());
+                assert_eq!(proof, Some(expected));
+            }
+        }
+        let mut proof = None;
+        assert!(
+            VenueTwap::apply_window_observing(
+                &mut [],
+                &mut retained,
+                json!([null]),
+                Some(227),
+                |id| proof = Some(id)
+            )
+            .is_err()
+        );
+        assert!(proof.is_none());
+        VenueTwap::apply_window_observing(
+            &mut [],
+            &mut retained,
+            json!([original, original]),
+            Some(227),
+            |id| proof = Some(id),
+        )
+        .unwrap();
+        assert!(proof.is_none());
+        assert_eq!(retained[0].slices.len(), 1);
+    }
+
+    #[test]
+    fn invalid_history_keeps_valid_siblings_and_only_latches_a_proven_conflict() {
+        let active = event(80, "activated");
+        let mut over = event(82, "finished");
+        over["state"]["executedSz"] = json!("0.02");
+        for pair in [[&active, &over], [&over, &active]] {
+            let mut recorded = None;
+            let result = latest_twaps_observing(
+                json!([null, pair[0], pair[1]]),
+                "0xabc",
+                |valid, conflict| recorded = Some((valid[0].twap_id, conflict)),
+            );
+            assert!(result.is_err());
+            assert_eq!(recorded, Some((80, Some(82))));
+        }
+        let mut recorded = None;
+        assert!(
+            latest_twaps_observing(json!([null, active]), "0xabc", |valid, conflict| recorded =
+                Some((valid[0].twap_id, conflict)))
+            .is_err()
+        );
+        assert_eq!(recorded, Some((80, None)));
+        assert!(latest_twaps(json!([active]), "0xabc").is_ok());
     }
 
     #[test]

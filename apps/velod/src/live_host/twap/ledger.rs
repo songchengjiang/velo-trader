@@ -118,20 +118,8 @@ impl SliceLedger {
             }
             counts
         }
-        // Preserve every ordinary identity used to prove a later local
-        // opening. New independent orders can report older timestamps;
-        // their totals still enter ordinary_delta, never that old opening.
-        if let Some((at_ms, _)) = prior.verified_opening {
-            let before = at_ms.saturating_sub(1);
-            let now = prefix(&current.executions, before);
-            if prefix(&prior.executions, before)
-                .iter()
-                .any(|(entry, count)| now.get(entry).is_none_or(|n| n < count))
-            {
-                return Err(format!(
-                    "TWAP fill gap on {coin} before verified submission"
-                ));
-            }
+        if prior.verified_opening.is_some() {
+            current.match_opening(prior, coin)?;
         }
         if prefix(&current.executions, through) != prefix(&prior.executions, through)
             || prefix(&current.parent_hints, through) != prefix(&prior.parent_hints, through)
@@ -505,6 +493,28 @@ impl SliceLedger {
         if self.executions.is_empty() && intervals.is_empty() && through.is_none() {
             return Ok(None);
         }
+        let first_child = self.executions.iter().map(|(key, _)| key.time).min();
+        let submissions = local.map_or(&[][..], |b| b.submissions.as_slice());
+        let since = submissions.first().map(|s| s.at_ms);
+        // A late child before a send still needs the entire path from
+        // the archive. Otherwise the verified send is the first join.
+        let opening = submissions.first().filter(|s| {
+            ordinary.verified_opening == Some((s.at_ms, s.net))
+                && through.is_some_and(|cut| cut < s.at_ms)
+                && first_child.is_none_or(|time| time >= s.at_ms)
+        });
+        let covered = if opening.is_some() {
+            ordinary.executions.len() - ordinary.after_opening
+        } else {
+            0
+        };
+        let mut credited = HashMap::<_, usize>::new();
+        for &entry in &ordinary.executions[..covered] {
+            if self.counts.contains_key(&entry.0) {
+                *credited.entry(entry).or_default() += 1;
+            }
+        }
+        let mut matched = HashMap::<_, usize>::new();
         let assigned = self.replacements(coin, intervals)?;
         let mut details = vec![Vec::new(); intervals.len()];
         // An execution extending beyond its parent's last covered part
@@ -515,6 +525,18 @@ impl SliceLedger {
         let mut copies = HashMap::<_, usize>::new();
         let mut groups = HashMap::new();
         for (&(key, start), parts) in self.executions.iter().zip(assigned) {
+            if let Some(n) = credited.get_mut(&(key, start))
+                && *n > 0
+            {
+                if !parts.is_empty() {
+                    return Err(format!(
+                        "Ambiguous TWAP opening and covered interval on {coin}"
+                    ));
+                }
+                *n -= 1;
+                *matched.entry(key).or_default() += 1;
+                continue;
+            }
             *copies.entry((key, start)).or_default() += 1;
             let mut remaining = key.qty;
             let mut start = start;
@@ -572,35 +594,20 @@ impl SliceLedger {
             }
             trades.push((start, key.signed()));
         }
-        let mut matched = HashMap::<_, usize>::new();
         let mut peers = HashMap::new();
-        let first_child = self.executions.iter().map(|(key, _)| key.time).min();
-        // The latest account image includes earlier ordinary trades in
-        // its quantity, but they still constrain the path of late children.
-        // Re-anchoring must not discard them even before the first cut.
-        let submissions = local.map_or(&[][..], |b| b.submissions.as_slice());
-        let since = submissions.first().map(|s| s.at_ms);
-        // A local send made after a fully archived segment has its own
-        // verified opening (submission_basis). Earlier ordinary timestamps
-        // stay in totals and in the identity multiset: they must not be
-        // inserted a second time before that opening. A late child before
-        // the send requires the full path from the original archive.
-        let opening = submissions.first().filter(|s| {
-            ordinary.verified_opening == Some((s.at_ms, s.net))
-                && through.is_some_and(|cut| cut < s.at_ms)
-                && first_child.is_none_or(|time| time >= s.at_ms)
-        });
-        for &(key, start) in &ordinary.executions {
-            // check_archive already matched every ordinary instance at
-            // or before the cut. Later ordinary fills bridge to the first
-            // retained child even without a local submission.
+        let mut private_openings = HashMap::<u64, (u64, usize)>::new();
+        // Only instances proven at the opening can be skipped. This
+        // includes known same-ms fills, but not a new private execution
+        // stamped before the send. Match an overlapping child once.
+        for (index, &(key, start)) in ordinary.executions.iter().enumerate() {
             if through.map_or_else(
                 || {
                     first_child.is_none_or(|first| key.time < first)
                         && since.is_none_or(|time| key.time < time)
                 },
-                |cut| key.time <= cut || opening.is_some_and(|s| key.time < s.at_ms),
-            ) {
+                |cut| key.time <= cut || index < covered,
+            ) || ordinary.closing_ioc == Some(key)
+            {
                 continue;
             }
             if let Some(count) = copies.get_mut(&(key, start))
@@ -615,7 +622,24 @@ impl SliceLedger {
             // the next trade's opening, even on a later replay. Never fold
             // a conflicting copy, or two different child executions.
             let trades = timeline.entry(key.time).or_default();
-            if since.is_some_and(|time| key.time >= time)
+            if opening.is_some_and(|s| key.time < s.at_ms && start == s.net)
+                && ordinary.external.is_empty()
+                && !self.counts.contains_key(&key)
+                && ordinary.trades.get(&key) == Some(&1)
+            {
+                // Two independent local orders can share an older private
+                // snapshot. Only a balanced pair at the proven opening can
+                // join as a zero-change group. Keep both real identities.
+                if let Some((other, index)) = private_openings.remove(&key.time)
+                    && other != key.oid
+                    && trades[index] == (start, -key.signed())
+                {
+                    trades[index] = (start, Decimal::ZERO);
+                } else {
+                    private_openings.insert(key.time, (key.oid, trades.len()));
+                    trades.push((start, key.signed()));
+                }
+            } else if since.is_some_and(|time| key.time >= time)
                 && !self.counts.contains_key(&key)
                 && let Some(&index) = groups.get(&(key.time, start, key.side))
             {
@@ -661,7 +685,10 @@ impl SliceLedger {
         // Each checkpoint belongs at the join between two steps, or
         // at the opening/end of the path. Test every join before allowing
         // credit, including when history starts before the first submit.
-        let mut pending = submissions.iter().peekable();
+        let mut pending = submissions
+            .iter()
+            .skip(usize::from(opening.is_some()))
+            .peekable();
         let mut prefix = Ok(());
         let mut cross = |position: Decimal,
                          cuts: usize,
