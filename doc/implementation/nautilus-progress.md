@@ -1,6 +1,6 @@
 # Velo Trader 开发进度
 
-## 2026-12-19　[规格 v1.1](../design/nautilus-native-hft-ts-engine-spec.md)
+## 2026-12-20　[规格 v1.1](../design/nautilus-native-hft-ts-engine-spec.md)
 
 | 主线节点或本次代码树 | 生产 Rust LOC | 改动 |
 | --- | ---: | --- |
@@ -19,12 +19,25 @@
 | PR-H3 初审修订 · `081e9d2422b93669f38f95d843309191c7b67842` | 52,641 | 启动锁覆盖交接与回收，Windows 持续订阅 Ctrl-C，停机关闭空闲连接并与运行时共用排空期限 |
 | PR-H3 复审修订 · `aa27b00011490f4577959a4071a844fea4592501` | 52,706 | 同一 IPC 端点的启动者跨数据目录互斥，保留日志目录锁与未交接子进程回收 |
 | PR-H3 端点锁修订 · `dd94abc4c7fe83cf4efd002ee1c095ce6a1d4bbb` | 52,719 | Windows 绑定首实例遇 OS 5 且复查为空时，在原启动期限内退避后重新竞争两把锁 |
+| #69 · `8dcfdaa` | 52,719 | PR-H3 合入主线，生产 Rust 与端点锁修订同值 |
+| #71 · `e4f9b07` | 52,985 | +266，clean 检查点父目录同步、审计故障可观测性和 JSONL 短写恢复 |
+| #70 · `ddadf9d` | 53,622 | +637，恢复快照代次一致性、LiveNodeHost 全链路监督和检查点发布仲裁 |
+| #67 · `7ac701d` | 55,435 | +1,813，强平预验与终验、原生 TWAP 跨流分片对账、减仓归属和手动平仓边界 |
+| #72 · `ff6eb2e` | 55,566 | +131，回测 CPU 与 V8 内存联控、实盘启停顺序和 Unix 凭据校验 |
+| #73 · `6e3cf53` | 56,705 | +1,139，TWAP 七模块拆分、认证后回收与重放拦截、本轮强平提交凭证 |
 
-从仓库根目录用本次的 [production_loc.py](../../scripts/production_loc.py) 同时读取各 Git 树。最后两项分别为当前 HEAD 和工作区，用于核对文档提交未改变生产 Rust 树。
+在 Windows 独立工作区从仓库根目录运行 [production_loc.py](../../scripts/production_loc.py)。第一条命令按同一口径复算各 Git 树，末两项核对 HEAD 和工作区。第二条命令默认统计 HEAD。
 
 ```sh
-python scripts/production_loc.py 0163b2a 063dca4 fa404e3 b51c17c 89f3c89 3ad6eaf 5c88f93 34d95ee709430a67a0463214fd25897d46c4fdc0 b777815 ab142673fc196cf70836903791831ecf98257b0c 3c5c54a 403d0b0 fa1fad9 c97ecdd 081e9d2 91ed871 aa27b00 09b0096 dd94abc HEAD --worktree
+python scripts/production_loc.py 0163b2a 063dca4 fa404e3 b51c17c 89f3c89 3ad6eaf 5c88f93 34d95ee709430a67a0463214fd25897d46c4fdc0 b777815 ab142673fc196cf70836903791831ecf98257b0c 3c5c54a 403d0b0 fa1fad9 c97ecdd 081e9d2 91ed871 aa27b00 09b0096 dd94abc 8dcfdaa e4f9b07 ddadf9d 7ac701d ff6eb2e 6e3cf53 HEAD --worktree
+python scripts/production_loc.py
 ```
+
+`6e3cf53`、HEAD 与工作区的九包逐项相同。#69 至 #73 按合入顺序净增 3,986 行，较迁移起点增加 12,200 行。
+
+| cli | velo-backtest | velo-command | velo-engine-core | velo-storage | velo-ts-runtime | velo-venues | velo-venues-core | velod | 合计 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3,669 | 10,282 | 5,605 | 10,903 | 1,030 | 3,639 | 2,148 | 1,343 | 18,086 | **56,705** |
 
 - 只估算 `apps/*/src/**/*.rs` 与 `crates/*/src/**/*.rs`（含直接位于 src 下的文件）。排除测试文件及目录、空行、独立注释和脚本识别的 `#[cfg(test)]`、`#[test]` 块。不计 vendor、独立集成测试、构建脚本或 TS。按文本行匹配，不能代替 Rust 语法分析。
 - 修正 `*_tests/` 排除后，`0163b2a` 剔除 `return_stats_tests/replay.rs` 454 行，原值 44,959。#61 剔除 `return_stats_tests/batch.rs` 291 行，原值 50,640。下方 `4c512c7` 的 41,668 行保留为当时记录，该本地检查点未在当前 Git 对象库中找到，不纳入本次同口径差值。
@@ -34,7 +47,20 @@ python scripts/production_loc.py 0163b2a 063dca4 fa404e3 b51c17c 89f3c89 3ad6eaf
 - 复审修订后同口径复算为 52,706 行，比迁移起点增加 8,201 行，较 `91ed871` 增加 65 行，均在 CLI。相对 #68 增加 240 行，其中 CLI 增加 191 行，velod 增加 49 行。
 - 端点锁修订后同口径为 52,719 行，较迁移起点增加 8,214 行，较 `09b0096` 增加 13 行，均在 CLI。相对 #68 增加 253 行，其中 CLI 增加 204 行，velod 增加 49 行。
 
-### 实现与验收边界
+### 第二轮与工程 A 实现边界
+
+- **#71**　`CleanCheckpoint` 将空父路径归一为 `.`，Unix 在原子替换后同步父目录。失败保留已替换事实、路径与底层错误，clean 可能已可见。`AuditLogHealth` 分列写入、刷盘、轮换错误，大行短写按字节续写。旧文件残尾保留原字节并补 LF 隔离。首次追加和跨日轮换都要读尾，每个文件限单一写入者，需读和追加权限。Windows 已有句柄须允许 `FILE_SHARE_READ`。本机用内存样本实测，下一条完整委托记录可单独读取，[校准脚本](../../scripts/calibrate_matching.py) 连读时仍分别因非法 JSON 和截断 UTF-8 中止。
+- **#70**　全局恢复和 `manual.rs` 中的单策略恢复在异步交接前绑定 `OrderGate` 的账户连接代次和确认修订号，防止同连接撤销再确认造成 ABA。钱包隔离的 `RiskCheckpoint` 保留熔断和权益水位。恢复否决标记默认为 `risk-<env>.resume-pending`，`VELO_IPC_NAMESPACE` 非空时由 `risk-<env>.<ns_hash>.json` 替换扩展名得到 `risk-<env>.<ns_hash>.resume-pending`。同一数据目录、环境及 IPC 命名空间内跨钱包共用，切换钱包不能绕过。`LiveNodeHost` 从启动到停机监督节点及监控任务，IPC 排空前封锁增险。服务所有者用 `CheckpointRuntime::shutdown_with_local_set` 监督阻塞线程仲裁 clean 发布，不阻塞 `LocalSet`，收妥实际结果前保持端点独占。
+- **#67**　`nuke --force` 预验和终验都先读计划进度再取仓位，零目标也复验，避免迟到分片造成误判空仓。与 `close` 共用原归属及合成修仓抵扣证明，真实对冲不得按净零验收。已核空腿由批量平仓跳过，单币返回 `no_open_position`。原生 TWAP 仍整笔预占，冷启基线去重，普通成交与分片跨流核对，检测 2,000 行窗口截断。`CoveredInterval` 和 `SliceLedger` 核对区间覆盖与逐笔连续性。并发恢复仅按账户实际完成计数共享结果，空检和取消不算完成。
+- **#72**　`WorkerBudget` 为实时任务尽可能留 1 核，`ceiling = capacity.min(31)`。`bt run` 与 `bt opt` 共用 CPU 池，三核可显式指定 `--jobs 2`，32 核及以上自动并发按封顶值给后到作业留位。`lane_bytes` 按实例补计 #68 的 `DEFAULT_BUFFER_LIMIT_BYTES`（16 MiB）和 `DEFAULT_HOST_BUFFER_BYTES`（65,544 B）。`velod` 独占 IPC 后在 `LocalSet` 外加载凭据、准备风控存储并打开审计。Unix 拒绝符号链接、FIFO、属主不符及 group/other 有权限的文件，接受 `0600`、`0400`，不自动改权限。停机按检查点刷盘、审计线程刷盘退出、释放独占端点的顺序收尾。
+- **#73**　[原生 TWAP](../../apps/velod/src/live_host/twap/) 分为计划簿、命令、同步、区间、分片账本、挂单投影和测试七个模块。`VenueTwap::clone_without_slices()` 避免离窗分片深拷贝。24/7 运行仅在账户认证后按安全边界裁剪连续前缀并回收已关挂单的纯投影。`MAX_ARCHIVED_TWAPS = 4_096` 只约束可安全淘汰的纯归档，普通成交和受保护证据仍可能增长。未知低 ID 触发重放保护并阻断增险，须人工核对重建。`nuke_manager.rs` 的栈内 `SubmittedClose` 只供本轮终验，预验不使用。单币只验目标范围空仓，仍受全账户 TWAP 完整性检查约束。
+
+### 跨平台验证与待验项
+
+- `main@ff6eb2e`（#72）的完整 [CI Run 50525753900](https://github.com/songchengjiang/velo-trader/actions/runs/50525753900) 中，`ubuntu-latest`、`macos-latest` 和 `windows-latest` 三个 Rust gate 全绿。对照 [修复前的运行](https://github.com/songchengjiang/velo-trader/actions/runs/50510266632)，3 vCPU 的 `macos-latest` 原先把 `--jobs` 限为 `1..1`，拒绝 `--jobs 2`，原 15 项失败逐项转绿。Ubuntu 和 macOS 均通过 Unix 凭据权限回归（接受 `0600`、`0400`，拒绝 `0644` 且不改权限）。Run 50525753900 早于 #73。
+- 实盘放量前仍须完成 Hyperliquid Testnet 24–72 小时长稳测试（soak）、需真实测试网账户及订单的 `nuke_disconnect_reconnect_testnet` 和 Phase 4 `--release` 压测。上述离线 CI 跳过了该测试网用例。
+
+### 截至 #69 的实现与验收记录
 
 - Hyperliquid 只豁免交易所原生 TWAP，整笔预占，未知 ACK 保留限制，重连与 nuke 单独复核计划和仓位。客户端 `smart-orders` 拆单器仍禁用。
 - 钱包隔离的 `RiskCheckpoint` 保留熔断和权益水位，环境级 `.resume-pending` 否决恢复。规格要求业务正常退出且最终刷盘发布成功才允许 clean。
