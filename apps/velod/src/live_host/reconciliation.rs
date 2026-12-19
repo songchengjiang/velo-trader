@@ -192,6 +192,10 @@ impl LiveNodeContext {
         {
             return Err(format!("Unresolved resting order {oid}"));
         }
+        self.execution
+            .twaps
+            .borrow_mut()
+            .record_projection(&fill, report);
         Ok(())
     }
 
@@ -246,6 +250,12 @@ impl LiveNodeContext {
             Default::default(),
         )?;
         let result = manager.reconcile_execution_mass_status(mass, &self.node.exec_engine);
+        // Keep the report that actually caused each order correction. A
+        // retry with the same quantity is not evidence of its cause.
+        self.execution
+            .twaps
+            .borrow_mut()
+            .record_projection_reports(&self.node.cache.borrow(), mass);
         let engine = self.node.exec_engine.borrow();
         let client = engine
             .get_client(&mass.client_id)

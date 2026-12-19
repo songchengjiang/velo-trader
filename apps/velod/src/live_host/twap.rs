@@ -18,7 +18,7 @@ use nautilus_model::{
     instruments::{Instrument, InstrumentAny},
     orders::{Order, OrderAny},
     position::Position,
-    reports::ExecutionMassStatus,
+    reports::{ExecutionMassStatus, OrderStatusReport},
 };
 use rust_decimal::Decimal;
 use tokio::time::Instant;
@@ -56,6 +56,138 @@ pub(super) struct TwapBook {
     readers: usize,
     slice_read: Option<SliceRead>,
     conflicts: HashSet<u64>,
+    projections: HashMap<UUID4, RestingProjection>,
+}
+
+// A resting partial projects quantity onto the order, not onto a
+// position. If a delayed private fill duplicates that quantity, Nautilus
+// reverses the latest fill first. Keep its identity as evidence for the
+// projection without reapplying the trade or changing the native void.
+struct RestingProjection {
+    cumulative: Decimal,
+    reports: HashSet<UUID4>,
+}
+
+impl TwapBook {
+    pub(super) fn record_projection(&mut self, fill: &OrderFilled, report: &OrderStatusReport) {
+        self.projections.insert(
+            fill.event_id,
+            RestingProjection {
+                cumulative: report.filled_qty.as_decimal(),
+                reports: HashSet::new(),
+            },
+        );
+    }
+
+    pub(super) fn record_projection_reports(&mut self, cache: &Cache, mass: &ExecutionMassStatus) {
+        if self.projections.is_empty() {
+            return;
+        }
+        for report in mass.order_reports().into_values() {
+            let Some(order) = cache
+                .client_order_id(&report.venue_order_id)
+                .and_then(|id| cache.order(id))
+            else {
+                continue;
+            };
+            if order.instrument_id() != report.instrument_id
+                || order.account_id() != Some(report.account_id)
+                || order.venue_order_id() != Some(report.venue_order_id)
+                || report
+                    .client_order_id
+                    .is_some_and(|cid| order.client_order_id() != cid)
+                || report.order_side != Some(order.order_side())
+                || report.quantity != order.quantity()
+                || report.filled_qty != order.filled_qty()
+                || report.order_status.is_closed()
+            {
+                continue;
+            }
+            let events = order.events();
+            if !events.iter().any(|event| {
+                matches!(event, OrderEventAny::FillVoided(v)
+                if v.causation_id == Some(report.report_id) && v.reconciliation && v.is_reopened)
+            }) {
+                continue;
+            }
+            for event in events {
+                if let OrderEventAny::Filled(f) = event
+                    && let Some(projection) = self.projections.get_mut(&f.event_id)
+                    && projection.cumulative == report.filled_qty.as_decimal()
+                    && order.trade_ids().contains(&&f.trade_id)
+                {
+                    projection.reports.insert(report.report_id);
+                }
+            }
+        }
+    }
+
+    fn projection_identities(
+        &self,
+        order: &OrderAny,
+        is_native: impl Fn(&OrderFilled) -> bool,
+    ) -> HashSet<UUID4> {
+        let mut replace = HashSet::new();
+        if self.projections.is_empty() {
+            return replace;
+        }
+        let active = order.trade_ids();
+        let events = order.events();
+        for (index, event) in events.iter().enumerate() {
+            let OrderEventAny::Filled(projected) = event else {
+                continue;
+            };
+            let Some(proof) = self.projections.get(&projected.event_id) else {
+                continue;
+            };
+            if proof.reports.is_empty() || !active.contains(&&projected.trade_id) {
+                continue;
+            }
+            let mut fills = HashMap::new();
+            let mut identities = Vec::new();
+            let mut amount = Decimal::ZERO;
+            // Only full compensations of later native trades on the
+            // same unchanged projection can supply its missing identity.
+            // An actual bust or another projection ends this interval.
+            for later in &events[index + 1..] {
+                match later {
+                    OrderEventAny::Filled(f)
+                        if is_native(f)
+                            && f.account_id == projected.account_id
+                            && f.instrument_id == projected.instrument_id
+                            && f.venue_order_id == projected.venue_order_id
+                            && f.order_side == projected.order_side
+                            && f.client_order_id == projected.client_order_id =>
+                    {
+                        fills.insert(f.trade_id, f);
+                    }
+                    OrderEventAny::FillVoided(v)
+                        if v.reconciliation
+                            && v.is_reopened
+                            && v.causation_id.is_some_and(|id| proof.reports.contains(&id)) =>
+                    {
+                        let Some(f) = fills.remove(&v.trade_id) else {
+                            break;
+                        };
+                        if v.voided_qty != f.last_qty || active.contains(&&v.trade_id) {
+                            break;
+                        }
+                        identities.push(f.event_id);
+                        amount += f.last_qty.as_decimal();
+                    }
+                    OrderEventAny::Filled(_) | OrderEventAny::FillVoided(_) => break,
+                    _ => {}
+                }
+            }
+            if amount == projected.last_qty.as_decimal()
+                && !events.iter().any(|event| matches!(event, OrderEventAny::FillVoided(v) if v.trade_id == projected.trade_id))
+            {
+                replace.insert(projected.event_id);
+                replace.extend(identities);
+            }
+        }
+        replace
+    }
 }
 
 struct SliceRead {
@@ -85,15 +217,15 @@ struct PositionBasis {
     owner: Option<ReductionOwner>,
 }
 
-// A local submission anchors subsequent changes, but cannot establish
-// whether the opening image already contained an older external fill.
+// A send anchors subsequent changes. An earlier parent (including a
+// locally acknowledged one) may already be in the new account image.
 #[derive(Clone)]
 struct LocalBoundary {
     // Retain the start of the locally anchored stream across submissions.
     since_ms: u64,
     at_ms: u64,
     net: Decimal,
-    external: HashSet<u64>,
+    earlier: HashSet<u64>,
 }
 
 #[derive(Clone)]
@@ -235,24 +367,37 @@ impl OrdinaryFills {
 
 impl PositionBasis {
     // Limit a correction to the newly revealed pre-submission children
-    // of earlier external parents. Prior ordinary copies were already
+    // of earlier parents. Prior ordinary copies were already
     // removed by the change in overlap, so they cannot be credited again.
     fn late_prefix(&self, anchor: &LocalBoundary, plans: &[&PlanProgress]) -> Decimal {
         let prior: HashSet<_> = self.ordinary.executions.iter().copied().collect();
         let mut amount = Decimal::ZERO;
         for plan in plans {
             let row = &plan.highest;
-            if !anchor.external.contains(&row.twap_id) || plan.delta().is_zero() {
+            if !anchor.earlier.contains(&row.twap_id) || plan.delta().is_zero() {
                 continue;
             }
-            for index in plan.verified_children..row.slices.len() {
-                let key = FillKey::child(row, index);
-                if key.time < anchor.at_ms
-                    && !prior.contains(&(key, row.slices[index].start_position))
-                {
-                    amount += key.signed();
+            // A previously verified summary can acquire all its details
+            // later. Only the part beyond that parent's watermark is new.
+            let mut prefix = Decimal::ZERO;
+            let mut overlap = Decimal::ZERO;
+            for (index, child) in row.slices.iter().enumerate() {
+                if child.time < anchor.at_ms {
+                    let key = FillKey::child(row, index);
+                    prefix += key.qty;
+                    if index >= plan.verified_children
+                        && prior.contains(&(key, child.start_position))
+                    {
+                        overlap += key.qty;
+                    }
                 }
             }
+            let credit = (prefix - plan.covered - overlap).max(Decimal::ZERO);
+            amount += if row.side == OrderSide::Buy {
+                credit
+            } else {
+                -credit
+            };
         }
         amount
     }
@@ -387,6 +532,138 @@ impl SliceLedger {
         Ok(replay)
     }
 
+    // Cache iteration order cannot order fills sharing a millisecond.
+    // A group must form a single path, with an established starting
+    // position for a closed cycle. Never choose an arbitrary edge.
+    fn segment(
+        coin: &str,
+        time: u64,
+        trades: Vec<(Decimal, Decimal)>,
+        expected: Option<Decimal>,
+        fallback: Option<Decimal>,
+    ) -> Result<(Decimal, Decimal), String> {
+        let gap = || format!("Ambiguous or discontinuous TWAP fills on {coin} at {time}");
+        let mut next = HashMap::new();
+        let mut ends = HashSet::new();
+        for (start, change) in trades {
+            let end = start.checked_add(change).ok_or_else(gap)?;
+            if next.insert(start, end).is_some() {
+                return Err(gap());
+            }
+            ends.insert(end);
+        }
+        let mut position = match expected {
+            Some(position) => position,
+            None => *next
+                .keys()
+                .filter(|p| !ends.contains(*p))
+                .min()
+                .or_else(|| fallback.as_ref().filter(|p| next.contains_key(*p)))
+                .ok_or_else(gap)?,
+        };
+        let opening = position;
+        while !next.is_empty() {
+            position = next.remove(&position).ok_or_else(|| format!(
+                    "TWAP fill gap on {coin} at {time}: expected start {position}, {} unlinked fills",
+                    next.len()
+                ))?;
+        }
+        Ok((opening, position))
+    }
+
+    // With summary-only progress the account change can prove one side
+    // but never the portion bought and sold between two equal readings.
+    // Charge each gap between independent, newly evidenced fills against
+    // the still unverified side. A previous endpoint is not a new witness.
+    fn verify_summary_changes(
+        &self,
+        coin: &str,
+        plans: &[&PlanProgress],
+        basis: &PositionBasis,
+        ordinary: &OrdinaryFills,
+        ordinary_delta: Decimal,
+    ) -> Result<(), String> {
+        let (mut buys, mut sells) = (Decimal::ZERO, Decimal::ZERO);
+        for p in plans.iter().filter(|p| p.highest.slices.is_empty()) {
+            let delta = p.delta();
+            buys += delta.max(Decimal::ZERO);
+            sells += (-delta).max(Decimal::ZERO);
+        }
+        if buys.is_zero() && sells.is_zero() {
+            return Ok(());
+        }
+        let gap = |buy, sell| {
+            format!(
+                "TWAP fill gap on {coin}: missing execution boundaries for uncovered buy {buy}, sell {sell}"
+            )
+        };
+        // Detailed parents are checked by the full replay. One proven
+        // endpoint can establish the opposite summary, but cannot prove
+        // an additional pair of unobserved cancelling changes.
+        if plans
+            .iter()
+            .any(|p| !p.delta().is_zero() && !p.highest.slices.is_empty())
+        {
+            return if !buys.is_zero() && !sells.is_zero() {
+                Err(gap(buys, sells))
+            } else {
+                Ok(())
+            };
+        }
+
+        let mut previous = HashMap::<_, usize>::new();
+        for entry in &basis.ordinary.executions {
+            *previous.entry(*entry).or_default() += 1;
+        }
+        let mut current = Vec::new();
+        for &(key, start) in &ordinary.executions {
+            if let Some(count) = previous.get_mut(&(key, start))
+                && *count > 0
+            {
+                *count -= 1;
+                continue;
+            }
+            if !self.counts.contains_key(&key) {
+                current.push((key, start));
+            }
+        }
+        // A late replacement of a previous inference carries no extra
+        // quantity. Do not use an ambiguous set of copies as a boundary.
+        let known: Decimal = current.iter().map(|(key, _)| key.signed()).sum();
+        if known != ordinary_delta {
+            if !current.is_empty() || (!buys.is_zero() && !sells.is_zero()) {
+                return Err(gap(buys, sells));
+            }
+            return Ok(());
+        }
+        let mut timeline = BTreeMap::<u64, Vec<_>>::new();
+        for (key, start) in current {
+            timeline
+                .entry(key.time)
+                .or_default()
+                .push((start, key.signed()));
+        }
+        let mut position = basis.net;
+        for (time, trades) in timeline {
+            let (start, end) = Self::segment(coin, time, trades, None, Some(position))?;
+            let movement = start - position;
+            if movement > buys || -movement > sells {
+                return Err(format!(
+                    "TWAP fill gap on {coin}: ordinary group at {time} starts at {start}, reachable {} to {}",
+                    position - sells,
+                    position + buys
+                ));
+            }
+            buys -= movement.max(Decimal::ZERO);
+            sells -= (-movement).max(Decimal::ZERO);
+            position = end;
+        }
+        if !buys.is_zero() && !sells.is_zero() {
+            return Err(gap(buys, sells));
+        }
+        Ok(())
+    }
+
     // A venue timestamp may predate the local send clock. Newly observed
     // children still constrain the account, even in that case. Historical
     // copies already identified in ordinary fills are counted by that stream.
@@ -477,35 +754,8 @@ impl SliceLedger {
         let mut expected = None;
         let mut at_submission = None;
         for (time, trades) in timeline {
-            let gap = || format!("Ambiguous or discontinuous TWAP fills on {coin} at {time}");
-            let mut next = HashMap::new();
-            let mut ends = HashSet::new();
-            for (start, change) in trades {
-                let end = start.checked_add(change).ok_or_else(gap)?;
-                if next.insert(start, end).is_some() {
-                    return Err(gap());
-                }
-                ends.insert(end);
-            }
-            let mut position = match expected {
-                Some(position) => position,
-                None => *next
-                    .keys()
-                    .filter(|p| !ends.contains(*p))
-                    .min()
-                    .or_else(|| {
-                        local
-                            .filter(|b| first >= b.at_ms && next.contains_key(&b.net))
-                            .map(|b| &b.net)
-                    })
-                    .ok_or_else(gap)?,
-            };
-            while !next.is_empty() {
-                position = next.remove(&position).ok_or_else(|| format!(
-                    "TWAP fill gap on {coin} at {time}: expected start {position}, {} unlinked fills",
-                    next.len()
-                ))?;
-            }
+            let fallback = local.filter(|b| first >= b.at_ms).map(|b| b.net);
+            let (_, position) = Self::segment(coin, time, trades, expected, fallback)?;
             expected = Some(position);
             if local.is_some_and(|b| time < b.at_ms) {
                 at_submission = expected;
@@ -1371,12 +1621,15 @@ impl LiveNodeContext {
                 since_ms: prior.map_or(at_ms, |b| b.since_ms),
                 at_ms,
                 net,
-                external: HashSet::new(),
+                earlier: book
+                    .live
+                    .iter()
+                    .filter(|(_, h)| h.order.instrument_id == inst.id())
+                    .map(|(id, _)| *id)
+                    .collect(),
             };
             for progress in book.progress.values().filter(|p| p.highest.coin == coin) {
-                if !book.local_ids.contains(&progress.highest.twap_id) {
-                    local.external.insert(progress.highest.twap_id);
-                }
+                local.earlier.insert(progress.highest.twap_id);
                 children
                     .add(&progress.highest)
                     .map_err(|e| CommandError::new("recovery_in_progress", e))?;
@@ -1883,6 +2136,16 @@ impl LiveNodeContext {
             if o.init_event().reconciliation {
                 fills.external.insert(cid);
             }
+            let substitutions = self
+                .execution
+                .twaps
+                .borrow()
+                .projection_identities(&o, |f| {
+                    handle
+                        .as_ref()
+                        .and_then(|h| h.native_fill_boundary(f))
+                        .is_some_and(|(tid, _, _)| tid != 0)
+                });
             let ids = o.trade_ids();
             let mut seen = HashSet::new();
             let mut matched = Decimal::ZERO;
@@ -1890,7 +2153,10 @@ impl LiveNodeContext {
                 let OrderEventAny::Filled(f) = event else {
                     continue;
                 };
-                if !ids.contains(&&f.trade_id) || !seen.insert(f.trade_id) {
+                // Swap identities only. The authoritative total above stays unchanged.
+                if ids.contains(&&f.trade_id) == substitutions.contains(&f.event_id)
+                    || !seen.insert(f.trade_id)
+                {
                     continue;
                 }
                 if f.account_id != self.account_id
@@ -2079,12 +2345,34 @@ impl LiveNodeContext {
             let expected = match (prior, local) {
                 (Some(basis), Some(anchor)) => {
                     children.check_ambiguity(coin, &ordinary, &basis.ordinary)?;
-                    let cumulative = basis.net + basis.ordinary_delta(&ordinary)? + delta;
+                    let ordinary_delta = basis.ordinary_delta(&ordinary)?;
+                    let cumulative = basis.net + ordinary_delta + delta;
+                    children.verify_summary_changes(
+                        coin,
+                        &plans,
+                        basis,
+                        &ordinary,
+                        ordinary_delta,
+                    )?;
                     let late = plans.iter().any(|p| {
-                        !p.delta().is_zero() && anchor.external.contains(&p.highest.twap_id)
+                        let row = &p.highest;
+                        !p.delta().is_zero()
+                            && anchor.earlier.contains(&row.twap_id)
+                            && (!book.local_ids.contains(&row.twap_id)
+                                || row.slices.iter().any(|s| s.time < anchor.at_ms))
                     });
                     if late {
-                        let path = children.complete_replay(coin, replay)?;
+                        // A covered summary from an earlier interval does
+                        // not need to supply new evidence. Require all
+                        // currently changing parents for a prefix credit.
+                        if plans
+                            .iter()
+                            .any(|p| !p.delta().is_zero() && p.highest.slices.is_empty())
+                        {
+                            return Err(format!("Missing TWAP slices for late prefix on {coin}"));
+                        }
+                        let path =
+                            replay.ok_or_else(|| format!("No late TWAP boundary for {coin}"))?;
                         // Time selects a candidate prefix, never proof of
                         // coverage. Its signed endpoint must reproduce the
                         // actual pre-submit net before replacing a delta.
@@ -2106,8 +2394,11 @@ impl LiveNodeContext {
                         // a new execution on this side of the boundary.
                         if let Some(path) = replay
                             && path.net != cumulative
-                            && (path.last_ms >= anchor.at_ms
-                                || children.has_new_distinct_child(&plans, &ordinary))
+                            && (children.has_new_distinct_child(&plans, &ordinary)
+                                || (path.last_ms >= anchor.at_ms
+                                    && plans.iter().any(|p| {
+                                        !p.delta().is_zero() && !p.highest.slices.is_empty()
+                                    })))
                         {
                             return Err(format!(
                                 "TWAP fill gap on {coin}: replay ends at {}, expected {cumulative}",
@@ -2391,6 +2682,58 @@ mod tests {
             slices: Vec::new(),
             slices_truncated: false,
         }
+    }
+
+    #[test]
+    fn opposing_summaries_need_a_new_unambiguous_boundary_in_either_delivery_order() {
+        let one = Decimal::new(1, 3);
+        let parent = |id, side| PlanProgress {
+            highest: VenueTwap {
+                side,
+                executed_quantity: one * Decimal::TWO,
+                ..active(id)
+            },
+            covered: Decimal::ZERO,
+            verified_children: 0,
+        };
+        let buy = parent(42, OrderSide::Buy);
+        let sell = parent(43, OrderSide::Sell);
+        let mut ledger = SliceLedger::default();
+        ledger.add(&buy.highest).unwrap();
+        ledger.add(&sell.highest).unwrap();
+        let key = FillKey {
+            oid: 7,
+            time: 1000,
+            tid: 1,
+            side: OrderSide::Buy,
+            qty: one,
+        };
+        let mut basis = PositionBasis {
+            net: Decimal::ZERO,
+            ordinary: OrdinaryFills::default(),
+            owner: None,
+            local: None,
+        };
+        let check = |basis: &PositionBasis, ordinary: &OrdinaryFills, delta| {
+            ledger.verify_summary_changes("BTC", &[&buy, &sell], basis, ordinary, delta)
+        };
+        // Same oid, same time. The two buys prove a 0.002 -> 0.004
+        // segment, irrespective of which trade the private stream delivered first.
+        let mut now = OrdinaryFills {
+            executions: vec![
+                (key, one * Decimal::TWO),
+                (FillKey { tid: 2, ..key }, one * Decimal::from(3)),
+            ],
+            ..Default::default()
+        };
+        check(&basis, &now, one * Decimal::TWO).unwrap();
+        now.executions.reverse();
+        check(&basis, &now, one * Decimal::TWO).unwrap();
+        now.executions[0].1 += one;
+        assert!(check(&basis, &now, one * Decimal::TWO).is_err());
+        now.executions[0].1 -= one;
+        basis.ordinary.executions.clone_from(&now.executions);
+        assert!(check(&basis, &now, Decimal::ZERO).is_err());
     }
 
     #[test]

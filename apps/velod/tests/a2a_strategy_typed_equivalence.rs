@@ -901,13 +901,20 @@ async fn spawn_minimal_mock_ws(
                                             } else {
                                                 "0.0".into()
                                             };
+                                            // A simulated resting limit executes against the
+                                            // account before the test publishes the next image.
+                                            let start_position = if fill_limit {
+                                                state.current_qty.lock().unwrap().unwrap_or("0.0")
+                                            } else {
+                                                "0.0"
+                                            };
                                             let mut fill_obj = json!({
                                                 "coin": "BTC",
                                                 "px": fill_px,
                                                 "sz": sz,
                                                 "side": side_str,
                                                 "time": fill_ms,
-                                                "startPosition": "0.0",
+                                                "startPosition": start_position,
                                                 "dir": "Open Long",
                                                 "closedPnl": "0.0",
                                                 "hash": "0x01",
