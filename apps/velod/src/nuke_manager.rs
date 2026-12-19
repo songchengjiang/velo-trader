@@ -565,6 +565,7 @@ async fn cancel_twaps(
                 .ok_or_else(|| format!("missing TWAP instrument {id}"))
         })
         .transpose()?;
+    let discovery_deadline = Instant::now() + VENUE_QUERY_TIMEOUT;
     let in_scope = |row: &VenueTwap| scoped_coin.is_none_or(|coin| coin.as_str() == row.coin);
     let history = async || {
         timeout_at(deadline, adapter.query_twap_history())
@@ -601,10 +602,33 @@ async fn cancel_twaps(
     if targets.is_empty() {
         // The terminal parent may already have fallen out of history.
         // Preserve child evidence even when this scan has nothing to cancel.
-        timeout_at(deadline, ctx.refresh_twap_slices(adapter, &mut initial))
-            .await
-            .map_err(|_| "TWAP slices timed out".to_owned())?
-            .map_err(|e| format!("TWAP slices unavailable: {e}"))?;
+        // Discovery and cancel confirmation have separate budgets, as for
+        // ordinary orders. Under shared venue throttling the empty scan can
+        // still be awaiting its slice window at the confirmation deadline.
+        // Continue the same read only if there is nothing to confirm.
+        let read = ctx.refresh_twap_slices(adapter, &mut initial);
+        tokio::pin!(read);
+        let result = match timeout_at(deadline, &mut read).await {
+            Ok(result) => result,
+            Err(_) => {
+                let pending = {
+                    let cache = ctx.node.cache.borrow();
+                    !cache
+                        .orders_open(None, scope.as_ref(), None, None, None)
+                        .is_empty()
+                        || !cache
+                            .orders_inflight(None, scope.as_ref(), None, None, None)
+                            .is_empty()
+                };
+                if pending || ctx.twap_in_flight() || missing.is_some() || unresolved.is_some() {
+                    return Err("TWAP slices timed out".to_owned());
+                }
+                timeout_at(discovery_deadline, read)
+                    .await
+                    .map_err(|_| "TWAP slices timed out".to_owned())?
+            }
+        };
+        result.map_err(|e| format!("TWAP slices unavailable: {e}"))?;
     } else {
         let requests = targets
             .iter()
