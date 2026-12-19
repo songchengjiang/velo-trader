@@ -189,7 +189,7 @@ impl WorkerBudget {
             cache: Default::default(),
             lanes: tokio::sync::Semaphore::new(ceiling),
             ceiling,
-            auto_ceiling: capacity.saturating_sub(job_slots - 1).max(1),
+            auto_ceiling: ceiling.saturating_sub(job_slots - 1).max(1),
         }
     }
     pub fn job_slots(&self) -> usize {
@@ -1972,6 +1972,58 @@ mod tests {
             let all = pool.lease(Some(ceiling), 40, || false).unwrap().unwrap();
             assert_eq!(all.num_permits(), ceiling);
             assert_eq!(pool.lanes.available_permits(), 0);
+        }
+    }
+
+    #[test]
+    fn capped_pool_reserves_one_lane_for_a_later_run_or_opt() {
+        let limit = 8192 * crate::budget::MIB;
+        let lane = lane_bytes(1, DEFAULT_CHUNK_FRAMES);
+        let stop = AtomicBool::new(false);
+        let pools = [32, 33, 64].map(|cpus| WorkerBudget::new(cpus, 2, HostMemory::new(limit)));
+        let first = pools
+            .each_ref()
+            .map(|pool| pool.engines(None, 40, lane, &stop).unwrap().unwrap());
+        // Measure all three hosts before a failed reservation can block a later job.
+        let widths = first.each_ref().map(|(cpu, _)| cpu.num_permits());
+        assert_eq!(widths, [30; 3], "automatic lanes on 32, 33 and 64 CPUs");
+
+        for (pool, first) in pools.iter().zip(first) {
+            let check = |used| {
+                assert_eq!(pool.lanes.available_permits(), 31 - used);
+                assert_eq!(pool.memory.free(), limit - used * lane);
+            };
+            check(30);
+            let run = pool.run_engine(lane, &stop).unwrap().unwrap();
+            assert_eq!(run.0.num_permits(), 1);
+            check(31);
+            drop(run);
+            check(30);
+            let second = pool.engines(None, 40, lane, &stop).unwrap().unwrap();
+            assert_eq!(second.0.num_permits(), 1);
+            check(31);
+            drop(second);
+            check(30);
+            drop(first);
+            check(0);
+
+            assert!(pool.validate_jobs(Some(32)).is_err());
+            let all = pool.engines(Some(31), 40, lane, &stop).unwrap().unwrap();
+            assert_eq!(all.0.num_permits(), 31);
+            check(31);
+            // Cancel only after the first failed attempt, without a timing deadline.
+            let mut polls = 0;
+            let waiting = pool
+                .lease(None, 40, || {
+                    polls += 1;
+                    polls == 2
+                })
+                .unwrap();
+            assert!(waiting.is_none());
+            assert_eq!(polls, 2);
+            check(31);
+            drop(all);
+            check(0);
         }
     }
 
