@@ -250,16 +250,24 @@ struct LocalBoundary {
     earlier: HashSet<u64>,
     // Carried across submissions, never inferred from a new order's clock.
     intervals: Vec<CoveredInterval>,
+    cuts_at_submission: usize,
 }
 
-// An independently verified, one-way change between two account
-// images. Preserve the exact endpoints and parent set, not extra
-// fungible fill quantity for future gaps.
+// A one-way change independently confirmed by two account images.
+// Keep the exact part of each parent's cumulative quantity at this cut.
+// One parent may contribute to several cuts, and vice versa.
+#[derive(Clone)]
+struct CoveredPart {
+    id: u64,
+    started_ms: u64,
+    before: Decimal,
+    quantity: Decimal,
+}
+
 #[derive(Clone)]
 struct CoveredInterval {
     after_ms: Option<u64>,
-    started_ms: u64,
-    parents: Vec<u64>,
+    parents: Vec<CoveredPart>,
     from: Decimal,
     to: Decimal,
 }
@@ -280,7 +288,6 @@ impl CoveredInterval {
             return None;
         }
         let mut parents = Vec::new();
-        let mut started_ms = 0;
         let mut total = Decimal::ZERO;
         for plan in plans.iter().filter(|p| !p.delta().is_zero()) {
             if !plan.highest.slices.is_empty()
@@ -289,18 +296,90 @@ impl CoveredInterval {
                 return None;
             }
             total += plan.delta();
-            started_ms = started_ms.max(plan.highest.started_at_ms);
-            parents.push(plan.highest.twap_id);
+            parents.push(CoveredPart {
+                id: plan.highest.twap_id,
+                started_ms: plan.highest.started_at_ms,
+                before: plan.covered,
+                quantity: plan.delta().abs(),
+            });
         }
         (total == change).then_some(Self {
             after_ms: replay
                 .map(|p| p.last_ms)
                 .max(ordinary.executions.iter().map(|(k, _)| k.time).max()),
-            started_ms,
             parents,
             from: basis.net,
             to: actual,
         })
+    }
+
+    fn distance(&self, position: Decimal) -> Decimal {
+        if self.to > self.from {
+            position - self.from
+        } else {
+            self.from - position
+        }
+    }
+
+    // Reserve the actual trades first. Only the unobserved remainder
+    // of this same cut may fill holes between them. Its available
+    // quantity increases at each contributing parent's venue start.
+    fn verify(
+        &self,
+        coin: &str,
+        mut fills: Vec<(u64, FillKey, Decimal)>,
+        previous_ms: u64,
+    ) -> Result<u64, String> {
+        let mut remaining: HashMap<_, _> = self
+            .parents
+            .iter()
+            .map(|p| (p.id, (p.started_ms, p.quantity)))
+            .collect();
+        for &(id, key, start) in &fills {
+            let (created, qty) = remaining.get_mut(&id).expect("assigned parent");
+            if key.time < *created
+                || key.qty > *qty
+                || (key.side == OrderSide::Buy) != (self.to > self.from)
+            {
+                return Err(format!(
+                    "TWAP fill gap on {coin}: parent {id} at {} from {start}, created {created}, remaining {qty}",
+                    key.time
+                ));
+            }
+            *qty -= key.qty;
+        }
+
+        let mut pending: Vec<_> = remaining.into_values().collect();
+        pending.sort_unstable_by_key(|&(time, _)| time);
+        let earliest_end = pending.last().expect("nonempty interval").0;
+        let mut pending = pending.into_iter().peekable();
+        fills.sort_unstable_by_key(|(_, key, start)| (key.time, self.distance(*start)));
+        let mut time = previous_ms.max(self.after_ms.unwrap_or_default());
+        let mut position = self.from;
+        let mut available = Decimal::ZERO;
+        for (id, key, start) in fills {
+            while let Some((_, qty)) = pending.next_if(|&(created, _)| created <= key.time) {
+                available += qty;
+            }
+            let gap = self.distance(start) - self.distance(position);
+            if key.time < time || gap < Decimal::ZERO || gap > available {
+                return Err(format!(
+                    "TWAP fill gap on {coin}: parent {id} oid {} tid {} starts at {start} at {}, verified {} -> {}, previous {position} at {time}, available {available}",
+                    key.oid, key.tid, key.time, self.from, self.to
+                ));
+            }
+            available -= gap;
+            position = start + key.signed();
+            time = key.time;
+        }
+        available += pending.map(|(_, qty)| qty).sum::<Decimal>();
+        if self.distance(self.to) - self.distance(position) != available {
+            return Err(format!(
+                "TWAP fill gap on {coin}: verified end {}, last {position}, remaining {available}",
+                self.to
+            ));
+        }
+        Ok(time.max(earliest_end))
     }
 }
 
@@ -505,6 +584,11 @@ struct Replay {
     net: Decimal,
 }
 
+struct Replacement {
+    cut: usize,
+    qty: Decimal,
+}
+
 #[derive(Default)]
 struct SliceLedger {
     counts: HashMap<FillKey, usize>,
@@ -514,7 +598,7 @@ struct SliceLedger {
 }
 
 impl SliceLedger {
-    fn add(&mut self, row: &VenueTwap) -> Result<(), String> {
+    fn add(&mut self, row: &VenueTwap, local: Option<&LocalBoundary>) -> Result<(), String> {
         let mut total = Decimal::ZERO;
         for (index, child) in row.slices.iter().enumerate() {
             let key = FillKey::child(row, index);
@@ -541,7 +625,19 @@ impl SliceLedger {
                 row.twap_id, row.coin, row.executed_quantity
             ));
         }
-        if !total.is_zero() && total < row.executed_quantity {
+        // A partial window may refine an already settled quantity. It
+        // must never certify a new delta or establish a cold basis.
+        if !total.is_zero()
+            && total < row.executed_quantity
+            && local
+                .into_iter()
+                .flat_map(|b| &b.intervals)
+                .flat_map(|s| &s.parents)
+                .filter(|p| p.id == row.twap_id)
+                .map(|p| p.quantity)
+                .sum::<Decimal>()
+                != row.executed_quantity
+        {
             return Err(format!(
                 "Missing TWAP slices for {} on {}: proven {total}, observed {}",
                 row.twap_id, row.coin, row.executed_quantity
@@ -779,6 +875,101 @@ impl SliceLedger {
         })
     }
 
+    // Match complete streams by cumulative offset in venue order. A
+    // partial stream lacks that offset: only an unambiguous placement
+    // inside an independently confirmed range can replace a summary.
+    fn replacements(
+        &self,
+        coin: &str,
+        intervals: &[CoveredInterval],
+    ) -> Result<Vec<Vec<Replacement>>, String> {
+        let mut assigned: Vec<Vec<Replacement>> =
+            self.executions.iter().map(|_| Vec::new()).collect();
+        if intervals.is_empty() {
+            return Ok(assigned);
+        }
+        let mut ranges = HashMap::<_, Vec<_>>::new();
+        for (index, span) in intervals.iter().enumerate() {
+            for part in &span.parents {
+                ranges.entry(part.id).or_default().push((index, part));
+            }
+        }
+        let mut children = HashMap::<_, Vec<_>>::new();
+        for (index, &(key, start)) in self.executions.iter().enumerate() {
+            let id = self.parents[&key];
+            if ranges.contains_key(&id) {
+                children.entry(id).or_default().push((index, key, start));
+            }
+        }
+        for (id, mut trades) in children {
+            let partial = self.missing.iter().any(|&(parent, _, _)| parent == id);
+            trades.sort_unstable_by_key(|&(_, k, start)| {
+                (
+                    k.time,
+                    if k.side == OrderSide::Buy {
+                        start
+                    } else {
+                        -start
+                    },
+                )
+            });
+            let mut offset = Decimal::ZERO;
+            for (index, key, start) in trades {
+                let gap = || {
+                    format!(
+                        "TWAP fill gap on {coin}: cannot place parent {id} oid {} tid {} from {start} in a verified interval",
+                        key.oid, key.tid
+                    )
+                };
+                if partial {
+                    let mut candidates = ranges[&id].iter().filter(|(i, part)| {
+                        let span = &intervals[*i];
+                        key.time >= span.after_ms.unwrap_or_default()
+                            && key.qty <= part.quantity
+                            && span.distance(start) >= Decimal::ZERO
+                            && span.distance(start) + key.qty <= span.distance(span.to)
+                    });
+                    assigned[index].push(Replacement {
+                        cut: candidates.next().ok_or_else(gap)?.0,
+                        qty: key.qty,
+                    });
+                    if candidates.next().is_some() {
+                        return Err(gap());
+                    }
+                } else {
+                    // A single venue fill can supersede a smaller reported
+                    // cumulative. Split its proof at each watermark, never
+                    // its identity or its delivery to the ordinary stream.
+                    let end = offset + key.qty;
+                    let mut cursor = offset;
+                    for &(cut, part) in &ranges[&id] {
+                        let limit = part.before + part.quantity;
+                        if cursor >= limit || end <= part.before {
+                            continue;
+                        }
+                        if cursor < part.before
+                            || assigned[index].last().is_some_and(|p| p.cut + 1 != cut)
+                        {
+                            return Err(gap());
+                        }
+                        let qty = end.min(limit) - cursor;
+                        assigned[index].push(Replacement { cut, qty });
+                        cursor += qty;
+                    }
+                    if cursor < end
+                        && assigned[index]
+                            .last()
+                            .is_some_and(|p| p.cut + 1 != intervals.len())
+                    {
+                        return Err(gap());
+                    }
+                }
+                offset += key.qty;
+            }
+        }
+        Ok(assigned)
+    }
+
     // A cumulative quantity cannot prove the path between two fills. Check
     // all observed children, including covered ones and other parents, before
     // accepting any new boundary or computing cross-stream overlap.
@@ -788,13 +979,40 @@ impl SliceLedger {
         ordinary: &OrdinaryFills,
         local: Option<&LocalBoundary>,
     ) -> Result<Option<Replay>, String> {
-        if self.executions.is_empty() {
+        let intervals = local.map_or(&[][..], |b| b.intervals.as_slice());
+        if self.executions.is_empty() && intervals.is_empty() {
             return Ok(None);
         }
+        let assigned = self.replacements(coin, intervals)?;
+        let mut details = vec![Vec::new(); intervals.len()];
         let mut timeline = BTreeMap::<u64, Vec<(Decimal, Decimal)>>::new();
         let mut copies = HashMap::<_, usize>::new();
         let mut groups = HashMap::new();
-        for &(key, start) in &self.executions {
+        for (&(key, start), parts) in self.executions.iter().zip(assigned) {
+            *copies.entry((key, start)).or_default() += 1;
+            let mut remaining = key.qty;
+            let mut start = start;
+            for Replacement { cut, qty } in parts {
+                let piece = FillKey { qty, ..key };
+                details[cut].push((self.parents[&key], piece, start));
+                remaining -= qty;
+                start += piece.signed();
+                // No other fill or summary may be inserted inside one
+                // real execution, even if it eventually returns to this net.
+                if !remaining.is_zero() && start != intervals[cut].to {
+                    return Err(format!(
+                        "TWAP fill gap on {coin}: oid {} tid {} crosses verified end {} at {start}",
+                        key.oid, key.tid, intervals[cut].to
+                    ));
+                }
+            }
+            if remaining.is_zero() {
+                continue;
+            }
+            let key = FillKey {
+                qty: remaining,
+                ..key
+            };
             let trades = timeline.entry(key.time).or_default();
             // Only an independent ordinary trade can join a child at the
             // same opening. Two children with that opening are ambiguous.
@@ -808,12 +1026,22 @@ impl SliceLedger {
                 ));
             }
             trades.push((start, key.signed()));
-            *copies.entry((key, start)).or_default() += 1;
         }
         let mut matched = HashMap::<_, usize>::new();
-        let first_child = *timeline.first_key_value().expect("nonempty ledger").0;
+        let first_child = self.executions.iter().map(|(key, _)| key.time).min();
+        // A later submission may have a settled ordinary trade between
+        // two retained cuts. Keep it even if the first child arrives last.
+        let since = local.map(|b| {
+            if intervals.is_empty() {
+                b.at_ms
+            } else {
+                b.since_ms
+            }
+        });
         for &(key, start) in &ordinary.executions {
-            if key.time < first_child && local.is_none_or(|b| key.time < b.at_ms) {
+            if first_child.is_none_or(|first| key.time < first)
+                && since.is_none_or(|time| key.time < time)
+            {
                 continue;
             }
             if let Some(count) = copies.get_mut(&(key, start))
@@ -850,61 +1078,60 @@ impl SliceLedger {
             }
         }
 
-        // Keep earlier account cuts in order. If a missing parent
-        // acquires real fills, replay those instead and move the cut for
-        // subsequent intervals past the newly visible evidence.
-        let mut last_detail = HashMap::<u64, u64>::new();
-        for (key, id) in &self.parents {
-            let time = last_detail.entry(*id).or_default();
-            *time = (*time).max(key.time);
-        }
-        let mut after = None;
-        let mut intervals = local
+        // Merge real executions with the original ordered account cuts.
+        // A cut stays in the path even when the first or last child is
+        // the only visible trade. Its details replace quantity in place.
+        let first = timeline
+            .keys()
+            .next()
+            .copied()
             .into_iter()
-            .flat_map(|b| &b.intervals)
-            .filter_map(|span| {
-                after = after.max(span.after_ms);
-                if let Some(end) = span
-                    .parents
-                    .iter()
-                    .filter_map(|id| last_detail.get(id))
-                    .max()
-                {
-                    after = after.max(Some(*end));
-                    return None;
-                }
-                span.parents
-                    .iter()
-                    .all(|id| self.missing.iter().any(|(p, _, _)| p == id))
-                    .then_some((after, span))
-            })
-            .peekable();
-
-        // Across milliseconds the order is fixed. Within a millisecond
-        // startPosition -> endPosition must form a single provable path.
-        let first = *timeline.first_key_value().expect("nonempty ledger").0;
-        let last_ms = *timeline.last_key_value().expect("nonempty ledger").0;
+            .chain(first_child)
+            .min();
+        let last_ms = timeline
+            .last_key_value()
+            .map(|(&time, _)| time)
+            .max(self.executions.iter().map(|(k, _)| k.time).max());
+        let Some(last_ms) = last_ms else {
+            return Ok(None);
+        };
         let mut expected = None;
         let mut at_submission = None;
-        for (time, trades) in timeline {
-            // Consume a verified interval at its original cut only. It
-            // cannot be reused later, or added to the unverified budget.
-            while let Some((_, span)) = intervals.next_if(|(after, span)| {
-                after.is_none_or(|last| last < time) && span.started_ms <= time
+        let mut previous_ms = 0;
+        let mut steps = intervals.iter().zip(details).enumerate().peekable();
+        let mut real = timeline.into_iter().peekable();
+        while steps.peek().is_some() || real.peek().is_some() {
+            let next = real.peek().map(|&(time, _)| time);
+            if let Some((index, (span, fills))) = steps.next_if(|(_, (span, _))| {
+                next.is_none_or(|time| span.after_ms.is_none_or(|last| last < time))
             }) {
-                if let Some(position) = expected {
-                    if position != span.from {
-                        return Err(format!(
-                            "TWAP fill gap on {coin}: covered interval starts at {}, previous end {position}",
-                            span.from
-                        ));
-                    }
-                    expected = Some(span.to);
+                if let Some(position) = expected
+                    && position != span.from
+                {
+                    return Err(format!(
+                        "TWAP fill gap on {coin}: covered interval starts at {}, previous end {position}",
+                        span.from
+                    ));
                 }
+                previous_ms = span.verify(coin, fills, previous_ms)?;
+                expected = Some(span.to);
+                if local.is_some_and(|b| index < b.cuts_at_submission) {
+                    at_submission = expected;
+                }
+                continue;
             }
-            let fallback = local.filter(|b| first >= b.at_ms).map(|b| b.net);
+            let (time, trades) = real.next().expect("remaining trades");
+            if time < previous_ms {
+                return Err(format!(
+                    "TWAP fill gap on {coin}: group at {time} precedes verified interval ending no earlier than {previous_ms}"
+                ));
+            }
+            let fallback = local
+                .filter(|b| first.is_some_and(|time| time >= b.at_ms))
+                .map(|b| b.net);
             let (_, position) = Self::segment(coin, time, trades, expected, fallback)?;
             expected = Some(position);
+            previous_ms = time;
             if local.is_some_and(|b| time < b.at_ms) {
                 at_submission = expected;
             }
@@ -1774,6 +2001,7 @@ impl LiveNodeContext {
                 at_ms,
                 net,
                 intervals: prior.map(|b| b.intervals.clone()).unwrap_or_default(),
+                cuts_at_submission: prior.map_or(0, |b| b.intervals.len()),
                 earlier: book
                     .live
                     .iter()
@@ -1784,7 +2012,7 @@ impl LiveNodeContext {
             for progress in book.progress.values().filter(|p| p.highest.coin == coin) {
                 local.earlier.insert(progress.highest.twap_id);
                 children
-                    .add(&progress.highest)
+                    .add(&progress.highest, prior)
                     .map_err(|e| CommandError::new("recovery_in_progress", e))?;
             }
             children
@@ -2478,18 +2706,18 @@ impl LiveNodeContext {
                 .iter()
                 .any(|p| !p.highest.is_active() && p.needs_verification());
             let changed = plans.iter().any(|p| p.needs_verification());
+            let local = prior.and_then(|basis| basis.local.as_ref());
             let mut children = SliceLedger::default();
             for p in &plans {
                 let row = &p.highest;
                 if book.conflicts.contains(&row.twap_id) || (emergency && row.is_active()) {
                     return Err(format!("Unconfirmed TWAP {} on {coin}", row.twap_id));
                 }
-                children.add(row)?;
+                children.add(row, local)?;
             }
             let instrument = self.resolve_instrument(coin).map_err(|e| e.message)?.id();
             let actual = net.get(&instrument).copied().unwrap_or_default();
             let mut ordinary = self.ordinary_fills(instrument)?;
-            let local = prior.and_then(|basis| basis.local.as_ref());
             let replay = children.verify(coin, &mut ordinary, local)?;
             if !changed && prior.is_some() {
                 continue;
@@ -2860,8 +3088,8 @@ mod tests {
         let buy = parent(42, OrderSide::Buy);
         let sell = parent(43, OrderSide::Sell);
         let mut ledger = SliceLedger::default();
-        ledger.add(&buy.highest).unwrap();
-        ledger.add(&sell.highest).unwrap();
+        ledger.add(&buy.highest, None).unwrap();
+        ledger.add(&sell.highest, None).unwrap();
         let key = FillKey {
             oid: 7,
             time: buy.highest.started_at_ms,
@@ -3026,6 +3254,74 @@ mod tests {
             real.match_slices(&children);
             assert!(real.overlap.is_zero());
         }
+    }
+
+    #[test]
+    fn an_execution_crossing_watermarks_keeps_one_cross_stream_identity() {
+        let unit = Decimal::new(5, 4);
+        let key = FillKey {
+            oid: 842,
+            tid: 942,
+            time: 20,
+            side: OrderSide::Buy,
+            qty: unit * Decimal::from(4),
+        };
+        let mut ledger = SliceLedger::default();
+        ledger.parents.insert(key, 42);
+        ledger.counts.insert(key, 1);
+        ledger.executions.push((key, Decimal::ZERO));
+        let mut anchor = LocalBoundary {
+            since_ms: 10,
+            at_ms: 10,
+            net: Decimal::ZERO,
+            earlier: HashSet::new(),
+            intervals: vec![],
+            cuts_at_submission: 0,
+        };
+        let mut ordinary = OrdinaryFills::default();
+        ordinary.trades.insert(key, 1);
+        ordinary.executions.push((key, Decimal::ZERO));
+        // Each shorter cumulative is a covered prefix of the same real
+        // trade. There is no second copy for the still-uncovered suffix.
+        for i in 0..4 {
+            let from = unit * Decimal::from(i);
+            anchor.intervals.push(CoveredInterval {
+                from,
+                to: from + unit,
+                after_ms: None,
+                parents: vec![CoveredPart {
+                    id: 42,
+                    started_ms: 10,
+                    before: from,
+                    quantity: unit,
+                }],
+            });
+            let replay = ledger
+                .verify("BTC", &mut ordinary, Some(&anchor))
+                .unwrap()
+                .unwrap();
+            assert_eq!(replay.net, key.qty);
+            assert_eq!(ordinary.overlap, key.qty);
+        }
+        // A round trip by other parents cannot be inserted into that
+        // execution even if the boundaries on either side both match.
+        for (id, from, to) in [(43, unit, Decimal::ZERO), (44, Decimal::ZERO, unit)] {
+            anchor.intervals.insert(
+                (id - 42) as usize,
+                CoveredInterval {
+                    from,
+                    to,
+                    after_ms: None,
+                    parents: vec![CoveredPart {
+                        id,
+                        started_ms: 10,
+                        before: Decimal::ZERO,
+                        quantity: unit,
+                    }],
+                },
+            );
+        }
+        assert!(ledger.verify("BTC", &mut ordinary, Some(&anchor)).is_err());
     }
 
     #[test]

@@ -3,6 +3,9 @@ use super::*;
 use nautilus_execution::reconciliation::inferred_reconciliation_trade_ids;
 use nautilus_model::events::OrderEventAny;
 
+#[path = "native_twap_intervals.rs"]
+mod intervals;
+
 fn with_market<F, Fut>(run: F)
 where
     F: FnOnce(LiveNodeContext, Arc<MockLiveState>) -> Fut + Send + 'static,
