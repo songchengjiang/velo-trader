@@ -11,6 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub const DEFAULT_BUFFER_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_HEAP_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_OOM_HEADROOM_BYTES: usize = 8 * 1024 * 1024;
 pub const DEFAULT_START_TIMEOUT: Duration = Duration::from_secs(5);
@@ -34,6 +35,8 @@ impl GuardFault {
     #[must_use]
     pub const fn message(self) -> &'static str {
         match self {
+            // velod classifies both heap and backing-store faults as fatal
+            // by matching this existing wire message.
             Self::OutOfMemory => "Strategy exceeded V8 heap limit (OOM)",
             Self::CallbackTimeout => "Strategy callback exceeded execution time limit",
             Self::Cancelled => "Strategy execution cancelled",
@@ -45,6 +48,8 @@ impl GuardFault {
 #[derive(Clone, Debug)]
 pub struct RuntimeGuardConfig {
     pub historical_seed: Option<u64>,
+    /// Fixed ArrayBuffer backing stores, excluding preallocated host buffers.
+    pub buffer_limit_bytes: usize,
     pub heap_limit_bytes: usize,
     pub oom_headroom_bytes: usize,
     pub start_timeout: Duration,
@@ -57,6 +62,7 @@ impl Default for RuntimeGuardConfig {
     fn default() -> Self {
         Self {
             historical_seed: None,
+            buffer_limit_bytes: DEFAULT_BUFFER_LIMIT_BYTES,
             heap_limit_bytes: DEFAULT_HEAP_LIMIT_BYTES,
             oom_headroom_bytes: DEFAULT_OOM_HEADROOM_BYTES,
             start_timeout: DEFAULT_START_TIMEOUT,
@@ -570,5 +576,147 @@ mod tests {
         assert_eq!(logs, ["n=10", "n=20", "n=30", "n=40", "n=50"]);
         assert_eq!(rt.guard_fault(), None);
         drop(rt);
+    }
+
+    async fn small_runtime(source: &str) -> Result<TsStrategyCore, String> {
+        let cfg = RuntimeGuardConfig {
+            buffer_limit_bytes: 4096,
+            ..Default::default()
+        };
+        TsStrategyCore::new_with_guard(Path::new("buffers.ts"), source, None, None, Some(cfg))
+            .await
+            .map(|(rt, _, _)| rt)
+    }
+
+    #[tokio::test]
+    async fn direct_and_caught_buffer_failures_are_sticky_during_load_and_callbacks() {
+        for expr in ["new Uint8Array(4097)", "new ArrayBuffer(4097)"] {
+            for stmt in [format!("{expr};"), format!("try {{ {expr}; }} catch {{}}")] {
+                let src = format!("{stmt} export default {{ on_quote() {{}} }};");
+                let err = small_runtime(&src).await.err().expect("module OOM");
+                assert!(err.contains("OOM"), "{err}");
+                let src = format!("export default {{ on_quote() {{ {stmt} }} }};");
+                let mut rt = small_runtime(&src).await.unwrap();
+                let err = rt
+                    .invoke_market(MarketEvent::Quote(&sample_quote()))
+                    .await
+                    .unwrap_err();
+                assert!(err.contains("exceeded V8 heap limit (OOM)"), "{err}");
+                assert!(rt.is_oom());
+                assert!(
+                    rt.invoke("on_stop", None)
+                        .await
+                        .unwrap_err()
+                        .contains("OOM")
+                );
+            }
+        }
+        let mut rt = small_runtime(
+            r#"
+            export default {
+                on_start() {
+                    globalThis.a = new ArrayBuffer(4096);
+                    try { new Uint8Array(1); } catch {}
+                }
+            };
+        "#,
+        )
+        .await
+        .unwrap();
+        assert!(
+            rt.start(sample_quote().instrument_id, None, Default::default())
+                .await
+                .unwrap_err()
+                .contains("OOM")
+        );
+    }
+
+    #[tokio::test]
+    async fn default_budget_also_applies_without_watchdog() {
+        let source = r#"
+            globalThis.held = new ArrayBuffer(16 * 1024 * 1024);
+            export default { on_quote() { try { new Uint8Array(1); } catch {} } };
+        "#;
+        let (mut rt, _, _) = TsStrategyCore::new(Path::new("default.ts"), source, None, None)
+            .await
+            .unwrap();
+        assert!(
+            rt.invoke_market(MarketEvent::Quote(&sample_quote()))
+                .await
+                .is_err()
+        );
+        assert!(rt.is_oom());
+    }
+
+    #[tokio::test]
+    async fn page_backed_buffers_are_unavailable_before_strategy_evaluation() {
+        small_runtime(r#"
+            if (typeof WebAssembly !== "undefined" || typeof SharedArrayBuffer !== "undefined" ||
+                typeof ShadowRealm !== "undefined") throw Error("page constructors exposed");
+            const a = new Uint8Array(1);
+            if (!ArrayBuffer.isView(a) || !(a.buffer instanceof ArrayBuffer) ||
+                a.buffer.resizable || a.buffer.resize || a.buffer.grow) throw Error("invalid fixed view");
+            for (const factory of [
+                () => new WebAssembly.Memory({ initial: 1 }),
+                () => new SharedArrayBuffer(1, { maxByteLength: 8192 }).grow(8192),
+                () => new ArrayBuffer(1, { maxByteLength: 8192 }),
+                () => new ArrayBuffer(1, Object.create({ maxByteLength: 8192 })),
+                () => new a.buffer.constructor(1, { maxByteLength: 8192 }),
+                () => Reflect.construct(ArrayBuffer.prototype.constructor, [1, { maxByteLength: 8192 }]),
+                () => new (class extends ArrayBuffer {})(1, { maxByteLength: 8192 }),
+            ]) {
+                try { factory(); } catch { continue; }
+                throw Error("page allocation succeeded");
+            }
+            const fixed = a.buffer.slice(0).transfer(4);
+            if (fixed.resizable || fixed.byteLength !== 4) throw Error("bad transfer");
+            export default { on_quote() {} };
+        "#).await.unwrap();
+    }
+
+    #[test]
+    fn concurrent_isolates_have_independent_budgets_and_survive_peer_oom() {
+        crate::init_platform();
+        let barrier = std::sync::Barrier::new(4);
+        thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let local = tokio::runtime::Builder::new_current_thread()
+                        .build()
+                        .unwrap();
+                    barrier.wait();
+                    local.block_on(async {
+                        let mut healthy = small_runtime(
+                            r#"
+                            globalThis.held = new Uint8Array(4096);
+                            export default { on_quote(ctx) { ctx.log(String(held.length)); } };
+                        "#,
+                        )
+                        .await
+                        .unwrap();
+                        let mut bad = small_runtime(
+                            r#"
+                            globalThis.held = new ArrayBuffer(4096);
+                            export default { on_quote() { held.slice(0); } };
+                        "#,
+                        )
+                        .await
+                        .unwrap();
+                        let q = sample_quote();
+                        assert_eq!(
+                            healthy.invoke_market(MarketEvent::Quote(&q)).await.unwrap(),
+                            ["4096"]
+                        );
+                        assert!(bad.invoke_market(MarketEvent::Quote(&q)).await.is_err());
+                        assert!(bad.is_oom());
+                        drop(bad);
+                        assert_eq!(
+                            healthy.invoke_market(MarketEvent::Quote(&q)).await.unwrap(),
+                            ["4096"]
+                        );
+                    });
+                });
+            }
+        });
     }
 }

@@ -11,6 +11,32 @@
   delete globalThis.Deno;
   delete globalThis.__bootstrap;
   delete globalThis.console;
+  delete globalThis.__infra;
+
+  // Page-backed buffers bypass ArrayBuffer::Allocator. No shared/Wasm
+  // objects enter this realm via the loader or ops. Remove the constructors
+  // and replace BOTH references to the native ArrayBuffer constructor.
+  delete globalThis.WebAssembly?.Memory.prototype.grow;
+  delete globalThis.WebAssembly?.Memory;
+  delete globalThis.WebAssembly;
+  delete globalThis.SharedArrayBuffer;
+  delete globalThis.ShadowRealm;
+  const NativeBuffer = globalThis.ArrayBuffer;
+  const construct = Reflect.construct;
+  const FixedArrayBuffer = function ArrayBuffer(length, options = undefined) {
+    if (!new.target || options?.maxByteLength !== undefined) {
+      throw new ErrorType("Only fixed ArrayBuffer(length) is available");
+    }
+    // Never pass options to V8 or read a potentially stateful getter twice.
+    return construct(NativeBuffer, [length], new.target);
+  };
+  FixedArrayBuffer.prototype = NativeBuffer.prototype;
+  NativeBuffer.prototype.constructor = FixedArrayBuffer;
+  delete NativeBuffer.prototype.resize;
+  for (const key of ["isView", Symbol.species]) {
+    Object.defineProperty(FixedArrayBuffer, key, Object.getOwnPropertyDescriptor(NativeBuffer, key));
+  }
+  globalThis.ArrayBuffer = FixedArrayBuffer;
 
   const { create, freeze, keys, setPrototypeOf, hasOwn } = Object;
   const { apply } = Reflect;
@@ -25,66 +51,123 @@
   const ErrorType = TypeError;
   const StrategyError = Error;
 
-  // Pre-allocated binary trade buffer (zero JSON.stringify on hot path)
-  const tradeBuf = new Uint8Array(64 * 1024);
-  const tradeView = new DataView(tradeBuf.buffer);
-  let encOff = 0;
+  // Allocate once, before the strategy. Capture intrinsics so writing the
+  // checked frame cannot call strategy code or expose the shared scratch buffer.
+  const frameCapacity = 64 * 1024;
+  const Bytes = Uint8Array;
+  const tradeBuf = new Bytes(frameCapacity);
+  const backing = tradeBuf.buffer;
+  const tradeView = new DataView(backing);
+  const put16 = tradeView.setUint16.bind(tradeView);
+  const put32 = tradeView.setUint32.bind(tradeView);
+  const floor = Math.floor;
+  const codePointAt = Function.prototype.call.bind(String.prototype.codePointAt);
 
-  function encReset() {
-    encOff = 0;
-  }
-  function encU8(v) {
-    tradeBuf[encOff++] = v & 0xff;
-  }
-  function encU16(v) {
-    tradeView.setUint16(encOff, v, true);
-    encOff += 2;
-  }
-  function encU32(v) {
-    tradeView.setUint32(encOff, v >>> 0, true);
-    encOff += 4;
-  }
-  function encU64(v) {
-    const lo = v >>> 0;
-    const hi = Math.floor(v / 4294967296) >>> 0;
-    tradeView.setUint32(encOff, lo, true);
-    tradeView.setUint32(encOff + 4, hi, true);
-    encOff += 8;
-  }
-  function encAsciiStr(s) {
-    const str = typeof s === "number" ? String(s) : s;
-    if (typeof str !== "string") {
-      throw new ErrorType("Expected string or finite number");
-    }
-    const lenPos = encOff;
-    encOff += 2;
+  function utf8Length(str) {
     let bytes = 0;
     for (let i = 0; i < str.length; i++) {
-      const code = str.charCodeAt(i);
-      if (code < 0x80) {
-        tradeBuf[encOff++] = code;
-        bytes++;
-      } else if (code < 0x800) {
-        tradeBuf[encOff++] = 0xc0 | (code >> 6);
-        tradeBuf[encOff++] = 0x80 | (code & 0x3f);
-        bytes += 2;
+      const cp = codePointAt(str, i);
+      if (cp >= 0xd800 && cp <= 0xdfff) throw new ErrorType("Unpaired UTF-16 surrogate");
+      bytes += cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+      if (bytes > 0xffff) throw new ErrorType("Trade string exceeds u16 UTF-8 length");
+      if (cp >= 0x10000) i++;
+    }
+    return bytes;
+  }
+
+  function writeUtf8(str, offset) {
+    for (let i = 0; i < str.length; i++) {
+      const cp = codePointAt(str, i);
+      if (cp < 0x80) {
+        tradeBuf[offset++] = cp;
+        continue;
+      }
+      if (cp < 0x800) {
+        tradeBuf[offset++] = 0xc0 | (cp >> 6);
       } else {
-        tradeBuf[encOff++] = 0xe0 | (code >> 12);
-        tradeBuf[encOff++] = 0x80 | ((code >> 6) & 0x3f);
-        tradeBuf[encOff++] = 0x80 | (code & 0x3f);
-        bytes += 3;
+        if (cp < 0x10000) {
+          tradeBuf[offset++] = 0xe0 | (cp >> 12);
+        } else {
+          i++;
+          tradeBuf[offset++] = 0xf0 | (cp >> 18);
+          tradeBuf[offset++] = 0x80 | ((cp >> 12) & 63);
+        }
+        tradeBuf[offset++] = 0x80 | ((cp >> 6) & 63);
+      }
+      tradeBuf[offset++] = 0x80 | (cp & 63);
+    }
+  }
+
+  // Build a per-call list of primitive fields. Getters (even nested trades)
+  // can run during preflight, never between checking and writing a field.
+  class TradeFrame {
+    fields = setPrototypeOf([], null);
+    size = 0;
+    cloid;
+
+    constructor(tag, idx, cloid) {
+      this.cloid = cloid;
+      this.u8(tag);
+      this.u16(idx);
+      this.str(cloid);
+    }
+
+    add(width, value) {
+      this.size += width;
+      if (this.size > frameCapacity) throw new ErrorType("Trade frame exceeds 64 KiB");
+      this.fields[this.fields.length] = width;
+      this.fields[this.fields.length] = value;
+    }
+
+    u8(v) { this.add(1, v); }
+    u16(v) {
+      if (!isSafeInteger(v) || v < 0 || v > 0xffff) throw new ErrorType("Invalid trade u16");
+      this.add(2, v);
+    }
+    u32(v) {
+      if (!isSafeInteger(v) || v < 0 || v > 0xffffffff) throw new ErrorType("Invalid trade u32");
+      this.add(4, v);
+    }
+    u64(v) {
+      if (!isSafeInteger(v) || v < 0) throw new ErrorType("Invalid trade u64");
+      this.add(8, v);
+    }
+    str(v) {
+      const str = isFiniteNumber(v) ? integerString(v) : v;
+      if (typeof str !== "string") throw new ErrorType("Expected string or finite number");
+      const bytes = utf8Length(str);
+      this.u16(bytes);
+      this.add(bytes, str);
+    }
+    optStr(v) {
+      if (v === undefined || v === null) {
+        this.u8(0);
+      } else {
+        this.u8(1);
+        this.str(v);
       }
     }
-    tradeView.setUint16(lenPos, bytes, true);
-  }
-  function encOptStr(v) {
-    if (v === undefined || v === null) {
-      encU8(0);
-    } else {
-      encU8(1);
-      encAsciiStr(v);
+
+    submit() {
+      let offset = 0;
+      for (let i = 0; i < this.fields.length; i += 2) {
+        const width = this.fields[i];
+        const value = this.fields[i + 1];
+        if (typeof value === "string") writeUtf8(value, offset);
+        else if (width === 1) tradeBuf[offset] = value;
+        else if (width === 2) put16(offset, value, true);
+        else {
+          put32(offset, value, true);
+          if (width === 8) put32(offset + 4, floor(value / 4294967296), true);
+        }
+        offset += width;
+      }
+      // Use a view, never subarray (which can invoke Symbol.species).
+      tradeBinOp(new Bytes(backing, 0, this.size));
+      return this.cloid;
     }
   }
+
   function encSide(side) {
     if (side === "BUY" || side === "buy") return 1;
     if (side === "SELL" || side === "sell") return 2;
@@ -665,11 +748,6 @@
       }
     }
 
-    function flushTradeBin(cloid) {
-      tradeBinOp(tradeBuf.subarray(0, encOff));
-      return cloid;
-    }
-
     function encodeMarket(options) {
       checkTradeAllowed(false);
       requireObject(options, "Strategy market trade options");
@@ -685,20 +763,17 @@
       validateInteger(options.slippage_bps, "trade slippage_bps");
       validateInteger(options.ttl_ms, "trade ttl_ms");
       const cloid = nextCloid();
-      encReset();
-      encU8(1); // TRADE_TAG_MARKET
-      encU16(idx);
-      encAsciiStr(cloid);
-      encU8(encSide(options.side));
+      const frame = new TradeFrame(1, idx, cloid); // TRADE_TAG_MARKET
+      frame.u8(encSide(options.side));
       const hasSlip = options.slippage_bps !== undefined;
       const hasTtl = options.ttl_ms !== undefined;
-      encU8((options.reduce_only ? 1 : 0) | (hasSlip ? 2 : 0) | (hasTtl ? 4 : 0));
-      if (hasSlip) encU32(options.slippage_bps);
-      if (hasTtl) encU64(options.ttl_ms);
-      encAsciiStr(options.amount);
-      encOptStr(options.sl);
-      encOptStr(options.tp);
-      return flushTradeBin(cloid);
+      frame.u8((options.reduce_only ? 1 : 0) | (hasSlip ? 2 : 0) | (hasTtl ? 4 : 0));
+      if (hasSlip) frame.u32(options.slippage_bps);
+      if (hasTtl) frame.u64(options.ttl_ms);
+      frame.str(options.amount);
+      frame.optStr(options.sl);
+      frame.optStr(options.tp);
+      return frame.submit();
     }
 
     function encodeLimit(options) {
@@ -716,20 +791,17 @@
       validateDecimalInput(options.tp, "tp");
       validateInteger(options.ttl_ms, "trade ttl_ms");
       const cloid = nextCloid();
-      encReset();
-      encU8(2); // TRADE_TAG_LIMIT
-      encU16(idx);
-      encAsciiStr(cloid);
-      encU8(encSide(options.side));
-      encU8(encTif(options.tif));
+      const frame = new TradeFrame(2, idx, cloid); // TRADE_TAG_LIMIT
+      frame.u8(encSide(options.side));
+      frame.u8(encTif(options.tif));
       const hasTtl = options.ttl_ms !== undefined;
-      encU8((options.reduce_only ? 1 : 0) | (hasTtl ? 2 : 0));
-      if (hasTtl) encU64(options.ttl_ms);
-      encAsciiStr(options.amount);
-      encAsciiStr(options.price);
-      encOptStr(options.sl);
-      encOptStr(options.tp);
-      return flushTradeBin(cloid);
+      frame.u8((options.reduce_only ? 1 : 0) | (hasTtl ? 2 : 0));
+      if (hasTtl) frame.u64(options.ttl_ms);
+      frame.str(options.amount);
+      frame.str(options.price);
+      frame.optStr(options.sl);
+      frame.optStr(options.tp);
+      return frame.submit();
     }
 
     function encodeTrigger(tag, requireAmount, options) {
@@ -746,22 +818,19 @@
       validateDecimalInput(options.limit_price, "limit_price");
       validateInteger(options.ttl_ms, "trade ttl_ms");
       const cloid = nextCloid();
-      encReset();
-      encU8(tag);
-      encU16(idx);
-      encAsciiStr(cloid);
-      encU8(encSide(options.side));
+      const frame = new TradeFrame(tag, idx, cloid);
+      frame.u8(encSide(options.side));
       const hasTtl = options.ttl_ms !== undefined;
-      encU8((options.reduce_only ? 1 : 0) | (hasTtl ? 2 : 0));
-      if (hasTtl) encU64(options.ttl_ms);
+      frame.u8((options.reduce_only ? 1 : 0) | (hasTtl ? 2 : 0));
+      if (hasTtl) frame.u64(options.ttl_ms);
       if (requireAmount) {
-        encAsciiStr(options.amount);
+        frame.str(options.amount);
       } else {
-        encOptStr(options.amount);
+        frame.optStr(options.amount);
       }
-      encAsciiStr(options.trigger);
-      encOptStr(options.limit_price);
-      return flushTradeBin(cloid);
+      frame.str(options.trigger);
+      frame.optStr(options.limit_price);
+      return frame.submit();
     }
 
     function encodeCancel(options) {
@@ -773,12 +842,9 @@
         throw new ErrorType("Strategy cancel requires order_id");
       }
       const cloid = nextCloid();
-      encReset();
-      encU8(5); // TRADE_TAG_CANCEL
-      encU16(idx);
-      encAsciiStr(cloid);
-      encAsciiStr(options.order_id);
-      return flushTradeBin(cloid);
+      const frame = new TradeFrame(5, idx, cloid); // TRADE_TAG_CANCEL
+      frame.str(options.order_id);
+      return frame.submit();
     }
 
     function encodeBatchCancel(options) {
@@ -787,22 +853,20 @@
       checkUnknownKeys(options, ["instrument", "order_ids"], "strategy trade option");
       const idx = resolveTargetIdx(options, true);
       const oids = options.order_ids;
-      if (!isArray(oids) || oids.length === 0 || oids.length > 50) {
+      const count = isArray(oids) ? oids.length : 0;
+      if (!isSafeInteger(count) || count < 1 || count > 50) {
         throw new ErrorType("Strategy batchCancel requires 1 to 50 order_ids");
       }
       const cloid = nextCloid();
-      encReset();
-      encU8(6); // TRADE_TAG_BATCH_CANCEL
-      encU16(idx);
-      encAsciiStr(cloid);
-      encU16(oids.length);
-      for (let i = 0; i < oids.length; i++) {
+      const frame = new TradeFrame(6, idx, cloid); // TRADE_TAG_BATCH_CANCEL
+      frame.u16(count);
+      for (let i = 0; i < count; i++) {
         if (typeof oids[i] !== "string" || oids[i].length === 0) {
           throw new ErrorType(`Invalid order_ids[${i}]`);
         }
-        encAsciiStr(oids[i]);
+        frame.str(oids[i]);
       }
-      return flushTradeBin(cloid);
+      return frame.submit();
     }
 
     function encodeAmend(options) {
@@ -817,17 +881,14 @@
       validateDecimalInput(options.amount, "amount");
       validateInteger(options.ttl_ms, "trade ttl_ms");
       const cloid = nextCloid();
-      encReset();
-      encU8(7); // TRADE_TAG_AMEND
-      encU16(idx);
-      encAsciiStr(cloid);
+      const frame = new TradeFrame(7, idx, cloid); // TRADE_TAG_AMEND
       const hasTtl = options.ttl_ms !== undefined;
-      encU8(hasTtl ? 1 : 0);
-      if (hasTtl) encU64(options.ttl_ms);
-      encAsciiStr(options.order_id);
-      encOptStr(options.price);
-      encOptStr(options.amount);
-      return flushTradeBin(cloid);
+      frame.u8(hasTtl ? 1 : 0);
+      if (hasTtl) frame.u64(options.ttl_ms);
+      frame.str(options.order_id);
+      frame.optStr(options.price);
+      frame.optStr(options.amount);
+      return frame.submit();
     }
 
     function encodeBatchModify(options) {
@@ -836,20 +897,18 @@
       checkUnknownKeys(options, ["instrument", "modifies", "ttl_ms"], "strategy trade option");
       const idx = resolveTargetIdx(options, true);
       const modifies = options.modifies;
-      if (!isArray(modifies) || modifies.length === 0 || modifies.length > 50) {
+      const count = isArray(modifies) ? modifies.length : 0;
+      if (!isSafeInteger(count) || count < 1 || count > 50) {
         throw new ErrorType("Strategy batchModify requires 1 to 50 legs");
       }
       validateInteger(options.ttl_ms, "trade ttl_ms");
       const cloid = nextCloid();
-      encReset();
-      encU8(8); // TRADE_TAG_BATCH_MODIFY
-      encU16(idx);
-      encAsciiStr(cloid);
+      const frame = new TradeFrame(8, idx, cloid); // TRADE_TAG_BATCH_MODIFY
       const hasTtl = options.ttl_ms !== undefined;
-      encU8(hasTtl ? 1 : 0);
-      if (hasTtl) encU64(options.ttl_ms);
-      encU16(modifies.length);
-      for (let i = 0; i < modifies.length; i++) {
+      frame.u8(hasTtl ? 1 : 0);
+      if (hasTtl) frame.u64(options.ttl_ms);
+      frame.u16(count);
+      for (let i = 0; i < count; i++) {
         const leg = modifies[i];
         requireObject(leg, `batchModify[${i}]`);
         checkUnknownKeys(leg, ["order_id", "price", "amount"], "batchModify leg option");
@@ -858,11 +917,11 @@
         }
         validateDecimalInput(leg.price, "price");
         validateDecimalInput(leg.amount, "amount");
-        encAsciiStr(leg.order_id);
-        encOptStr(leg.price);
-        encOptStr(leg.amount);
+        frame.str(leg.order_id);
+        frame.optStr(leg.price);
+        frame.optStr(leg.amount);
       }
-      return flushTradeBin(cloid);
+      return frame.submit();
     }
 
     function encodeCancelAll(options) {
@@ -872,21 +931,14 @@
       const owned = hasOwn(options, "all_owned");
       if ("all_owned" in options && !owned) throw new ErrorType("Inherited scope is invalid");
       const cloid = nextCloid();
-      encReset();
       if (owned) {
         if ("instrument" in options || options.all_owned !== true) {
           throw new ErrorType("cancelAll requires exactly one scope");
         }
-        encU8(10); // TRADE_TAG_CANCEL_ALL_OWNED
-        encU16(0);
-        encAsciiStr(cloid);
-      } else {
-        const idx = resolveTargetIdx(options, true);
-        encU8(9); // TRADE_TAG_CANCEL_ALL
-        encU16(idx);
-        encAsciiStr(cloid);
+        return new TradeFrame(10, 0, cloid).submit(); // TRADE_TAG_CANCEL_ALL_OWNED
       }
-      return flushTradeBin(cloid);
+      const idx = resolveTargetIdx(options, true);
+      return new TradeFrame(9, idx, cloid).submit(); // TRADE_TAG_CANCEL_ALL
     }
 
     function encodeClose(options) {
@@ -898,15 +950,12 @@
       validateDecimalInput(options.amount, "amount");
       validateInteger(options.ttl_ms, "trade ttl_ms");
       const cloid = nextCloid();
-      encReset();
-      encU8(11); // TRADE_TAG_CLOSE
-      encU16(idx);
-      encAsciiStr(cloid);
+      const frame = new TradeFrame(11, idx, cloid); // TRADE_TAG_CLOSE
       const hasTtl = options.ttl_ms !== undefined;
-      encU8(hasTtl ? 1 : 0);
-      if (hasTtl) encU64(options.ttl_ms);
-      encOptStr(options.amount);
-      return flushTradeBin(cloid);
+      frame.u8(hasTtl ? 1 : 0);
+      if (hasTtl) frame.u64(options.ttl_ms);
+      frame.optStr(options.amount);
+      return frame.submit();
     }
 
     function encodeBatch(options) {
@@ -914,21 +963,19 @@
       requireObject(options, "Strategy batch trade options");
       checkUnknownKeys(options, ["instrument", "orders", "ttl_ms"], "strategy trade option");
       const rawOrders = options.orders;
-      if (!isArray(rawOrders) || rawOrders.length === 0 || rawOrders.length > 50) {
+      const count = isArray(rawOrders) ? rawOrders.length : 0;
+      if (!isSafeInteger(count) || count < 1 || count > 50) {
         throw new ErrorType("Strategy batch trade requires 1 to 50 orders");
       }
       const idx = resolveTargetIdx(options, true);
       validateInteger(options.ttl_ms, "trade ttl_ms");
       const cloid = nextCloid();
-      encReset();
-      encU8(12); // TRADE_TAG_BATCH
-      encU16(idx);
-      encAsciiStr(cloid);
+      const frame = new TradeFrame(12, idx, cloid); // TRADE_TAG_BATCH
       const hasTtl = options.ttl_ms !== undefined;
-      encU8(hasTtl ? 1 : 0);
-      if (hasTtl) encU64(options.ttl_ms);
-      encU16(rawOrders.length);
-      for (let i = 0; i < rawOrders.length; i++) {
+      frame.u8(hasTtl ? 1 : 0);
+      if (hasTtl) frame.u64(options.ttl_ms);
+      frame.u16(count);
+      for (let i = 0; i < count; i++) {
         const item = rawOrders[i];
         requireObject(item, `Strategy batch order[${i}]`);
         if ("instrument" in item && resolveTargetIdx(item, true) !== idx) {
@@ -942,22 +989,22 @@
             throw new ErrorType("batch trade slippage_bps must be between 0 and 10000");
           }
           validateDecimalInput(item.amount, "amount", true);
-          encU8(1);
-          encU8(encSide(item.side));
+          frame.u8(1);
+          frame.u8(encSide(item.side));
           const hasSlip = item.slippage_bps !== undefined;
-          encU8((item.reduce_only ? 1 : 0) | (hasSlip ? 2 : 0));
-          if (hasSlip) encU32(item.slippage_bps);
-          encAsciiStr(item.amount);
+          frame.u8((item.reduce_only ? 1 : 0) | (hasSlip ? 2 : 0));
+          if (hasSlip) frame.u32(item.slippage_bps);
+          frame.str(item.amount);
         } else if (kind === "limit") {
           checkUnknownKeys(item, ["kind", "instrument", "side", "amount", "price", "tif", "reduce_only"], "strategy batch order option");
           validateDecimalInput(item.amount, "amount", true);
           validateDecimalInput(item.price, "price", true);
-          encU8(2);
-          encU8(encSide(item.side));
-          encU8(encTif(item.tif));
-          encU8(item.reduce_only ? 1 : 0);
-          encAsciiStr(item.amount);
-          encAsciiStr(item.price);
+          frame.u8(2);
+          frame.u8(encSide(item.side));
+          frame.u8(encTif(item.tif));
+          frame.u8(item.reduce_only ? 1 : 0);
+          frame.str(item.amount);
+          frame.str(item.price);
         } else if (kind === "stop" || kind === "take") {
           checkUnknownKeys(item, ["kind", "instrument", "side", "amount", "trigger", "limit_price", "reduce_only"], "strategy batch order option");
           if (item.amount === undefined || String(item.amount).trim() === "") {
@@ -966,17 +1013,17 @@
           validateDecimalInput(item.amount, "amount", true);
           validateDecimalInput(item.trigger, "trigger", true);
           validateDecimalInput(item.limit_price, "limit_price");
-          encU8(kind === "stop" ? 3 : 4);
-          encU8(encSide(item.side));
-          encU8(item.reduce_only ? 1 : 0);
-          encAsciiStr(item.amount);
-          encAsciiStr(item.trigger);
-          encOptStr(item.limit_price);
+          frame.u8(kind === "stop" ? 3 : 4);
+          frame.u8(encSide(item.side));
+          frame.u8(item.reduce_only ? 1 : 0);
+          frame.str(item.amount);
+          frame.str(item.trigger);
+          frame.optStr(item.limit_price);
         } else {
           throw new ErrorType(`Invalid strategy batch order kind: ${String(kind)}`);
         }
       }
-      return flushTradeBin(cloid);
+      return frame.submit();
     }
 
     const sharedQuery = freeze({
