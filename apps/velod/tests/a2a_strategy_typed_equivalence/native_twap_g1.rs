@@ -486,6 +486,8 @@ fn reconnect_rest_user_fills_replay_counts_the_slice_once() {
             {
                 let mut p=state.native_twap.lock().unwrap();
                 p.orders.clear();
+                // REST and child fixtures below share the historical venue clock.
+                p.starts.insert(42, 1_700_000_000_000);
                 p.rows=Some(vec![(42,"terminated")]);
                 p.executed=Some("0.001");
                 p.slices=vec![json!({"twapId":42,"fill":{

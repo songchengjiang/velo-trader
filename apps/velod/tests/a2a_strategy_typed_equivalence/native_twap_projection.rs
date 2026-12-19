@@ -5,6 +5,8 @@ use nautilus_model::events::OrderEventAny;
 
 #[path = "native_twap_intervals.rs"]
 mod intervals;
+#[path = "native_twap_timeline.rs"]
+mod timeline;
 
 fn with_market<F, Fut>(run: F)
 where

@@ -267,32 +267,50 @@ struct CoveredPart {
 #[derive(Clone)]
 struct CoveredInterval {
     after_ms: Option<u64>,
+    // The first cut after a submission may start at a net that already
+    // includes earlier executions missing from the then-visible history.
+    predecessors: HashSet<u64>,
+    submitted_ms: u64,
     parents: Vec<CoveredPart>,
     from: Decimal,
     to: Decimal,
 }
 
 impl CoveredInterval {
-    fn confirmed(
+    // Build a candidate cut only from a one-way, summary-only movement.
+    // Older detail in the same read must reconstruct the previous image.
+    // This is committed only after comparing the proposed end with the
+    // independent account snapshot.
+    fn propose(
         basis: &PositionBasis,
-        actual: Decimal,
         plans: &[&PlanProgress],
         ordinary: &OrdinaryFills,
         replay: Option<&Replay>,
     ) -> Option<Self> {
-        let change = actual - basis.net;
-        if change.is_zero()
-            || ordinary.totals != basis.ordinary.totals
-            || ordinary.overlap != basis.ordinary.overlap
-        {
+        let anchor = basis.local.as_ref()?;
+        if ordinary.totals != basis.ordinary.totals {
             return None;
         }
         let mut parents = Vec::new();
         let mut total = Decimal::ZERO;
+        let mut prefix = Decimal::ZERO;
         for plan in plans.iter().filter(|p| !p.delta().is_zero()) {
-            if !plan.highest.slices.is_empty()
-                || plan.delta().is_sign_positive() != change.is_sign_positive()
-            {
+            let row = &plan.highest;
+            if !row.slices.is_empty() {
+                // A delayed earlier parent can have been in the submission
+                // image even if the next summary was delivered alongside it.
+                let path = replay?;
+                if !anchor.earlier.contains(&row.twap_id)
+                    || row.slices.iter().any(|child| child.time >= anchor.at_ms)
+                    || path.at_submission != Some(anchor.net)
+                    || path.net != basis.net
+                {
+                    return None;
+                }
+                prefix += plan.delta();
+                continue;
+            }
+            if !total.is_zero() && plan.delta().is_sign_positive() != total.is_sign_positive() {
                 return None;
             }
             total += plan.delta();
@@ -303,14 +321,46 @@ impl CoveredInterval {
                 quantity: plan.delta().abs(),
             });
         }
-        (total == change).then_some(Self {
+        if total.is_zero()
+            || prefix - (ordinary.overlap - basis.ordinary.overlap)
+                != basis.late_prefix(anchor, plans)
+        {
+            return None;
+        }
+        let mut predecessors = HashSet::new();
+        if anchor.intervals.len() == anchor.cuts_at_submission && basis.net == anchor.net {
+            for progress in plans {
+                let id = progress.highest.twap_id;
+                if anchor.earlier.contains(&id) && progress.covered < progress.highest.quantity {
+                    predecessors.insert(id);
+                }
+            }
+        }
+        Some(Self {
+            predecessors,
+            submitted_ms: anchor.at_ms,
             after_ms: replay
                 .map(|p| p.last_ms)
                 .max(ordinary.executions.iter().map(|(k, _)| k.time).max()),
             parents,
             from: basis.net,
-            to: actual,
+            to: basis.net + total,
         })
+    }
+
+    // A clock can select a possible prefix, never establish its coverage.
+    // Only unassigned children of parents known at this submission can
+    // move this cut. Replay must still reach self.from exactly.
+    fn follows(&self, unassigned: &HashMap<u64, Vec<u64>>) -> Option<u64> {
+        self.after_ms.max(
+            self.predecessors
+                .iter()
+                .filter_map(|id| unassigned.get(id))
+                .flatten()
+                .copied()
+                .filter(|&time| time < self.submitted_ms)
+                .max(),
+        )
     }
 
     fn distance(&self, position: Decimal) -> Decimal {
@@ -602,6 +652,15 @@ impl SliceLedger {
         let mut total = Decimal::ZERO;
         for (index, child) in row.slices.iter().enumerate() {
             let key = FillKey::child(row, index);
+            // Retain contradictory evidence in the book. Reject it here,
+            // before any replacement, ordinary match or netting, including
+            // on a first read and when the parent has left the window.
+            if key.time < row.started_at_ms {
+                return Err(format!(
+                    "TWAP fill gap on {}: parent {} oid {} tid {} filled at {} before venue start {}",
+                    row.coin, row.twap_id, key.oid, key.tid, key.time, row.started_at_ms
+                ));
+            }
             if self
                 .parents
                 .insert(key, row.twap_id)
@@ -985,6 +1044,7 @@ impl SliceLedger {
         }
         let assigned = self.replacements(coin, intervals)?;
         let mut details = vec![Vec::new(); intervals.len()];
+        let mut unassigned = HashMap::<u64, Vec<u64>>::new();
         let mut timeline = BTreeMap::<u64, Vec<(Decimal, Decimal)>>::new();
         let mut copies = HashMap::<_, usize>::new();
         let mut groups = HashMap::new();
@@ -1008,6 +1068,12 @@ impl SliceLedger {
             }
             if remaining.is_zero() {
                 continue;
+            }
+            if !intervals.is_empty() {
+                unassigned
+                    .entry(self.parents[&key])
+                    .or_default()
+                    .push(key.time);
             }
             let key = FillKey {
                 qty: remaining,
@@ -1098,12 +1164,17 @@ impl SliceLedger {
         let mut expected = None;
         let mut at_submission = None;
         let mut previous_ms = 0;
-        let mut steps = intervals.iter().zip(details).enumerate().peekable();
+        let mut steps = intervals
+            .iter()
+            .zip(details)
+            .enumerate()
+            .map(|(index, (span, fills))| (index, span, fills, span.follows(&unassigned)))
+            .peekable();
         let mut real = timeline.into_iter().peekable();
         while steps.peek().is_some() || real.peek().is_some() {
             let next = real.peek().map(|&(time, _)| time);
-            if let Some((index, (span, fills))) = steps.next_if(|(_, (span, _))| {
-                next.is_none_or(|time| span.after_ms.is_none_or(|last| last < time))
+            if let Some((index, span, fills, _)) = steps.next_if(|(_, _, _, after)| {
+                next.is_none_or(|time| after.is_none_or(|last| last < time))
             }) {
                 if let Some(position) = expected
                     && position != span.from
@@ -1267,7 +1338,13 @@ fn merge_slices(prev: &mut VenueTwap, row: &VenueTwap) -> bool {
             if total > prev.executed_quantity {
                 prev.executed_quantity = total;
                 prev.executed_notional = prev.slices.iter().map(|s| s.qty * s.price).sum();
-                prev.updated_at_ms = prev.updated_at_ms.max(row.updated_at_ms);
+                let observed = if same_plan(prev, row) {
+                    row.updated_at_ms
+                } else {
+                    // Do not import a conflicting history timestamp.
+                    row.slices.iter().map(|s| s.time).max().unwrap_or_default()
+                };
+                prev.updated_at_ms = prev.updated_at_ms.max(observed);
             }
             return true;
         }
@@ -2280,10 +2357,17 @@ impl LiveNodeContext {
                 .get_mut(&row.twap_id)
                 .expect("observed")
                 .highest;
-            if same_plan(prev, row) {
+            // The outer ID, market and side bind the observed children.
+            // A conflicting history row cannot change the stored parent
+            // identity or make one of its children disappear on the next read.
+            if prev.coin == row.coin && prev.side == row.side {
                 let changed = merge_slices(prev, row);
-                if changed || prev.slices_truncated != row.slices_truncated {
+                let window_changed =
+                    same_plan(prev, row) && prev.slices_truncated != row.slices_truncated;
+                if window_changed {
                     prev.slices_truncated = row.slices_truncated;
+                }
+                if changed || window_changed {
                     book.observation += 1;
                 }
             }
@@ -2723,26 +2807,54 @@ impl LiveNodeContext {
                 continue;
             }
             let delta: Decimal = plans.iter().map(|p| p.delta()).sum();
+            let mut next_cut = None;
             let expected = match (prior, local) {
                 (Some(basis), Some(anchor)) => {
                     children.check_ambiguity(coin, &ordinary, &basis.ordinary)?;
                     let ordinary_delta = basis.ordinary_delta(&ordinary)?;
                     let cumulative = basis.net + ordinary_delta + delta;
-                    children.verify_summary_changes(
-                        coin,
-                        &plans,
-                        basis,
-                        &ordinary,
-                        ordinary_delta,
-                    )?;
-                    let late = plans.iter().any(|p| {
+                    let earlier = |p: &&PlanProgress| {
                         let row = &p.highest;
                         !p.delta().is_zero()
                             && anchor.earlier.contains(&row.twap_id)
                             && (!book.local_ids.contains(&row.twap_id)
                                 || row.slices.iter().any(|s| s.time < anchor.at_ms))
-                    });
-                    if late {
+                    };
+                    // A previously seen external parent with no children
+                    // still lacks proof of which side of submission it filled on.
+                    if !plans
+                        .iter()
+                        .any(|p| earlier(p) && p.highest.slices.is_empty())
+                    {
+                        next_cut =
+                            CoveredInterval::propose(basis, &plans, &ordinary, replay.as_ref());
+                    }
+                    // A proven pre-submission prefix belongs to the old
+                    // boundary. Only summary amounts are new in this cut.
+                    let summaries;
+                    let (increments, change) = if next_cut.is_some() {
+                        summaries = plans
+                            .iter()
+                            .copied()
+                            .filter(|p| p.highest.slices.is_empty())
+                            .collect::<Vec<_>>();
+                        (summaries.as_slice(), Decimal::ZERO)
+                    } else {
+                        (plans.as_slice(), ordinary_delta)
+                    };
+                    children.verify_summary_changes(coin, increments, basis, &ordinary, change)?;
+                    if let Some(cut) = &next_cut {
+                        if let Some(path) = &replay
+                            && children.has_new_distinct_child(&plans, &ordinary)
+                            && path.net != cut.from
+                        {
+                            return Err(format!(
+                                "TWAP fill gap on {coin}: prior detail ends at {}, expected {}",
+                                path.net, cut.from
+                            ));
+                        }
+                        cut.to
+                    } else if plans.iter().any(earlier) {
                         // A covered summary from an earlier interval does
                         // not need to supply new evidence. Require all
                         // currently changing parents for a prefix credit.
@@ -2834,10 +2946,7 @@ impl LiveNodeContext {
                     .find_map(|p| proof.repair_id(&cache, p));
             }
             let mut local = local.cloned();
-            if let (Some(anchor), Some(basis)) = (&mut local, prior)
-                && let Some(interval) =
-                    CoveredInterval::confirmed(basis, actual, &plans, &ordinary, replay.as_ref())
-            {
+            if let (Some(anchor), Some(interval)) = (&mut local, next_cut) {
                 anchor.intervals.push(interval);
             }
             settled.insert(
@@ -3289,6 +3398,8 @@ mod tests {
                 from,
                 to: from + unit,
                 after_ms: None,
+                predecessors: HashSet::new(),
+                submitted_ms: 0,
                 parents: vec![CoveredPart {
                     id: 42,
                     started_ms: 10,
@@ -3312,6 +3423,8 @@ mod tests {
                     from,
                     to,
                     after_ms: None,
+                    predecessors: HashSet::new(),
+                    submitted_ms: 0,
                     parents: vec![CoveredPart {
                         id,
                         started_ms: 10,
