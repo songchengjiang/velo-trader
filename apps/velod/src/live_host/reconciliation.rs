@@ -290,9 +290,7 @@ impl LiveNodeContext {
         let private = gates.private_revision();
         // A plan's terminal event must precede the position snapshot that releases its hold.
         let mut twaps = self.twap_snapshot().await.map_err(|e| e.message)?;
-        let initial = initial.filter(|(_, snapshot)| {
-            !twaps.needs_fresh_positions(snapshot.mass.ts_init.as_millis())
-        });
+        let initial = initial.filter(|_| !twaps.needs_fresh_positions());
         let current = || {
             let state = gates.connection.state();
             let recovered = gates.recovery.state();

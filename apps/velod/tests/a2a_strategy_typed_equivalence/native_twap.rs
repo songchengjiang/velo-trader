@@ -1,5 +1,8 @@
 //! Exercise the real WS timeout, account reconciliation and cancel ACK.
 use super::*;
+
+#[path = "native_twap_g1.rs"]
+mod g1;
 use nautilus_core::time::get_atomic_clock_realtime;
 use nautilus_model::identifiers::ClientOrderId;
 use velo_command::{command::Command, protocol::ExchangeResult};
@@ -26,6 +29,7 @@ pub(super) struct MockPlans {
         tokio::sync::oneshot::Receiver<()>,
     )>,
     pub reduction: bool,
+    pub non_reducing_sell: bool,
     pub terminate_on_cancel: bool,
     pub rows_after_cancel: Option<Vec<(u64, &'static str)>>,
     pub rows: Option<Vec<(u64, &'static str)>>,
@@ -42,7 +46,7 @@ pub(super) fn history(state: &MockLiveState, user: &Value) -> Value {
     };
     let reduce = plans.reduction;
     let rows = plans.rows.as_deref().unwrap_or(&[(42, "activated")]);
-    let (side, size) = if reduce {
+    let (side, size) = if reduce || plans.non_reducing_sell {
         ("A", "0.006")
     } else {
         ("B", "0.002")

@@ -262,6 +262,11 @@ impl NukeManagerState {
             report.state = NukeTaskState::HaltedForManualReview;
             return;
         }
+        report.failure_reasons.extend(ctx.uncovered_twaps(scope));
+        if !report.failure_reasons.is_empty() {
+            report.state = NukeTaskState::HaltedForManualReview;
+            return;
+        }
         if !report.force_close_all
             && report.failure_reasons.is_empty()
             && !report
@@ -519,6 +524,8 @@ fn confirmed_twap<'a>(plan: &VenueTwap, history: &'a [VenueTwap]) -> Option<&'a 
             && row.side == plan.side
             && row.quantity == plan.quantity
             && row.reduce_only == plan.reduce_only
+            && row.minutes == plan.minutes
+            && row.randomize == plan.randomize
             && row.started_at_ms == plan.started_at_ms
             && row.updated_at_ms >= plan.updated_at_ms
             && row.executed_quantity >= plan.executed_quantity
@@ -558,22 +565,14 @@ async fn cancel_twaps(
         })
         .transpose()?;
     let in_scope = |row: &VenueTwap| scoped_coin.is_none_or(|coin| coin.as_str() == row.coin);
-    let history = async |with_fills: bool| {
-        timeout_at(deadline, async {
-            if with_fills {
-                adapter
-                    .query_twap_progress_observed(|rows| ctx.record_twap_evidence(rows))
-                    .await
-            } else {
-                adapter.query_twap_history().await
-            }
-        })
-        .await
-        .map_err(|_| "TWAP history timed out".to_owned())?
-        .map_err(|e| format!("TWAP history unavailable: {e}"))
-        .inspect(|rows| ctx.record_twap_evidence(rows))
+    let history = async || {
+        timeout_at(deadline, adapter.query_twap_history())
+            .await
+            .map_err(|_| "TWAP history timed out".to_owned())?
+            .map_err(|e| format!("TWAP history unavailable: {e}"))
+            .inspect(|rows| ctx.record_twap_evidence(rows))
     };
-    let initial = history(false).await?;
+    let initial = history().await?;
     // A successful submission can precede its first history row. Preserve
     // locally known IDs from both sides of the read, even during recovery.
     let missing = missing_twap(
@@ -621,7 +620,19 @@ async fn cancel_twaps(
             });
         }
         loop {
-            let latest = history(true).await?;
+            let mut latest = history().await?;
+            // Poll only history while cancellation is pending. Read the
+            // weighted slice window once at the confirmation boundary.
+            if targets
+                .iter()
+                .all(|(plan, _)| confirmed_twap(plan, &latest).is_some())
+            {
+                timeout_at(deadline, adapter.query_twap_slices(&mut latest))
+                    .await
+                    .map_err(|_| "TWAP slices timed out".to_owned())?
+                    .map_err(|e| format!("TWAP slices unavailable: {e}"))?;
+                ctx.record_twap_slices(&latest);
+            }
             let mut pending = None;
             for ((plan, _), summary) in targets.iter().zip(orders.iter_mut()) {
                 if let Some(row) = confirmed_twap(plan, &latest) {
@@ -777,12 +788,16 @@ async fn run_kill_switch_inner(
             &mut residual_positions,
         )
         .await;
+        // Ownership is market-local. A rejected market is recorded with
+        // its residual, but cannot veto an independently proven market.
+        // Account-wide verification errors return no targets at all.
+        let market_failures = failure_reasons.len();
         if sweep.dispatch(ctx, scope) {
             failure_reasons.push("new order during position verification".into());
         }
         for (idx, target) in targets.into_iter().enumerate() {
-            if !failure_reasons.is_empty() || !generation.current(ctx) {
-                if failure_reasons.is_empty() {
+            if failure_reasons.len() != market_failures || !generation.current(ctx) {
+                if failure_reasons.len() == market_failures {
                     failure_reasons.push(STALE_ACCOUNT.into());
                 }
                 residual_positions.push(target.residual());
@@ -891,9 +906,9 @@ async fn run_kill_switch_inner(
         }
     }
 
-    // A fresh empty pre-close snapshot already proves flatness. Re-read
-    // after any close, including a close on just one of several markets.
-    if force_close && !close_attempts.is_empty() && failure_reasons.is_empty() {
+    // Even a zero-target sweep can race a late slice. Re-read progress
+    // before the final position image, including after partial execution.
+    if force_close && (failure_reasons.is_empty() || !close_attempts.is_empty()) {
         for target in collect_close_targets(
             ctx,
             scope,
@@ -955,6 +970,9 @@ async fn run_kill_switch_inner(
             .is_empty();
     if pending && force_close && failure_reasons.is_empty() {
         failure_reasons.push("cancel confirmation missing".into());
+    }
+    if !force_close || !failure_reasons.is_empty() {
+        failure_reasons.extend(ctx.uncovered_twaps(scope));
     }
     ctx.execution
         .audit_log
@@ -1138,6 +1156,27 @@ async fn collect_close_targets(
     failures: &mut Vec<String>,
     residuals: &mut Vec<NukeResidualPosition>,
 ) -> Vec<CloseTarget> {
+    if ctx.venue.live_execution_enabled
+        && let Some(adapter) = &ctx.venue.adapter
+    {
+        let progress = timeout_at(
+            deadline,
+            adapter.query_twap_progress_observed(|rows| ctx.record_twap_evidence(rows)),
+        )
+        .await;
+        match progress {
+            Ok(Ok(rows)) => ctx.record_twap_slices(&rows),
+            Ok(Err(e)) => {
+                failures.push(format!("TWAP progress unavailable: {e}"));
+                return Vec::new();
+            }
+            Err(_) => {
+                failures.push("TWAP progress timed out".into());
+                return Vec::new();
+            }
+        }
+    }
+    let observation = ctx.twap_observation();
     let venue = match read_close_snapshot(ctx, scope, generation, deadline, true).await {
         Ok(snapshot) => snapshot,
         Err(reason) => {
@@ -1145,42 +1184,64 @@ async fn collect_close_targets(
             return Vec::new();
         }
     };
-    let cache = ctx.node.cache.borrow();
-    let positions = cache.positions_open_refs(
-        Some(&ctx.primary_venue),
-        scope.as_ref(),
-        None,
-        Some(&ctx.account_id),
-        None,
-    );
-    let mut net = venue.map(|v| v.net).unwrap_or_else(|| {
-        let mut local = HashMap::new();
-        for p in &positions {
-            *local.entry(p.instrument_id).or_default() += p.signed_decimal_qty();
-        }
-        local
-    });
-    let mut targets = Vec::new();
-    for p in positions {
-        let remaining = net.entry(p.instrument_id).or_default();
-        match allocate_close_target(&cache, &p, remaining) {
-            Ok(target) => targets.push(target),
-            Err(reason) => failures.push(reason),
-        }
+    let net = venue.as_ref().map(|v| &v.net);
+    if let Some(net) = net
+        && let Err(reason) = ctx.verify_nuke_twaps(net, scope, observation)
+    {
+        failures.push(reason);
+        return Vec::new();
     }
-    for (id, signed) in net.into_iter().filter(|(_, q)| !q.is_zero()) {
-        failures.push(format!("unattributed venue position on {id}"));
-        residuals.push(NukeResidualPosition {
-            instrument: id.to_string(),
-            side: if signed.is_sign_positive() {
-                "buy"
-            } else {
-                "sell"
+    if net.is_none() && !ctx.uncovered_twaps(scope).is_empty() {
+        failures.push("No venue image to verify TWAP execution".into());
+        return Vec::new();
+    }
+    let mut targets = Vec::new();
+    for (id, group) in ctx.close_targets(scope, net, true) {
+        match group {
+            Ok(legs) => targets.extend(legs),
+            Err(err) => {
+                let reason = format!("unattributed venue position on {id}: {}", err.message);
+                if !failures.contains(&reason) {
+                    failures.push(reason);
+                }
+                // A partial sweep revisits rejected markets during final
+                // verification. Report their latest net only once.
+                let instrument = id.to_string();
+                residuals.retain(|r| r.instrument != instrument);
+                let cache = ctx.node.cache.borrow();
+                let local = cache.positions_open_refs(
+                    Some(&ctx.primary_venue),
+                    Some(&id),
+                    None,
+                    Some(&ctx.account_id),
+                    None,
+                );
+                let signed = net.map_or_else(
+                    || local.iter().map(|p| p.signed_decimal_qty()).sum(),
+                    |n| n.get(&id).copied().unwrap_or_default(),
+                );
+                let mut record = |qty: Decimal| {
+                    residuals.push(NukeResidualPosition {
+                        instrument: id.to_string(),
+                        side: if qty.is_sign_positive() {
+                            "buy"
+                        } else {
+                            "sell"
+                        }
+                        .into(),
+                        quantity: qty.abs(),
+                        unattributed: true,
+                    })
+                };
+                if signed.is_zero() {
+                    for p in local {
+                        record(p.signed_decimal_qty());
+                    }
+                } else {
+                    record(signed);
+                }
             }
-            .into(),
-            quantity: signed.abs(),
-            unattributed: true,
-        });
+        }
     }
     targets
 }
@@ -1253,6 +1314,8 @@ mod tests {
             started_at_ms: 1_100,
             updated_at_ms: 2_000,
             status: "activated".into(),
+            slices: Vec::new(),
+            slices_truncated: false,
         };
         let terminal = VenueTwap {
             executed_quantity: Decimal::new(2, 1),

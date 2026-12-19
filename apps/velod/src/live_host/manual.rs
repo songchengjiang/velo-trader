@@ -1164,10 +1164,11 @@ impl LiveNodeContext {
 
     // Keep the account view separate from query output. Aggregated reports
     // have lost the PIDs and can hide a pair of offsetting positions.
-    fn close_targets(
+    pub(crate) fn close_targets(
         &self,
         scope: Option<InstrumentId>,
-        venue: Option<HashMap<InstrumentId, Decimal>>,
+        venue: Option<&HashMap<InstrumentId, Decimal>>,
+        emergency: bool,
     ) -> BTreeMap<InstrumentId, Result<Vec<CloseTarget>, CommandError>> {
         let cache = self.node.cache.borrow();
         let mut groups = BTreeMap::new();
@@ -1178,7 +1179,8 @@ impl LiveNodeContext {
             Some(&self.account_id),
             None,
         ) {
-            if self.venue.live_execution_enabled
+            if !emergency
+                && self.venue.live_execution_enabled
                 && scope.is_none()
                 && matches!(
                     cache.instrument(&p.instrument_id),
@@ -1192,7 +1194,7 @@ impl LiveNodeContext {
                 .or_insert_with(Vec::new)
                 .push(p);
         }
-        if let Some(net) = &venue {
+        if let Some(net) = venue {
             for (&id, qty) in net {
                 if !qty.is_zero() {
                     groups.entry(id).or_default();
@@ -1221,6 +1223,11 @@ impl LiveNodeContext {
                 let targets = if net != local {
                     Err(reject("venue and local positions disagree"))
                 } else if let Some((repair, _)) = self.verified_twap_offset(id) {
+                    // Only the proven synthetic debit may cancel an owner
+                    // exactly. A real hedge still fails the gross check.
+                    if net.is_zero() {
+                        return (id, Ok(Vec::new()));
+                    }
                     let owner = positions
                         .iter()
                         .find(|p| p.id != repair)
@@ -1666,7 +1673,7 @@ impl LiveNodeContext {
         };
         let mut items = Vec::new();
         let (net, orders) = venue.map(|v| (Some(v.net), v.orders)).unwrap_or_default();
-        for (id, group) in self.close_targets(scope, net) {
+        for (id, group) in self.close_targets(scope, net.as_ref(), false) {
             let failed = |e| CloseBatchItem {
                 instrument: id,
                 outcome: CloseBatchOutcome::Failed(e),
@@ -1679,7 +1686,12 @@ impl LiveNodeContext {
                 }
             };
             let Some(first) = legs.first() else { continue };
-            if unverified_twaps.contains(first.inst.raw_symbol().as_str()) {
+            let exit = if first.side == OrderSide::Buy {
+                OrderSide::Sell
+            } else {
+                OrderSide::Buy
+            };
+            if unverified_twaps.contains(&(first.inst.raw_symbol().to_string(), exit)) {
                 let residual: Decimal = legs.iter().map(|leg| leg.qty).sum();
                 items.push(failed(CommandError::new(
                     "invalid_close_target",
