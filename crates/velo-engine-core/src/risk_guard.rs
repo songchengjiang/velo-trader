@@ -106,6 +106,16 @@ fn sub_decimal<K: Eq + Hash>(map: &mut HashMap<K, Decimal>, key: &K, delta: Deci
     }
 }
 
+type SnapshotEpoch = (u64, u64);
+type RetireMarker = dyn Fn(SnapshotEpoch, &mut dyn FnMut() -> std::io::Result<()>) -> Option<std::io::Result<()>>
+    + Send
+    + Sync;
+
+struct AccountSnapshot {
+    read: Box<dyn Fn() -> Option<SnapshotEpoch> + Send + Sync>,
+    retire: Box<RetireMarker>,
+}
+
 struct GateInner {
     amendments: HashMap<ClientOrderId, AmendChain>,
     halt_epoch: u64,
@@ -126,6 +136,8 @@ struct GateInner {
     ledger: ExposureView,
     rates: RateLimits,
     opening_gates: Vec<Arc<dyn OpeningGate>>,
+    account_snapshot: Option<AccountSnapshot>,
+    recovery_epoch: u64,
     price_freshness_budget: Option<Duration>,
     reconcile_blocking: bool,
 }
@@ -189,6 +201,8 @@ impl GateInner {
             ledger: ExposureView::default(),
             rates,
             opening_gates: Vec::new(),
+            account_snapshot: None,
+            recovery_epoch: 0,
             price_freshness_budget: Some(DEFAULT_QUOTE_FRESHNESS_BUDGET),
             reconcile_blocking: false,
         })
@@ -209,10 +223,17 @@ impl GateInner {
     }
 }
 
+#[cfg(debug_assertions)]
+type PersistenceHook = Box<dyn Fn(&str) + Send + Sync>;
+
 // Shared atomics let the market path skip locking when flat. Simulation time has
 // a single writer (the engine thread), independent of wall-clock pacing.
 #[derive(Default)]
 struct GateSignals {
+    // Per-fixture scheduling barriers across the velod/core crate boundary.
+    #[cfg(debug_assertions)]
+    persistence_hook: std::sync::OnceLock<PersistenceHook>,
+    drain_deadline: std::sync::OnceLock<tokio::time::Instant>,
     // Shared with the node's account/order handlers and ordered ingress.
     state_version: Arc<AtomicU64>,
     global_event_sync: AtomicBool,
@@ -253,6 +274,19 @@ impl fmt::Debug for VeloRiskGuard {
 }
 
 impl VeloRiskGuard {
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn on_persistence_for_test(&self, hook: impl Fn(&str) + Send + Sync + 'static) {
+        assert!(self.signals.persistence_hook.set(Box::new(hook)).is_ok());
+    }
+
+    #[cfg(debug_assertions)]
+    fn persistence_point(&self, point: &str) {
+        if let Some(hook) = self.signals.persistence_hook.get() {
+            hook(point);
+        }
+    }
+
     #[must_use]
     pub fn in_memory() -> Self {
         Self::in_memory_with_config(PersistedRiskConfig::default())
@@ -358,6 +392,35 @@ impl VeloRiskGuard {
         Err(err)
     }
 
+    /// Pin a recovery decision to both the execution connection and its
+    /// confirmation. The second callback runs only the final marker unlink.
+    pub fn bind_account_snapshot(
+        &self,
+        read: impl Fn() -> Option<SnapshotEpoch> + Send + Sync + 'static,
+        retire: impl Fn(
+            SnapshotEpoch,
+            &mut dyn FnMut() -> std::io::Result<()>,
+        ) -> Option<std::io::Result<()>>
+        + Send
+        + Sync
+        + 'static,
+    ) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.account_snapshot = Some(AccountSnapshot {
+            read: Box::new(read),
+            retire: Box::new(retire),
+        });
+        inner.recovery_epoch += 1;
+    }
+
+    /// IPC, node shutdown and the final checkpoint share one service budget.
+    pub fn live_drain_deadline(&self) -> tokio::time::Instant {
+        *self
+            .signals
+            .drain_deadline
+            .get_or_init(|| tokio::time::Instant::now() + Duration::from_secs(30))
+    }
+
     pub fn register_opening_gate(&self, gate: Arc<dyn OpeningGate>) {
         let mut inner = self.inner.lock().unwrap();
         for sid in inner.config.per_strategy.keys() {
@@ -369,13 +432,30 @@ impl VeloRiskGuard {
             gate.open();
         }
         inner.opening_gates.push(gate);
+        inner.recovery_epoch += 1;
         inner.refresh_liquidation_buffer();
     }
     pub fn set_reconcile_blocking(&self, blocking: bool) {
         let mut i = self.inner.lock().unwrap();
+        if blocking {
+            i.recovery_epoch += 1;
+        }
         i.reconcile_blocking = blocking;
         self.publish_change();
         i.sync_gates();
+    }
+
+    /// Terminal host failure. A reconciliation already in flight may still
+    /// clear its own latch, but cannot reopen this session during drain.
+    pub fn fail_live_session(&self) {
+        self.mark_abnormal_exit();
+        let mut inner = self.inner.lock().unwrap();
+        if !inner.shutting_down {
+            inner.shutting_down = true;
+            inner.invalidate_openings();
+            inner.close_opening_gates();
+            self.publish_change();
+        }
     }
     #[must_use]
     pub fn reconcile_blocking(&self) -> bool {

@@ -47,6 +47,10 @@ const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+#[path = "../tests/supervision/ipc.rs"]
+mod supervision_tests;
+
 /// Live `LiveNodeContext` slot shared between IPC dispatch and `VeloStrategySupervisor`.
 #[derive(Clone)]
 pub struct LiveBackendSlot {
@@ -138,22 +142,27 @@ pub async fn run_with_node_exit(
 
     let result = loop {
         tokio::select! {
-            result = &mut shutdown => break result,
-            changed = ipc_shutdown_rx.changed() => {
-                if changed.is_err() || *ipc_shutdown_rx.borrow() {
-                    break Ok(());
-                }
-            }
+            biased;
             node_exit = async {
                 match unexpected_exit_rx.as_mut() {
                     Some(rx) => rx.recv().await,
                     None => std::future::pending().await,
                 }
             } => {
-                match node_exit {
-                    Some(Ok(())) => break Ok(()),
-                    Some(Err(err)) => break Err(io::Error::other(err.to_string())),
-                    None => unexpected_exit_rx = None,
+                let error = match node_exit {
+                    Some(Ok(())) => io::Error::other("LiveNode exited unexpectedly"),
+                    Some(Err(err)) => io::Error::other(err),
+                    None => io::Error::other("LiveNode exit channel closed unexpectedly"),
+                };
+                if let LocalBackend::Live { state } = &backend {
+                    state.borrow().ctx.execution.risk_gate.fail_live_session();
+                }
+                break Err(error);
+            }
+            result = &mut shutdown => break result,
+            changed = ipc_shutdown_rx.changed() => {
+                if changed.is_err() || *ipc_shutdown_rx.borrow() {
+                    break Ok(());
                 }
             }
             connection = listener.accept() => {
@@ -190,12 +199,28 @@ pub async fn run_with_node_exit(
     };
 
     drop(accepting);
-    supervisor.shutdown().await;
-    let _drained = connection_permits
-        .acquire_many(total_connection_slots as u32)
-        .await
-        .map_err(io::Error::other)?;
-    result
+    let drain = async {
+        supervisor.shutdown().await;
+        let _drained = connection_permits
+            .acquire_many(total_connection_slots as u32)
+            .await
+            .map_err(io::Error::other)?;
+        result
+    };
+    let LocalBackend::Live { state } = &backend else {
+        return drain.await;
+    };
+    let gate = state.borrow().ctx.execution.risk_gate.clone();
+    match tokio::time::timeout_at(gate.live_drain_deadline(), drain).await {
+        Ok(result) => result,
+        Err(_) => {
+            gate.fail_live_session();
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Timed out draining live IPC",
+            ))
+        }
+    }
 }
 
 // REPL and watch sessions can idle indefinitely between requests. Replay the

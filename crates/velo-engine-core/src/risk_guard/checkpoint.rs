@@ -350,38 +350,40 @@ impl VeloRiskGuard {
         Ok(())
     }
 
-    /// Always drain on exit, including failures. Cancelling the wait cannot
-    /// cancel spawn_blocking. Grant permission to publish only after the
-    /// worker has staged the file in time, then await its atomic rename.
+    /// A detached blocking worker may drain and stage, never publish. The
+    /// owner alone commits the staged file in its final, non-yielding poll.
     pub async fn finish_live_session(&self, normal_exit: bool, budget: Duration) -> WriteResult {
-        if self.writer.is_none() {
+        let Some(writer) = &self.writer else {
             return Ok(());
-        }
+        };
+        let deadline = self
+            .live_drain_deadline()
+            .min(tokio::time::Instant::now() + budget);
         let gate = self.clone();
-        let (prepared, ready) = tokio::sync::oneshot::channel();
         let drain = tokio::task::spawn_blocking(move || {
-            if let Some(checkpoint) = gate.drain_writer(normal_exit)? {
-                let (publish, authorized) = tokio::sync::oneshot::channel();
-                if prepared.send(publish).is_ok() && authorized.blocking_recv().is_ok() {
-                    checkpoint.publish()?;
-                }
+            let staged = gate.drain_writer(normal_exit)?;
+            #[cfg(debug_assertions)]
+            if staged.is_some() {
+                gate.persistence_point("clean-ready");
             }
-            Ok(())
+            Ok::<_, CommandError>(staged)
         });
-        tokio::select! {
-            biased;
-            () = tokio::time::sleep(budget) => {
+        // timeout_at can still return a completed task on a late first poll.
+        let staged = match tokio::time::timeout_at(deadline, drain).await {
+            Ok(result) if tokio::time::Instant::now() < deadline => {
+                result.map_err(persist_failed)??
+            }
+            _ => {
                 self.mark_abnormal_exit();
                 return Err(persist_failed("Timed out flushing risk checkpoint"));
             }
-            permission = ready => {
-                // Dirty stops and failures close this channel without a request.
-                if let Ok(publish) = permission {
-                    let _ = publish.send(());
-                }
-            }
+        };
+        if let Some(checkpoint) = staged
+            && !writer.abnormal_exit.load(Ordering::Acquire)
+        {
+            checkpoint.publish()?;
         }
-        drain.await.map_err(persist_failed)?
+        Ok(())
     }
 }
 

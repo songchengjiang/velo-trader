@@ -67,7 +67,7 @@ fn build_risk_gate(
                 super::tests::startup_risk::on_repair,
             )?;
             if clear_limits {
-                gate.clear_limits(None)
+                gate.clear_startup_limits()
                     .map_err(|e| anyhow::anyhow!(e.message))?;
             }
             if !update.is_empty() {
@@ -225,6 +225,12 @@ fn finalize_node(builder: LiveNodeBuilder, args: FinalizeArgs) -> anyhow::Result
     if let Some(gate) = &args.opening_gate {
         if let Some(connection) = &args.connection_gate {
             gate.bind_account_connection(connection);
+            let snapshot = gate.clone();
+            let commit = gate.clone();
+            args.risk_gate.bind_account_snapshot(
+                move || snapshot.account_snapshot_epoch(),
+                move |epoch, unlink| commit.with_current_account_snapshot(epoch, unlink),
+            );
         }
         args.risk_gate
             .register_opening_gate(crate::engine_adapters::VenueOpeningGate::into_arc(
