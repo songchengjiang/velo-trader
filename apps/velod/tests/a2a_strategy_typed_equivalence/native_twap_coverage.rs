@@ -1,6 +1,9 @@
 //! Cross-parent coverage boundaries against the in-process venue.
 use super::*;
 
+#[path = "native_twap_boundaries.rs"]
+mod boundaries;
+
 fn child(parent: u64, oid: u64, sell: bool, time: u64, start: &str) -> Value {
     json!({"twapId":parent,"fill":{
         "coin":"BTC","side":if sell {"A"} else {"B"},"px":"50000","sz":"0.002",

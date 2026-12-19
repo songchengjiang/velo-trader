@@ -330,6 +330,7 @@ pub async fn execute_kill_switch(
             let state = &self.0.execution.nuke_state;
             state.finish_removals(self.0, &mut Vec::new());
             state.in_progress.set(false);
+            self.0.guard_unclaimed_twaps();
         }
     }
     // Invalidate queued resumes under the gate lock before publishing the

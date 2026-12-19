@@ -1404,6 +1404,8 @@ impl LiveNodeContext {
             let cid = order.client_order_id;
             if let Some(owner) = order.strategy_id {
                 record(cid, owner, order.remaining_qty, order.reduce_only)?;
+            } else if self.exhausted_observed_twap(cid) {
+                continue;
             } else if !order.reduce_only || !native.contains_key(&cid) {
                 return Err(format!("unverified account exit {cid}"));
             }
@@ -1657,6 +1659,18 @@ impl LiveNodeContext {
                 "Close batch deadline expired before reading positions; no close orders were submitted",
             ));
         }
+        let recover_observations = || async {
+            self.reconcile_account_recovery_if_needed()
+                .await
+                .map_err(|e| CommandError::new("recovery_in_progress", e))
+        };
+        if self.execution.twaps.borrow().has_unclaimed_active() {
+            tokio::select! {
+                biased;
+                () = wait_cancelled(&mut cancel) => return Err(close_disconnected_error()),
+                res = timeout_at(deadline, recover_observations()) => res.map_err(|_|close_deadline_error())??,
+            }
+        }
         self.require_current_account()?;
         let generation = AccountGeneration::capture(self);
         let scope = instrument.map(Instrument::id);
@@ -1665,6 +1679,47 @@ impl LiveNodeContext {
             () = wait_cancelled(&mut cancel) => return Err(close_disconnected_error()),
             res = timeout_at(deadline,self.unverified_close_twaps()) => res.map_err(|_|close_deadline_error())??,
         };
+        let competing_twap = |id: InstrumentId, legs: &[CloseTarget]| {
+            let first = legs.first()?;
+            let exit = if first.side == OrderSide::Buy {
+                OrderSide::Sell
+            } else {
+                OrderSide::Buy
+            };
+            unverified_twaps
+                .contains(&(first.inst.raw_symbol().to_string(), exit))
+                .then(|| {
+                    let residual: Decimal = legs.iter().map(|t| t.qty).sum();
+                    CloseBatchItem {
+                        instrument: id,
+                        outcome: CloseBatchOutcome::Failed(CommandError::new(
+                            "invalid_close_target",
+                            format!("{id}: unverified venue TWAP; residual net={residual}"),
+                        )),
+                    }
+                })
+        };
+        if self.execution.twaps.borrow().has_unclaimed_active() {
+            // A cached conflict is sufficient to refuse an exit, never to
+            // authorize one. Keep the opening gate closed while identity
+            // and price remain unverified. A mixed batch still needs a
+            // recovered account and a fresh venue read before dispatch.
+            let rejected = self
+                .close_targets(scope, None, false)
+                .into_iter()
+                .map(|(id, group)| competing_twap(id, &group.ok()?))
+                .collect::<Option<Vec<_>>>();
+            if let Some(items) = rejected
+                && !items.is_empty()
+            {
+                return Ok(CloseBatchResult::from_items(items));
+            }
+            tokio::select! {
+                biased;
+                () = wait_cancelled(&mut cancel) => return Err(close_disconnected_error()),
+                res = timeout_at(deadline, recover_observations()) => res.map_err(|_|close_deadline_error())??,
+            }
+        }
         let venue = tokio::select! {
             biased;
             () = wait_cancelled(&mut cancel) => return Err(close_disconnected_error()),
@@ -1686,17 +1741,8 @@ impl LiveNodeContext {
                 }
             };
             let Some(first) = legs.first() else { continue };
-            let exit = if first.side == OrderSide::Buy {
-                OrderSide::Sell
-            } else {
-                OrderSide::Buy
-            };
-            if unverified_twaps.contains(&(first.inst.raw_symbol().to_string(), exit)) {
-                let residual: Decimal = legs.iter().map(|leg| leg.qty).sum();
-                items.push(failed(CommandError::new(
-                    "invalid_close_target",
-                    format!("{id}: unverified venue TWAP; residual net={residual}"),
-                )));
+            if let Some(item) = competing_twap(id, &legs) {
+                items.push(item);
                 continue;
             }
             let cached = self.node.cache.borrow().quote(&id).copied();

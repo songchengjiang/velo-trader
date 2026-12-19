@@ -44,6 +44,9 @@ pub(super) struct TwapBook {
     live: HashMap<u64, TwapHold>,
     // A terminal observation alone cannot retire a reservation.
     terminal: HashSet<u64>,
+    // Keep provenance after a hold is retired. Later local submissions
+    // can encounter new external parents alongside old local ones.
+    local_ids: HashSet<u64>,
     // This book belongs to one execution account. The venue ID and
     // immutable plan identity must agree across all reads on that account.
     progress: HashMap<u64, PlanProgress>,
@@ -86,6 +89,8 @@ struct PositionBasis {
 // whether the opening image already contained an older external fill.
 #[derive(Clone)]
 struct LocalBoundary {
+    // Retain the start of the locally anchored stream across submissions.
+    since_ms: u64,
     at_ms: u64,
     net: Decimal,
     external: HashSet<u64>,
@@ -274,7 +279,7 @@ impl PositionBasis {
 
 #[derive(Debug)]
 struct Replay {
-    first_ms: u64,
+    last_ms: u64,
     at_submission: Option<Decimal>,
     net: Decimal,
 }
@@ -382,6 +387,18 @@ impl SliceLedger {
         Ok(replay)
     }
 
+    // A venue timestamp may predate the local send clock. Newly observed
+    // children still constrain the account, even in that case. Historical
+    // copies already identified in ordinary fills are counted by that stream.
+    fn has_new_distinct_child(&self, plans: &[&PlanProgress], ordinary: &OrdinaryFills) -> bool {
+        plans.iter().any(|p| {
+            (p.verified_children..p.highest.slices.len()).any(|i| {
+                let key = FillKey::child(&p.highest, i);
+                self.counts[&key] > ordinary.trades.get(&key).copied().unwrap_or_default()
+            })
+        })
+    }
+
     // A cumulative quantity cannot prove the path between two fills. Check
     // all observed children, including covered ones and other parents, before
     // accepting any new boundary or computing cross-stream overlap.
@@ -396,18 +413,27 @@ impl SliceLedger {
         }
         let mut timeline = BTreeMap::<u64, Vec<(Decimal, Decimal)>>::new();
         let mut copies = HashMap::<_, usize>::new();
+        let mut groups = HashMap::new();
         for &(key, start) in &self.executions {
-            timeline
-                .entry(key.time)
-                .or_default()
-                .push((start, key.signed()));
+            let trades = timeline.entry(key.time).or_default();
+            // Only an independent ordinary trade can join a child at the
+            // same opening. Two children with that opening are ambiguous.
+            if groups
+                .insert((key.time, start, key.side), trades.len())
+                .is_some()
+            {
+                return Err(format!(
+                    "Ambiguous or discontinuous TWAP fills on {coin} at {}",
+                    key.time
+                ));
+            }
+            trades.push((start, key.signed()));
             *copies.entry((key, start)).or_default() += 1;
         }
         let mut matched = HashMap::<_, usize>::new();
-        let first = *timeline.first_key_value().expect("nonempty ledger").0;
-        let mut simultaneous = Decimal::ZERO;
+        let first_child = *timeline.first_key_value().expect("nonempty ledger").0;
         for &(key, start) in &ordinary.executions {
-            if key.time < first {
+            if key.time < first_child && local.is_none_or(|b| key.time < b.at_ms) {
                 continue;
             }
             if let Some(count) = copies.get_mut(&(key, start))
@@ -417,21 +443,18 @@ impl SliceLedger {
                 *matched.entry(key).or_default() += 1;
                 continue;
             }
-            // Distinct same-direction trades can share one millisecond
-            // and opening image. Their sum must still agree with the local
-            // cumulative. Never use this to bridge two child executions.
-            if let [(only, opening)] = self.executions.as_slice()
-                && local.is_some_and(|b| key.time >= b.at_ms)
-                && key.time == only.time
-                && key.side == only.side
-                && start == *opening
+            // Imported independent trades can share a child's millisecond,
+            // direction and opening image. The group's signed endpoint is
+            // the next trade's opening, even on a later replay. Never fold
+            // a conflicting copy, or two different child executions.
+            let trades = timeline.entry(key.time).or_default();
+            if local.is_some_and(|b| key.time >= b.since_ms)
+                && !self.counts.contains_key(&key)
+                && let Some(&index) = groups.get(&(key.time, start, key.side))
             {
-                simultaneous += key.signed();
+                trades[index].1 += key.signed();
             } else {
-                timeline
-                    .entry(key.time)
-                    .or_default()
-                    .push((start, key.signed()));
+                trades.push((start, key.signed()));
             }
         }
 
@@ -449,6 +472,8 @@ impl SliceLedger {
 
         // Across milliseconds the order is fixed. Within a millisecond
         // startPosition -> endPosition must form a single provable path.
+        let first = *timeline.first_key_value().expect("nonempty ledger").0;
+        let last_ms = *timeline.last_key_value().expect("nonempty ledger").0;
         let mut expected = None;
         let mut at_submission = None;
         for (time, trades) in timeline {
@@ -487,9 +512,9 @@ impl SliceLedger {
             }
         }
         Ok(Some(Replay {
-            first_ms: first,
+            last_ms,
             at_submission,
-            net: expected.expect("nonempty ledger") + simultaneous,
+            net: expected.expect("nonempty ledger"),
         }))
     }
 
@@ -527,16 +552,38 @@ impl PlanProgress {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HoldSource {
+    Local,
+    // A first read during close protects openings immediately, without
+    // assigning any of the existing position to the external plan.
+    Observed,
+    // Recovery established an account-level reservation. Its owner is
+    // unknown, so it still competes with exits until terminal verification.
+    Restored,
+}
+
 struct TwapHold {
     order: ProposedRiskOrder,
     coin: String,
     minutes: u32,
     randomize: bool,
     last: Option<VenueTwap>,
-    local: bool,
+    source: HoldSource,
 }
 
 impl TwapHold {
+    fn external(row: VenueTwap, order: ProposedRiskOrder, source: HoldSource) -> Self {
+        Self {
+            order,
+            coin: row.coin.clone(),
+            minutes: row.minutes,
+            randomize: row.randomize,
+            last: Some(row),
+            source,
+        }
+    }
+
     fn matches(&self, row: &VenueTwap) -> bool {
         row.coin == self.coin
             && row.quantity == self.order.quantity
@@ -868,6 +915,99 @@ fn proposed(
 }
 
 impl LiveNodeContext {
+    fn external_reservation(
+        &self,
+        row: &VenueTwap,
+        id: InstrumentId,
+        quote: QuoteTick,
+    ) -> Result<ProposedRiskOrder, CommandError> {
+        let book = self.order_book_freshness(id, Some(quote));
+        check_quote(
+            quote,
+            id,
+            book.now_ns,
+            self.execution
+                .risk_gate
+                .price_freshness_budget()
+                .unwrap_or(Duration::from_secs(10)),
+        )?;
+        let request = VenueTwapRequest {
+            side: row.side,
+            quantity: row.quantity,
+            minutes: row.minutes,
+            randomize: row.randomize,
+            reduce_only: row.reduce_only,
+        };
+        proposed(quote, request)
+    }
+
+    // A protective exit must not require proof of every active parent's
+    // fills. On a held instrument, reserve the entire schedule immediately
+    // from a fresh quote, without marking any fill covered. Ambiguity or
+    // missing prices fall back to the normal blocked recovery path.
+    fn reserve_before_exit(&self) {
+        let Ok(_guard) = self.execution.reconcile_lock.try_lock() else {
+            return;
+        };
+        if self.require_current_account().is_err() || self.is_nuke_in_progress() {
+            return;
+        }
+        let mut book = self.execution.twaps.borrow_mut();
+        if book.pending.is_some() || !book.conflicts.is_empty() {
+            return;
+        }
+        let rows: Vec<_> = book.unclaimed_active().cloned().collect();
+        for row in rows {
+            let Ok(inst) = self.resolve_instrument(&row.coin) else {
+                continue;
+            };
+            let id = inst.id();
+            let net: Decimal = self
+                .node
+                .cache
+                .borrow()
+                .positions_open_refs(None, Some(&id), None, Some(&self.account_id), None)
+                .iter()
+                .map(|p| p.signed_decimal_qty())
+                .sum();
+            // A competing schedule already vetoes this exit. Leave it
+            // unclaimed under the opening block until full recovery.
+            if inst.raw_symbol().as_str() != row.coin
+                || net.is_zero()
+                || (row.executed_quantity < row.quantity
+                    && (row.side == OrderSide::Sell) == net.is_sign_positive())
+            {
+                continue;
+            }
+            let Ok(order) = self
+                .cached_quote(&inst)
+                .and_then(|q| self.external_reservation(&row, id, q))
+            else {
+                continue;
+            };
+            self.execution.risk_gate.restore_native_reservation(&order);
+            book.live.insert(
+                row.twap_id,
+                TwapHold::external(row, order, HoldSource::Observed),
+            );
+        }
+    }
+
+    // A new opening-only hold with no executable remainder cannot
+    // consume exit capacity. Never waive a restored account reservation.
+    pub(super) fn exhausted_observed_twap(&self, cid: ClientOrderId) -> bool {
+        let book = self.execution.twaps.borrow();
+        book.live.iter().any(|(id, hold)| {
+            hold.source == HoldSource::Observed
+                && hold.order.client_order_id == cid
+                && !book.conflicts.contains(id)
+                && book.progress.get(id).is_some_and(|p| {
+                    let row = &p.highest;
+                    row.is_active() && hold.matches(row) && row.executed_quantity == row.quantity
+                })
+        })
+    }
+
     // Native schedules are absent from the ordinary open-order endpoint.
     // Check for an external exit that arrived since the last account sync.
     pub(super) async fn unverified_close_twaps(
@@ -876,7 +1016,27 @@ impl LiveNodeContext {
         if !self.venue.live_execution_enabled || self.venue.adapter.is_none() {
             return Ok(HashSet::new());
         }
-        self.twap_history().await?;
+        self.twap_history(true).await?;
+        // A close can be the very first reader, even when the account is
+        // flat. Resolve a newly discovered hold through the normal account
+        // snapshot before sizing exits. A terminal observation by itself
+        // cannot remove a previously restored hold from close capacity.
+        let reconcile = {
+            let book = self.execution.twaps.borrow();
+            book.live.iter().any(|(id, hold)| {
+                hold.source != HoldSource::Local
+                    && book
+                        .progress
+                        .get(id)
+                        .is_some_and(|p| !p.highest.is_active())
+            })
+        };
+        if reconcile {
+            self.request_twap_sync();
+            self.reconcile_account_recovery_if_needed()
+                .await
+                .map_err(|e| CommandError::new("recovery_in_progress", e))?;
+        }
         let book = self.execution.twaps.borrow();
         if let Some(id) = book.conflicts.iter().next() {
             return Err(invalid(format!("Conflicting TWAP identity {id}")));
@@ -894,7 +1054,7 @@ impl LiveNodeContext {
                     && !book
                         .live
                         .get(&row.twap_id)
-                        .is_some_and(|h| h.local && h.matches(row))
+                        .is_some_and(|h| h.source == HoldSource::Local && h.matches(row))
             })
             .map(|r| (r.coin.clone(), r.side))
             .collect();
@@ -920,7 +1080,7 @@ impl LiveNodeContext {
             })
             .chain(book.pending.iter().map(|p| (&p.hold, Decimal::ZERO)))
             .filter(|(h, _)| {
-                h.local
+                h.source == HoldSource::Local
                     && h.order.instrument_id == id
                     && h.order.side == side
                     && h.order.reduce_only
@@ -956,7 +1116,7 @@ impl LiveNodeContext {
         HistoryRead(self)
     }
 
-    async fn twap_history(&self) -> Result<Vec<VenueTwap>, CommandError> {
+    async fn twap_history(&self, closing: bool) -> Result<Vec<VenueTwap>, CommandError> {
         self.require_live_twap()?;
         let _reading = self.start_history_read();
         let history = venue_query(
@@ -968,6 +1128,10 @@ impl LiveNodeContext {
         )
         .await?;
         self.record_twap_evidence(&history);
+        if closing {
+            self.reserve_before_exit();
+        }
+        self.guard_unclaimed_twaps();
         Ok(history)
     }
 
@@ -1106,7 +1270,7 @@ impl LiveNodeContext {
             ));
         }
         self.require_no_pending_twap()?;
-        let history = self.twap_history().await?;
+        let history = self.twap_history(false).await?;
         self.request_sync_if_changed(&history);
         let before = {
             let book = self.execution.twaps.borrow();
@@ -1156,16 +1320,7 @@ impl LiveNodeContext {
             .map_err(|e| venue_err_to_cmd(e.into()))?;
         // Validate the baseline before reserving risk. The private stream
         // may already have advanced by the time the ACK arrives.
-        let basis = if self
-            .execution
-            .twaps
-            .borrow()
-            .live
-            .values()
-            .any(|h| h.order.instrument_id == inst.id())
-        {
-            None
-        } else {
+        let basis = {
             let cache = self.node.cache.borrow();
             let positions = cache.positions_open_refs(
                 None,
@@ -1197,14 +1352,29 @@ impl LiveNodeContext {
             let symbol = inst.raw_symbol();
             let coin = symbol.as_str();
             let mut children = SliceLedger::default();
-            let prior = book.position_basis.get(coin).and_then(|b| b.local.as_ref());
+            let basis = book.position_basis.get(coin);
+            let prior = basis.and_then(|b| b.local.as_ref());
+            // Re-anchor only after the fresh history and opening gate have
+            // ruled out unverified changes. Concurrent plans must retain the
+            // original reduction proof, including already applied repairs.
+            let owner = if book
+                .live
+                .values()
+                .any(|h| h.order.instrument_id == inst.id())
+            {
+                basis.and_then(|b| b.owner.clone())
+            } else {
+                owner
+            };
+            let at_ms = get_atomic_clock_realtime().get_time_ms();
             let mut local = LocalBoundary {
-                at_ms: get_atomic_clock_realtime().get_time_ms(),
+                since_ms: prior.map_or(at_ms, |b| b.since_ms),
+                at_ms,
                 net,
-                external: prior.map_or_else(HashSet::new, |b| b.external.clone()),
+                external: HashSet::new(),
             };
             for progress in book.progress.values().filter(|p| p.highest.coin == coin) {
-                if prior.is_none() {
+                if !book.local_ids.contains(&progress.highest.twap_id) {
                     local.external.insert(progress.highest.twap_id);
                 }
                 children
@@ -1214,22 +1384,20 @@ impl LiveNodeContext {
             children
                 .verify(coin, &mut ordinary, prior)
                 .map_err(|e| CommandError::new("recovery_in_progress", e))?;
-            Some(PositionBasis {
+            PositionBasis {
                 net,
                 local: Some(local),
                 ordinary,
                 owner,
-            })
+            }
         };
         let risk = self.admit_twap(quote, request, &book)?;
         let cid = risk.client_order_id;
-        if let Some(basis) = basis {
-            self.execution
-                .twaps
-                .borrow_mut()
-                .position_basis
-                .insert(inst.raw_symbol().to_string(), basis);
-        }
+        self.execution
+            .twaps
+            .borrow_mut()
+            .position_basis
+            .insert(inst.raw_symbol().to_string(), basis);
         self.execution.twaps.borrow_mut().pending = Some(PendingTwap {
             hold: TwapHold {
                 order: risk,
@@ -1237,7 +1405,7 @@ impl LiveNodeContext {
                 minutes: args.minutes,
                 randomize: args.randomize,
                 last: None,
-                local: true,
+                source: HoldSource::Local,
             },
             before,
             submitted_ms: get_atomic_clock_realtime().get_time_ms(),
@@ -1297,6 +1465,7 @@ impl LiveNodeContext {
                     "Venue returned an already known TWAP ID",
                 ));
             }
+            book.local_ids.insert(id);
             book.live.insert(id, pending.hold);
             pending.cancel_on_ack
         };
@@ -1348,7 +1517,7 @@ impl LiveNodeContext {
         let matches_market = if let Some(instrument) = local {
             instrument == inst.id()
         } else {
-            let history = self.twap_history().await?;
+            let history = self.twap_history(false).await?;
             self.request_sync_if_changed(&history);
             let row = history.iter().find(|r| r.twap_id == id).ok_or_else(|| {
                 CommandError::new("twap_not_found", "TWAP ID not found on this account")
@@ -1413,14 +1582,25 @@ impl LiveNodeContext {
         }
     }
 
-    // Record before any lookup, scope filter or early return. This cannot
-    // bind, release, submit, cancel or change the opening gate.
+    // Record before any lookup, scope filter, network wait or early return.
+    // Until recovery takes ownership of every active ID, no ordinary opener
+    // can safely rely on the current reservations. Emergency reads already
+    // run under the latch and must keep their account generation intact.
     pub(crate) fn record_twap_evidence(&self, history: &[VenueTwap]) {
         let mut book = self.execution.twaps.borrow_mut();
         let before = book.observation;
         book.observe(history);
         if book.observation != before {
             book.slice_read = None;
+        }
+    }
+
+    pub(crate) fn guard_unclaimed_twaps(&self) {
+        if !self.is_nuke_in_progress()
+            && !self.execution.risk_gate.reconcile_blocking()
+            && self.execution.twaps.borrow().has_unclaimed_active()
+        {
+            self.request_twap_sync();
         }
     }
 
@@ -1508,7 +1688,7 @@ impl LiveNodeContext {
     // which can advance without any change to their history row.
     async fn twap_progress(&self) -> Result<Vec<VenueTwap>, CommandError> {
         let _reading = self.start_history_read();
-        let mut history = self.twap_history().await?;
+        let mut history = self.twap_history(false).await?;
         let generation = self
             .venue
             .connection_gate
@@ -1652,24 +1832,10 @@ impl LiveNodeContext {
                 return Err(invalid("Unresolved native TWAP market"));
             }
             let quote = self.query_venue_quote(&inst).await?;
-            let book = self.order_book_freshness(inst.id(), Some(quote));
-            check_quote(
-                quote,
-                inst.id(),
-                book.now_ns,
-                self.execution
-                    .risk_gate
-                    .price_freshness_budget()
-                    .unwrap_or(Duration::from_secs(10)),
-            )?;
-            let request = VenueTwapRequest {
-                side: row.side,
-                quantity: row.quantity,
-                minutes: row.minutes,
-                randomize: row.randomize,
-                reduce_only: row.reduce_only,
-            };
-            restored.insert(row.twap_id, proposed(quote, request)?);
+            restored.insert(
+                row.twap_id,
+                self.external_reservation(row, inst.id(), quote)?,
+            );
         }
         Ok(TwapSnapshot {
             has_progress: !self.execution.twaps.borrow().progress.is_empty(),
@@ -1933,10 +2099,15 @@ impl LiveNodeContext {
                         }
                         path.net
                     } else {
+                        // A summary-only parent contributes its signed delta
+                        // to cumulative, never a waiver for another child's
+                        // start or end position. Already covered summaries
+                        // contribute zero. A historical prefix must not hide
+                        // a new execution on this side of the boundary.
                         if let Some(path) = replay
-                            && path.first_ms >= anchor.at_ms
-                            && children.missing.is_empty()
                             && path.net != cumulative
+                            && (path.last_ms >= anchor.at_ms
+                                || children.has_new_distinct_child(&plans, &ordinary))
                         {
                             return Err(format!(
                                 "TWAP fill gap on {coin}: replay ends at {}, expected {cumulative}",
@@ -1966,10 +2137,11 @@ impl LiveNodeContext {
                 let Some(proof) = owner.as_mut() else { break };
                 let id = p.highest.twap_id;
                 if !proof.retired.contains(&id)
-                    && !book
-                        .live
-                        .get(&id)
-                        .is_some_and(|h| h.local && h.order.reduce_only && h.matches(&p.highest))
+                    && !book.live.get(&id).is_some_and(|h| {
+                        h.source == HoldSource::Local
+                            && h.order.reduce_only
+                            && h.matches(&p.highest)
+                    })
                 {
                     owner = None;
                     break;
@@ -2028,6 +2200,7 @@ impl LiveNodeContext {
                     randomize: hold.randomize,
                     reduce_only: hold.order.reduce_only,
                 }));
+            book.local_ids.insert(id);
             book.live.insert(id, hold);
         }
         for p in book.progress.values_mut() {
@@ -2044,7 +2217,7 @@ impl LiveNodeContext {
             }
             if !row.is_active() {
                 if let Some(hold) = book.live.remove(&id) {
-                    if hold.local
+                    if hold.source == HoldSource::Local
                         && hold.order.reduce_only
                         && hold.matches(&row)
                         && let Some(proof) = book
@@ -2062,19 +2235,13 @@ impl LiveNodeContext {
                 continue;
             }
             if let Some(hold) = book.live.get_mut(&id) {
+                if hold.source == HoldSource::Observed {
+                    hold.source = HoldSource::Restored;
+                }
                 hold.last = Some(row);
             } else if let Some(order) = snapshot.restored.remove(&id) {
-                book.live.insert(
-                    id,
-                    TwapHold {
-                        order,
-                        coin: row.coin.clone(),
-                        minutes: row.minutes,
-                        randomize: row.randomize,
-                        last: Some(row),
-                        local: false,
-                    },
-                );
+                book.live
+                    .insert(id, TwapHold::external(row, order, HoldSource::Restored));
             }
         }
         // Re-key by the original attempt, including after a cold projection
@@ -2197,7 +2364,7 @@ mod tests {
                 minutes: request.minutes,
                 randomize: request.randomize,
                 last: None,
-                local: true,
+                source: HoldSource::Local,
             },
             before: HashSet::from([7]),
             submitted_ms: 1000,
