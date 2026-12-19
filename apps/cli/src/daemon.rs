@@ -677,6 +677,9 @@ async fn ensure_daemon_started_inner(spec: &StartArgs, strict: bool) -> io::Resu
             && let Some(info) = &info
         {
             check_daemon_compatibility(spec, info)?;
+            #[cfg(test)]
+            #[cfg(windows)]
+            tests::contention::Step::Probed.pause();
         }
         Ok::<_, io::Error>(info)
     };
@@ -721,34 +724,48 @@ type EndpointLock = velo_command::ipc::LocalListener;
 type EndpointLock = File;
 type LaunchLocks = (File, EndpointLock);
 
+enum EndpointAttempt {
+    Acquired(EndpointLock),
+    Retry(Option<io::Error>),
+}
+
 #[cfg(windows)]
-async fn try_endpoint_lock(endpoint: &Endpoint) -> io::Result<Option<EndpointLock>> {
+async fn try_endpoint_lock(endpoint: &Endpoint) -> io::Result<EndpointAttempt> {
     // Reserve only the first instance of a sibling pipe. LocalListener uses
     // the same user SID and AppContainer prefix as the service, even across
     // logon sessions. No client ever needs to connect to the reservation.
     let key = Endpoint::from_raw_name(format!("launch-{}", endpoint.name()))?;
-    let mut retried = false;
-    loop {
-        match EndpointLock::bind(&key) {
-            Ok(lock) => return Ok(Some(lock)),
-            // FILE_FLAG_FIRST_PIPE_INSTANCE reports ACCESS_DENIED on contention.
-            // Retry once if the owner disappeared before the check.
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                if endpoint_in_use(&key).await? {
-                    return Ok(None);
-                }
-                if retried {
-                    return Err(e);
-                }
-                retried = true;
+    resolve_pipe_bind(EndpointLock::bind(&key), endpoint_in_use(&key)).await
+}
+
+#[cfg(windows)]
+async fn resolve_pipe_bind(
+    bound: io::Result<EndpointLock>,
+    in_use: impl Future<Output = io::Result<bool>>,
+) -> io::Result<EndpointAttempt> {
+    use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+    match bound {
+        Ok(lock) => Ok(EndpointAttempt::Acquired(lock)),
+        // FILE_FLAG_FIRST_PIPE_INSTANCE reports ERROR_ACCESS_DENIED on
+        // contention. Any number of successive owners can release between
+        // bind and lookup. Only the outer launch loop may retry or time out.
+        Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
+            #[cfg(test)]
+            tests::contention::Step::Denied.pause();
+            if in_use.await? {
+                Ok(EndpointAttempt::Retry(None))
+            } else {
+                #[cfg(test)]
+                tests::contention::Step::Vacant.pause();
+                Ok(EndpointAttempt::Retry(Some(e)))
             }
-            Err(e) => return Err(e),
         }
+        Err(e) => Err(e),
     }
 }
 
 #[cfg(unix)]
-async fn try_endpoint_lock(endpoint: &Endpoint) -> io::Result<Option<EndpointLock>> {
+async fn try_endpoint_lock(endpoint: &Endpoint) -> io::Result<EndpointAttempt> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     // Mirror ipc/unix.rs::socket_path. Lock a sibling inode so aliases of
     // XDG_RUNTIME_DIR reach the same lock. Never unlink it on release.
@@ -775,8 +792,8 @@ async fn try_endpoint_lock(endpoint: &Endpoint) -> io::Result<Option<EndpointLoc
         &dir.join(format!("{}.launch", endpoint.name())),
     )?;
     match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
-        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Ok(()) => Ok(EndpointAttempt::Acquired(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(EndpointAttempt::Retry(None)),
         Err(std::fs::TryLockError::Error(e)) => Err(e),
     }
 }
@@ -790,27 +807,33 @@ async fn start_under_lock(
     probe: impl AsyncFn() -> io::Result<Option<DaemonInfo>>,
 ) -> io::Result<DaemonInfo> {
     let mut backoff = INITIAL_BACKOFF;
+    let mut unresolved = None;
     let lock = loop {
         if Instant::now() >= deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!(
-                    "Timed out waiting for velod ({}) launch lock",
-                    spec.environment
-                ),
-            ));
+            let mut message = format!(
+                "Timed out waiting for velod ({}) launch lock",
+                spec.environment
+            );
+            if let Some(err) = unresolved {
+                message.push_str(&format!(
+                    " (endpoint pipe bind failed: {err}, no instance at recheck)"
+                ));
+            }
+            return Err(io::Error::new(io::ErrorKind::TimedOut, message));
         }
         // A bound endpoint can still belong to a cancelable launch. Neither
         // an attach nor a spawn may use a probe made outside the lock.
         if let Some(log_lock) =
             try_acquire_daemon_launch_lock_in(data_dir, spec.environment, namespace)?
-            && let Some(endpoint_lock) = try_endpoint_lock(endpoint).await?
         {
-            match probe().await {
-                Ok(Some(info)) => return Ok(info),
-                Ok(None) => break (log_lock, endpoint_lock),
-                Err(e) if transient_probe(&e) => {}
-                Err(e) => return Err(e),
+            match try_endpoint_lock(endpoint).await? {
+                EndpointAttempt::Retry(reason) => unresolved = reason,
+                EndpointAttempt::Acquired(endpoint_lock) => match probe().await {
+                    Ok(Some(info)) => return Ok(info),
+                    Ok(None) => break (log_lock, endpoint_lock),
+                    Err(e) if transient_probe(&e) => unresolved = None,
+                    Err(e) => return Err(e),
+                },
             }
         }
         sleep_until(deadline.min(Instant::now() + backoff)).await;
@@ -1198,13 +1221,20 @@ mod tests {
 
     use super::*;
 
+    async fn endpoint_lock(endpoint: &Endpoint) -> Option<EndpointLock> {
+        match try_endpoint_lock(endpoint).await.unwrap() {
+            EndpointAttempt::Acquired(lock) => Some(lock),
+            EndpointAttempt::Retry(_) => None,
+        }
+    }
+
     async fn finish_backtest(endpoint: &Endpoint, info: &DaemonInfo) {
         use velo_command::jobs::{JobEvent, JobRequest, StreamKind};
         let cwd = velo_data_dir().unwrap();
         std::fs::write(cwd.join("test.ts"), "export default { on_quote() {} }").unwrap();
         let request = JobRequest {
             server_instance_id: info.server_instance_id.clone().unwrap(),
-            session_id: "handoff".into(),
+            session_id: format!("handoff-{}", std::process::id()),
             request_id: 7,
             cwd,
             args: [
@@ -1259,54 +1289,336 @@ mod tests {
         eprintln!("Finished(0), seven frames");
     }
 
+    // Keep the environment and IPC namespace out of the shared test process.
+    fn run_launch_cases(test: &str, variable: &str, cases: &[&str]) {
+        let exe = std::env::current_exe().unwrap();
+        let daemon = exe
+            .ancestors()
+            .find(|dir| {
+                matches!(
+                    dir.file_name().and_then(|s| s.to_str()),
+                    Some("debug" | "release")
+                )
+            })
+            .unwrap()
+            .join(format!("velod{}", std::env::consts::EXE_SUFFIX));
+        assert!(daemon.is_file(), "build velod before testing CLI jobs");
+        let mut failures = Vec::new();
+        for case in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let status = ProcessCommand::new(&exe)
+                .args(["--exact", test, "--nocapture"])
+                .env(variable, case)
+                .env("VELO_DATA_DIR", dir.path())
+                .env(
+                    "VELO_IPC_NAMESPACE",
+                    format!("handoff-{case}-{}", std::process::id()),
+                )
+                .env("VELO_DAEMON_BIN", &daemon)
+                .stdout(Stdio::null())
+                .status()
+                .unwrap();
+            if !status.success() {
+                failures.push(case);
+            }
+        }
+        assert!(failures.is_empty(), "{failures:?}");
+    }
+
+    #[cfg(windows)]
+    pub(super) mod contention {
+        use super::*;
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        pub(in super::super) enum Step {
+            Probed,
+            Denied,
+            Vacant,
+        }
+
+        tokio::task_local! {
+            static BARRIER: Box<dyn Fn(Step)>;
+        }
+
+        impl Step {
+            // Schedule only the scoped caller. Bind, WaitNamedPipe and the
+            // compatibility probe always run against the real private pipes.
+            pub(in super::super) fn pause(self) {
+                let _ = BARRIER.try_with(|pause| pause(self));
+            }
+        }
+
+        const TEST: &str = "daemon::tests::contention::alternating_owners_release_before_lookup";
+        const CASE: &str = "VELO_TEST_CONTENTION_CASE";
+        const OWNER: &str = "VELO_TEST_CONTENTION_OWNER";
+
+        async fn attach(explicit: bool) -> io::Result<DaemonInfo> {
+            if explicit {
+                ensure_daemon_started(&auto_start_spec(Environment::Backtest)).await
+            } else {
+                ensure_daemon_running(Environment::Backtest).await
+            }
+        }
+
+        fn start_owner(name: &str, expected: &DaemonInfo) -> Child {
+            let dir = velo_data_dir().unwrap().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            let mut child = ProcessCommand::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(OWNER, name)
+                .env("VELO_DATA_DIR", &dir)
+                .env(
+                    "VELO_TEST_INSTANCE",
+                    expected.server_instance_id.as_ref().unwrap(),
+                )
+                .env("VELO_TEST_PID", expected.pid.to_string())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + CONTROL_TIMEOUT;
+            while !dir.join("held").exists() {
+                assert!(Instant::now() < deadline && child.try_wait().unwrap().is_none());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            child
+        }
+
+        #[tokio::test]
+        async fn alternating_owners_release_before_lookup() {
+            let Ok(case) = std::env::var(CASE) else {
+                run_launch_cases(TEST, CASE, &["race-auto", "race-explicit"]);
+                return;
+            };
+            let environment = Environment::Backtest;
+            let endpoint = Endpoint::for_environment(environment).unwrap();
+            if let Ok(owner) = std::env::var(OWNER) {
+                let hold = |step| {
+                    if matches!(step, Step::Probed) {
+                        std::fs::write(velo_data_dir().unwrap().join("held"), b"").unwrap();
+                        std::io::stdin().read_exact(&mut [0]).unwrap();
+                    }
+                };
+                let info = BARRIER
+                    .scope(Box::new(hold), attach(owner == "C"))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    info.pid.to_string(),
+                    std::env::var("VELO_TEST_PID").unwrap()
+                );
+                assert_eq!(
+                    info.server_instance_id,
+                    std::env::var("VELO_TEST_INSTANCE").ok()
+                );
+                eprintln!(
+                    "{case}: {owner} released locks, pid={} {:?}",
+                    info.pid, info.server_instance_id
+                );
+                if owner == "A" {
+                    timeout(CONTROL_TIMEOUT, finish_backtest(&endpoint, &info))
+                        .await
+                        .unwrap();
+                }
+                return;
+            }
+
+            let service = attach(false).await.unwrap();
+            eprintln!(
+                "{case}: B pid={} namespace={:?}",
+                std::process::id(),
+                current_ipc_namespace().unwrap()
+            );
+            let owner = Cell::new(Some(start_owner("A", &service)));
+            let misses = Rc::new(Cell::new(0));
+            let count = misses.clone();
+            let expected = service.clone();
+            let schedule = move |step| match step {
+                Step::Denied => {
+                    let mut child = owner.take().expect("expected A or C to hold both locks");
+                    eprintln!("bind denied while owner {} holds both locks", child.id());
+                    child.stdin.take().unwrap().write_all(b"x").unwrap();
+                    assert!(child.wait().unwrap().success());
+                }
+                Step::Vacant => {
+                    count.set(count.get() + 1);
+                    eprintln!("vacant after release #{}", count.get());
+                    if count.get() == 1 {
+                        owner.set(Some(start_owner("C", &expected)));
+                    }
+                }
+                Step::Probed => assert_eq!(count.get(), 2),
+            };
+            let start = Instant::now();
+            let result = BARRIER
+                .scope(Box::new(schedule), attach(case == "race-explicit"))
+                .await;
+            eprintln!(
+                "{case}: B after {:?}, {:?}",
+                start.elapsed(),
+                result.as_ref().map(|v| (v.pid, &v.server_instance_id))
+            );
+            // Stop the private service even if B's job assertion panics.
+            let job = if let Ok(info) = &result {
+                let info = info.clone();
+                tokio::spawn(async move {
+                    timeout(CONTROL_TIMEOUT, finish_backtest(&endpoint, &info))
+                        .await
+                        .unwrap();
+                })
+                .await
+            } else {
+                Ok(())
+            };
+            let _ = run_stop(StopArgs { environment }).await.unwrap();
+            assert_eq!(misses.get(), 2);
+            let info = result.unwrap();
+            job.unwrap();
+            assert_eq!(info.pid, service.pid);
+            assert_eq!(info.server_instance_id, service.server_instance_id);
+        }
+
+        #[tokio::test]
+        async fn repeated_vacancies_share_the_launch_deadline() {
+            let dir = tempfile::tempdir().unwrap();
+            let spec = auto_start_spec(Environment::Backtest);
+            let ns = format!("churn-{}", std::process::id());
+            let endpoint = Endpoint::with_namespace(spec.environment, &ns).unwrap();
+            let key = Endpoint::from_raw_name(format!("launch-{}", endpoint.name())).unwrap();
+            let log_lock =
+                try_acquire_daemon_launch_lock_in(dir.path(), spec.environment, Some(&ns))
+                    .unwrap()
+                    .unwrap();
+            let owner = Cell::new(Some(EndpointLock::bind(&key).unwrap()));
+            let misses = Rc::new(Cell::new(0));
+            let count = misses.clone();
+            let churn = move |step| match step {
+                Step::Denied => drop(owner.take().unwrap()),
+                Step::Vacant => {
+                    count.set(count.get() + 1);
+                    owner.set(Some(EndpointLock::bind(&key).unwrap()));
+                }
+                Step::Probed => unreachable!(),
+            };
+            let start = Instant::now();
+            let budget = Duration::from_millis(650);
+            let deadline = start + budget;
+            let attempt = BARRIER.scope(
+                Box::new(churn),
+                start_under_lock(
+                    &spec,
+                    dir.path(),
+                    Some(&ns),
+                    &endpoint,
+                    deadline,
+                    async || panic!("cannot probe without both locks"),
+                ),
+            );
+            tokio::pin!(attempt);
+            assert!(
+                timeout(Duration::from_millis(100), &mut attempt)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(misses.get(), 0);
+            drop(log_lock);
+            let err = timeout_at(deadline + Duration::from_secs(1), attempt)
+                .await
+                .unwrap()
+                .unwrap_err();
+            eprintln!("{} vacancies in {:?}: {err}", misses.get(), start.elapsed());
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            assert!(Instant::now() >= deadline);
+            let max_attempts = 3 + (budget.as_millis() / MAX_BACKOFF.as_millis()) as usize;
+            assert!(
+                (3..=max_attempts).contains(&misses.get()),
+                "expected backoff"
+            );
+            assert!(err.to_string().contains("no instance at recheck"));
+            assert!(
+                err.to_string()
+                    .contains(&io::Error::from_raw_os_error(5).to_string())
+            );
+        }
+
+        #[tokio::test]
+        async fn access_denied_opening_the_log_lock_is_fatal() {
+            use velo_command::data_dir::daemon_lock_path_in;
+            let dir = tempfile::tempdir().unwrap();
+            let spec = auto_start_spec(Environment::Backtest);
+            let ns = format!("denied-{}", std::process::id());
+            let endpoint = Endpoint::with_namespace(spec.environment, &ns).unwrap();
+            let path = daemon_lock_path_in(dir.path(), spec.environment, Some(&ns)).unwrap();
+            velo_command::data_dir::ensure_private_file(&path).unwrap();
+            let original = path.metadata().unwrap().permissions();
+            let mut read_only = original.clone();
+            read_only.set_readonly(true);
+            std::fs::set_permissions(&path, read_only).unwrap();
+            let result = start_under_lock(
+                &spec,
+                dir.path(),
+                Some(&ns),
+                &endpoint,
+                Instant::now() + CONTROL_TIMEOUT,
+                async || panic!("no probe on a log lock error"),
+            )
+            .await;
+            std::fs::set_permissions(&path, original).unwrap();
+            let err = result.unwrap_err();
+            eprintln!("read-only log lock: {err:?}");
+            assert_eq!(err.raw_os_error(), Some(5));
+        }
+
+        #[tokio::test]
+        async fn only_first_instance_access_denied_may_be_contention() {
+            use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER};
+            let access_denied = ERROR_ACCESS_DENIED as i32;
+            let invalid_parameter = ERROR_INVALID_PARAMETER as i32;
+            for err in [
+                io::Error::new(io::ErrorKind::PermissionDenied, "explicit permission error"),
+                io::Error::from_raw_os_error(invalid_parameter),
+            ] {
+                let expected = err.to_string();
+                let err = resolve_pipe_bind(Err(err), async { panic!("unexpected lookup") })
+                    .await
+                    .err()
+                    .unwrap();
+                assert_eq!(err.to_string(), expected);
+            }
+            for code in [access_denied, invalid_parameter] {
+                let err =
+                    resolve_pipe_bind(Err(io::Error::from_raw_os_error(access_denied)), async {
+                        Err(io::Error::from_raw_os_error(code))
+                    })
+                    .await
+                    .err()
+                    .unwrap();
+                assert_eq!(err.raw_os_error(), Some(code));
+            }
+        }
+    }
+
     #[tokio::test]
     async fn backtest_clients_wait_for_launch_handoff() {
         const CASE: &str = "VELO_TEST_HANDOFF_CASE";
         const PEER: &str = "VELO_TEST_HANDOFF_PEER";
         const TEST: &str = "daemon::tests::backtest_clients_wait_for_launch_handoff";
         let Some(case) = std::env::var_os(CASE) else {
-            // Keep the environment and IPC namespace out of the shared test process.
-            let exe = std::env::current_exe().unwrap();
-            let daemon = exe
-                .ancestors()
-                .find(|dir| {
-                    matches!(
-                        dir.file_name().and_then(|s| s.to_str()),
-                        Some("debug" | "release")
-                    )
-                })
-                .unwrap()
-                .join(format!("velod{}", std::env::consts::EXE_SUFFIX));
-            assert!(daemon.is_file(), "build velod before testing CLI jobs");
-            let mut failures = Vec::new();
-            for case in [
-                "before-cancel",
-                "after-cancel",
-                "before-ready",
-                "after-ready",
-                "auto-cancel",
-                "explicit-cancel",
-                "auto-ready",
-                "explicit-ready",
-            ] {
-                let dir = tempfile::tempdir().unwrap();
-                let status = ProcessCommand::new(&exe)
-                    .args(["--exact", TEST, "--nocapture"])
-                    .env(CASE, case)
-                    .env("VELO_DATA_DIR", dir.path())
-                    .env(
-                        "VELO_IPC_NAMESPACE",
-                        format!("handoff-{case}-{}", std::process::id()),
-                    )
-                    .env("VELO_DAEMON_BIN", &daemon)
-                    .stdout(Stdio::null())
-                    .status()
-                    .unwrap();
-                if !status.success() {
-                    failures.push(case);
-                }
-            }
-            assert!(failures.is_empty(), "{failures:?}");
+            run_launch_cases(
+                TEST,
+                CASE,
+                &[
+                    "before-cancel",
+                    "after-cancel",
+                    "before-ready",
+                    "after-ready",
+                    "auto-cancel",
+                    "explicit-cancel",
+                    "auto-ready",
+                    "explicit-ready",
+                ],
+            );
             return;
         };
         let case = case.to_str().unwrap();
@@ -1317,7 +1629,7 @@ mod tests {
         let ns = current_ipc_namespace().unwrap().unwrap();
         let deadline = Instant::now() + DAEMON_READY_TIMEOUT;
         if std::env::var_os(PEER).is_some() {
-            assert!(try_endpoint_lock(&endpoint).await.unwrap().is_none());
+            assert!(endpoint_lock(&endpoint).await.is_none());
             let start = async {
                 if case.starts_with("auto") {
                     ensure_daemon_running(environment).await
@@ -1508,7 +1820,7 @@ mod tests {
         const CHILD: &str = "VELO_TEST_LOCK_OWNER";
         if let Ok(ns) = std::env::var(CHILD) {
             let endpoint = Endpoint::with_namespace(Environment::Backtest, &ns).unwrap();
-            let _lock = try_endpoint_lock(&endpoint).await.unwrap().unwrap();
+            let _lock = endpoint_lock(&endpoint).await.unwrap();
             std::fs::write(velo_data_dir().unwrap().join("locked"), b"").unwrap();
             // Simulate a crash without running destructors in this private child.
             std::process::exit(0);
@@ -1523,14 +1835,14 @@ mod tests {
             .status().unwrap();
         assert!(status.success() && dir.path().join("locked").exists());
         let endpoint = Endpoint::with_namespace(Environment::Backtest, &ns).unwrap();
-        let lock = try_endpoint_lock(&endpoint).await.unwrap().unwrap();
+        let lock = endpoint_lock(&endpoint).await.unwrap();
         let other = Endpoint::with_namespace(Environment::Paper, &ns).unwrap();
-        assert!(try_endpoint_lock(&other).await.unwrap().is_some());
+        assert!(endpoint_lock(&other).await.is_some());
         let other = Endpoint::with_namespace(Environment::Backtest, &ns.to_uppercase()).unwrap();
-        assert!(try_endpoint_lock(&other).await.unwrap().is_some());
-        assert!(try_endpoint_lock(&endpoint).await.unwrap().is_none());
+        assert!(endpoint_lock(&other).await.is_some());
+        assert!(endpoint_lock(&endpoint).await.is_none());
         std::thread::spawn(move || drop(lock)).join().unwrap();
-        assert!(try_endpoint_lock(&endpoint).await.unwrap().is_some());
+        assert!(endpoint_lock(&endpoint).await.is_some());
     }
 
     #[tokio::test]
@@ -1552,7 +1864,7 @@ mod tests {
             async || {
                 attempts.set(attempts.get() + 1);
                 assert!(acquire().is_none(), "the retry must own the launch lock");
-                assert!(try_endpoint_lock(&endpoint).await.unwrap().is_none());
+                assert!(endpoint_lock(&endpoint).await.is_none());
                 match attempts.get() {
                     1 => Err(io::ErrorKind::UnexpectedEof.into()),
                     2 => Err(io::ErrorKind::ConnectionReset.into()),
