@@ -2,7 +2,7 @@
 //! Park it between calls, including when the local executor switches tasks.
 use crate::{
     allocator::BufferBudget,
-    guard::{GuardFault, RuntimeGuard, RuntimeGuardConfig},
+    guard::{GuardFault, RuntimeGuard, RuntimeGuardConfig, WatchdogScope},
 };
 use deno_core::{JsRuntime, OpState, v8};
 use std::{
@@ -43,7 +43,9 @@ impl Drop for EnterGuard<'_> {
 struct ScopedCall<'a, F> {
     isolate: &'a v8::Isolate,
     inner: Pin<&'a mut Option<F>>,
-    watchdog: Option<(&'a mut RuntimeGuard, u64)>,
+    // Rust drops fields after ScopedCall::drop and its local EnterGuard,
+    // even when dropping a cancelled future unwinds through Pin::set.
+    _watchdog: Option<WatchdogScope<'a>>,
 }
 
 impl<F> Drop for ScopedCall<'_, F> {
@@ -51,9 +53,6 @@ impl<F> Drop for ScopedCall<'_, F> {
         if self.inner.is_some() {
             let _entry = EnterGuard::new(self.isolate);
             self.inner.set(None);
-        }
-        if let Some((guard, token)) = self.watchdog.take() {
-            guard.leave(token);
         }
     }
 }
@@ -131,14 +130,13 @@ impl GuardedJsRuntime {
             let mut call = ScopedCall {
                 isolate: &isolate,
                 inner,
-                watchdog: self.guard.as_mut().map(|g| {
+                _watchdog: self.guard.as_mut().map(|g| {
                     let timeout = if start {
                         g.start_timeout()
                     } else {
                         g.callback_timeout()
                     };
-                    let token = g.enter(timeout);
-                    (g, token)
+                    g.enter(timeout)
                 }),
             };
             poll_fn(|cx| {
@@ -206,6 +204,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelling_with_a_panicking_destructor_disarms_the_watchdog() {
+        struct PanicOnDrop;
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                panic!("synthetic cancellation panic");
+            }
+        }
+
+        let mut rt = runtime();
+        let sentinel = v8::Isolate::new(Default::default());
+        let mut call = Box::pin(rt.run(false, async |_| {
+            let _local = PanicOnDrop;
+            pending::<()>().await;
+            Ok(())
+        }));
+        assert!(
+            call.as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        let panic = catch_unwind(AssertUnwindSafe(|| drop(call))).unwrap_err();
+        assert_eq!(
+            panic.downcast_ref::<&str>(),
+            Some(&"synthetic cancellation panic")
+        );
+        drop(sentinel); // OwnedIsolate checks that the previous isolate is current again.
+        assert_eq!(rt.guard.as_ref().unwrap().watchdog_generation(), 2);
+        rt.run(false, async |js| {
+            js.execute_script("test", "42").unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(rt.guard.as_ref().unwrap().watchdog_generation(), 4);
+    }
+
+    #[tokio::test]
     async fn pending_cancel_panic_and_error_restore_the_previous_isolate() {
         let mut a = runtime();
         let mut b = runtime();
@@ -230,14 +265,21 @@ mod tests {
             })
             .await
             .unwrap();
+            assert!(
+                wait.as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
             drop(sentinel);
         }
+        assert_eq!(a.guard.as_ref().unwrap().watchdog_generation(), 2);
         let sentinel = v8::Isolate::new(Default::default());
         let panic = catch_unwind(AssertUnwindSafe(|| {
             let mut call = pin!(a.run::<()>(false, async |_js| panic!("test unwind")));
             let _ = call.as_mut().poll(&mut Context::from_waker(Waker::noop()));
         }));
         assert!(panic.is_err());
+        assert_eq!(a.guard.as_ref().unwrap().watchdog_generation(), 4);
         assert!(
             a.run::<()>(false, async |_| Err("test error".into()))
                 .await

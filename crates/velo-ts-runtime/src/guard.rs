@@ -301,6 +301,18 @@ pub(crate) struct RuntimeGuard {
     fault: Option<GuardFault>,
 }
 
+#[must_use = "dropping the scope disarms the watchdog"]
+pub(crate) struct WatchdogScope<'a> {
+    guard: &'a mut RuntimeGuard,
+    generation: u64,
+}
+
+impl Drop for WatchdogScope<'_> {
+    fn drop(&mut self) {
+        self.guard.leave(self.generation);
+    }
+}
+
 impl RuntimeGuard {
     pub(crate) fn install(
         isolate: &mut v8::OwnedIsolate,
@@ -362,12 +374,23 @@ impl RuntimeGuard {
     }
 
     #[inline]
-    pub(crate) fn enter(&mut self, timeout: Duration) -> u64 {
-        self.watchdog.enter(timeout)
+    pub(crate) fn enter(&mut self, timeout: Duration) -> WatchdogScope<'_> {
+        WatchdogScope {
+            generation: self.watchdog.enter(timeout),
+            guard: self,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn watchdog_generation(&self) -> u64 {
+        self.watchdog
+            .shared
+            .active_generation
+            .load(Ordering::Acquire)
     }
 
     #[inline]
-    pub(crate) fn leave(&mut self, active_gen: u64) -> Option<GuardFault> {
+    fn leave(&mut self, active_gen: u64) {
         let watchdog_fault = self.watchdog.leave(active_gen);
         let fault = if self.oom.is_oom() {
             Some(GuardFault::OutOfMemory)
@@ -377,7 +400,6 @@ impl RuntimeGuard {
         if let Some(f) = fault {
             self.fault = Some(f);
         }
-        fault
     }
 
     /// Shuts down watchdog thread and unregisters V8 near-heap-limit callback before `JsRuntime` drops.

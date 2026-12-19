@@ -43,6 +43,7 @@
   const isArray = Array.isArray;
   const arrayIncludes = Array.prototype.includes;
   const arrayPush = Array.prototype.push;
+  const stringTrim = String.prototype.trim;
   const stringSlice = String.prototype.slice;
   const stringify = JSON.stringify;
   const isFiniteNumber = Number.isFinite;
@@ -261,7 +262,7 @@
   function resolveTargetIdx(options, trading, required = false) {
     if (options === undefined) return resolveInstrumentIdx(undefined, trading, required);
     const explicit = hasOwn(options, "instrument");
-    if ("instrument" in options && !explicit) {
+    if (!explicit && "instrument" in options) {
       throw new ErrorType("Inherited instrument is invalid");
     }
     return resolveInstrumentIdx(explicit ? options.instrument : undefined, trading, required);
@@ -323,24 +324,22 @@
   const maxLogLines = 16;
   const maxLogLength = 512;
 
+  // Trade fields can be getters that submit nested trades. Return the checked
+  // primitive so flags, sizing and encoding never need a second property read.
   function validateInteger(value, label) {
     if (value !== undefined && value !== null && (!isSafeInteger(value) || value < 0)) {
       throw new ErrorType(`Strategy ${label} must be a non-negative safe integer`);
     }
+    return value;
   }
 
   function validateDecimalInput(value, label, required = false) {
     if (value === undefined || value === null) {
       if (required) throw new ErrorType(`Strategy trade ${label} is required`);
-      return;
-    }
-    if (typeof value === "number") {
-      if (!isFiniteNumber(value)) throw new ErrorType(`Invalid strategy trade ${label}`);
-      return;
-    }
-    if (typeof value !== "string") {
+    } else if (typeof value !== "string" && !isFiniteNumber(value)) {
       throw new ErrorType(`Invalid strategy trade ${label}`);
     }
+    return value;
   }
 
   function commandError(error) {
@@ -757,22 +756,22 @@
         "strategy trade option",
       );
       const idx = resolveTargetIdx(options, true);
-      validateDecimalInput(options.amount, "amount", true);
-      validateDecimalInput(options.sl, "sl");
-      validateDecimalInput(options.tp, "tp");
-      validateInteger(options.slippage_bps, "trade slippage_bps");
-      validateInteger(options.ttl_ms, "trade ttl_ms");
+      const amount = validateDecimalInput(options.amount, "amount", true);
+      const sl = validateDecimalInput(options.sl, "sl");
+      const tp = validateDecimalInput(options.tp, "tp");
+      const slippage = validateInteger(options.slippage_bps, "trade slippage_bps");
+      const ttl = validateInteger(options.ttl_ms, "trade ttl_ms");
       const cloid = nextCloid();
       const frame = new TradeFrame(1, idx, cloid); // TRADE_TAG_MARKET
       frame.u8(encSide(options.side));
-      const hasSlip = options.slippage_bps !== undefined;
-      const hasTtl = options.ttl_ms !== undefined;
+      const hasSlip = slippage !== undefined;
+      const hasTtl = ttl !== undefined;
       frame.u8((options.reduce_only ? 1 : 0) | (hasSlip ? 2 : 0) | (hasTtl ? 4 : 0));
-      if (hasSlip) frame.u32(options.slippage_bps);
-      if (hasTtl) frame.u64(options.ttl_ms);
-      frame.str(options.amount);
-      frame.optStr(options.sl);
-      frame.optStr(options.tp);
+      if (hasSlip) frame.u32(slippage);
+      if (hasTtl) frame.u64(ttl);
+      frame.str(amount);
+      frame.optStr(sl);
+      frame.optStr(tp);
       return frame.submit();
     }
 
@@ -785,22 +784,22 @@
         "strategy trade option",
       );
       const idx = resolveTargetIdx(options, true);
-      validateDecimalInput(options.amount, "amount", true);
-      validateDecimalInput(options.price, "price", true);
-      validateDecimalInput(options.sl, "sl");
-      validateDecimalInput(options.tp, "tp");
-      validateInteger(options.ttl_ms, "trade ttl_ms");
+      const amount = validateDecimalInput(options.amount, "amount", true);
+      const price = validateDecimalInput(options.price, "price", true);
+      const sl = validateDecimalInput(options.sl, "sl");
+      const tp = validateDecimalInput(options.tp, "tp");
+      const ttl = validateInteger(options.ttl_ms, "trade ttl_ms");
       const cloid = nextCloid();
       const frame = new TradeFrame(2, idx, cloid); // TRADE_TAG_LIMIT
       frame.u8(encSide(options.side));
       frame.u8(encTif(options.tif));
-      const hasTtl = options.ttl_ms !== undefined;
+      const hasTtl = ttl !== undefined;
       frame.u8((options.reduce_only ? 1 : 0) | (hasTtl ? 2 : 0));
-      if (hasTtl) frame.u64(options.ttl_ms);
-      frame.str(options.amount);
-      frame.str(options.price);
-      frame.optStr(options.sl);
-      frame.optStr(options.tp);
+      if (hasTtl) frame.u64(ttl);
+      frame.str(amount);
+      frame.str(price);
+      frame.optStr(sl);
+      frame.optStr(tp);
       return frame.submit();
     }
 
@@ -813,23 +812,23 @@
         "strategy trade option",
       );
       const idx = resolveTargetIdx(options, true);
-      validateDecimalInput(options.amount, "amount", requireAmount);
-      validateDecimalInput(options.trigger, "trigger", true);
-      validateDecimalInput(options.limit_price, "limit_price");
-      validateInteger(options.ttl_ms, "trade ttl_ms");
+      const amount = validateDecimalInput(options.amount, "amount", requireAmount);
+      const trigger = validateDecimalInput(options.trigger, "trigger", true);
+      const limitPrice = validateDecimalInput(options.limit_price, "limit_price");
+      const ttl = validateInteger(options.ttl_ms, "trade ttl_ms");
       const cloid = nextCloid();
       const frame = new TradeFrame(tag, idx, cloid);
       frame.u8(encSide(options.side));
-      const hasTtl = options.ttl_ms !== undefined;
+      const hasTtl = ttl !== undefined;
       frame.u8((options.reduce_only ? 1 : 0) | (hasTtl ? 2 : 0));
-      if (hasTtl) frame.u64(options.ttl_ms);
+      if (hasTtl) frame.u64(ttl);
       if (requireAmount) {
-        frame.str(options.amount);
+        frame.str(amount);
       } else {
-        frame.optStr(options.amount);
+        frame.optStr(amount);
       }
-      frame.str(options.trigger);
-      frame.optStr(options.limit_price);
+      frame.str(trigger);
+      frame.optStr(limitPrice);
       return frame.submit();
     }
 
@@ -838,12 +837,13 @@
       requireObject(options, "Strategy cancel options");
       checkUnknownKeys(options, ["instrument", "order_id"], "strategy trade option");
       const idx = resolveTargetIdx(options, true);
-      if (typeof options.order_id !== "string" || options.order_id.length === 0) {
+      const orderId = options.order_id;
+      if (typeof orderId !== "string" || orderId.length === 0) {
         throw new ErrorType("Strategy cancel requires order_id");
       }
       const cloid = nextCloid();
       const frame = new TradeFrame(5, idx, cloid); // TRADE_TAG_CANCEL
-      frame.str(options.order_id);
+      frame.str(orderId);
       return frame.submit();
     }
 
@@ -861,10 +861,11 @@
       const frame = new TradeFrame(6, idx, cloid); // TRADE_TAG_BATCH_CANCEL
       frame.u16(count);
       for (let i = 0; i < count; i++) {
-        if (typeof oids[i] !== "string" || oids[i].length === 0) {
+        const orderId = oids[i];
+        if (typeof orderId !== "string" || orderId.length === 0) {
           throw new ErrorType(`Invalid order_ids[${i}]`);
         }
-        frame.str(oids[i]);
+        frame.str(orderId);
       }
       return frame.submit();
     }
@@ -874,20 +875,21 @@
       requireObject(options, "Strategy amend options");
       checkUnknownKeys(options, ["instrument", "order_id", "price", "amount", "ttl_ms"], "strategy trade option");
       const idx = resolveTargetIdx(options, true);
-      if (typeof options.order_id !== "string" || options.order_id.length === 0) {
+      const orderId = options.order_id;
+      if (typeof orderId !== "string" || orderId.length === 0) {
         throw new ErrorType("Strategy amend requires order_id");
       }
-      validateDecimalInput(options.price, "price");
-      validateDecimalInput(options.amount, "amount");
-      validateInteger(options.ttl_ms, "trade ttl_ms");
+      const price = validateDecimalInput(options.price, "price");
+      const amount = validateDecimalInput(options.amount, "amount");
+      const ttl = validateInteger(options.ttl_ms, "trade ttl_ms");
       const cloid = nextCloid();
       const frame = new TradeFrame(7, idx, cloid); // TRADE_TAG_AMEND
-      const hasTtl = options.ttl_ms !== undefined;
+      const hasTtl = ttl !== undefined;
       frame.u8(hasTtl ? 1 : 0);
-      if (hasTtl) frame.u64(options.ttl_ms);
-      frame.str(options.order_id);
-      frame.optStr(options.price);
-      frame.optStr(options.amount);
+      if (hasTtl) frame.u64(ttl);
+      frame.str(orderId);
+      frame.optStr(price);
+      frame.optStr(amount);
       return frame.submit();
     }
 
@@ -901,25 +903,26 @@
       if (!isSafeInteger(count) || count < 1 || count > 50) {
         throw new ErrorType("Strategy batchModify requires 1 to 50 legs");
       }
-      validateInteger(options.ttl_ms, "trade ttl_ms");
+      const ttl = validateInteger(options.ttl_ms, "trade ttl_ms");
       const cloid = nextCloid();
       const frame = new TradeFrame(8, idx, cloid); // TRADE_TAG_BATCH_MODIFY
-      const hasTtl = options.ttl_ms !== undefined;
+      const hasTtl = ttl !== undefined;
       frame.u8(hasTtl ? 1 : 0);
-      if (hasTtl) frame.u64(options.ttl_ms);
+      if (hasTtl) frame.u64(ttl);
       frame.u16(count);
       for (let i = 0; i < count; i++) {
         const leg = modifies[i];
         requireObject(leg, `batchModify[${i}]`);
         checkUnknownKeys(leg, ["order_id", "price", "amount"], "batchModify leg option");
-        if (typeof leg.order_id !== "string" || leg.order_id.length === 0) {
+        const orderId = leg.order_id;
+        if (typeof orderId !== "string" || orderId.length === 0) {
           throw new ErrorType(`batchModify[${i}] requires order_id`);
         }
-        validateDecimalInput(leg.price, "price");
-        validateDecimalInput(leg.amount, "amount");
-        frame.str(leg.order_id);
-        frame.optStr(leg.price);
-        frame.optStr(leg.amount);
+        const price = validateDecimalInput(leg.price, "price");
+        const amount = validateDecimalInput(leg.amount, "amount");
+        frame.str(orderId);
+        frame.optStr(price);
+        frame.optStr(amount);
       }
       return frame.submit();
     }
@@ -947,14 +950,14 @@
       requireObject(options, "Strategy close options");
       checkUnknownKeys(options, ["instrument", "amount", "ttl_ms"], "strategy trade option");
       const idx = resolveTargetIdx(options, true);
-      validateDecimalInput(options.amount, "amount");
-      validateInteger(options.ttl_ms, "trade ttl_ms");
+      const amount = validateDecimalInput(options.amount, "amount");
+      const ttl = validateInteger(options.ttl_ms, "trade ttl_ms");
       const cloid = nextCloid();
       const frame = new TradeFrame(11, idx, cloid); // TRADE_TAG_CLOSE
-      const hasTtl = options.ttl_ms !== undefined;
+      const hasTtl = ttl !== undefined;
       frame.u8(hasTtl ? 1 : 0);
-      if (hasTtl) frame.u64(options.ttl_ms);
-      frame.optStr(options.amount);
+      if (hasTtl) frame.u64(ttl);
+      frame.optStr(amount);
       return frame.submit();
     }
 
@@ -968,12 +971,12 @@
         throw new ErrorType("Strategy batch trade requires 1 to 50 orders");
       }
       const idx = resolveTargetIdx(options, true);
-      validateInteger(options.ttl_ms, "trade ttl_ms");
+      const ttl = validateInteger(options.ttl_ms, "trade ttl_ms");
       const cloid = nextCloid();
       const frame = new TradeFrame(12, idx, cloid); // TRADE_TAG_BATCH
-      const hasTtl = options.ttl_ms !== undefined;
+      const hasTtl = ttl !== undefined;
       frame.u8(hasTtl ? 1 : 0);
-      if (hasTtl) frame.u64(options.ttl_ms);
+      if (hasTtl) frame.u64(ttl);
       frame.u16(count);
       for (let i = 0; i < count; i++) {
         const item = rawOrders[i];
@@ -984,41 +987,42 @@
         const kind = item.kind;
         if (kind === "market") {
           checkUnknownKeys(item, ["kind", "instrument", "side", "amount", "slippage_bps", "reduce_only"], "strategy batch order option");
-          validateInteger(item.slippage_bps, "batch trade slippage_bps");
-          if (item.slippage_bps !== undefined && item.slippage_bps > 10000) {
+          const slippage = validateInteger(item.slippage_bps, "batch trade slippage_bps");
+          const hasSlip = slippage !== undefined;
+          if (hasSlip && slippage > 10000) {
             throw new ErrorType("batch trade slippage_bps must be between 0 and 10000");
           }
-          validateDecimalInput(item.amount, "amount", true);
+          const amount = validateDecimalInput(item.amount, "amount", true);
           frame.u8(1);
           frame.u8(encSide(item.side));
-          const hasSlip = item.slippage_bps !== undefined;
           frame.u8((item.reduce_only ? 1 : 0) | (hasSlip ? 2 : 0));
-          if (hasSlip) frame.u32(item.slippage_bps);
-          frame.str(item.amount);
+          if (hasSlip) frame.u32(slippage);
+          frame.str(amount);
         } else if (kind === "limit") {
           checkUnknownKeys(item, ["kind", "instrument", "side", "amount", "price", "tif", "reduce_only"], "strategy batch order option");
-          validateDecimalInput(item.amount, "amount", true);
-          validateDecimalInput(item.price, "price", true);
+          const amount = validateDecimalInput(item.amount, "amount", true);
+          const price = validateDecimalInput(item.price, "price", true);
           frame.u8(2);
           frame.u8(encSide(item.side));
           frame.u8(encTif(item.tif));
           frame.u8(item.reduce_only ? 1 : 0);
-          frame.str(item.amount);
-          frame.str(item.price);
+          frame.str(amount);
+          frame.str(price);
         } else if (kind === "stop" || kind === "take") {
           checkUnknownKeys(item, ["kind", "instrument", "side", "amount", "trigger", "limit_price", "reduce_only"], "strategy batch order option");
-          if (item.amount === undefined || String(item.amount).trim() === "") {
+          const amount = item.amount;
+          if (amount === undefined || (typeof amount === "string" && apply(stringTrim, amount, []) === "")) {
             throw new ErrorType(`Strategy batch ${kind} order requires an explicit amount`);
           }
-          validateDecimalInput(item.amount, "amount", true);
-          validateDecimalInput(item.trigger, "trigger", true);
-          validateDecimalInput(item.limit_price, "limit_price");
+          validateDecimalInput(amount, "amount", true);
+          const trigger = validateDecimalInput(item.trigger, "trigger", true);
+          const limitPrice = validateDecimalInput(item.limit_price, "limit_price");
           frame.u8(kind === "stop" ? 3 : 4);
           frame.u8(encSide(item.side));
           frame.u8(item.reduce_only ? 1 : 0);
-          frame.str(item.amount);
-          frame.str(item.trigger);
-          frame.optStr(item.limit_price);
+          frame.str(amount);
+          frame.str(trigger);
+          frame.optStr(limitPrice);
         } else {
           throw new ErrorType(`Invalid strategy batch order kind: ${String(kind)}`);
         }

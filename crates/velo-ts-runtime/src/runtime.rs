@@ -2148,6 +2148,134 @@ export default defineStrategy({
     }
 
     #[tokio::test]
+    async fn threaded_cancel_reads_the_id_once_and_delivers_the_nested_trade_first() {
+        use crate::driver::spawn_strategy;
+        use velo_command::strategy_step::{StepReply, StepRequest};
+
+        async fn start(options: &str) -> Vec<StrategyTradeAction> {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("nested.ts");
+            let source = r#"
+                export default { on_start(ctx) {
+                    let reads = 0;
+                    function nextId() {
+                        ctx.trade.market({ side: "BUY", amount: 1 });
+                        return ["first", "second", "third"][reads++];
+                    }
+                    ctx.trade.cancel(OPTIONS);
+                    ctx.log(String(reads));
+                } };
+            "#
+            .replace("OPTIONS", options);
+            std::fs::write(&path, source).unwrap();
+            let mut driver = spawn_strategy(&path, None, 8).await.unwrap().driver;
+            let mut session = Session::all(InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"));
+            session.session_id = 1;
+            let request = StepRequest::Start {
+                session,
+                market: Default::default(),
+                bar_type: None,
+                indicator_bars: BTreeMap::new(),
+                bar_type_table: vec![],
+                initial_params: BTreeMap::new(),
+            };
+            driver.send(request, 1, 1).unwrap();
+            let reply = driver.receive().await.unwrap();
+            driver.cancel();
+            driver.exit.await.unwrap().unwrap();
+            let StepReply::StepDone { trades, logs } = reply else {
+                panic!("expected StepDone, got {reply:?}");
+            };
+            assert_eq!(logs, ["1"]);
+            trades
+        }
+
+        let plain = start("{ order_id: nextId() }").await;
+        let getter = start("{ get order_id() { return nextId(); } }").await;
+        assert_eq!(getter, plain);
+        assert_eq!(getter.len(), 2);
+        assert!(matches!(getter[0].trade, StrategyTrade::Market { .. }));
+        assert!(
+            matches!(&getter[1].trade, StrategyTrade::Cancel { order_id, .. } if order_id == "first")
+        );
+    }
+
+    #[tokio::test]
+    async fn trade_inputs_read_only_the_required_fields_once_including_batch_legs() {
+        let source = r#"
+            export default { on_start({ trade }) {
+                // Include array lengths and indices. Unexpected keys catch eager
+                // reads of unrelated fields even when their values are absent.
+                const pending = [];
+                function once(obj) {
+                    const keys = new Set(Reflect.ownKeys(obj));
+                    pending.push(keys);
+                    return new Proxy(obj, { get(target, key) {
+                        if (!keys.delete(key)) throw Error("unexpected read: " + String(key));
+                        return target[key];
+                    }});
+                }
+                const instrument = "BTC-USD-PERP.HYPERLIQUID";
+                const base = { instrument, side: "BUY", amount: 1, reduce_only: false };
+                const trigger = { ...base, trigger: "2", limit_price: "3" };
+                const limit = { ...base, price: "4", tif: "gtc" };
+                const market = { ...base, slippage_bps: 5 };
+                const extra = { sl: "1", tp: 2, ttl_ms: 3 };
+                const leg = { order_id: "modify", amount: "5", price: 6 };
+                trade.market(once({ ...market, ...extra }));
+                trade.limit(once({ ...limit, ...extra }));
+                trade.stop(once({ ...trigger, ttl_ms: 7 }));
+                trade.take(once({ ...trigger, ttl_ms: 8 }));
+                trade.amend(once({ ...leg, instrument, ttl_ms: 9 }));
+                trade.batchModify(once({ instrument, ttl_ms: 10, modifies: once([once(leg)]) }));
+                trade.batch(once({ instrument, ttl_ms: 11, orders: once([
+                    once({ ...market, kind: "market" }), once({ ...limit, kind: "limit" }),
+                    once({ ...trigger, kind: "stop" }), once({ ...trigger, kind: "take" }),
+                ]) }));
+                trade.batchCancel(once({ instrument, order_ids: once(["a", "b"]) }));
+                trade.cancelAll(once({ instrument }));
+                trade.cancelAll(once({ all_owned: true }));
+                trade.close(once({ instrument, amount: 1, ttl_ms: 12 }));
+                // A rejected input must not touch later getters or submit a partial frame.
+                const unexpected = () => { throw Error("eager read"); };
+                try {
+                    trade.market({ amount: false, get sl() { unexpected(); } });
+                    throw Error("invalid amount accepted");
+                } catch (e) { if (!/Invalid strategy trade amount/.test(e.message)) throw e; }
+                try {
+                    trade.batchModify({ modifies: [leg, { order_id: "", get price() { unexpected(); } }] });
+                    throw Error("empty ID accepted");
+                } catch (e) { if (!/requires order_id/.test(e.message)) throw e; }
+                trade.cancel(once({ instrument, order_id: "after" }));
+                for (const keys of pending) {
+                    if (keys.size) throw Error("unread fields: " + [...keys].join(","));
+                }
+            } };
+        "#;
+        let channel = Rc::new(RefCell::new(TestChannel::default()));
+        let (mut rt, _, _) =
+            TsStrategyCore::new(Path::new("fields.ts"), source, Some(channel.clone()), None)
+                .await
+                .unwrap();
+        let btc = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        rt.start(btc, None, BTreeMap::new()).await.unwrap();
+        let trades = &channel.borrow().trades;
+        assert_eq!(trades.len(), 12);
+        assert!(
+            matches!(&trades[4].trade, StrategyTrade::Amend { order_id, .. } if order_id == "modify")
+        );
+        assert!(
+            matches!(&trades[5].trade, StrategyTrade::BatchModify { modifies, .. } if modifies[0].order_id == "modify")
+        );
+        assert!(
+            matches!(&trades[6].trade, StrategyTrade::Batch { orders, .. } if orders.len() == 4)
+        );
+        assert!(
+            matches!(&trades[11].trade, StrategyTrade::Cancel { order_id, .. } if order_id == "after")
+        );
+    }
+
+    #[tokio::test]
     async fn trade_frame_preflight_is_exact_and_host_views_work_at_full_budget() {
         let source = r#"
             globalThis.held = new Uint8Array(4096);
@@ -2177,10 +2305,9 @@ export default defineStrategy({
                     DataView.prototype.setUint16 = fail;
                     Uint8Array.prototype.subarray = fail;
                     String.prototype.codePointAt = fail;
-                    let seen = false;
                     const ids = ["head", "tail"];
                     Object.defineProperty(ids, "1", { get() {
-                        if (!seen) { seen = true; cancel("nested"); }
+                        cancel("nested");
                         return "tail";
                     }});
                     ctx.trade.batchCancel({ order_ids: ids });
