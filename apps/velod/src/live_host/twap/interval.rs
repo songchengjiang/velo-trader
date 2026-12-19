@@ -1,0 +1,450 @@
+use super::*;
+
+pub(super) struct PositionBasis {
+    pub(super) net: Decimal,
+    // Cumulative signed fills, keyed by local order, at the same boundary as net.
+    pub(super) ordinary: OrdinaryFills,
+    pub(super) local: Option<LocalBoundary>,
+    pub(super) folded: Option<FoldedCuts>,
+    pub(super) owner: Option<ReductionOwner>,
+}
+
+// A send anchors subsequent changes. An earlier parent (including a
+// locally acknowledged one) may already be in the new account image.
+#[derive(Clone)]
+pub(super) struct LocalBoundary {
+    pub(super) submissions: Vec<Submission>,
+    pub(super) earlier: HashSet<u64>,
+    pub(super) intervals: Vec<CoveredInterval>,
+}
+
+// A local net separates two portions of the execution path. Covered
+// intervals are ordered by verification, not by a parent's start clock.
+#[derive(Clone, Copy)]
+pub(super) struct Submission {
+    pub(super) at_ms: u64,
+    pub(super) net: Decimal,
+    pub(super) cuts: usize,
+    pub(super) ordinary_tip: Option<(FillKey, Decimal)>,
+}
+
+impl LocalBoundary {
+    pub(super) fn latest(&self) -> &Submission {
+        self.submissions.last().expect("local submission")
+    }
+}
+
+// A one-way change independently confirmed by two account images.
+// Keep the exact part of each parent's cumulative quantity at this cut.
+// One parent may contribute to several cuts, and vice versa.
+#[derive(Clone)]
+pub(super) struct CoveredPart {
+    pub(super) id: u64,
+    pub(super) started_ms: u64,
+    pub(super) before: Decimal,
+    pub(super) quantity: Decimal,
+}
+
+#[derive(Clone)]
+pub(super) struct CoveredInterval {
+    pub(super) after_ms: Option<u64>,
+    // The first cut after a submission may start at a net that already
+    // includes earlier executions missing from the then-visible history.
+    pub(super) predecessors: HashSet<u64>,
+    pub(super) submitted_ms: u64,
+    pub(super) parents: Vec<CoveredPart>,
+    pub(super) from: Decimal,
+    pub(super) to: Decimal,
+}
+
+impl CoveredInterval {
+    // Build a candidate cut only from a one-way, summary-only movement.
+    // Older detail in the same read must reconstruct the previous image.
+    // This is committed only after comparing the proposed end with the
+    // independent account snapshot.
+    pub(super) fn propose(
+        basis: &PositionBasis,
+        anchor: &LocalBoundary,
+        plans: &[&PlanProgress],
+        ordinary: &OrdinaryFills,
+        current: &[(FillKey, Decimal)],
+        ordinary_delta: Decimal,
+        replay: Option<&Replay>,
+    ) -> Option<Self> {
+        let movement: Decimal = current.iter().map(|(key, _)| key.signed()).sum();
+        let from = basis.net + movement;
+        let submission = anchor.latest();
+        let mut parents = Vec::new();
+        let mut total = Decimal::ZERO;
+        let mut prefix = Decimal::ZERO;
+        for plan in plans.iter().filter(|p| !p.delta().is_zero()) {
+            let row = &plan.highest;
+            if !row.slices.is_empty() {
+                // A delayed earlier parent can have been in the submission
+                // image even if the next summary was delivered alongside it.
+                let path = replay?;
+                if !anchor.earlier.contains(&row.twap_id)
+                    || row
+                        .slices
+                        .iter()
+                        .any(|child| child.time >= submission.at_ms)
+                    || path.prefix.is_err()
+                    || path.net != from
+                {
+                    return None;
+                }
+                prefix += plan.delta();
+                continue;
+            }
+            // Creation is a lower bound, not the execution time. The gap
+            // proof below must leave the entire one-way change unused
+            // before this candidate can be saved as a separate interval.
+            if !total.is_zero() && plan.delta().is_sign_positive() != total.is_sign_positive() {
+                return None;
+            }
+            total += plan.delta();
+            parents.push(CoveredPart {
+                id: plan.highest.twap_id,
+                started_ms: plan.highest.started_at_ms,
+                before: plan.covered,
+                quantity: plan.delta().abs(),
+            });
+        }
+        if total.is_zero()
+            || prefix + ordinary_delta - movement != basis.late_prefix(anchor, plans)
+            || (!current.is_empty() && replay.is_some_and(|path| path.net != from))
+        {
+            return None;
+        }
+        let mut predecessors = HashSet::new();
+        if anchor.intervals.len() == submission.cuts && basis.net == submission.net {
+            for progress in plans {
+                let id = progress.highest.twap_id;
+                if anchor.earlier.contains(&id) && progress.covered < progress.highest.quantity {
+                    predecessors.insert(id);
+                }
+            }
+        }
+        Some(Self {
+            predecessors,
+            submitted_ms: submission.at_ms,
+            after_ms: replay
+                .map(|p| p.last_ms)
+                .max(ordinary.executions.iter().map(|(k, _)| k.time).max()),
+            parents,
+            from,
+            to: from + total,
+        })
+    }
+
+    // A clock can select a possible prefix, never establish its coverage.
+    // Only unassigned children of parents known at this submission can
+    // move this cut. Replay must still reach self.from exactly.
+    pub(super) fn follows(&self, unassigned: &HashMap<u64, Vec<u64>>) -> Option<u64> {
+        self.after_ms.max(
+            self.predecessors
+                .iter()
+                .filter_map(|id| unassigned.get(id))
+                .flatten()
+                .copied()
+                .filter(|&time| time < self.submitted_ms)
+                .max(),
+        )
+    }
+
+    pub(super) fn distance(&self, position: Decimal) -> Decimal {
+        if self.to > self.from {
+            position - self.from
+        } else {
+            self.from - position
+        }
+    }
+
+    // Reserve the actual trades first. Only the unobserved remainder
+    // of this same cut may fill holes between them. Its available
+    // quantity increases at each contributing parent's venue start.
+    pub(super) fn verify(
+        &self,
+        coin: &str,
+        mut fills: Vec<(u64, FillKey, Decimal)>,
+        previous_ms: u64,
+    ) -> Result<u64, String> {
+        let mut remaining: HashMap<_, _> = self
+            .parents
+            .iter()
+            .map(|p| (p.id, (p.started_ms, p.quantity)))
+            .collect();
+        for &(id, key, start) in &fills {
+            let (created, qty) = remaining.get_mut(&id).expect("assigned parent");
+            if key.time < *created
+                || key.qty > *qty
+                || (key.side == OrderSide::Buy) != (self.to > self.from)
+            {
+                return Err(format!(
+                    "TWAP fill gap on {coin}: parent {id} at {} from {start}, created {created}, remaining {qty}",
+                    key.time
+                ));
+            }
+            *qty -= key.qty;
+        }
+
+        let mut pending: Vec<_> = remaining.into_values().collect();
+        pending.sort_unstable_by_key(|&(time, _)| time);
+        let earliest_end = pending.last().expect("nonempty interval").0;
+        let mut pending = pending.into_iter().peekable();
+        fills.sort_unstable_by_key(|(_, key, start)| (key.time, self.distance(*start)));
+        let mut time = previous_ms.max(self.after_ms.unwrap_or_default());
+        let mut position = self.from;
+        let mut available = Decimal::ZERO;
+        for (id, key, start) in fills {
+            while let Some((_, qty)) = pending.next_if(|&(created, _)| created <= key.time) {
+                available += qty;
+            }
+            let gap = self.distance(start) - self.distance(position);
+            if key.time < time || gap < Decimal::ZERO || gap > available {
+                return Err(format!(
+                    "TWAP fill gap on {coin}: parent {id} oid {} tid {} starts at {start} at {}, verified {} -> {}, previous {position} at {time}, available {available}",
+                    key.oid, key.tid, key.time, self.from, self.to
+                ));
+            }
+            available -= gap;
+            position = start + key.signed();
+            time = key.time;
+        }
+        available += pending.map(|(_, qty)| qty).sum::<Decimal>();
+        if self.distance(self.to) - self.distance(position) != available {
+            return Err(format!(
+                "TWAP fill gap on {coin}: verified end {}, last {position}, remaining {available}",
+                self.to
+            ));
+        }
+        Ok(time.max(earliest_end))
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct ReductionOwner {
+    // A verified local parent may still report a late debit after its
+    // reservation is released. Never carry it across a new owner basis.
+    pub(super) retired: HashSet<u64>,
+    pub(super) pid: PositionId,
+    pub(super) opening: ClientOrderId,
+    pub(super) since_ns: u64,
+    pub(super) adjustment: Decimal,
+    pub(super) last_repair: Option<ClientOrderId>,
+}
+
+// Claimed venue orders also have reconciliation=true, and without a CLOID
+// their CID equals the OID. Even the initial fill can be inferred. Only the
+// native position-repair tag AND a verified synthetic fill exempt an order.
+pub(super) fn position_repair(order: &OrderAny) -> Result<Option<&OrderFilled>, String> {
+    if !order.init_event().reconciliation
+        || !order
+            .tags()
+            .is_some_and(|tags| tags.iter().any(|t| t.as_str() == RECONCILIATION_ORDER_TAG))
+    {
+        return Ok(None);
+    }
+    let invalid = || {
+        format!(
+            "Cannot verify synthetic position repair {}",
+            order.client_order_id()
+        )
+    };
+    let OrderEventAny::Filled(fill) = order.last_event() else {
+        return Err(invalid());
+    };
+    if order.order_type() != OrderType::Market
+        || order.time_in_force() != TimeInForce::Gtc
+        || order.status() != OrderStatus::Filled
+        || order.is_reduce_only()
+        || order.quantity() != fill.last_qty
+        || order.filled_qty() != fill.last_qty
+        || order.client_order_id() != fill.client_order_id
+        || order.venue_order_id() != Some(fill.venue_order_id)
+        || fill.venue_order_id.as_str() != fill.client_order_id.as_str()
+        || order.account_id() != Some(fill.account_id)
+        || order.instrument_id() != fill.instrument_id
+        || order.strategy_id() != fill.strategy_id
+        || order.order_side() != fill.order_side
+        || order.position_id() != fill.position_id
+        || fill.position_id.is_none()
+        || inferred_reconciliation_trade_ids(order).map_err(|_| invalid())? != [fill.trade_id]
+    {
+        return Err(invalid());
+    }
+    Ok(Some(fill))
+}
+
+impl ReductionOwner {
+    // Check every fill both when recording the offset and before routing
+    // a close. A real manual fill and a later repair can share one PID.
+    pub(super) fn repair_id(&self, cache: &Cache, p: &Position) -> Option<ClientOrderId> {
+        if p.id == self.pid
+            || p.strategy_id.as_str() != crate::manual_desk::MANUAL_DESK_STRATEGY_ID
+            || p.signed_decimal_qty() != self.adjustment
+            || p.opening_order_id != p.events.first()?.client_order_id
+        {
+            return None;
+        }
+        for e in &p.events {
+            let order = cache.order(&e.client_order_id)?;
+            if e.ts_init.as_u64() < self.since_ns
+                || e.account_id != p.account_id
+                || e.instrument_id != p.instrument_id
+                || e.strategy_id != p.strategy_id
+                || e.position_id != Some(p.id)
+                || (e.order_side == OrderSide::Buy) != self.adjustment.is_sign_positive()
+                || position_repair(&order).ok().flatten() != Some(e)
+            {
+                return None;
+            }
+        }
+        Some(p.events.last()?.client_order_id)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct FillKey {
+    pub(super) oid: u64,
+    pub(super) time: u64,
+    pub(super) tid: u64,
+    pub(super) side: OrderSide,
+    pub(super) qty: Decimal,
+}
+
+impl FillKey {
+    pub(super) fn child(row: &VenueTwap, index: usize) -> Self {
+        let child = &row.slices[index];
+        Self {
+            oid: child.oid,
+            time: child.time,
+            tid: child.tid,
+            side: child.side,
+            qty: child.qty,
+        }
+    }
+
+    pub(super) fn signed(self) -> Decimal {
+        if self.side == OrderSide::Buy {
+            self.qty
+        } else {
+            -self.qty
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct OrdinaryFills {
+    pub(super) totals: HashMap<ClientOrderId, Decimal>,
+    // Multiset, since split fills may have the same five fields.
+    pub(super) trades: HashMap<FillKey, usize>,
+    pub(super) executions: Vec<(FillKey, Decimal)>,
+    pub(super) overlap: Decimal,
+    pub(super) archived_through: Option<u64>,
+    pub(super) resting: HashSet<ClientOrderId>,
+    pub(super) external: HashSet<ClientOrderId>,
+    pub(super) unidentified: HashSet<u64>,
+    pub(super) parent_hints: Vec<(FillKey, u64)>,
+}
+
+impl OrdinaryFills {
+    // A private execution can already be in the image while an independent
+    // child with the same clock and opening has yet to be reported. Keep
+    // the exact witness, never a guess based on size or millisecond alone.
+    pub(super) fn tip(&self, net: Decimal) -> Option<(FillKey, Decimal)> {
+        let last = self.executions.iter().map(|(key, _)| key.time).max()?;
+        let mut tips = self.executions.iter().filter_map(|&(key, start)| {
+            (key.time == last && start + key.signed() == net).then_some((key, start))
+        });
+        let tip = tips.next()?;
+        tips.next().is_none().then_some(tip)
+    }
+
+    pub(super) fn match_slices(&mut self, slices: &HashMap<FillKey, usize>) {
+        self.overlap = slices
+            .iter()
+            .map(|(key, count)| {
+                let common = (*count).min(self.trades.get(key).copied().unwrap_or_default());
+                key.signed() * Decimal::from(common as u64)
+            })
+            .sum();
+    }
+}
+
+impl PositionBasis {
+    // Limit a correction to the newly revealed pre-submission children
+    // of earlier parents. Prior ordinary copies were already
+    // removed by the change in overlap, so they cannot be credited again.
+    pub(super) fn late_prefix(&self, anchor: &LocalBoundary, plans: &[&PlanProgress]) -> Decimal {
+        let prior: HashSet<_> = self.ordinary.executions.iter().copied().collect();
+        let mut amount = Decimal::ZERO;
+        for plan in plans {
+            let row = &plan.highest;
+            if !anchor.earlier.contains(&row.twap_id) || plan.delta().is_zero() {
+                continue;
+            }
+            // A previously verified summary can acquire all its details
+            // later. Only the part beyond that parent's watermark is new.
+            let mut prefix = Decimal::ZERO;
+            let mut overlap = Decimal::ZERO;
+            for (index, child) in row.slices.iter().enumerate() {
+                if child.time < anchor.latest().at_ms {
+                    let key = FillKey::child(row, index);
+                    prefix += key.qty;
+                    if index >= plan.verified_children
+                        && prior.contains(&(key, child.start_position))
+                    {
+                        overlap += key.qty;
+                    }
+                }
+            }
+            let credit = (prefix - plan.covered - overlap).max(Decimal::ZERO);
+            amount += if row.side == OrderSide::Buy {
+                credit
+            } else {
+                -credit
+            };
+        }
+        amount
+    }
+
+    pub(super) fn ordinary_delta(&self, current: &OrdinaryFills) -> Result<Decimal, String> {
+        // Do not infer a reverse trade from a missing order or a reset CID.
+        for (cid, previous) in &self.ordinary.totals {
+            if !current.totals.get(cid).is_some_and(|qty| {
+                qty.is_sign_positive() == previous.is_sign_positive() && qty.abs() >= previous.abs()
+            }) {
+                return Err(format!("Cannot verify prior ordinary fill {cid}"));
+            }
+        }
+        // Compare the union at the two boundaries. Never charge a late
+        // userEvents/REST replay of a previously covered slice a second time.
+        Ok(current
+            .totals
+            .iter()
+            .map(|(cid, qty)| *qty - self.ordinary.totals.get(cid).copied().unwrap_or_default())
+            .sum::<Decimal>()
+            - (current.overlap - self.ordinary.overlap))
+    }
+}
+
+// A same-millisecond cycle and an independent private fill sharing a
+// child's opening both depend on the original start, not the clock of the
+// later account snapshot. Keep one opening plus any cuts whose parents
+// may still supply replacement details, never the submission history.
+pub(super) struct FoldedCuts {
+    pub(super) opening: Submission,
+    pub(super) summaries: Vec<CoveredInterval>,
+}
+
+impl PositionBasis {
+    pub(super) fn folded_anchor(&self) -> Option<LocalBoundary> {
+        let folded = self.folded.as_ref()?;
+        Some(LocalBoundary {
+            submissions: vec![folded.opening],
+            earlier: HashSet::new(),
+            intervals: folded.summaries.clone(),
+        })
+    }
+}

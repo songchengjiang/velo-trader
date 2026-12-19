@@ -74,6 +74,46 @@ pub struct VenueTwap {
 }
 
 impl VenueTwap {
+    /// Copy the parent for a fresh account window without allocating its old children.
+    #[must_use]
+    pub fn clone_without_slices(&self) -> Self {
+        Self {
+            twap_id: self.twap_id,
+            coin: self.coin.clone(),
+            side: self.side,
+            quantity: self.quantity,
+            executed_quantity: self.executed_quantity,
+            executed_notional: self.executed_notional,
+            reduce_only: self.reduce_only,
+            minutes: self.minutes,
+            randomize: self.randomize,
+            started_at_ms: self.started_at_ms,
+            updated_at_ms: self.updated_at_ms,
+            status: self.status.clone(),
+            slices: Vec::new(),
+            slices_truncated: self.slices_truncated,
+        }
+    }
+
+    /// Validate one account-wide slice response. Return the oldest time in
+    /// a saturated window, including rows for plans outside both input sets.
+    pub fn apply_slice_window(
+        history: &mut [Self],
+        retained: &mut [Self],
+        response: Value,
+        evicted_through: Option<u64>,
+    ) -> VenueResult<Option<u64>> {
+        let (cutoff, unknown) = update_progress(history, retained, response)?;
+        if let (Some(floor), Some(id)) = (evicted_through, unknown)
+            && id <= floor
+        {
+            return Err(invalid_snapshot(
+                "Unrecognized TWAP slice below eviction watermark",
+            ));
+        }
+        Ok(cutoff)
+    }
+
     /// Unknown or newly introduced venue states must continue to reserve exposure.
     #[must_use]
     pub fn is_active(&self) -> bool {
@@ -212,13 +252,26 @@ impl HyperliquidAdapter {
         history: &mut [VenueTwap],
         retained: &mut [VenueTwap],
     ) -> VenueResult<()> {
-        if history.is_empty() && retained.is_empty() {
-            return Ok(());
+        self.query_twap_slice_window(history, retained, None)
+            .await
+            .map(|_| ())
+    }
+
+    /// Read the same window for both sets, rejecting unknown IDs that may
+    /// belong to previously evicted plans.
+    pub async fn query_twap_slice_window(
+        &self,
+        history: &mut [VenueTwap],
+        retained: &mut [VenueTwap],
+        evicted_through: Option<u64>,
+    ) -> VenueResult<Option<u64>> {
+        if history.is_empty() && retained.is_empty() && evicted_through.is_none() {
+            return Ok(None);
         }
         let handle = self.require_exec_handle()?;
         let response =
             query_account(&handle, HyperliquidInfoRequestType::UserTwapSliceFills).await?;
-        update_progress(history, retained, response)
+        VenueTwap::apply_slice_window(history, retained, response, evicted_through)
     }
 }
 
@@ -329,7 +382,7 @@ fn update_progress(
     history: &mut [VenueTwap],
     retained: &mut [VenueTwap],
     response: Value,
-) -> VenueResult<()> {
+) -> VenueResult<(Option<u64>, Option<u64>)> {
     let fills: Vec<WsTwapSliceFillData> = serde_json::from_value(response)
         .map_err(|_| invalid_snapshot("Malformed Hyperliquid TWAP slice fills"))?;
     let cutoff = (fills.len() >= 2000)
@@ -343,7 +396,7 @@ fn update_progress(
     for plan in history.iter_mut().chain(retained) {
         plan.slices.clear();
         plan.slices_truncated = cutoff.is_some_and(|time| plan.started_at_ms <= time);
-        let Some(slices) = by_plan.get(&plan.twap_id) else {
+        let Some(slices) = by_plan.remove(&plan.twap_id) else {
             continue;
         };
         let (mut quantity, mut notional, mut last) = (Decimal::ZERO, Decimal::ZERO, 0);
@@ -412,7 +465,7 @@ fn update_progress(
         }
     }
     history.sort_unstable_by_key(|t| Reverse((t.updated_at_ms, t.twap_id)));
-    Ok(())
+    Ok((cutoff, by_plan.into_keys().min()))
 }
 
 #[cfg(test)]
@@ -430,6 +483,83 @@ mod tests {
                 "reduceOnly": true, "randomize": false, "timestamp": 1_700_000_000_123_u64
             }
         })
+    }
+
+    #[test]
+    fn retained_twap_metadata_does_not_copy_children_or_lose_conflicts() {
+        let mut row = latest_twaps(json!([event(5, "finished")]), "0xabc")
+            .unwrap()
+            .remove(0);
+        row.executed_quantity = row.quantity;
+        row.executed_notional = Decimal::from(430);
+        row.slices_truncated = true;
+        row.slices = (1..=10_000)
+            .map(|tid| VenueTwapSlice {
+                oid: 900,
+                time: 1_700_000_001_100,
+                tid,
+                side: row.side,
+                qty: Decimal::new(1, 6),
+                start_position: Decimal::ZERO,
+                price: Decimal::from(43000),
+            })
+            .collect();
+        let mut retained = row.clone_without_slices();
+        assert_eq!(retained.slices.capacity(), 0);
+        assert_eq!(row.slices.len(), 10_000);
+        row.slices.clear();
+        assert_eq!(retained, row);
+        let mut fresh = latest_twaps(json!([event(4, "activated")]), "0xabc").unwrap();
+        let child = |id| {
+            json!({
+                "twapId": id, "fill": {
+                    "coin":"dex:ABC","px":"43000","sz":"0.001","side":"A",
+                    "time":1_700_000_001_100_u64,"startPosition":"0.01","dir":"Close Long",
+                    "closedPnl":"0","hash":"0xabc","oid":900,"crossed":true,"fee":"0.02",
+                    "tid":1,"feeToken":"USDC"
+                }
+            })
+        };
+        assert!(
+            update_progress(
+                &mut fresh,
+                std::slice::from_mut(&mut retained),
+                json!([child(4), child(5)])
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn slice_window_cutoff_includes_unrelated_rows_and_rejects_evicted_replays() {
+        let mut rows = latest_twaps(json!([event(7, "finished")]), "0xabc").unwrap();
+        let child = |id, time| {
+            json!({
+                "twapId":id, "fill":{
+                    "coin":"dex:ABC","px":"43000","sz":"0.001","side":"A",
+                    "time":time,"startPosition":"0.01","dir":"Close Long",
+                    "closedPnl":"0","hash":"0xabc","oid":900,"crossed":true,"fee":"0.02",
+                    "tid":1,"feeToken":"USDC"
+                }
+            })
+        };
+        let mut window = vec![child(8, 200); 1999];
+        assert_eq!(
+            VenueTwap::apply_slice_window(&mut rows, &mut [], json!(window), Some(6)).unwrap(),
+            None
+        );
+        window.push(child(9, 101));
+        assert_eq!(
+            VenueTwap::apply_slice_window(&mut rows, &mut [], json!(window), Some(6)).unwrap(),
+            Some(101)
+        );
+        assert!(
+            VenueTwap::apply_slice_window(&mut rows, &mut [], json!([child(6, 99)]), Some(6))
+                .is_err()
+        );
+        // A retained out-of-order identity below the eviction floor is still known.
+        VenueTwap::apply_slice_window(&mut [], &mut rows, json!([child(7, 99)]), Some(8)).unwrap();
+        assert_eq!(rows[0].slices.len(), 1);
     }
 
     #[test]
