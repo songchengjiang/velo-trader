@@ -794,6 +794,16 @@ impl HyperliquidExecutionHandle {
         &self,
         fill: &nautilus_model::events::OrderFilled,
     ) -> Option<(u64, Option<u64>)> {
+        self.native_fill_boundary(fill)
+            .map(|(tid, parent, _)| (tid, parent))
+    }
+
+    /// The same validated WS/REST identity with its signed pre-fill position.
+    #[must_use]
+    pub fn native_fill_boundary(
+        &self,
+        fill: &nautilus_model::events::OrderFilled,
+    ) -> Option<(u64, Option<u64>, Decimal)> {
         (fill.account_id == self.account_id)
             .then(|| self.http_client.fill_ids.native_identity(fill))
             .flatten()

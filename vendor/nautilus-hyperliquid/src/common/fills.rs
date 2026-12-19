@@ -195,7 +195,7 @@ impl FillIds {
     pub(crate) fn native_identity(
         &self,
         fill: &nautilus_model::events::OrderFilled,
-    ) -> Option<(u64, Option<u64>)> {
+    ) -> Option<(u64, Option<u64>, Decimal)> {
         let state = self.registry().lock();
         let (key, binding) = state
             .reverse
@@ -209,7 +209,7 @@ impl FillIds {
             && key.time == fill.ts_event.as_millis()
             && key.sz == fill.last_qty.as_decimal()
             && nautilus_model::enums::OrderSide::from(binding.terms.side) == fill.order_side)
-            .then_some((binding.terms.tid, binding.twap_id))
+            .then_some((binding.terms.tid, binding.twap_id, key.start))
     }
 
     // Pin before handing a report to the engine. An unrelated burst must

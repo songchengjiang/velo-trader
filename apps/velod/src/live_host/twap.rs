@@ -1,7 +1,7 @@
 //! Native plans execute on Hyperliquid, independently of the daemon and ordinary order cache.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     time::Duration,
 };
 
@@ -28,7 +28,7 @@ use velo_command::{
 };
 use velo_engine_core::risk_guard::{OpeningPriceCheck, ProposedRiskOrder, quote_budget_remaining};
 use velo_storage::{AuditEvent, AuditRecord};
-use velo_venues::{OrderDenial, VenueError, VenueTwap, VenueTwapRequest};
+use velo_venues::{HyperliquidAdapter, OrderDenial, VenueError, VenueTwap, VenueTwapRequest};
 
 use super::{LiveNodeContext, venue_err_to_cmd, venue_query};
 
@@ -56,6 +56,7 @@ pub(super) struct TwapBook {
 }
 
 struct SliceRead {
+    visible: HashSet<u64>,
     at: Instant,
     connection: u64,
     revision: u64,
@@ -77,14 +78,17 @@ struct PositionBasis {
     net: Decimal,
     // Cumulative signed fills, keyed by local order, at the same boundary as net.
     ordinary: OrdinaryFills,
-    // An external activation can lag its first execution. Anchor the
-    // first nonzero progress to the child's startPosition in that case.
-    cold_active: bool,
+    // No local pre-submit boundary. Late children can precede the very
+    // first observed fill, even after an apparent zero-fill termination.
+    from_slices: bool,
     owner: Option<ReductionOwner>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct ReductionOwner {
+    // A verified local parent may still report a late debit after its
+    // reservation is released. Never carry it across a new owner basis.
+    retired: HashSet<u64>,
     pid: PositionId,
     opening: ClientOrderId,
     since_ns: u64,
@@ -186,6 +190,7 @@ struct OrdinaryFills {
     totals: HashMap<ClientOrderId, Decimal>,
     // Multiset, since split fills may have the same five fields.
     trades: HashMap<FillKey, usize>,
+    executions: Vec<(FillKey, Decimal)>,
     overlap: Decimal,
     resting: HashSet<ClientOrderId>,
     external: HashSet<ClientOrderId>,
@@ -230,7 +235,7 @@ impl PositionBasis {
 struct SliceLedger {
     counts: HashMap<FillKey, usize>,
     parents: HashMap<FillKey, u64>,
-    first: Option<(FillKey, Decimal)>,
+    executions: Vec<(FillKey, Decimal)>,
     missing: Vec<(u64, OrderSide, Decimal)>,
 }
 
@@ -254,18 +259,7 @@ impl SliceLedger {
             }
             *self.counts.entry(key).or_default() += 1;
             total += key.qty;
-            if self.first.is_none_or(|(other, start)| {
-                key.time < other.time
-                    || (key.time == other.time
-                        && key.side == other.side
-                        && if key.side == OrderSide::Buy {
-                            child.start_position < start
-                        } else {
-                            child.start_position > start
-                        })
-            }) {
-                self.first = Some((key, child.start_position));
-            }
+            self.executions.push((key, child.start_position));
         }
         if total > row.quantity || total > row.executed_quantity {
             return Err(format!(
@@ -334,40 +328,88 @@ impl SliceLedger {
         Ok(())
     }
 
-    fn initial_net(
-        &self,
-        coin: &str,
-        ordinary: &OrdinaryFills,
-        delta: Decimal,
-    ) -> Result<Decimal, String> {
+    // A cold image has no reliable pre-submit position. Replay the union,
+    // not merely the latest delta: a later response can extend the prefix.
+    fn initial_net(&self, coin: &str, ordinary: &OrdinaryFills) -> Result<Decimal, String> {
         if let Some((id, _, qty)) = self.missing.first() {
             return Err(format!(
                 "Missing initial TWAP slices for {id} on {coin}: {qty} uncovered"
             ));
         }
-        let (first, start) = self
-            .first
-            .ok_or_else(|| format!("No initial TWAP boundary for {coin}"))?;
-        if self
-            .counts
-            .keys()
-            .any(|k| k.time == first.time && k.side != first.side)
-        {
-            return Err(format!("Ambiguous first TWAP execution on {coin}"));
+        let mut timeline = BTreeMap::<u64, Vec<(Decimal, Decimal)>>::new();
+        let mut copies = HashMap::<_, usize>::new();
+        for &(key, start) in &self.executions {
+            timeline
+                .entry(key.time)
+                .or_default()
+                .push((start, key.signed()));
+            *copies.entry((key, start)).or_default() += 1;
         }
-        let mut expected = start + delta;
-        for (key, count) in &ordinary.trades {
-            let unmatched = count.saturating_sub(self.counts.get(key).copied().unwrap_or_default());
-            if unmatched > 0 && key.time == first.time {
+        let mut matched = HashMap::<_, usize>::new();
+        let first = *timeline
+            .first_key_value()
+            .ok_or_else(|| format!("No initial TWAP boundary for {coin}"))?
+            .0;
+        for &(key, start) in &ordinary.executions {
+            if key.time < first {
+                continue;
+            }
+            if let Some(count) = copies.get_mut(&(key, start))
+                && *count > 0
+            {
+                *count -= 1;
+                *matched.entry(key).or_default() += 1;
+                continue;
+            }
+            timeline
+                .entry(key.time)
+                .or_default()
+                .push((start, key.signed()));
+        }
+
+        // Split trades can share all five fields. Do not silently count
+        // a conflicting pre-fill position as an independent execution.
+        for (key, count) in &self.counts {
+            let common = (*count).min(ordinary.trades.get(key).copied().unwrap_or_default());
+            if matched.get(key).copied().unwrap_or_default() != common {
                 return Err(format!(
-                    "Ambiguous ordinary execution at TWAP boundary on {coin}"
+                    "Conflicting TWAP start position on {coin}, oid {}, tid {}",
+                    key.oid, key.tid
                 ));
             }
-            if key.time > first.time {
-                expected += key.signed() * Decimal::from(unmatched as u64);
-            }
         }
-        Ok(expected)
+
+        // Across milliseconds the order is fixed. Within a millisecond
+        // startPosition -> endPosition must form a single provable path.
+        let mut expected = None;
+        for (time, trades) in timeline {
+            let gap = || format!("Ambiguous or discontinuous TWAP fills on {coin} at {time}");
+            let mut next = HashMap::new();
+            let mut ends = HashSet::new();
+            for (start, change) in trades {
+                let end = start.checked_add(change).ok_or_else(gap)?;
+                if next.insert(start, end).is_some() {
+                    return Err(gap());
+                }
+                ends.insert(end);
+            }
+            let mut position = match expected {
+                Some(position) => position,
+                None => *next
+                    .keys()
+                    .filter(|p| !ends.contains(*p))
+                    .min()
+                    .ok_or_else(gap)?,
+            };
+            while !next.is_empty() {
+                position = next.remove(&position).ok_or_else(|| format!(
+                    "TWAP fill gap on {coin} at {time}: expected start {position}, {} unlinked fills",
+                    next.len()
+                ))?;
+            }
+            expected = Some(position);
+        }
+        expected.ok_or_else(|| format!("No initial TWAP boundary for {coin}"))
     }
 }
 
@@ -441,6 +483,25 @@ fn same_plan(a: &VenueTwap, b: &VenueTwap) -> bool {
         && a.randomize == b.randomize
 }
 
+fn merge_slices(prev: &mut VenueTwap, row: &VenueTwap) -> bool {
+    if !row.slices.is_empty() {
+        let mut known: HashSet<_> = prev.slices.iter().copied().collect();
+        let before = known.len();
+        prev.slices
+            .extend(row.slices.iter().copied().filter(|s| known.insert(*s)));
+        if known.len() > before {
+            let total: Decimal = prev.slices.iter().map(|s| s.qty).sum();
+            if total > prev.executed_quantity {
+                prev.executed_quantity = total;
+                prev.executed_notional = prev.slices.iter().map(|s| s.qty * s.price).sum();
+                prev.updated_at_ms = prev.updated_at_ms.max(row.updated_at_ms);
+            }
+            return true;
+        }
+    }
+    false
+}
+
 impl TwapBook {
     // Evidence belongs to the attempt. Recording an observation never consumes
     // the attempt or releases risk, even if the following account read fails.
@@ -477,21 +538,7 @@ impl TwapBook {
             if self.conflicts.remove(&row.twap_id) {
                 self.observation += 1;
             }
-            if !row.slices.is_empty() {
-                let mut known: HashSet<_> = prev.slices.iter().copied().collect();
-                let before = known.len();
-                prev.slices
-                    .extend(row.slices.iter().copied().filter(|s| known.insert(*s)));
-                if known.len() > before {
-                    self.observation += 1;
-                    let total: Decimal = prev.slices.iter().map(|s| s.qty).sum();
-                    if total > prev.executed_quantity {
-                        prev.executed_quantity = total;
-                        prev.executed_notional = prev.slices.iter().map(|s| s.qty * s.price).sum();
-                        prev.updated_at_ms = prev.updated_at_ms.max(row.updated_at_ms);
-                    }
-                }
-            }
+            self.observation += merge_slices(prev, row) as u64;
             let advanced = row.executed_quantity > prev.executed_quantity;
             let ended = prev.is_active() && !row.is_active();
             if advanced {
@@ -506,6 +553,16 @@ impl TwapBook {
                 self.observation += 1;
             }
         }
+    }
+
+    // A zero/partial terminal row can race its last child. Sample once
+    // more after release even when the history itself did not change.
+    fn terminal_follow_up(&self) -> bool {
+        self.slice_read.as_ref().is_some_and(|last| !last.retried)
+            && self
+                .progress
+                .values()
+                .any(|p| !p.highest.is_active() && p.highest.executed_quantity < p.highest.quantity)
     }
 
     fn has_uncovered_terminal(&self) -> bool {
@@ -569,6 +626,7 @@ impl TwapBook {
 }
 
 pub(super) struct TwapSnapshot {
+    has_progress: bool,
     history: Vec<VenueTwap>,
     restored: HashMap<u64, ProposedRiskOrder>,
     binding: Option<(ClientOrderId, u64)>,
@@ -579,7 +637,7 @@ pub(super) struct TwapSnapshot {
 impl TwapSnapshot {
     pub(super) fn needs_fresh_positions(&self) -> bool {
         // Neither history timestamps nor the age of an HTTP response prove coverage.
-        !self.history.is_empty()
+        self.has_progress
     }
 }
 
@@ -707,22 +765,25 @@ impl LiveNodeContext {
         if !self.venue.live_execution_enabled || self.venue.adapter.is_none() {
             return Ok(HashSet::new());
         }
-        let history = self.twap_history().await?;
+        self.twap_history().await?;
         let book = self.execution.twaps.borrow();
-        let unverified = history
-            .iter()
+        if let Some(id) = book.conflicts.iter().next() {
+            return Err(invalid(format!("Conflicting TWAP identity {id}")));
+        }
+        // History is bounded. Absence on a later read cannot revoke an
+        // observed competing exit. Local holds are already sized by risk.
+        let unverified = book
+            .progress
+            .values()
+            .map(|p| &p.highest)
             .filter(|row| {
-                let high = &book.progress[&row.twap_id].highest;
-                let known = same_plan(high, row);
                 row.is_active()
                     && row.executed_quantity < row.quantity
-                    && !(known
-                        && (book.terminal.contains(&row.twap_id)
-                            || high.executed_quantity == high.quantity
-                            || book
-                                .live
-                                .get(&row.twap_id)
-                                .is_some_and(|hold| hold.local && hold.matches(high))))
+                    && !book.terminal.contains(&row.twap_id)
+                    && !book
+                        .live
+                        .get(&row.twap_id)
+                        .is_some_and(|h| h.local && h.matches(row))
             })
             .map(|r| (r.coin.clone(), r.side))
             .collect();
@@ -810,17 +871,14 @@ impl LiveNodeContext {
         self.require_live_twap()?;
         let _reading = self.start_history_read();
         let history = venue_query(
-            self.venue
-                .require_adapter(self.primary_venue)?
-                .query_twap_progress_observed(|rows| {
-                    self.record_twap_evidence(rows);
-                    self.request_sync_if_changed(rows);
-                }),
+            self.read_twap_progress(
+                self.venue.require_adapter(self.primary_venue)?.as_ref(),
+                true,
+            ),
             "exchange_query_timeout",
             "TWAP progress query timed out",
         )
         .await?;
-        self.record_twap_slices(&history);
         self.request_sync_if_changed(&history);
         Ok(history
             .into_iter()
@@ -1003,6 +1061,7 @@ impl LiveNodeContext {
                     && velo_engine_core::risk_guard::verified_position_owner(&cache, p) =>
                 {
                     Some(ReductionOwner {
+                        retired: HashSet::new(),
                         pid: p.id,
                         opening: p.opening_order_id,
                         since_ns: get_atomic_clock_realtime().get_time_ns().as_u64(),
@@ -1034,7 +1093,7 @@ impl LiveNodeContext {
             ordinary.match_slices(&children.counts);
             Some(PositionBasis {
                 net,
-                cold_active: false,
+                from_slices: false,
                 ordinary,
                 owner,
             })
@@ -1242,18 +1301,57 @@ impl LiveNodeContext {
         }
     }
 
-    pub(crate) fn record_twap_slices(&self, history: &[VenueTwap]) {
+    pub(crate) async fn read_twap_progress(
+        &self,
+        adapter: &HyperliquidAdapter,
+        notify: bool,
+    ) -> Result<Vec<VenueTwap>, VenueError> {
+        let mut history = adapter.query_twap_history().await?;
+        self.record_twap_evidence(&history);
+        if notify {
+            self.request_sync_if_changed(&history);
+        }
+        self.refresh_twap_slices(adapter, &mut history).await?;
+        Ok(history)
+    }
+
+    // All callers record raw history before awaiting children. Missing
+    // identities participate only in fill verification, never in binding,
+    // release, conflict resolution or cancellation confirmation.
+    pub(crate) async fn refresh_twap_slices(
+        &self,
+        adapter: &HyperliquidAdapter,
+        history: &mut [VenueTwap],
+    ) -> Result<(), VenueError> {
+        let visible: HashSet<_> = history.iter().map(|r| r.twap_id).collect();
+        let mut retained: Vec<_> = self
+            .execution
+            .twaps
+            .borrow()
+            .progress
+            .values()
+            .filter(|p| !visible.contains(&p.highest.twap_id))
+            .map(|p| p.highest.clone())
+            .collect();
+        adapter
+            .query_twap_slices_with_retained(history, &mut retained)
+            .await?;
         let mut book = self.execution.twaps.borrow_mut();
-        book.observe(history);
-        for row in history {
-            let progress = book.progress.get_mut(&row.twap_id).expect("observed");
-            if same_plan(&progress.highest, row)
-                && progress.highest.slices_truncated != row.slices_truncated
-            {
-                progress.highest.slices_truncated = row.slices_truncated;
-                book.observation += 1;
+        for row in history.iter().chain(&retained) {
+            let prev = &mut book
+                .progress
+                .get_mut(&row.twap_id)
+                .expect("observed")
+                .highest;
+            if same_plan(prev, row) {
+                let changed = merge_slices(prev, row);
+                if changed || prev.slices_truncated != row.slices_truncated {
+                    prev.slices_truncated = row.slices_truncated;
+                    book.observation += 1;
+                }
             }
         }
+        Ok(())
     }
 
     fn request_sync_if_changed(&self, history: &[VenueTwap]) {
@@ -1265,10 +1363,11 @@ impl LiveNodeContext {
     pub(super) async fn monitor_twaps(&self) {
         loop {
             tokio::time::sleep(Duration::from_secs(6)).await;
-            if (self.execution.twaps.borrow().live.is_empty() && !self.twap_in_flight())
-                || self.execution.risk_gate.reconcile_blocking()
-                || self.is_nuke_in_progress()
-            {
+            let due = {
+                let book = self.execution.twaps.borrow();
+                !book.live.is_empty() || book.pending.is_some() || book.terminal_follow_up()
+            };
+            if !due || self.execution.risk_gate.reconcile_blocking() || self.is_nuke_in_progress() {
                 continue;
             }
             // Keep reservations on read failures. Monitoring never resubmits an action.
@@ -1290,6 +1389,7 @@ impl LiveNodeContext {
             .as_ref()
             .map_or(0, |g| g.state().generation);
         let revision = self.execution.execution_revision.get();
+        let visible: HashSet<_> = history.iter().map(|r| r.twap_id).collect();
         let (refresh, retry) = {
             let book = self.execution.twaps.borrow();
             // Ambiguous, terminal zero-fill candidates cannot bind or
@@ -1309,30 +1409,35 @@ impl LiveNodeContext {
                         && p.highest.slices.iter().map(|s| s.qty).sum::<Decimal>()
                             < p.highest.executed_quantity)
             });
-            let may_advance = history.iter().any(|r| r.executed_quantity < r.quantity);
-            let retry = incomplete && book.slice_read.is_some();
+            let may_advance = book
+                .progress
+                .values()
+                .any(|p| p.highest.executed_quantity < p.highest.quantity);
+            let retry = (incomplete && book.slice_read.is_some()) || book.terminal_follow_up();
             let due = book.slice_read.as_ref().is_none_or(|last| {
-                last.connection != generation
+                last.visible != visible
+                    || last.connection != generation
                     || (may_advance
                         && (last.revision != revision
                             || last.at.elapsed() >= Duration::from_secs(30)))
                     || (retry && (!last.retried || last.at.elapsed() >= Duration::from_secs(6)))
             });
-            (!ambiguous_only && due, retry)
+            (!book.progress.is_empty() && !ambiguous_only && due, retry)
         };
-        if refresh && !history.is_empty() {
+        if refresh {
             // Leave a failed or cancelled read dirty for the retry.
             self.execution.twaps.borrow_mut().slice_read = None;
             venue_query(
-                self.venue
-                    .require_adapter(self.primary_venue)?
-                    .query_twap_slices(&mut history),
+                self.refresh_twap_slices(
+                    self.venue.require_adapter(self.primary_venue)?.as_ref(),
+                    &mut history,
+                ),
                 "exchange_query_timeout",
                 "TWAP slices timed out",
             )
             .await?;
-            self.record_twap_slices(&history);
             self.execution.twaps.borrow_mut().slice_read = Some(SliceRead {
+                visible,
                 at: Instant::now(),
                 connection: generation,
                 revision,
@@ -1415,6 +1520,7 @@ impl LiveNodeContext {
             restored.insert(row.twap_id, proposed(quote, request)?);
         }
         Ok(TwapSnapshot {
+            has_progress: !self.execution.twaps.borrow().progress.is_empty(),
             history,
             restored,
             binding,
@@ -1478,10 +1584,10 @@ impl LiveNodeContext {
                 let Ok(oid) = f.venue_order_id.as_str().parse() else {
                     continue;
                 };
-                let Some((tid, parent)) = handle
+                let Some((tid, parent, start)) = handle
                     .as_ref()
-                    .and_then(|h| h.native_fill_identity(f))
-                    .filter(|&(tid, _)| tid != 0)
+                    .and_then(|h| h.native_fill_boundary(f))
+                    .filter(|&(tid, _, _)| tid != 0)
                 else {
                     fills.unidentified.insert(oid);
                     continue;
@@ -1496,6 +1602,7 @@ impl LiveNodeContext {
                 if let Some(parent) = parent {
                     fills.parent_hints.push((key, parent));
                 }
+                fills.executions.push((key, start));
                 matched += key.qty;
                 *fills.trades.entry(key).or_default() += 1;
             }
@@ -1514,7 +1621,11 @@ impl LiveNodeContext {
         let cache = self.node.cache.borrow();
         let inst = cache.instrument(&id)?;
         let book = self.execution.twaps.borrow();
-        let proof = book.position_basis.get(inst.raw_symbol().as_str())?.owner?;
+        let proof = book
+            .position_basis
+            .get(inst.raw_symbol().as_str())?
+            .owner
+            .as_ref()?;
         if proof.adjustment.is_zero() {
             return None;
         }
@@ -1647,13 +1758,13 @@ impl LiveNodeContext {
             }
             ordinary.match_slices(&children.counts);
             let delta: Decimal = plans.iter().map(|p| p.delta()).sum();
-            let cold = prior.is_none_or(|p| p.cold_active);
+            let cold = prior.is_none_or(|p| p.from_slices);
             let expected = match prior {
                 Some(basis) if !cold => {
                     children.check_ambiguity(coin, &ordinary, &basis.ordinary)?;
                     basis.net + basis.ordinary_delta(&ordinary)? + delta
                 }
-                _ if changed => children.initial_net(coin, &ordinary, delta)?,
+                _ if changed => children.initial_net(coin, &ordinary)?,
                 _ => actual,
             };
             if actual != expected {
@@ -1665,22 +1776,23 @@ impl LiveNodeContext {
                 // Active plans keep their whole hold and the prior basis.
                 continue;
             }
-            let mut owner = prior.and_then(|basis| basis.owner);
+            let mut owner = prior.and_then(|basis| basis.owner.clone());
             for p in &plans {
                 if p.delta().is_zero() {
                     continue;
                 }
-                if !book
-                    .live
-                    .get(&p.highest.twap_id)
-                    .is_some_and(|h| h.local && h.order.reduce_only)
+                let Some(proof) = owner.as_mut() else { break };
+                let id = p.highest.twap_id;
+                if !proof.retired.contains(&id)
+                    && !book
+                        .live
+                        .get(&id)
+                        .is_some_and(|h| h.local && h.order.reduce_only && h.matches(&p.highest))
                 {
                     owner = None;
                     break;
                 }
-                if let Some(proof) = owner.as_mut() {
-                    proof.adjustment += p.delta();
-                }
+                proof.adjustment += p.delta();
             }
             if let Some(proof) = owner.as_mut() {
                 proof.last_repair = cache
@@ -1700,7 +1812,7 @@ impl LiveNodeContext {
                     net: actual,
                     ordinary,
                     owner,
-                    cold_active: cold && !changed && plans.iter().any(|p| p.highest.is_active()),
+                    from_slices: cold,
                 },
             );
         }
@@ -1749,6 +1861,16 @@ impl LiveNodeContext {
             }
             if !row.is_active() {
                 if let Some(hold) = book.live.remove(&id) {
+                    if hold.local
+                        && hold.order.reduce_only
+                        && hold.matches(&row)
+                        && let Some(proof) = book
+                            .position_basis
+                            .get_mut(&row.coin)
+                            .and_then(|b| b.owner.as_mut())
+                    {
+                        proof.retired.insert(id);
+                    }
                     self.execution
                         .risk_gate
                         .release(&hold.order.client_order_id);
@@ -1938,7 +2060,7 @@ mod tests {
             net: qty * Decimal::TWO,
             ordinary: OrdinaryFills::default(),
             owner: None,
-            cold_active: false,
+            from_slices: false,
         };
         // Both slices were covered before any ordinary report. The
         // first late trade and the next one on that OID cost zero.
@@ -1987,6 +2109,46 @@ mod tests {
             real.match_slices(&children);
             assert!(real.overlap.is_zero());
         }
+    }
+
+    #[test]
+    fn cold_replay_verifies_start_positions_of_duplicate_and_opposite_trades() {
+        let qty = Decimal::new(1, 3);
+        let first = FillKey {
+            oid: 42,
+            tid: 1,
+            time: 1,
+            side: OrderSide::Buy,
+            qty,
+        };
+        let second = FillKey {
+            tid: 2,
+            time: 2,
+            ..first
+        };
+        let sell = FillKey {
+            oid: 43,
+            side: OrderSide::Sell,
+            tid: 3,
+            time: 3,
+            ..first
+        };
+        let mut slices = SliceLedger::default();
+        slices
+            .executions
+            .extend([(first, -qty), (second, Decimal::ZERO)]);
+        slices.counts.extend([(first, 1), (second, 1)]);
+        let mut ordinary = OrdinaryFills::default();
+        ordinary.executions.extend([(sell, qty), (first, -qty)]);
+        ordinary.trades.extend([(sell, 1), (first, 1)]);
+        assert_eq!(slices.initial_net("BTC", &ordinary).unwrap(), Decimal::ZERO);
+        ordinary.executions[1].1 = Decimal::ZERO;
+        assert!(
+            slices
+                .initial_net("BTC", &ordinary)
+                .unwrap_err()
+                .contains("Conflicting TWAP start")
+        );
     }
 
     #[test]

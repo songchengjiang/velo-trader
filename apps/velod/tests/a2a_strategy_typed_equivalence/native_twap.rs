@@ -12,6 +12,7 @@ use velod::live_host::LiveNodeContext;
 #[derive(Default)]
 pub(super) struct MockPlans {
     pub start: Option<u64>,
+    pub coins: std::collections::HashMap<u64, &'static str>,
     pub starts: std::collections::HashMap<u64, u64>,
     pub executed_by_id: std::collections::HashMap<u64, &'static str>,
     pub exits: Vec<Decimal>,
@@ -61,12 +62,16 @@ pub(super) fn history(state: &MockLiveState, user: &Value) -> Value {
                     .copied()
                     .or(plans.executed)
                     .unwrap_or("0");
-                json!({
+                let mut event = json!({
                     "twapId":id,"time":start/1000,"status":{"status":status},
                     "state":{"user":user,"coin":"BTC","side":side,"sz":size,
                         "executedSz":executed,"executedNtl":"0",
                         "reduceOnly":reduce,"minutes":5,"randomize":false,"timestamp":start}
-                })
+                });
+                if let Some(coin) = plans.coins.get(&id) {
+                    event["state"]["coin"] = json!(coin);
+                }
+                event
             })
             .collect(),
     )

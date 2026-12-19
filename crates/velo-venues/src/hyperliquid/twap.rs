@@ -201,13 +201,24 @@ impl HyperliquidAdapter {
     /// Also resolve fully executed rows. Their children may have already
     /// arrived via the ordinary private stream or REST replay.
     pub async fn query_twap_slices(&self, history: &mut [VenueTwap]) -> VenueResult<()> {
-        if history.is_empty() {
+        self.query_twap_slices_with_retained(history, &mut []).await
+    }
+
+    /// One account window for both fresh history and previously validated
+    /// identities missing from that history. Keep the latter separate: a
+    /// child execution proves neither current parent status nor cancellation.
+    pub async fn query_twap_slices_with_retained(
+        &self,
+        history: &mut [VenueTwap],
+        retained: &mut [VenueTwap],
+    ) -> VenueResult<()> {
+        if history.is_empty() && retained.is_empty() {
             return Ok(());
         }
         let handle = self.require_exec_handle()?;
         let response =
             query_account(&handle, HyperliquidInfoRequestType::UserTwapSliceFills).await?;
-        update_progress(history, response)
+        update_progress(history, retained, response)
     }
 }
 
@@ -314,7 +325,11 @@ fn latest_twaps(response: Value, user: &str) -> VenueResult<Vec<VenueTwap>> {
     Ok(result)
 }
 
-fn update_progress(history: &mut [VenueTwap], response: Value) -> VenueResult<()> {
+fn update_progress(
+    history: &mut [VenueTwap],
+    retained: &mut [VenueTwap],
+    response: Value,
+) -> VenueResult<()> {
     let fills: Vec<WsTwapSliceFillData> = serde_json::from_value(response)
         .map_err(|_| invalid_snapshot("Malformed Hyperliquid TWAP slice fills"))?;
     let cutoff = (fills.len() >= 2000)
@@ -325,7 +340,7 @@ fn update_progress(history: &mut [VenueTwap], response: Value) -> VenueResult<()
     for slice in &fills {
         by_plan.entry(slice.twap_id).or_default().push(slice);
     }
-    for plan in history.iter_mut() {
+    for plan in history.iter_mut().chain(retained) {
         plan.slices.clear();
         plan.slices_truncated = cutoff.is_some_and(|time| plan.started_at_ms <= time);
         let Some(slices) = by_plan.get(&plan.twap_id) else {
@@ -476,6 +491,7 @@ mod tests {
         late["fill"]["time"] = json!(1_700_000_001_050_u64);
         update_progress(
             &mut history,
+            &mut [],
             json!([slice(4, 1), split, slice(4, 1), late, late]),
         )
         .unwrap();
@@ -492,23 +508,38 @@ mod tests {
         assert_eq!(history[0].slices[0].oid, 900);
         assert_eq!(history[0].slices[0].tid, 1);
         assert_eq!(history[1].slices[0].tid, 3);
+        // An empty history must still expose a late child for a retained
+        // parent. A competing fresh parent cannot claim that same child.
+        let mut retained = latest_twaps(json!([event(5, "terminated")]), "0xabc").unwrap();
+        update_progress(&mut [], &mut retained, json!([slice(5, 3)])).unwrap();
+        assert_eq!(retained[0].executed_quantity, Decimal::new(1, 3));
+        assert_eq!(retained[0].slices[0].tid, 3);
+        assert!(!retained[0].is_active());
+        assert!(
+            update_progress(
+                &mut history[..1],
+                &mut retained,
+                json!([slice(4, 1), slice(5, 1)])
+            )
+            .is_err()
+        );
         let mut other = latest_twaps(json!([event(4, "activated")]), "0xabc").unwrap();
-        update_progress(&mut other, json!([slice(4, 1), slice(4, 2)])).unwrap();
+        update_progress(&mut other, &mut [], json!([slice(4, 1), slice(4, 2)])).unwrap();
         assert_eq!(other[0].slices.len(), 2);
         assert_eq!(other[0].executed_quantity, history[0].executed_quantity);
         let expected = other.clone();
-        update_progress(&mut other, json!([slice(4, 1), slice(4, 2)])).unwrap();
+        update_progress(&mut other, &mut [], json!([slice(4, 1), slice(4, 2)])).unwrap();
         assert_eq!(other, expected);
-        update_progress(&mut other, json!([slice(4, 2)])).unwrap();
+        update_progress(&mut other, &mut [], json!([slice(4, 2)])).unwrap();
         assert_eq!(other[0].executed_quantity, expected[0].executed_quantity);
         assert_eq!(other[0].executed_notional, expected[0].executed_notional);
-        assert!(update_progress(&mut history, json!([slice(4, 1), slice(5, 1)])).is_err());
+        assert!(update_progress(&mut history, &mut [], json!([slice(4, 1), slice(5, 1)])).is_err());
         let mut bad = slice(4, 1);
         bad["fill"]["twapId"] = json!(5);
-        assert!(update_progress(&mut history, json!([bad])).is_err());
+        assert!(update_progress(&mut history, &mut [], json!([bad])).is_err());
         let mut bad = slice(4, 1);
         bad["fill"]["coin"] = json!("ETH");
-        assert!(update_progress(&mut history, json!([bad])).is_err());
+        assert!(update_progress(&mut history, &mut [], json!([bad])).is_err());
     }
 
     #[test]

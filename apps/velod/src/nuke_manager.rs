@@ -572,7 +572,7 @@ async fn cancel_twaps(
             .map_err(|e| format!("TWAP history unavailable: {e}"))
             .inspect(|rows| ctx.record_twap_evidence(rows))
     };
-    let initial = history().await?;
+    let mut initial = history().await?;
     // A successful submission can precede its first history row. Preserve
     // locally known IDs from both sides of the read, even during recovery.
     let missing = missing_twap(
@@ -597,7 +597,14 @@ async fn cancel_twaps(
             ));
         }
     }
-    if !targets.is_empty() {
+    if targets.is_empty() {
+        // The terminal parent may already have fallen out of history.
+        // Preserve child evidence even when this scan has nothing to cancel.
+        timeout_at(deadline, ctx.refresh_twap_slices(adapter, &mut initial))
+            .await
+            .map_err(|_| "TWAP slices timed out".to_owned())?
+            .map_err(|e| format!("TWAP slices unavailable: {e}"))?;
+    } else {
         let requests = targets
             .iter()
             .map(|(t, inst)| timeout_at(deadline, adapter.cancel_twap(inst, t.twap_id)));
@@ -619,19 +626,21 @@ async fn cancel_twaps(
                 message,
             });
         }
+        let mut first_poll = true;
         loop {
             let mut latest = history().await?;
-            // Poll only history while cancellation is pending. Read the
-            // weighted slice window once at the confirmation boundary.
-            if targets
-                .iter()
-                .all(|(plan, _)| confirmed_twap(plan, &latest).is_some())
+            // Capture the first post-cancel window even if a parent has
+            // disappeared. Thereafter poll only history until confirmation.
+            if first_poll
+                || targets
+                    .iter()
+                    .all(|(plan, _)| confirmed_twap(plan, &latest).is_some())
             {
-                timeout_at(deadline, adapter.query_twap_slices(&mut latest))
+                first_poll = false;
+                timeout_at(deadline, ctx.refresh_twap_slices(adapter, &mut latest))
                     .await
                     .map_err(|_| "TWAP slices timed out".to_owned())?
                     .map_err(|e| format!("TWAP slices unavailable: {e}"))?;
-                ctx.record_twap_slices(&latest);
             }
             let mut pending = None;
             for ((plan, _), summary) in targets.iter().zip(orders.iter_mut()) {
@@ -1159,13 +1168,9 @@ async fn collect_close_targets(
     if ctx.venue.live_execution_enabled
         && let Some(adapter) = &ctx.venue.adapter
     {
-        let progress = timeout_at(
-            deadline,
-            adapter.query_twap_progress_observed(|rows| ctx.record_twap_evidence(rows)),
-        )
-        .await;
+        let progress = timeout_at(deadline, ctx.read_twap_progress(adapter, false)).await;
         match progress {
-            Ok(Ok(rows)) => ctx.record_twap_slices(&rows),
+            Ok(Ok(_)) => {}
             Ok(Err(e)) => {
                 failures.push(format!("TWAP progress unavailable: {e}"));
                 return Vec::new();
