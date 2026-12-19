@@ -74,6 +74,9 @@ pub(crate) struct CommandOrigin {
 pub struct ReceiptContext {
     pub(crate) paired_quote: Option<(InstrumentId, u64, u64)>,
     pub(crate) commands: VecDeque<CommandOrigin>,
+    // Cancel-all commands have no order legs of their own. Keep the TS
+    // request ID so a startup admission failure still has a callback.
+    pub(crate) startup_cancel_ids: VecDeque<nautilus_model::identifiers::ClientOrderId>,
     pub(crate) rejections: VecDeque<DenialChain>,
     pub(crate) withdrawals: Vec<(Rc<DeferredCancel>, Option<DenialChain>)>,
 }
@@ -135,6 +138,7 @@ pub struct ReplayDriver {
     streams: Option<Arc<MarketStreams>>,
     startup_decision: Option<UnixNanos>,
     startup_orders: HashMap<InstrumentId, (u64, Vec<schedule::ReplayCommand>)>,
+    startup_receipts: VecDeque<schedule::StartupReceipt>,
     delays: DispatchDelays,
     next_timer_ns: Option<u64>,
     next_frame_buffer: VecDeque<ScheduledCommand>,
@@ -159,6 +163,7 @@ impl ReplayDriver {
             streams: None,
             startup_decision: Some(UnixNanos::default()),
             startup_orders: HashMap::new(),
+            startup_receipts: VecDeque::new(),
             next_timer_ns: None,
             next_frame_buffer: VecDeque::new(),
             frames: QuoteFrames::default(),
@@ -246,6 +251,7 @@ impl ReplayDriver {
             return;
         }
         self.drain_startup(ctx);
+        self.flush_startup_receipts();
         let timer = self.timer(ctx, ts_ns);
         self.deliver(ctx, ts_ns, timer, populate);
         self.deliver_rejections(ctx, ts_ns);
@@ -523,9 +529,7 @@ impl ReplayDriver {
 
     fn on_stop(&mut self, ctx: &DriverContext<'_>) -> Vec<BufferedStrategyCommand> {
         // Do not send orders remaining at the end of the simulation.
-        ctx.telemetry
-            .pending_unsubmitted_commands
-            .store(self.next_frame_buffer.len() as u64, Ordering::Relaxed);
+        self.publish_pending(ctx);
         self.release_pending(ctx.risk_gate);
         if self.faulted {
             return Vec::new();
@@ -569,6 +573,7 @@ impl StrategyEventSink for ReplayPort {
         if session.faulted {
             return;
         }
+        session.flush_startup_receipts();
         match event {
             ExecutionNotice::Report(report) => session.pending_exec_events.push(report),
             ExecutionNotice::Rejected(rejection) => session.on_rejection(rejection, None),

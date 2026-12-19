@@ -630,10 +630,23 @@ impl SyncDirectDriver {
                 }
                 continue;
             }
+            let startup_cancel = self.execution_callbacks
+                && cache.is_none()
+                && matches!(
+                    action.trade,
+                    StrategyTrade::CancelAll { .. } | StrategyTrade::CancelAllOwned {}
+                );
+            let cancel_id = startup_cancel
+                .then(|| nautilus_model::identifiers::ClientOrderId::from(action.cloid.as_str()));
             let (planned, denials) =
                 self.core
                     .plan_fire_and_forget_trades(vec![action], cache, ts_event_ns);
             if self.execution_callbacks {
+                if let Some(id) = cancel_id
+                    && !planned.is_empty()
+                {
+                    self.receipts.borrow_mut().startup_cancel_ids.push_back(id);
+                }
                 // One metadata entry per planned command. Lists retain one
                 // origin and all denied legs share the same chain counter.
                 self.receipts

@@ -69,6 +69,9 @@ use velo_engine_core::{
 };
 use velo_ts_runtime::RuntimeGuardConfig;
 
+#[path = "headless_backtest/startup_cancel.rs"]
+mod startup_cancel;
+
 fn cli_bin() -> PathBuf {
     std::env::current_exe()
         .unwrap()

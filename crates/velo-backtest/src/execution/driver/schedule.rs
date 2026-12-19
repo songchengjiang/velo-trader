@@ -7,6 +7,24 @@ use velo_engine_core::{execution::AdmittedCommand, risk_guard::OrderBookFreshnes
 
 pub(super) type ReplayCommand = (BufferedStrategyCommand, CommandOrigin);
 
+// Order denials decided before the first delivery by startup command position.
+// A different market still waiting for a price must never delay that delivery.
+pub(super) enum StartupReceipt {
+    Waiting {
+        id: InstrumentId,
+        owned_submit: bool,
+    },
+    Denied(CommandRejection, Option<DenialChain>),
+    Done,
+}
+
+#[derive(Clone, Copy)]
+enum AdmissionTime<'a> {
+    Startup,
+    FirstPrice(u64, Option<&'a OrderBookDeltas>),
+    Step,
+}
+
 pub(super) struct ScheduledCommand {
     batch: u64,
     instrument_id: InstrumentId,
@@ -111,39 +129,39 @@ impl ReplayDriver {
             return;
         };
         let commands = self.handler.take_startup_commands();
-        // A warmed or dynamically attached strategy can already have a visible
-        // quote. Only cold starts wait for the first book of the target symbol.
-        if commands.is_empty() {
-            return;
-        }
+        let commands = self.tagged_commands(commands);
+        self.reserve_at(ctx, decision.as_u64(), commands, AdmissionTime::Startup);
+    }
+
+    fn has_startup_price(&self, ctx: &DriverContext<'_>, id: InstrumentId, decision: u64) -> bool {
         let cache_rc = ctx.core.cache_rc();
-        let mut ready = Vec::new();
-        for (cmd, origin) in self.tagged_commands(commands) {
-            // A strategy-wide cancellation needs no price from the primary.
-            let Some(id) = cmd.target_instrument(ctx.plan.strategy().instrument_id) else {
-                ready.push((cmd, origin));
-                continue;
-            };
-            let cache = cache_rc.borrow();
-            let ready_price = match self.single_price(id) {
-                Some(inputs) => inputs
-                    .reference_price(&cache, id)
-                    .is_some_and(|(_, ts)| ts <= decision.as_u64()),
-                None => cache.quote(&id).is_some(),
-            };
-            if ready_price {
-                ready.push((cmd, origin));
-                continue;
+        let cache = cache_rc.borrow();
+        match self.single_price(id) {
+            Some(inputs) => inputs
+                .reference_price(&cache, id)
+                .is_some_and(|(_, ts)| ts <= decision),
+            None => cache.quote(&id).is_some(),
+        }
+    }
+
+    pub(super) fn flush_startup_receipts(&mut self) {
+        while let Some(receipt) = self.startup_receipts.pop_front() {
+            if let StartupReceipt::Denied(rejection, chain) = receipt {
+                self.on_rejection(rejection, chain);
             }
-            self.startup_orders
-                .entry(id)
-                .or_insert_with(|| (decision.as_u64(), Vec::new()))
-                .1
-                .push((cmd, origin));
         }
-        if !ready.is_empty() {
-            self.reserve_at(ctx, decision.as_u64(), ready, None);
-        }
+    }
+
+    pub(super) fn publish_pending(&self, ctx: &DriverContext<'_>) {
+        let cold: usize = self
+            .startup_orders
+            .values()
+            .map(|(_, orders)| orders.len())
+            .sum();
+        ctx.telemetry.pending_unsubmitted_commands.store(
+            (self.next_frame_buffer.len() + cold) as u64,
+            Ordering::Relaxed,
+        );
     }
 
     fn admit_startup_orders(
@@ -156,7 +174,12 @@ impl ReplayDriver {
         let Some((decision, commands)) = self.startup_orders.remove(&id) else {
             return;
         };
-        self.reserve_at(ctx, decision, commands, Some((now_ns, deltas)));
+        self.reserve_at(
+            ctx,
+            decision,
+            commands,
+            AdmissionTime::FirstPrice(now_ns, deltas),
+        );
     }
 
     pub(super) fn due(
@@ -172,6 +195,7 @@ impl ReplayDriver {
             return Vec::new();
         }
         self.admit_startup_orders(ctx, id, current_ts_ns, deltas);
+        self.flush_startup_receipts();
         let mut due = Vec::new();
         let next_frame_buffer = &mut self.next_frame_buffer;
         // Use the price's event time for eligibility and the visibility
@@ -188,9 +212,7 @@ impl ReplayDriver {
                 i += 1;
             }
         }
-        ctx.telemetry
-            .pending_unsubmitted_commands
-            .store(next_frame_buffer.len() as u64, Ordering::Relaxed);
+        self.publish_pending(ctx);
 
         due
     }
@@ -231,27 +253,14 @@ impl ReplayDriver {
                 self.price_guard(cache, id, frame_ts_ns, None)
             }) {
                 Ok(permit) => {
-                    // Cold starts for other markets may still be waiting
-                    // for their first quote. They have no reservations yet.
-                    let mut withdrawn = self.withdraw_submits(ctx, target, None);
-                    for (&id, (_, pending)) in &mut self.startup_orders {
-                        if target.is_none_or(|market| market == id) && ctx.plan.inputs(id).is_some()
-                        {
-                            let before = pending.len();
-                            pending.retain(|(cmd, _)| !owned_submit(ctx, cmd, Some(id)));
-                            withdrawn |= pending.len() != before;
-                        }
-                    }
+                    let withdrawn = self.withdraw_submits(ctx, target, None);
                     *cancel.admitted.borrow_mut() = Some((permit, withdrawn));
                 }
                 Err(rejection) => self.on_rejection(rejection, chain),
             }
         }
-        ctx.telemetry
-            .pending_unsubmitted_commands
-            .store(self.next_frame_buffer.len() as u64, Ordering::Relaxed);
         let commands = self.tagged_commands(output.commands);
-        self.reserve_at(ctx, frame_ts_ns, commands, None);
+        self.reserve_at(ctx, frame_ts_ns, commands, AdmissionTime::Step);
     }
 
     fn reserve_at(
@@ -259,9 +268,10 @@ impl ReplayDriver {
         ctx: &DriverContext<'_>,
         frame_ts_ns: u64,
         commands: Vec<ReplayCommand>,
-        startup_visible: Option<(u64, Option<&OrderBookDeltas>)>,
+        time: AdmissionTime<'_>,
     ) {
         if commands.is_empty() {
+            self.publish_pending(ctx);
             return;
         }
         self.reservation_batch += 1;
@@ -277,6 +287,39 @@ impl ReplayDriver {
                 BufferedStrategyCommand::CancelAllOrders { .. }
                     | BufferedStrategyCommand::CancelAllOwnedOrders
             );
+            // Park only the prefix seen so far. Both cancel-all scopes must pass
+            // admission here, before any replacement is put in either queue.
+            let mut cancel_id = None;
+            let mut slot = None;
+            let startup_visible = match time {
+                AdmissionTime::Startup => {
+                    if cancel_all {
+                        cancel_id = self.receipts.borrow_mut().startup_cancel_ids.pop_front();
+                    } else if let Some(id) = target
+                        && !self.has_startup_price(ctx, id, frame_ts_ns)
+                    {
+                        self.startup_orders
+                            .entry(id)
+                            .or_insert_with(|| (frame_ts_ns, Vec::new()))
+                            .1
+                            .push((cmd, origin));
+                        self.startup_receipts
+                            .push_back(StartupReceipt::Waiting { id, owned_submit });
+                        continue;
+                    }
+                    None
+                }
+                AdmissionTime::FirstPrice(now, deltas) => {
+                    slot = self.startup_receipts.iter().position(
+                        |r| matches!(r, StartupReceipt::Waiting { id, .. } if Some(*id) == target),
+                    );
+                    if let Some(index) = slot {
+                        self.startup_receipts[index] = StartupReceipt::Done;
+                    }
+                    Some((now, deltas))
+                }
+                AdmissionTime::Step => None,
+            };
             let (admission, early_withdrawn) = if let Some(cancel) = &origin.early_cancel {
                 cancel
                     .admitted
@@ -287,12 +330,21 @@ impl ReplayDriver {
                     self.price_guard(cache, id, frame_ts_ns, startup_visible)
                 }) {
                     Ok(admission) => (admission, false),
-                    Err(rejection) => {
+                    Err(mut rejection) => {
                         eprintln!(
                             "replay driver: strategy {} command denied by VeloRiskGuard: {}",
                             ctx.strategy_id, rejection.error.message
                         );
-                        self.on_rejection(rejection, origin.chain);
+                        rejection.client_order_ids.extend(cancel_id);
+                        if let Some(index) = slot {
+                            self.startup_receipts[index] =
+                                StartupReceipt::Denied(rejection, origin.chain);
+                        } else if matches!(time, AdmissionTime::Startup) {
+                            self.startup_receipts
+                                .push_back(StartupReceipt::Denied(rejection, origin.chain));
+                        } else {
+                            self.on_rejection(rejection, origin.chain);
+                        }
                         continue;
                     }
                 }
@@ -332,10 +384,8 @@ impl ReplayDriver {
             } else if let Some(id) = target {
                 self.schedule(id, eligible_ts_ns, admission, owned_submit);
             }
-            ctx.telemetry
-                .pending_unsubmitted_commands
-                .store(self.next_frame_buffer.len() as u64, Ordering::Relaxed);
         }
+        self.publish_pending(ctx);
     }
 
     fn withdraw_submits(
@@ -345,13 +395,31 @@ impl ReplayDriver {
         batch: Option<u64>,
     ) -> bool {
         let mut withdrawn = false;
+        let in_scope =
+            |id| target.is_none_or(|market| market == id) && ctx.plan.inputs(id).is_some();
+        // Only the first pass of a deferred BBO cancel scans the cold queue.
+        // Unpriced orders have no risk reservation to release.
+        if batch.is_none() && !self.startup_orders.is_empty() {
+            self.startup_orders.retain(|&id, (_, pending)| {
+                if in_scope(id) {
+                    let before = pending.len();
+                    pending.retain(|(cmd, _)| !owned_submit(ctx, cmd, Some(id)));
+                    withdrawn |= pending.len() != before;
+                }
+                !pending.is_empty()
+            });
+            if withdrawn {
+                self.startup_receipts.retain(|receipt| {
+                    !matches!(receipt, StartupReceipt::Waiting { id, owned_submit: true } if in_scope(*id))
+                });
+            }
+        }
         let queue = &mut self.next_frame_buffer;
         for _ in 0..queue.len() {
             let pending = queue.pop_front().expect("original queue length");
             if pending.owned_submit
                 && batch.is_none_or(|expected| expected == pending.batch)
-                && target.is_none_or(|id| id == pending.instrument_id)
-                && ctx.plan.inputs(pending.instrument_id).is_some()
+                && in_scope(pending.instrument_id)
             {
                 pending.admission.withdraw(ctx.risk_gate);
                 withdrawn = true;
@@ -404,6 +472,7 @@ impl ReplayDriver {
 
     pub(super) fn release_pending(&mut self, risk: &VeloRiskGuard) {
         self.startup_orders.clear();
+        self.flush_startup_receipts();
         for scheduled in self.next_frame_buffer.drain(..) {
             scheduled.admission.withdraw(risk);
         }
