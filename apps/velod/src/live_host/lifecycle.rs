@@ -1,12 +1,6 @@
-use std::{
-    collections::HashSet,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
+use std::{cell::Cell, collections::HashSet, rc::Rc, sync::atomic::Ordering, time::Duration};
 
+use futures::FutureExt;
 use nautilus_common::msgbus::{self, TypedHandler};
 use nautilus_live::node::{LiveNodeHandle, NodeRunMode, NodeState};
 use nautilus_model::{
@@ -30,6 +24,10 @@ use super::{
 };
 
 const ACCOUNT_EVENT_PATTERN: &str = "events.account.*";
+
+#[cfg(test)]
+#[path = "../../tests/supervision/host.rs"]
+mod supervision_tests;
 
 struct AccountEventSubscription(TypedHandler<AccountState>);
 impl Drop for AccountEventSubscription {
@@ -335,12 +333,43 @@ impl WatcherGuard {
             handle: Some(handle),
         }
     }
-    pub(super) async fn finish(&mut self, cancel: &watch::Sender<bool>) {
-        let _ = cancel.send(true);
+    fn spawn(
+        run: impl Future<Output = ()> + 'static,
+        mut cancelled: watch::Receiver<bool>,
+        gate: VeloRiskGuard,
+    ) -> Self {
+        Self::new(tokio::task::spawn_local(async move {
+            // Fence openings in the failing task's own poll, before another
+            // LocalSet command can run. The host also observes the join.
+            let mut fence = FailureFence(Some(gate));
+            let stopping = tokio::select! {
+                biased;
+                () = wait_watcher_cancel(&mut cancelled) => true,
+                () = run => false,
+            };
+            // Dropping the cancelled future can itself panic. Disarm only
+            // once its destructors have completed.
+            if stopping {
+                fence.0 = None;
+            }
+        }))
+    }
+
+    async fn join(&mut self) -> Result<(), tokio::task::JoinError> {
         if let Some(handle) = self.handle.as_mut() {
-            let _ = handle.await;
+            let result = handle.await;
             self.handle = None;
+            return result;
         }
+        Ok(())
+    }
+
+    pub(super) async fn finish(
+        &mut self,
+        cancel: &watch::Sender<bool>,
+    ) -> Result<(), tokio::task::JoinError> {
+        cancel.send_replace(true);
+        self.join().await
     }
 }
 impl Drop for WatcherGuard {
@@ -385,95 +414,118 @@ fn claim_new_instruments(
 
 fn spawn_ready_watcher(
     ready_ctx: LiveNodeContext,
-    mut cancel_rx: watch::Receiver<bool>,
-    initial_ready_tx: Option<watch::Sender<bool>>,
+    cancel_rx: watch::Receiver<bool>,
+    initial_ready_tx: watch::Sender<bool>,
 ) -> WatcherGuard {
-    WatcherGuard::new(tokio::task::spawn_local(async move {
-        let _order_audit_guard = subscribe_order_audit_and_equity(&ready_ctx);
-        let _fault_monitor = WatcherGuard::new(tokio::task::spawn_local(
-            ready_ctx.clone().monitor_fault_orders(),
-        ));
+    let risk = ready_ctx.execution.risk_gate.clone();
+    let run = async move {
         let (mut changes, manual_sid, mut claimed) = (
             None,
             StrategyId::from(MANUAL_DESK_STRATEGY_ID),
             HashSet::new(),
         );
         loop {
-            tokio::select! {
-                () = wait_watcher_cancel(&mut cancel_rx) => break,
-                () = tokio::time::sleep(Duration::from_millis(1)) => {
-                    claim_new_instruments(&ready_ctx, manual_sid, &mut claimed);
-                    let state = ready_ctx.node.node_handle.state();
-                    if state != NodeState::Running {
-                        if is_stopping(state) { break; }
-                        continue;
-                    }
-                    let recovery_lease = ready_ctx.venue.recovery_gate.as_ref().map(|g| (g, g.state().generation));
-                    changes = ready_ctx.venue.connection_gate.as_ref().map(velo_venues::OrderGate::subscribe);
-                    // Fail-closed: arm reconciliation latch before any `.await` or readiness signal.
-                    if ready_ctx.venue.live_execution_enabled {
-                        if ready_ctx.venue.adapter.is_some() { ready_ctx.execution.risk_gate.set_reconcile_blocking(true); }
-                        if ready_ctx.execution.risk_gate.reconcile_blocking() {
-                            *ready_ctx.execution.last_reconcile_error.borrow_mut() = Some("Initial account reconciliation in progress".to_owned());
-                        }
-                    }
-                    ready_ctx.execution.risk_gate.sync_to_risk_engine(&ready_ctx.node.risk_engine);
-
-                    let mut pending_reconcile = if ready_ctx.venue.live_execution_enabled {
-                        let grace = compute_effective_reconcile_grace(ready_ctx.timeouts.initial_reconcile_grace, ready_ctx.timeouts.startup_deadline, Instant::now());
-                        let mut fut = Box::pin(ready_ctx.reconcile_account_recovery());
-                        if grace.is_zero() {
-                            Some(fut)
-                        } else {
-                            let res = tokio::select! {
-                                biased;
-                                () = wait_watcher_cancel(&mut cancel_rx) => Some(true),
-                                _ = &mut fut => None,
-                                () = tokio::time::sleep(grace) => Some(false),
-                            };
-                            match res { Some(true) => break, None => None, Some(false) => Some(fut) }
-                        }
-                    } else { None };
-                    if !ready_ctx.execution.risk_gate.reconcile_blocking()
-                        && let Some((gate, generation)) = recovery_lease
-                    {
-                        gate.open(generation);
-                    }
-                    if let Some(tx) = &initial_ready_tx { let _ = tx.send(true); }
-                    if let Some(fut) = pending_reconcile.take() {
-                        let cancelled = tokio::select! { biased; () = wait_watcher_cancel(&mut cancel_rx) => true, _ = fut => false };
-                        if cancelled { break; }
-                    }
-                    // Bounded exponential-backoff recovery retry until reconciliation succeeds.
-                    if ready_ctx.venue.live_execution_enabled {
-                        let mut backoff = Duration::from_millis(200);
-                        while ready_ctx.execution.risk_gate.reconcile_blocking() && !is_stopping(ready_ctx.node.node_handle.state()) {
-                            let cancelled = tokio::select! { biased; () = wait_watcher_cancel(&mut cancel_rx) => true, () = tokio::time::sleep(backoff) => false };
-                            if cancelled || is_stopping(ready_ctx.node.node_handle.state()) { break; }
-                            let attempt = tokio::select! { biased; () = wait_watcher_cancel(&mut cancel_rx) => None, res = ready_ctx.reconcile_account_recovery_if_needed() => Some(res) };
-                            match attempt { None | Some(Ok(())) => break, Some(Err(_)) => backoff = (backoff * 2).min(Duration::from_secs(3)) }
-                        }
-                        if !ready_ctx.execution.risk_gate.reconcile_blocking()
-                            && let Some((gate, generation)) = recovery_lease
-                        {
-                            gate.open(generation);
-                        }
-                    }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            claim_new_instruments(&ready_ctx, manual_sid, &mut claimed);
+            let state = ready_ctx.node.node_handle.state();
+            if state != NodeState::Running {
+                if is_stopping(state) {
                     break;
                 }
+                continue;
             }
+            let recovery_lease = ready_ctx
+                .venue
+                .recovery_gate
+                .as_ref()
+                .map(|g| (g, g.state().generation));
+            changes = ready_ctx
+                .venue
+                .connection_gate
+                .as_ref()
+                .map(velo_venues::OrderGate::subscribe);
+            // Fail-closed: arm reconciliation latch before any `.await` or readiness signal.
+            if ready_ctx.venue.live_execution_enabled {
+                if ready_ctx.venue.adapter.is_some() {
+                    ready_ctx.execution.risk_gate.set_reconcile_blocking(true);
+                }
+                if ready_ctx.execution.risk_gate.reconcile_blocking() {
+                    *ready_ctx.execution.last_reconcile_error.borrow_mut() =
+                        Some("Initial account reconciliation in progress".to_owned());
+                }
+            }
+            ready_ctx
+                .execution
+                .risk_gate
+                .sync_to_risk_engine(&ready_ctx.node.risk_engine);
+
+            let mut pending_reconcile = if ready_ctx.venue.live_execution_enabled {
+                let grace = compute_effective_reconcile_grace(
+                    ready_ctx.timeouts.initial_reconcile_grace,
+                    ready_ctx.timeouts.startup_deadline,
+                    Instant::now(),
+                );
+                let mut fut = Box::pin(ready_ctx.reconcile_account_recovery());
+                if grace.is_zero() {
+                    Some(fut)
+                } else {
+                    timeout(grace, &mut fut).await.is_err().then_some(fut)
+                }
+            } else {
+                None
+            };
+            if !ready_ctx.execution.risk_gate.reconcile_blocking()
+                && let Some((gate, generation)) = recovery_lease
+            {
+                gate.open(generation);
+            }
+            #[cfg(test)]
+            if supervision_tests::close_ready() {
+                drop(initial_ready_tx);
+                return std::future::pending().await;
+            }
+            initial_ready_tx.send_replace(true);
+            if let Some(fut) = pending_reconcile.take() {
+                let _ = fut.await;
+            }
+            // Bounded exponential-backoff recovery retry until reconciliation succeeds.
+            if ready_ctx.venue.live_execution_enabled {
+                let mut backoff = Duration::from_millis(200);
+                while ready_ctx.execution.risk_gate.reconcile_blocking()
+                    && !is_stopping(ready_ctx.node.node_handle.state())
+                {
+                    tokio::time::sleep(backoff).await;
+                    if is_stopping(ready_ctx.node.node_handle.state())
+                        || ready_ctx
+                            .reconcile_account_recovery_if_needed()
+                            .await
+                            .is_ok()
+                    {
+                        break;
+                    }
+                    backoff = (backoff * 2).min(Duration::from_secs(3));
+                }
+                if !ready_ctx.execution.risk_gate.reconcile_blocking()
+                    && let Some((gate, generation)) = recovery_lease
+                {
+                    gate.open(generation);
+                }
+            }
+            break;
         }
         if ready_ctx.venue.live_execution_enabled && ready_ctx.venue.adapter.is_some() {
             tokio::select! {
                 biased;
-                () = wait_watcher_cancel(&mut cancel_rx) => {}
                 () = monitor_live_account(&ready_ctx, changes) => {}
                 () = ready_ctx.monitor_twaps() => {}
             }
         } else {
-            wait_watcher_cancel(&mut cancel_rx).await;
+            std::future::pending().await
         }
-    }))
+    };
+    #[cfg(test)]
+    let run = supervision_tests::watcher(run);
+    WatcherGuard::spawn(run, cancel_rx, risk)
 }
 
 async fn monitor_live_account(
@@ -544,30 +596,98 @@ async fn monitor_live_account(
     }
 }
 
+const NODE_STOP_TIMEOUT: Duration = Duration::from_secs(10);
+
+struct FailureFence(Option<VeloRiskGuard>);
+
+impl Drop for FailureFence {
+    fn drop(&mut self) {
+        if let Some(gate) = self.0.take() {
+            gate.fail_live_session();
+        }
+    }
+}
+
+type ExitSender = tokio::sync::mpsc::UnboundedSender<anyhow::Result<()>>;
+
+#[derive(Clone, Copy, PartialEq)]
+enum HostPhase {
+    Starting,
+    Serving,
+    Failed,
+    Stopped,
+}
+
+// Construct before spawn so even cancellation before the first poll closes
+// admission and wakes the service. Only an explicit stop can disarm this.
+struct ExitSentinel {
+    gate: VeloRiskGuard,
+    stop: LiveNodeHandle,
+    phase: Rc<Cell<HostPhase>>,
+    tx: Option<ExitSender>,
+}
+
+impl ExitSentinel {
+    fn observe(&mut self, result: &mut anyhow::Result<()>, next: anyhow::Result<()>) {
+        if let Err(err) = next {
+            self.fail(&format!("{err:#}"));
+            *result = combine(std::mem::replace(result, Ok(())), Err(err));
+        }
+    }
+
+    fn fail(&mut self, reason: &str) {
+        let phase = self.phase.get();
+        if matches!(phase, HostPhase::Failed | HostPhase::Stopped) {
+            return;
+        }
+        self.phase.set(HostPhase::Failed);
+        self.gate.fail_live_session();
+        self.stop.stop();
+        if let Some(tx) = self.tx.take()
+            && phase == HostPhase::Serving
+        {
+            let _ = tx.send(Err(anyhow::anyhow!("{reason}")));
+        }
+    }
+}
+
+impl Drop for ExitSentinel {
+    fn drop(&mut self) {
+        self.fail("LiveNode supervisor panicked or was cancelled");
+    }
+}
+
+// The request owns cancellation before commit. After commit the terminal
+// observer and its sentinel belong to the service, even on requester abort.
+struct StopWait {
+    gate: VeloRiskGuard,
+    cancel: Option<tokio::task::AbortHandle>,
+}
+
+impl Drop for StopWait {
+    fn drop(&mut self) {
+        if let Some(task) = self.cancel.take()
+            && self.gate.cancel_live_stop()
+        {
+            task.abort();
+        }
+    }
+}
+
 pub struct HostedLiveNode {
     stop_handle: LiveNodeHandle,
-    cancel_watcher: watch::Sender<bool>,
-    abort_startup: watch::Sender<bool>,
+    gate: VeloRiskGuard,
+    shutdown: watch::Sender<bool>,
     initial_ready_rx: watch::Receiver<bool>,
-    stopping: Arc<AtomicBool>,
-    unexpected_exit_armed: Arc<AtomicBool>,
-    node_task: Option<tokio::task::JoinHandle<anyhow::Result<()>>>,
+    phase: Rc<Cell<HostPhase>>,
+    node_task: Option<tokio::task::JoinHandle<anyhow::Result<ExitSentinel>>>,
 }
 
 impl HostedLiveNode {
     pub fn arm_unexpected_exit(&self) {
-        self.unexpected_exit_armed.store(true, Ordering::Release);
-    }
-
-    async fn join_early_exit(&mut self, msg: &str) -> anyhow::Result<()> {
-        if let Some(task) = self.node_task.take() {
-            return match task.await {
-                Ok(Ok(())) => anyhow::bail!("{msg}"),
-                Ok(Err(err)) => Err(err),
-                Err(join_err) => anyhow::bail!("LiveNode task failed: {join_err}"),
-            };
+        if self.phase.get() == HostPhase::Starting {
+            self.phase.set(HostPhase::Serving);
         }
-        anyhow::bail!("{msg}")
     }
 
     pub async fn wait_until_ready(
@@ -575,105 +695,96 @@ impl HostedLiveNode {
         ctx: &LiveNodeContext,
         max_wait: Duration,
     ) -> anyhow::Result<()> {
-        let deadline = Instant::now() + max_wait;
-        loop {
-            if self
-                .node_task
-                .as_ref()
-                .is_some_and(tokio::task::JoinHandle::is_finished)
+        // Only the watcher can publish readiness, after Running and the
+        // reconciliation grace period. Losing its sender is never a join.
+        let ready = timeout(max_wait, self.initial_ready_rx.wait_for(|ready| *ready))
+            .await
+            .map(|value| value.map(|_| ()));
+        let result = match ready {
+            Err(_) => Err(anyhow::anyhow!(
+                "Timed out waiting for LiveNode startup reconciliation"
+            )),
+            Ok(Err(_)) => Err(anyhow::anyhow!(
+                "LiveNode readiness channel closed during startup"
+            )),
+            Ok(Ok(_))
+                if self.phase.get() == HostPhase::Failed
+                    || !ctx.is_running()
+                    || self.initial_ready_rx.has_changed().is_err()
+                    || self
+                        .node_task
+                        .as_ref()
+                        .is_none_or(tokio::task::JoinHandle::is_finished) =>
             {
-                return self
-                    .join_early_exit("LiveNode stopped before reaching Running state")
-                    .await;
+                Err(anyhow::anyhow!("LiveNode stopped before startup completed"))
             }
-            match ctx.node.node_handle.state() {
-                NodeState::Running => break,
-                s if is_stopping(s) => {
-                    return self
-                        .join_early_exit("LiveNode stopped before reaching Running state")
-                        .await;
-                }
-                _ => {
-                    if Instant::now() >= deadline {
-                        anyhow::bail!("Timed out waiting for LiveNode startup");
-                    }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            }
+            Ok(Ok(_)) => Ok(()),
+        };
+        if result.is_err() {
+            ctx.execution.risk_gate.fail_live_session();
+            self.shutdown.send_replace(true);
         }
-        while !*self.initial_ready_rx.borrow() {
-            if self
-                .node_task
-                .as_ref()
-                .is_some_and(tokio::task::JoinHandle::is_finished)
-            {
-                return self
-                    .join_early_exit("LiveNode stopped during startup reconciliation")
-                    .await;
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                anyhow::bail!("Timed out waiting for LiveNode startup reconciliation");
-            }
-            match timeout(remaining, self.initial_ready_rx.changed()).await {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => break,
-                Err(_) => anyhow::bail!("Timed out waiting for LiveNode startup reconciliation"),
-            }
-        }
-        if self
-            .node_task
-            .as_ref()
-            .is_some_and(tokio::task::JoinHandle::is_finished)
-        {
-            return self
-                .join_early_exit("LiveNode stopped during startup reconciliation")
-                .await;
-        }
-        if !*self.initial_ready_rx.borrow() {
-            return self
-                .join_early_exit("LiveNode stopped before completing startup reconciliation")
-                .await;
-        }
-        if is_stopping(ctx.node.node_handle.state()) {
-            return self
-                .join_early_exit("LiveNode stopped before startup completed")
-                .await;
-        }
-        Ok(())
+        result
     }
 
     pub async fn stop_and_dispose(mut self) -> anyhow::Result<()> {
-        self.stopping.store(true, Ordering::Release);
-        let _ = self.cancel_watcher.send(true);
-        let state = self.stop_handle.state();
-        self.stop_handle.stop();
-        if matches!(state, NodeState::Idle | NodeState::Starting) {
-            let _ = self.abort_startup.send(true);
-        }
-        match self.node_task.take() {
-            Some(task) => task
+        let deadline = self.gate.live_drain_deadline();
+        self.shutdown.send_replace(true);
+        let Some(task) = self.node_task.as_mut() else {
+            return Ok(());
+        };
+        // Keep ownership on cancellation so Drop can still abort the task.
+        let result = task.await;
+        self.node_task = None;
+        let mut exit = result.map_err(|e| anyhow::anyhow!("LiveNode supervisor failed: {e}"))??;
+        let observer = self.gate.live_stop_observer();
+        let terminal = tokio::task::spawn_local(async move {
+            let _observer = observer;
+            if let Err(err) = exit
+                .gate
+                .finish_live_session(true, deadline.saturating_duration_since(Instant::now()))
                 .await
-                .map_err(|e| anyhow::anyhow!("LiveNode task failed: {e}"))?,
-            None => Ok(()),
-        }
+            {
+                exit.fail(&err.message);
+                anyhow::bail!("{}", err.message);
+            }
+            exit.phase.set(HostPhase::Stopped);
+            Ok(())
+        });
+        let mut wait = StopWait {
+            gate: self.gate.clone(),
+            cancel: Some(terminal.abort_handle()),
+        };
+        let result = terminal.await;
+        wait.cancel = None;
+        result.map_err(|err| anyhow::anyhow!("LiveNode finalizer failed: {err}"))?
     }
 }
 
 impl Drop for HostedLiveNode {
     fn drop(&mut self) {
-        self.stopping.store(true, Ordering::Release);
-        let _ = self.cancel_watcher.send(true);
-        let _ = self.abort_startup.send(true);
-        self.stop_handle.stop();
         if let Some(task) = self.node_task.take() {
+            self.gate.fail_live_session();
+            self.stop_handle.stop();
             task.abort();
         }
     }
 }
+
 impl Drop for LiveNodeHost {
     fn drop(&mut self) {
         self.node.dispose();
+    }
+}
+
+async fn ready_closed(mut rx: watch::Receiver<bool>) {
+    while rx.changed().await.is_ok() {}
+}
+
+fn early_exit(name: &str, result: Result<(), tokio::task::JoinError>) -> anyhow::Error {
+    match result {
+        Ok(()) => anyhow::anyhow!("{name} exited unexpectedly"),
+        Err(err) => anyhow::Error::new(err).context(format!("{name} failed")),
     }
 }
 
@@ -681,113 +792,141 @@ impl LiveNodeHost {
     #[must_use]
     pub fn spawn_hosted(
         mut self,
-        unexpected_exit: Option<tokio::sync::mpsc::UnboundedSender<anyhow::Result<()>>>,
+        unexpected_exit: Option<ExitSender>,
     ) -> (LiveNodeContext, HostedLiveNode) {
-        let (ctx, ready_ctx, stop_handle) = (
-            self.ctx.clone(),
-            self.ctx.clone(),
-            self.ctx.node.node_handle.clone(),
-        );
-        let (cancel_watcher, cancel_rx) = watch::channel(false);
-        let (cancel_inner, (abort_startup, mut abort_rx)) =
-            (cancel_watcher.clone(), watch::channel(false));
-        let (initial_ready_tx, initial_ready_rx) = watch::channel(false);
-        let (stopping, unexpected_exit_armed) = (
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(AtomicBool::new(false)),
-        );
-        let (stopping_inner, armed_inner) =
-            (Arc::clone(&stopping), Arc::clone(&unexpected_exit_armed));
-
+        let ctx = self.ctx.clone();
+        let stop_handle = ctx.node.node_handle.clone();
+        let (shutdown, mut requested) = watch::channel(false);
+        let (ready_tx, initial_ready_rx) = watch::channel(false);
+        let ready = initial_ready_rx.clone();
+        let phase = Rc::new(Cell::new(HostPhase::Starting));
+        let gate = ctx.execution.risk_gate.clone();
+        let mut exit = ExitSentinel {
+            gate: gate.clone(),
+            stop: stop_handle.clone(),
+            phase: phase.clone(),
+            tx: unexpected_exit,
+        };
         let node_task = tokio::task::spawn_local(async move {
-            let mut watcher = spawn_ready_watcher(ready_ctx, cancel_rx, Some(initial_ready_tx));
-            let node_result = {
-                let mut node_fut = Box::pin(self.node.run_with_mode(NodeRunMode::Hosted));
-                tokio::select! { biased; () = wait_watcher_cancel(&mut abort_rx) => Ok(()), res = &mut node_fut => res }
+            // The host owns global subscriptions through the final node event.
+            let subscriptions = subscribe_order_audit_and_equity(&self.ctx);
+            let (cancel, cancelled) = watch::channel(false);
+            let mut watcher = spawn_ready_watcher(self.ctx.clone(), cancelled.clone(), ready_tx);
+            let monitor = self.ctx.clone().monitor_fault_orders();
+            #[cfg(test)]
+            let monitor = supervision_tests::monitor(monitor);
+            let mut monitor = WatcherGuard::spawn(monitor, cancelled, exit.gate.clone());
+            let result = {
+                let run = self.node.run_with_mode(NodeRunMode::Hosted);
+                #[cfg(test)]
+                let run = supervision_tests::node(run);
+                let mut node =
+                    Box::pin(std::panic::AssertUnwindSafe(run).catch_unwind().map(|res| {
+                        res.unwrap_or_else(|_| Err(anyhow::anyhow!("LiveNode panicked")))
+                    }));
+                let mut done = false;
+                // A completed task wins over concurrent shutdown. No child
+                // receives cancellation until the cause has been recorded.
+                let mut result = tokio::select! {
+                    biased;
+                    res = watcher.join() => Err(early_exit("Ready watcher", res)),
+                    res = monitor.join() => Err(early_exit("Fault monitor", res)),
+                    res = &mut node => {
+                        done = true;
+                        res.and(Err(anyhow::anyhow!("LiveNode exited unexpectedly")))
+                    }
+                    () = ready_closed(ready) => Err(anyhow::anyhow!("LiveNode readiness channel closed")),
+                    res = requested.changed() => res.map_err(anyhow::Error::from),
+                };
+                if let Err(err) = &result {
+                    exit.fail(&format!("{err:#}"));
+                }
+                let deadline = exit.gate.live_drain_deadline();
+                let state = exit.stop.state();
+                exit.stop.stop();
+                #[cfg(test)]
+                supervision_tests::stopping();
+                exit.observe(
+                    &mut result,
+                    watcher.finish(&cancel).await.map_err(Into::into),
+                );
+                exit.observe(
+                    &mut result,
+                    monitor.finish(&cancel).await.map_err(Into::into),
+                );
+                if !done && !matches!(state, NodeState::Idle | NodeState::Starting) {
+                    let stopped = tokio::time::timeout_at(
+                        deadline.min(Instant::now() + NODE_STOP_TIMEOUT),
+                        node,
+                    )
+                    .await
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("Timed out stopping LiveNode")));
+                    exit.observe(&mut result, stopped);
+                }
+                result
             };
-            // Capture the reason before yielding: a concurrent stop during
-            // watcher teardown must not legitimize an unexpected node exit.
-            let requested = stopping_inner.load(Ordering::Acquire) && !*abort_rx.borrow();
-            watcher.finish(&cancel_inner).await;
+            drop(subscriptions);
+            #[cfg(test)]
+            supervision_tests::before_yield(&exit.gate);
             tokio::task::yield_now().await;
-            let node_result =
-                finish_session(&self.ctx.execution.risk_gate, node_result, requested).await;
-            drop(self);
-            if armed_inner.load(Ordering::Acquire)
-                && !stopping_inner.load(Ordering::Acquire)
-                && let Some(tx) = unexpected_exit
-            {
-                let _ = tx.send(match &node_result {
-                    Ok(()) => Ok(()),
-                    Err(e) => Err(anyhow::anyhow!("{e:#}")),
-                });
+            if let Err(err) = result {
+                // An abnormal supervisor must drain even without a waiter.
+                let remaining = exit
+                    .gate
+                    .live_drain_deadline()
+                    .saturating_duration_since(Instant::now());
+                return Err(
+                    match exit.gate.finish_live_session(false, remaining).await {
+                        Ok(()) => err,
+                        Err(flush) => err.context(format!("Risk flush failed: {}", flush.message)),
+                    },
+                );
             }
-            node_result
+            drop(self);
+            Ok(exit)
         });
         (
             ctx,
             HostedLiveNode {
                 stop_handle,
-                cancel_watcher,
-                abort_startup,
+                gate,
+                shutdown,
                 initial_ready_rx,
-                stopping,
-                unexpected_exit_armed,
+                phase,
                 node_task: Some(node_task),
             },
         )
     }
 
-    pub async fn run_hosted<F, Fut>(mut self, host_task: F) -> anyhow::Result<()>
+    pub async fn run_hosted<F, Fut>(self, host_task: F) -> anyhow::Result<()>
     where
         F: FnOnce(LiveNodeContext) -> Fut,
         Fut: std::future::Future<Output = anyhow::Result<()>>,
     {
-        let (ctx, ready_ctx, stop_handle) = (
-            self.ctx.clone(),
-            self.ctx.clone(),
-            self.ctx.node.node_handle.clone(),
-        );
-        let (cancel_watcher, cancel_rx) = watch::channel(false);
-        let mut watcher = spawn_ready_watcher(ready_ctx, cancel_rx, None);
-        let mut node_fut = Box::pin(self.node.run_with_mode(NodeRunMode::Hosted));
-        let mut host_fut = Box::pin(host_task(ctx));
-        let host_result = tokio::select! {
-            node_res = &mut node_fut => {
-                watcher.finish(&cancel_watcher).await;
-                tokio::task::yield_now().await;
-                drop(host_fut);
-                drop(node_fut);
-                // The host future did not complete, even if the node returned Ok.
-                return finish_session(&self.ctx.execution.risk_gate, node_res, false).await;
-            }
-            host_res = &mut host_fut => host_res,
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ctx, hosted) = self.spawn_hosted(Some(tx));
+        hosted.arm_unexpected_exit();
+        let gate = ctx.execution.risk_gate.clone();
+        let result = tokio::select! {
+            biased;
+            res = rx.recv() => match res {
+                Some(Err(err)) => Err(err),
+                _ => Err(anyhow::anyhow!("LiveNode supervisor exited unexpectedly")),
+            },
+            result = host_task(ctx) => result,
         };
-        watcher.finish(&cancel_watcher).await;
-        tokio::task::yield_now().await;
-        stop_handle.stop();
-        let node_result = node_fut.await;
-        drop(host_fut);
-        finish_session(
-            &self.ctx.execution.risk_gate,
-            host_result.and(node_result),
-            true,
-        )
-        .await
+        if result.is_err() {
+            gate.fail_live_session();
+        }
+        combine(result, hosted.stop_and_dispose().await)
     }
 }
 
-async fn finish_session(
-    gate: &VeloRiskGuard,
-    result: anyhow::Result<()>,
-    orderly_stop: bool,
-) -> anyhow::Result<()> {
-    let flushed = gate
-        .finish_live_session(orderly_stop && result.is_ok(), Duration::from_secs(30))
-        .await;
-    match (result, flushed) {
-        (result, Ok(())) => result,
-        (Ok(()), Err(error)) => anyhow::bail!("{}", error.message),
-        (Err(err), Err(error)) => Err(err.context(format!("Risk flush failed: {}", error.message))),
+fn combine(first: anyhow::Result<()>, later: anyhow::Result<()>) -> anyhow::Result<()> {
+    match (first, later) {
+        (Err(err), Err(later)) => {
+            Err(err.context(format!("LiveNode shutdown also failed: {later:#}")))
+        }
+        (first, later) => first.and(later),
     }
 }

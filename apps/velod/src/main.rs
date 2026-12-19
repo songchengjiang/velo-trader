@@ -685,11 +685,16 @@ fn run(args: Args) -> Result<(), RunError> {
         .await
     }));
 
-    drop(local_set);
-    let drained = writers
-        .shutdown()
-        .map_err(|err| RunError::Execution(args.environment, err.message.into()));
-    let result = result.and(drained);
+    // Keep the LocalSet and exclusive endpoint through any irreversible
+    // publication, including one whose original stop request disappeared.
+    let result = match (result, writers.shutdown_with_local_set(local_set)) {
+        (result, Ok(())) => result,
+        (Ok(()), Err(err)) => Err(RunError::Execution(args.environment, err.message.into())),
+        (Err(first), Err(err)) => Err(RunError::Execution(
+            args.environment,
+            format!("{first}. Risk shutdown also failed: {}", err.message).into(),
+        )),
+    };
     let output = reporter.finish(result.is_ok()).map_err(RunError::Status);
     result.and(output)
 }
@@ -718,6 +723,7 @@ async fn run_hosted_node(
                 res.map_err(|err| RunError::Execution(environment, err.into()))?;
             }
         }
+        hosted.arm_unexpected_exit();
         report(service.status()).map_err(RunError::Status)?;
         if execute_enabled {
             let event = if environment == Environment::Mainnet {
@@ -728,7 +734,6 @@ async fn run_hosted_node(
             reports.send(Report::Event(serde_json::json!({ "event": event })));
         }
         let state = new_shared_live_state(ctx, execute_enabled, ws_action_inflight);
-        hosted.arm_unexpected_exit();
         ready = true;
         local::run_with_node_exit(
             listener,
@@ -746,13 +751,16 @@ async fn run_hosted_node(
     // Every path, including failed startup and IPC, waits for the final
     // snapshot. An orderly node stop alone cannot certify the whole service.
     if !ready || service_result.is_err() {
-        risk_gate.mark_abnormal_exit();
+        risk_gate.fail_live_session();
     }
-    let host_res = hosted
-        .stop_and_dispose()
-        .await
-        .map_err(|err| RunError::Execution(environment, err.into()));
-    service_result.and(host_res)
+    match (service_result, hosted.stop_and_dispose().await) {
+        (service, Ok(())) => service,
+        (Ok(()), Err(err)) => Err(RunError::Execution(environment, err.into())),
+        (Err(service), Err(host)) => Err(RunError::Execution(
+            environment,
+            format!("{service}. LiveNode shutdown failed: {host:#}").into(),
+        )),
+    }
 }
 
 fn watch_stdin_eof() -> io::Result<oneshot::Receiver<io::Result<()>>> {

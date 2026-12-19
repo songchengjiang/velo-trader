@@ -33,7 +33,10 @@ use velo_command::{
     },
 };
 
-use velod::live_host::{LiveNodeContext, ManualMarket, instrument_to_info};
+use velod::{
+    live_host::{LiveNodeContext, ManualMarket, instrument_to_info},
+    risk_guard::VeloRiskGuard,
+};
 
 use crate::{
     reporting::{Report, Reports},
@@ -46,6 +49,10 @@ const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/supervision/ipc.rs"]
+mod supervision_tests;
 
 /// Live `LiveNodeContext` slot shared between IPC dispatch and `VeloStrategySupervisor`.
 #[derive(Clone)]
@@ -107,8 +114,34 @@ pub async fn run(
     .await
 }
 
+// Exercise the actual accept loop with a bounded duplex connection and
+// deterministic listener failures on both Unix sockets and Windows pipes.
+pub(crate) trait IpcListener {
+    type Stream: AsyncRead + AsyncWrite + Unpin + 'static;
+    async fn accept(&mut self) -> io::Result<Self::Stream>;
+}
+
+impl IpcListener for LocalListener {
+    type Stream = velo_command::ipc::LocalConnection;
+    async fn accept(&mut self) -> io::Result<Self::Stream> {
+        LocalListener::accept(self).await
+    }
+}
+
+// Cancellation can drop IPC during history initialization or while draining.
+// The hosted node and a queued blocking resume can both outlive this future.
+struct IpcGuard(Option<VeloRiskGuard>);
+
+impl Drop for IpcGuard {
+    fn drop(&mut self) {
+        if let Some(gate) = &self.0 {
+            gate.fail_live_session();
+        }
+    }
+}
+
 pub async fn run_with_node_exit(
-    listener: &mut LocalListener,
+    listener: &mut impl IpcListener,
     environment: Environment,
     shutdown: impl Future<Output = io::Result<()>>,
     backend: LocalBackend,
@@ -127,36 +160,54 @@ pub async fn run_with_node_exit(
         LocalBackend::OfflinePaperFixture => SupervisorBackend::OfflinePaperFixture,
         LocalBackend::OfflineUnavailable => SupervisorBackend::OfflineUnavailable(environment),
     };
-    let supervisor = Rc::new(VeloStrategySupervisor::with_history(supervisor_backend).await);
-    if let LocalBackend::Live { state } = &backend {
-        register_supervisor_emergency_participant(&state.borrow().ctx, &supervisor);
-    }
+    let mut guard = IpcGuard(match &backend {
+        LocalBackend::Live { state } => Some(state.borrow().ctx.risk_gate()),
+        _ => None,
+    });
+    // The service has reported readiness. Poll both stop sources while
+    // opening diagnostic history, but accept no commands until it resolves.
+    // Dropping this future cannot release the listener: the runtime owner
+    // retains it until all blocking work (including a late open) has ended.
+    let history = VeloStrategySupervisor::with_history(supervisor_backend);
+    let mut supervisor = None;
     let (accepting, stop_accepting) = watch::channel(());
     let (ipc_shutdown_tx, mut ipc_shutdown_rx) = watch::channel(false);
     let daemon_info = Rc::new(RefCell::new(daemon_info));
-    tokio::pin!(shutdown);
+    tokio::pin!(shutdown, history);
 
     let result = loop {
         tokio::select! {
-            result = &mut shutdown => break result,
-            changed = ipc_shutdown_rx.changed() => {
-                if changed.is_err() || *ipc_shutdown_rx.borrow() {
-                    break Ok(());
-                }
-            }
+            biased;
             node_exit = async {
                 match unexpected_exit_rx.as_mut() {
                     Some(rx) => rx.recv().await,
                     None => std::future::pending().await,
                 }
             } => {
-                match node_exit {
-                    Some(Ok(())) => break Ok(()),
-                    Some(Err(err)) => break Err(io::Error::other(err.to_string())),
-                    None => unexpected_exit_rx = None,
+                let error = match node_exit {
+                    Some(Ok(())) => io::Error::other("LiveNode exited unexpectedly"),
+                    Some(Err(err)) => io::Error::other(err),
+                    None => io::Error::other("LiveNode exit channel closed unexpectedly"),
+                };
+                break Err(error);
+            }
+            result = &mut shutdown => break result,
+            changed = ipc_shutdown_rx.changed() => {
+                if changed.is_err() {
+                    break Err(io::Error::other("IPC shutdown channel closed unexpectedly"));
+                }
+                if *ipc_shutdown_rx.borrow() {
+                    break Ok(());
                 }
             }
-            connection = listener.accept() => {
+            ready = &mut history, if supervisor.is_none() => {
+                let ready = Rc::new(ready);
+                if let LocalBackend::Live { state } = &backend {
+                    register_supervisor_emergency_participant(&state.borrow().ctx, &ready);
+                }
+                supervisor = Some(ready);
+            }
+            connection = listener.accept(), if supervisor.is_some() => {
                 let stream = match connection {
                     Ok(stream) => stream,
                     Err(error) => break Err(error),
@@ -164,7 +215,7 @@ pub async fn run_with_node_exit(
                 if let Ok(permit) = connection_permits.clone().try_acquire_owned() {
                     let backend = backend.clone();
                     let reports = reports.clone();
-                    let supervisor = Rc::clone(&supervisor);
+                    let supervisor = Rc::clone(supervisor.as_ref().expect("history initialized"));
                     let stop_accepting = stop_accepting.clone();
                     let daemon_info = Rc::clone(&daemon_info);
                     let ipc_shutdown_tx = ipc_shutdown_tx.clone();
@@ -189,13 +240,45 @@ pub async fn run_with_node_exit(
         }
     };
 
+    // Every exit, including signal and listener errors, invalidates pending
+    // openings in this poll, before a connection or strategy can run again.
+    let deadline = guard.0.as_ref().map(|gate| {
+        let deadline = gate.live_drain_deadline();
+        if result.is_err() {
+            gate.fail_live_session();
+        } else {
+            gate.begin_live_drain();
+        }
+        deadline
+    });
     drop(accepting);
-    supervisor.shutdown().await;
-    let _drained = connection_permits
-        .acquire_many(total_connection_slots as u32)
-        .await
-        .map_err(io::Error::other)?;
-    result
+    let drain = async {
+        if let Some(supervisor) = supervisor {
+            supervisor.shutdown().await;
+        }
+        let _drained = connection_permits
+            .acquire_many(total_connection_slots as u32)
+            .await
+            .map_err(io::Error::other)?;
+        Ok(())
+    };
+    let drained = match deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline, drain)
+            .await
+            .unwrap_or_else(|_| {
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Timed out draining live IPC",
+                ))
+            }),
+        None => drain.await,
+    };
+    if drained.is_ok() {
+        guard.0 = None;
+    }
+    // Always await drain, but never replace the originating error with a
+    // secondary timeout. On drain failure the guard also vetoes clean exit.
+    result.and(drained)
 }
 
 // REPL and watch sessions can idle indefinitely between requests. Replay the
