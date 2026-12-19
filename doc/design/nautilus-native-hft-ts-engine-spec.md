@@ -230,10 +230,43 @@ flowchart LR
 
 ### 3.3.1 Hyperliquid 原生 TWAP 的有限例外
 
-- 仅允许 Live 通过[原生计划接口](../../apps/velod/src/live_host/twap.rs)向交易所一次提交整份 TWAP，分片调度归交易所。禁止恢复客户端 `smart-orders`、TWAP 拆单器、Chase、Grid 或同类本地循环。Paper、Backtest、Opt 不模拟此接口。
-- 提交前校验账户权限、代次、报价有效期、数量步长和减仓方向，以计划总量一次准入和预占。本地 `TWAP-<UUID>` 仅关联尝试、审计与额度，不作为交易所客户端单号。成功 ACK 绑定账户下的 `twap_id`、品种和预占键。明确拒绝释放，未知 ACK 保留 pending 与预占，阻止新计划，禁止自动重提。操作员需核对历史与仓位，必要时重启对账。
-- 启动及[重连](../../apps/velod/src/live_host/reconciliation.rs)用同代账户状态和计划历史恢复活跃计划，以精确市场和新鲜报价重建整笔预占。已跟踪计划不重复计费，历史缺行不证明终态。终态与持仓采样可能同秒竞态时要求更新仓位，确认终态后才能释放对应额度。
-- [nuke](../../apps/velod/src/nuke_manager.rs) 单独查询及取消计划，普通挂单快照无法覆盖 TWAP。范围内尚未确认的提交标记为 ACK 后补撤。撤单 ACK 不等于终态，须核对 ID、市场、方向、数量、减仓标记和启动时间，更新时间及累计成交量不得倒退。历史缺失、仍活跃或结果未知时不能报告成功或贸然强平，迟到分片成交须反映在净仓复核中。
+- 仅允许 Live 通过[原生计划接口](../../apps/velod/src/live_host/twap/commands.rs)向交易所一次提交整份 TWAP，分片调度归交易所。禁止恢复客户端 `smart-orders`、TWAP 拆单器、Chase、Grid 或同类本地循环。Paper、Backtest、Opt 不模拟此接口。
+- 提交前校验账户权限、代次、报价有效期、数量步长和减仓方向，以计划总量一次准入和预占。本地 `TWAP-<UUID>` 仅关联尝试、审计与额度，不作为交易所客户端单号。成功 ACK 绑定账户下的 `twap_id`、品种和预占键。明确拒绝释放，未知 ACK 保留 pending 与预占，阻止新计划，禁止自动重提。恢复时只允许用新读历史中唯一匹配本次提交区间和全部固定参数的新 ID 认领，不能唯一确认时须人工核对。
+
+**`apps/velod/src/live_host/twap/` 的七个模块**
+
+| 模块 | 职责 |
+| --- | --- |
+| [mod.rs](../../apps/velod/src/live_host/twap/mod.rs) | `TwapBook` 保存计划身份、预占、进度与冲突，按已认证范围归档和淘汰 |
+| [commands.rs](../../apps/velod/src/live_host/twap/commands.rs) | 估值、准入、提交、撤销、查询及平仓额度检查 |
+| [sync.rs](../../apps/velod/src/live_host/twap/sync.rs) | 监测进度，读取历史和分片，核验账户净仓、强平凭证并提交快照 |
+| [interval.rs](../../apps/velod/src/live_host/twap/interval.rs) | 仓位基线、本地提交边界、`CoveredInterval`、普通成交身份和减仓归属 |
+| [ledger.rs](../../apps/velod/src/live_host/twap/ledger.rs) | `SliceLedger` 校验分片归属、两路成交重合量和逐笔重放连续性 |
+| [projection.rs](../../apps/velod/src/live_host/twap/projection.rs) | 挂单部分成交投影、冲回后的真实成交身份及关单投影回收 |
+| [tests.rs](../../apps/velod/src/live_host/twap/tests.rs) | 模块内回归测试，不参与生产执行 |
+
+**账户恢复与分片对账**
+
+- 启动及[重连](../../apps/velod/src/live_host/reconciliation.rs)先取计划进度，再核对同代账户仓位。按精确市场和新鲜报价重建活动计划的整笔预占，同一预占键不重复计费。历史缺行不证明终态。只有终态及成交已反映在仓位中才能释放，已有计划进度或挂单投影时须重新取仓，不能按时间戳推定首份快照已覆盖成交。
+- 按账户和市场核对普通成交与原生分片。保留父 `twap_id`，按 `(oid, time, tid, side, qty)`、起仓和出现次数核对重合部分，只计一次。父单累计量与分片量不相加。冷启动先以连续成交重放核对独立净仓，已计入提交基线的成交和迟到的同一分片不得再入仓。此后从已核净仓续接普通成交变化及尚未覆盖的有符号 TWAP 增量。同毫秒的反向成交也须逐笔衔接，不能让两笔相同起仓的成交相互抵消。
+- `CoveredInterval` 只在本地提交边界明确、单向累计增量与独立仓位吻合时记录区间起止净仓及各父单覆盖量。补到的明细须由 `SliceLedger` 核对父子身份、时间、数量和起仓到终仓的连续路径。时间戳或净变化相等本身不足以证明覆盖。部分分片不得建立冷启基线或证明新增量。
+- [适配器](../../crates/velo-venues/src/hyperliquid/twap.rs)以整个分片响应检测 2,000 行窗口截断（`2000-row slice window truncated`），包括其他计划的行。满窗时以最早成交时间为界，启动时间不晚于该界的计划可能被截断。此类计划若累计取得的分片不足计划总量，拒绝据此通过核验。读失败、超时或取消使旧读失效，局部证据只可用于收紧风险。可补齐的缺口须完整重读并重新认证。
+- 同一执行账户串行恢复。排队前记下 `completed_recoveries`，取锁后仅在计数已变化时共享等待期间实际完成的成功或失败结果，仍须检查风险阻断与连接代次。后台空检、排队取消和未完成的读取不推进计数。
+
+**平仓与强平验收**
+
+- [普通平仓](../../apps/velod/src/live_host/manual.rs)与 `nuke --force` 按市场核对交易所净仓和本地归属。仅在原 `position_id`、开仓单与合成修仓均可逐笔核实时，才抵扣已证实的 TWAP 减仓，按原策略和原仓位提交 `reduce_only` 净额。真实对冲或归属不清时拒绝该市场并记录残仓，独立核实的其他市场可继续。已核抵扣后净额为零时，`close --all` 跳过空腿，单币 `close` 返回 `no_open_position`。
+- `close` 扣除本地减仓计划仍占用的退出额度，分片未核入仓前不得释放。外部活动计划仍有余量且与平仓同向时，即使未标 `reduce_only` 也须拦截竞争退出。
+- [nuke](../../apps/velod/src/nuke_manager.rs) 单独查询和撤销计划，普通挂单快照不能覆盖 TWAP。范围内待确认提交在 ACK 后补撤。撤单 ACK 不等于终态，须核对 ID、市场、方向、数量、减仓标记和启动时间，更新时间及累计成交量不得倒退。计划缺行、仍活跃或结果未知时不得报告撤销成功。撤单、账户代次或 TWAP 完整性未通过时禁止整批强平。
+- `--force` 发单前预验、结束前终验都先重读 TWAP 进度再取仓位，期间进度变化须拒绝验收。即使零目标也要复验，某腿提交失败即停止后续发单，已尝试的部分仍须终验。单币只验目标范围空仓且无未归属残仓，其他币种可保留已核持仓。全账户须全部验空。两种范围均受全账户 TWAP 缺证、身份冲突和重放拦截。失败时保持锁存，进入 `HaltedForManualReview`，不写 `verified_at_ms`。通过终验也只进入 `CompletedLatched`，不自动恢复交易。
+- `nuke_manager.rs` 只在本轮调用栈内保存成功提交的 `SubmittedClose` 凭证。预验不接收凭证，终验只借用本轮清单，普通 `close`、上轮强平或仅同 PID 的订单均无效。对原生边界可核、无父计划、时间戳偏早且起仓为零的减仓市价 IOC，只有原 PID 和开仓单号、本轮单号、策略、品种、方向及数量全部匹配，Cache 证明唯一新增成交且全额成交，已有减仓分片与重放终点可核、目标范围验空时，才允许作为最后一笔平仓核销。
+
+**24/7 运行的回收边界**
+
+- 对已离开历史窗口的计划，用 `VenueTwap::clone_without_slices()` 只复制元数据，避免深拷贝旧分片。仅在当前账户无竞态的认证快照提交后裁剪。尚有 pending、在读请求或冲突时不回收。逐币排除仍有预占、活动、未核、未满额终态或未结修仓的范围。可回收已关挂单的纯投影，保留证明真实成交冲回及身份替代所需的凭证。
+- 仅归档已核满额终态的连续前缀，不切开共享区间。须从本次新读的计划历史和分片窗口同时消失，且满窗截止时间严格晚于最后证据，无满窗截止时间时须已超过 24 小时。尚有未核实的挂单推定成交时暂停该币新增归档。释放分片容量后保留前缀终点、时间和分片摘要，非空重报须证明完整一致。
+- `MAX_ARCHIVED_TWAPS = 4_096` 仅是可安全淘汰的纯归档水位。超出时按更新时间从仍符合条件的归档中淘汰，联动清理 `terminal` 和 `local_ids`。普通成交的逐单累计、身份、起仓、次数和父单关联，以及仍受保护的证据均不得按时间或条数强删，长期占用仍可能增长。
+- 未归档计划的同一 ID 在不同读取中出现启动时间等身份字段不符时，仅缺行不会清除冲突。若 `invalid_window` 未锁存该 ID，重读到与原身份匹配的记录可清除此项冲突，恢复增险仍须重新通过账户认证。全账户共用已淘汰 ID 高水位。未知 ID 不高于水位时，即使只见分片或来自其他币种，也须按可能重放处理并阻断增险（fail-closed）。疑似已淘汰 ID 重放、归档证据冲突及 `invalid_window` 锁存的窗口矛盾均不会因缺行、重试或重连解除。须人工逐笔核对权威计划、成交、订单和仓位，排除在途风险和重复计仓后重建基线并重新认证。重启本身不能证明对账完成。
 
 ### 3.4 共享仿真配置、单一资金费入账与绩效口径契约（Paper / Backtest / Opt）
 
@@ -301,16 +334,40 @@ flowchart LR
    - 单纯 `size + mtime` 无法识别同大小且时间戳不变的文件替换；若启用跨作业缓存并承诺零脏读，缓存键必须基于**强内容身份（内容哈希或不可变内容版本）**，否则默认不跨作业复用；`--verify-hash` 每次必须校验当前磁盘内容，失配立即失败，**绝不降级重载**。
    - [WindowCache](../../crates/velo-backtest/src/window_cache.rs) 目前仅复用单文件 `--parquet` 寻优的原始 L2 批次，键为 `(digest, instrument, window, chunk)`。资金费输入与派生流按作业解析，目录和清单路径不复用该缓存。同一寻优作业共享已编译的 `PreparedStrategy`。
    - 扩展至多源缓存前，键必须覆盖全部输入的强内容身份（含参与缓存的资金费输入）、实际预热窗口、请求的数据流及解码参数。
-   - `512 MiB` 仅限制 LRU 缓存条目（驱逐后仍在活跃作业中持有的 `Arc` 仍占内存）；须额外实施**全宿主资源预算**（覆盖全部并发 `run`/`opt`、排队作业、解码缓冲、在用数据集、V8 堆与导出缓冲），确保为同机实时 `velod` 进程预留充足 CPU 与内存余量。
+   - `512 MiB` 仅限制 LRU 缓存条目，驱逐后仍由活跃作业持有的 `Arc` 继续占用内存。全宿主预算还须覆盖排队作业、解码缓冲、在用数据集、并发引擎及导出缓冲，为同机实时 `velod` 留出余量。
+   - [WorkerBudget](../../crates/velo-backtest/src/optimization/mod.rs) 为同一服务的 `bt run` 和 `bt opt` 统一发放 CPU 许可。尽可能为实时任务保留 1 核，`capacity = cpus.saturating_sub(1).max(1)`，`ceiling = capacity.min(31)`。显式 `--jobs` 合法范围为 `1..=ceiling`，允许借用空闲配额。`run` 也占 1 个许可。先整组取得所需许可，再尝试预留引擎内存，等待可取消，内存不足归还整组许可，禁止并发超卖。
+   - [服务](../../apps/velod/src/backtest_service.rs)最多并行两个作业，`job_slots = capacity.min(2)`。自动并发按封顶后的 `ceiling` 为其他作业槽各留 1 个许可，自身上限为 `(ceiling - (job_slots - 1)).max(1)`。三核主机允许显式 `--jobs 2`，自动并发最多 1 路。32 核及以上自动最多 30 路，为后到作业保留 1 个许可，防止饥饿。
+   - [lane_bytes](../../crates/velo-backtest/src/budget.rs) 按每路 32 MiB 引擎与缓存开销加一批数据计费，另按策略实例逐个计入 V8 堆、两次 OOM 余量及 #68 引入的堆外缓冲。每个 Isolate 须计 `DEFAULT_BUFFER_LIMIT_BYTES`（16 MiB）和 `DEFAULT_HOST_BUFFER_BYTES`（65,544 B）。该预算不能保证进程总 RSS 的硬上限。
 
 ---
 
 ### 3.6 Hyperliquid 薄执行底座与存储契约
 
 - **Hyperliquid 薄执行底座**：完整保留 `0163b2a` 已验证能力——Nautilus 原生 mass-status 对账、带 `connection.generation` 校验的异步指数退避 `recovery_gate`、双队列 `ActionWriter`（16 槽优先撤单/`reduce_only`）、`BatchModify` + `ModifyChain`、默认关闭/显式 ≥15s 必确认且不降级的 `scheduleCancel` DMS、`expiresAfter`、静态 `perpDexs`/`userAbstraction` 缓存与策略热路径 0 REST 回退。
-- **限制性持久化**分离操作员配置 `risk-<env>.json`、[RiskCheckpoint](../../crates/velo-storage/src/risk_config.rs) 和 8,192 槽非阻塞每日轮转审计。实盘检查点按环境和规范化账户钱包地址哈希隔离（`risk-<env>.<hash>.state.json`），无钱包作用域时使用 `risk-<env>.state.json`。只保存版本、干净退出位、UTC 日索引、日初与峰值权益、账户采样时间、熔断原因及已配置策略的风险状态，不保存持仓账本、订单所有权或可自动续办意图。
-- [恢复与写盘](../../crates/velo-engine-core/src/risk_guard/checkpoint.rs)必须防止重启重置熔断或水位。启动校验并恢复限制，立即写入 dirty，等新权益样本。非正常退出触发保护性熔断，损坏或写入失败不得放开新仓。仅业务正常结束、未锁存异常且最终检查点刷盘成功、获宿主确认并原子发布后才可标记 `clean_shutdown = true`。清理线程退出本身不足以证明业务成功，clean 也不解除已存在的熔断。
-- [恢复否决标记](../../crates/velo-engine-core/src/risk_guard/controls.rs) `risk-<env>.resume-pending` 属于整个环境，切换钱包不得绕过。存在时按暂停恢复并修复配置，检查出错时禁止放行。
+- **限制性持久化**分离操作员配置、[RiskCheckpoint](../../crates/velo-storage/src/risk_config.rs) 和 8,192 槽非阻塞每日轮转审计。数据目录下的 `config/` 默认使用 `risk-<env>.json`，`VELO_IPC_NAMESPACE` 非空时使用 `risk-<env>.<ns_hash>.json`。实盘检查点保留配置文件名前缀，将 `.json` 替换为 `.<wallet_hash>.state.json`，按规范化账户钱包地址哈希隔离。无钱包作用域时将 `.json` 替换为 `.state.json`。只保存版本、干净退出位、UTC 日索引、日初与峰值权益、账户采样时间、熔断原因及已配置策略的风险状态，不保存持仓账本、订单所有权或可自动续办意图。
+- [恢复与写盘](../../crates/velo-engine-core/src/risk_guard/checkpoint.rs)必须防止重启重置熔断或水位。启动校验并恢复限制，立即写入 dirty，等新权益样本。上次未干净退出时触发保护性熔断，损坏或写入失败不得放开新仓。clean 不解除已有熔断。
+
+**恢复放行与持久提交**
+
+- [全局恢复](../../apps/velod/src/live_host/context.rs)及 [manual.rs](../../apps/velod/src/live_host/manual.rs) 中的单策略恢复、清除限制都在交给阻塞线程前固定恢复代次。提交时须复验暂停、紧急锁存、对账状态和 [OrderGate](../../vendor/nautilus-hyperliquid/src/websocket/order_guard.rs) 的账户快照。快照同时绑定连接代次和确认修订号，断线重连或同连接撤销再确认均不能让旧请求通过（防 ABA）。增险受阻期间仍允许减仓、撤单和账户对账。
+- [恢复否决标记](../../crates/velo-engine-core/src/risk_guard/controls.rs)默认为 `risk-<env>.resume-pending`。`VELO_IPC_NAMESPACE` 非空时，将 `risk-<env>.<ns_hash>.json` 的扩展名替换为 `.resume-pending`，得到 `risk-<env>.<ns_hash>.resume-pending`。同一数据目录、环境及 IPC 命名空间内的所有钱包共用该标记，切换钱包不能绕过。启动时存在则按暂停恢复并修复配置，检查出错时禁止放行。解除已持久化的全局暂停以成功删除标记为提交点，删除与断连、撤销互斥。提交前失效须保留否决并修回暂停，提交后账户失效返回 `resume_committed_reconciling`，迟到回执不能解除新一轮 `nuke`。
+- 单策略恢复及清除先以 `.strategy-pending` 备份原配置，持久化前后复验，核准后才删除备份并发布内存状态。提交前失败须还原，中断后启动修复并保留更新的全局暂停。
+
+**Live 启停与检查点**
+
+- [velod](../../apps/velod/src/main.rs) 先独占 IPC 端点并校验启动配置。启用实盘执行时先以 `CredentialsStore::load` 加载凭据，再准备风控存储并以 `AuditLog::for_environment` 打开审计日志，完成后才进入 `LocalSet`。端点冲突或凭据校验失败时不得触碰审计文件。启动与停机的同步磁盘 I/O 均须移出 `LocalSet`。
+- [CredentialsStore](../../crates/velo-venues/src/credentials.rs) 读取凭据文件时拒绝符号链接和 FIFO 等非普通文件。Unix 先检查路径，再以 `O_NOFOLLOW | O_NONBLOCK` 打开，在同一描述符上用 `fstat` 复核类型、属主和权限后读取。属主须匹配当前有效用户 ID（euid），部署使用 `0600` 或 `0400`，group/other 任一权限位非零即拒绝。校验失败即拒绝加载（fail-closed），不自动 `chmod`。
+- [LiveNodeHost](../../apps/velod/src/live_host/lifecycle.rs) 从启动到退出独立监督节点、就绪观察任务和故障订单监控任务。[IPC](../../apps/velod/src/local.rs) 在历史初始化期间也须监听宿主退出与停机信号。任务异常、未经停机请求就返回 `Ok` 或退出通道关闭均按失败处理，宿主故障与主动停机同时到达时优先保留故障。任何退出都须在排空前立即封锁增险，未完成的恢复和迟到的对账不能重开门禁。
+- 只有业务正常结束且无异常否决时才能申请发布 `clean_shutdown = true`。服务所有者通过 `CheckpointRuntime::shutdown_with_local_set` 持续驱动 `LocalSet`，监督阻塞线程收尾。发布与撤销在同一把锁内仲裁，阻塞线程在不可逆替换前复核撤销、异常及绝对期限。授权前撤销或超时保留 dirty，授权后即使调用者取消也须收妥实际发布结果，绝不以同步刷盘或等待写线程阻塞 `LocalSet`。
+- `CleanCheckpoint` 将缺失或空父路径归一为 `.`，在同目录暂存并同步文件，原子替换后在 Unix 对父目录执行 `fsync`。替换失败保留 dirty。替换后打开或同步目录失败须返回 `risk_persist_failed`，保留已替换事实、目标路径、父目录和底层错误。此时 clean 可能已可见，断电持久性未确认，不得假定已回滚。
+- 退出顺序固定为 **checkpoint 刷盘并收妥发布结果 → 最后一个 `AuditLog` 句柄等待后台线程刷盘退出（`join`）→ 释放独占 IPC 端点**。IPC 排空、节点收尾和检查点共用 30 秒绝对期限，不能据此抢占已进入的系统调用。提交后超期或并发异常须连同替换结果上报，旧写者结束前不得让新实例接管。
+
+**非阻塞审计与部署兼容性**
+
+- [AuditLog](../../crates/velo-storage/src/audit_log.rs) 保持 8,192 槽 `try_send`。`dropped_count` 只计队列满或断开时的拒收。`health()` 返回 `AuditLogHealth`，分别累计 `write_errors`、`flush_errors`、`rotate_errors` 和受影响的非空批次 `affected_batches`。仅在含完整记录的刷新和 `sync_data` 成功后更新 `last_success_ms`，不能由错误数反推丢行数。
+- 大行直写前先排空旧缓冲，短写后按底层已接收的字节偏移续写。缓冲外只保留一条待续记录，未完成前不得拼入下一条。持续故障仍可能丢失新记录，退出时最后一次刷新失败仍可能留下残行。
+- **每个审计文件只允许单一写入者**。首次打开后在首条追加前、跨 UTC 日轮换时在切换前，均须读取非空文件的尾字节验证换行边界。打开需要 `read + append`，只有追加权限的 ACL 可能失败。Windows 已有句柄须允许共享读取 `FILE_SHARE_READ`，拒绝共享读取会导致共享冲突（OS 32）。初次打开失败可能阻止 Live 启动。轮换目标打不开或无法建立边界时安全回退旧文件，旧文件未刷成功也不得切换。
+- 旧尾缺 LF 时保留原始字节，补一个 LF 物理隔离并计入写入异常。无法确认或建立边界时禁止继续向该文件追加。后续完整记录可独立读取，残行仍可能是非法 JSON 或截断的 UTF-8。读端须按 LF 逐行解码、解析并容错跳过坏行。现有 [scripts/calibrate_matching.py](../../scripts/calibrate_matching.py) 遇任一情况仍会中止。
 
 ---
 
