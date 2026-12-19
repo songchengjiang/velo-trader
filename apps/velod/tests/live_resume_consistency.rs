@@ -121,7 +121,12 @@ fn exercise(expression: &str, window: Window) {
             window,
             seen_written: AtomicBool::new(false),
         });
-        gate.bind_account_generation(move || connection.state().generation);
+        let read = snapshot.opening.clone();
+        let commit = read.clone();
+        gate.bind_account_snapshot(
+            move || read.account_snapshot_epoch(),
+            move |epoch, unlink| commit.with_current_account_snapshot(epoch, unlink),
+        );
         gate.register_opening_gate(snapshot.clone());
         let cmd = Command::parse_repl(expression).unwrap();
         let result = ctx.execute_manual_command(&cmd, None).await;

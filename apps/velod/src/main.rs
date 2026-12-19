@@ -748,11 +748,14 @@ async fn run_hosted_node(
     if !ready || service_result.is_err() {
         risk_gate.fail_live_session();
     }
-    let host_res = hosted
-        .stop_and_dispose()
-        .await
-        .map_err(|err| RunError::Execution(environment, err.into()));
-    service_result.and(host_res)
+    match (service_result, hosted.stop_and_dispose().await) {
+        (service, Ok(())) => service,
+        (Ok(()), Err(err)) => Err(RunError::Execution(environment, err.into())),
+        (Err(service), Err(host)) => Err(RunError::Execution(
+            environment,
+            format!("{service}. LiveNode shutdown failed: {host:#}").into(),
+        )),
+    }
 }
 
 fn watch_stdin_eof() -> io::Result<oneshot::Receiver<io::Result<()>>> {

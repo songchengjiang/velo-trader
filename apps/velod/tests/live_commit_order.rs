@@ -48,9 +48,11 @@ fn scoped(path: &Path, wallet: &str) -> Arc<RiskConfigStore> {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Event {
     Queue,
+    QueueReconfirm,
     Close,
     Reconnect,
     Freeze,
+    NukeOnly,
     Checkpoint,
     DeleteFailure,
     LastRead,
@@ -94,13 +96,22 @@ fn scenario(command: &str, event: Event, after: bool) {
         gate.register_opening_gate(VenueOpeningGate::into_arc(opening.clone()));
         let source = connection.clone();
         let image = store.clone();
-        gate.bind_account_generation(move || {
-            let generation = source.state().generation;
-            if event == Event::LastRead && !image.load().unwrap().paused && generation == 0 {
-                source.close();
-            }
-            generation
-        });
+        let old_image = old.clone();
+        let read = opening.clone();
+        let commit = read.clone();
+        gate.bind_account_snapshot(
+            move || {
+                let generation = read.account_snapshot_epoch();
+                if event == Event::LastRead
+                    && image.load().unwrap() != old_image
+                    && generation.is_some()
+                {
+                    source.close();
+                }
+                generation
+            },
+            move |epoch, unlink| commit.with_current_account_snapshot(epoch, unlink),
+        );
         let marker = path.with_extension(if global {
             "resume-pending"
         } else {
@@ -118,7 +129,7 @@ fn scenario(command: &str, event: Event, after: bool) {
             entered.send(()).unwrap();
             released.recv_timeout(Duration::from_secs(10)).unwrap();
         };
-        let queued = event == Event::Queue;
+        let queued = matches!(event, Event::Queue | Event::QueueReconfirm);
         if queued {
             tokio::task::spawn_blocking(barrier);
             // Wait until the only blocking worker is occupied, then poll the
@@ -152,7 +163,7 @@ fn scenario(command: &str, event: Event, after: bool) {
             }
             match event {
                 Event::Close => connection.close(),
-                Event::Reconfirm => {
+                Event::Reconfirm | Event::QueueReconfirm => {
                     opening.confirm_account_snapshot(u64::MAX);
                     assert!(!opening.account_snapshot_current());
                     opening.confirm_account_snapshot(0);
@@ -165,6 +176,10 @@ fn scenario(command: &str, event: Event, after: bool) {
                     opening.confirm_account_snapshot(1);
                     gate.set_reconcile_blocking(false);
                 }
+                Event::NukeOnly => {
+                    execute_kill_switch(ctx, None, false).await.unwrap();
+                    assert!(gate.emergency_latched());
+                }
                 Event::Freeze | Event::DeleteFailure => {
                     execute_kill_switch(ctx, None, false).await.unwrap();
                     halt = Some(gate.begin_halt(None));
@@ -174,7 +189,7 @@ fn scenario(command: &str, event: Event, after: bool) {
                     }
                 }
                 Event::Checkpoint => {
-                    std::fs::remove_file(store.checkpoint_path()).unwrap();
+                    std::fs::rename(store.checkpoint_path(), path.with_extension("dirty")).unwrap();
                     std::fs::create_dir(store.checkpoint_path()).unwrap();
                 }
                 Event::LastRead | Event::MixedStale => unreachable!(),
@@ -186,6 +201,12 @@ fn scenario(command: &str, event: Event, after: bool) {
             assert_eq!(result.unwrap_err().code, "risk_committed_checkpoint_failed");
             assert_eq!(store.load().unwrap(), gate.config());
             assert!(!gate.config().per_strategy["S-001"].paused);
+            std::fs::remove_dir(store.checkpoint_path()).unwrap();
+            std::fs::rename(path.with_extension("dirty"), store.checkpoint_path()).unwrap();
+            assert!(!store.load_checkpoint().unwrap().unwrap().clean_shutdown);
+            let restart = VeloRiskGuard::with_store(store.clone(), None).unwrap();
+            assert!(restart.is_paused());
+            assert_eq!(restart.config(), gate.config());
             return;
         }
         if event == Event::DeleteFailure {
@@ -257,8 +278,18 @@ mod boundaries {
         same_connection_reconfirmed: "resume", Reconfirm, false;
         same_connection_set: SET, Reconfirm, false;
         global_before_freeze: "resume", Freeze, false;
+        global_before_nuke_only: "resume", NukeOnly, false;
+        set_before_nuke_only: SET, NukeOnly, false;
+        clear_before_nuke_only: CLEAR, NukeOnly, false;
+        all_before_nuke_only: ALL, NukeOnly, false;
         global_after_close: "resume", Close, true;
         global_last_generation_read: "resume", LastRead, false;
+        set_last_generation_read: SET, LastRead, false;
+        clear_last_generation_read: CLEAR, LastRead, false;
+        all_last_generation_read: ALL, LastRead, false;
+        queued_reconfirmed_set: SET, QueueReconfirm, false;
+        queued_reconfirmed_clear: CLEAR, QueueReconfirm, false;
+        queued_reconfirmed_all: ALL, QueueReconfirm, false;
         queued_set: SET, Queue, false;
         queued_clear: CLEAR, Queue, false;
         queued_all: ALL, Queue, false;
@@ -282,7 +313,71 @@ mod boundaries {
 }
 
 #[test]
+fn snapshot_commit_orders_close_and_same_socket_revocation() {
+    use std::sync::mpsc;
+    for close in [true, false] {
+        let connection = OrderGate::new(OrderDenial::Disconnected);
+        let opening = OrderGate::new(OrderDenial::RiskPaused);
+        opening.bind_account_connection(&connection);
+        connection.open(0);
+        opening.confirm_account_snapshot(0);
+        let old = opening.account_snapshot_epoch().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("pending");
+        std::fs::write(&marker, b"pending").unwrap();
+        std::thread::scope(|scope| {
+            let (start, started) = mpsc::sync_channel(0);
+            let (ack, wait) = mpsc::sync_channel(0);
+            let socket = connection.clone();
+            let snapshot = opening.clone();
+            let observed = marker.clone();
+            let writer = scope.spawn(move || {
+                started.recv().unwrap();
+                ack.send(()).unwrap();
+                if close {
+                    socket.close();
+                } else {
+                    snapshot.confirm_account_snapshot(u64::MAX);
+                }
+                assert!(
+                    !observed.exists(),
+                    "revocation overtook the protected unlink"
+                );
+            });
+            opening
+                .with_current_account_snapshot(old, || {
+                    start.send(()).unwrap();
+                    wait.recv().unwrap();
+                    std::fs::remove_file(&marker).unwrap();
+                })
+                .unwrap();
+            writer.join().unwrap();
+        });
+        assert!(opening.account_snapshot_epoch().is_none());
+        let generation = u64::from(close);
+        connection.open(generation);
+        opening.confirm_account_snapshot(generation);
+        let fresh = opening.account_snapshot_epoch().unwrap();
+        assert_ne!(old, fresh);
+        assert_eq!(
+            opening.with_current_account_snapshot(old, || panic!("stale commit")),
+            None::<()>
+        );
+        assert_eq!(opening.with_current_account_snapshot(fresh, || 1), Some(1));
+    }
+}
+
+#[test]
 fn startup_clear_with_unpaused_strategy() {
+    startup_clear(false);
+}
+
+#[test]
+fn startup_clear_does_not_resume_paused_strategy() {
+    startup_clear(true);
+}
+
+fn startup_clear(paused: bool) {
     let _lock = LIVE_NODE_TEST_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -292,6 +387,16 @@ fn startup_clear_with_unpaused_strategy() {
     gate.on_equity_update(100.into());
     gate.configure(
         velod::risk_guard::RiskLimitUpdate {
+            max_order_notional: Some(15.into()),
+            max_market_exposure: Some(30.into()),
+            max_account_exposure: Some(60.into()),
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    gate.configure(
+        velod::risk_guard::RiskLimitUpdate {
             strategy: Some("S-001".into()),
             max_open_orders: Some(7),
             ..Default::default()
@@ -299,11 +404,22 @@ fn startup_clear_with_unpaused_strategy() {
         None,
     )
     .unwrap();
+    if paused {
+        gate.set_strategy_paused("S-001", true).unwrap();
+    }
+    let strategies = gate.config().per_strategy;
     gate.flush_risk_state().unwrap();
     let node = host(Some(store.path()), true).unwrap();
     let gate = &node.ctx.execution.risk_gate;
-    assert!(gate.config().per_strategy.is_empty());
+    let config = gate.config();
+    assert_eq!(config.per_strategy, strategies);
+    assert_eq!(config.max_order_notional, None);
+    assert_eq!(config.max_market_exposure, None);
+    assert_eq!(config.max_account_exposure, None);
+    assert_eq!(config, store.load().unwrap());
+    assert!(gate.reconcile_blocking());
     gate.on_equity_update(100.into());
+    assert_eq!(gate.status().per_strategy["S-001"].paused, paused);
     gate.flush_risk_state().unwrap();
     assert!(store.load_checkpoint().unwrap().unwrap().clean_shutdown);
 }

@@ -53,12 +53,26 @@ pub(super) async fn monitor(run: impl Future<Output = ()>) {
     }
     let _guard = OnDrop;
     tokio::select! {
+        () = triggered(Fault::BothPanic) => panic!("secondary monitor panic"),
         () = run => (),
         () = triggered(Fault::MonitorPanic) => panic!("injected monitor panic"),
     }
 }
 
 pub(super) async fn watcher(run: impl Future<Output = ()>) {
+    // Either join can be observed first. If cancellation wins the other
+    // task's select, fail its destructor in that same turn instead.
+    struct OnDrop;
+    impl Drop for OnDrop {
+        fn drop(&mut self) {
+            if !std::thread::panicking()
+                && TRIGGER.with(|tx| *tx.borrow() == Some(Fault::BothPanic))
+            {
+                panic!("primary watcher panic");
+            }
+        }
+    }
+    let _guard = OnDrop;
     tokio::select! {
         () = triggered(Fault::BothPanic) => panic!("primary watcher panic"),
         () = run => (),
@@ -352,6 +366,12 @@ fn shutdown_case(fault: Option<Fault>) {
         let err = hosted.stop_and_dispose().await.unwrap_err();
         let detail = format!("{err:#}");
         if combined {
+            let primary = if fault == Fault::BothPanic {
+                "primary watcher panic"
+            } else {
+                "LiveNode panicked"
+            };
+            assert!(detail.contains(primary), "lost first failure: {detail}");
             assert!(
                 detail.contains("secondary monitor panic"),
                 "lost later JoinError: {detail}"
@@ -450,7 +470,6 @@ fn clean_barrier(cancel: bool) {
             let on_time = task.is_finished();
             release.send(()).unwrap();
             let result = task.await.unwrap();
-            eprintln!("budget observed before release {on_time}, result {result:?}");
             on_time && result.is_err()
         }
     });

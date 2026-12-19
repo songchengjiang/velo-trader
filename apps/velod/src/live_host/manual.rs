@@ -549,31 +549,22 @@ impl LiveNodeContext {
                         "Specify at least one risk limit or --strategy-paused",
                     ));
                 }
-                let (sid, paused) = (strategy.clone(), *strategy_paused);
-                tokio::task::spawn_blocking(move || {
-                    let mut last = (!update.is_empty())
-                        .then(|| gate.configure(update, None))
-                        .transpose()?;
-                    if let (Some(sid), Some(p)) = (sid, paused) {
-                        last = Some(gate.set_strategy_paused(&sid, p)?);
-                    }
-                    Ok::<_, CommandError>(last.unwrap_or_else(|| gate.status()))
-                })
-                .await
-                .map_err(|e| {
+                let commit = gate.prepare_configuration(update, *strategy_paused)?;
+                tokio::task::spawn_blocking(commit).await.map_err(|e| {
                     CommandError::new("risk_unavailable", format!("risk update task failed: {e}"))
                 })??
             }
             RiskCmd::Clear { strategy } => {
                 let sid = strategy.clone();
-                tokio::task::spawn_blocking(move || match sid {
-                    Some(sid) => gate.clear_strategy_limits(&sid),
-                    None => gate.clear_limits(None),
-                })
-                .await
-                .map_err(|e| {
-                    CommandError::new("risk_unavailable", format!("risk clear task failed: {e}"))
-                })??
+                let epoch = gate.resume_epoch()?;
+                tokio::task::spawn_blocking(move || gate.clear_at(sid.as_deref(), epoch))
+                    .await
+                    .map_err(|e| {
+                        CommandError::new(
+                            "risk_unavailable",
+                            format!("risk clear task failed: {e}"),
+                        )
+                    })??
             }
             RiskCmd::ResetDrawdown => {
                 tokio::task::spawn_blocking(move || gate.reset_drawdown_watermarks())

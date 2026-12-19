@@ -106,6 +106,16 @@ fn sub_decimal<K: Eq + Hash>(map: &mut HashMap<K, Decimal>, key: &K, delta: Deci
     }
 }
 
+type SnapshotEpoch = (u64, u64);
+type RetireMarker = dyn Fn(SnapshotEpoch, &mut dyn FnMut() -> std::io::Result<()>) -> Option<std::io::Result<()>>
+    + Send
+    + Sync;
+
+struct AccountSnapshot {
+    read: Box<dyn Fn() -> Option<SnapshotEpoch> + Send + Sync>,
+    retire: Box<RetireMarker>,
+}
+
 struct GateInner {
     amendments: HashMap<ClientOrderId, AmendChain>,
     halt_epoch: u64,
@@ -126,7 +136,7 @@ struct GateInner {
     ledger: ExposureView,
     rates: RateLimits,
     opening_gates: Vec<Arc<dyn OpeningGate>>,
-    account_generation: Option<Box<dyn Fn() -> u64 + Send + Sync>>,
+    account_snapshot: Option<AccountSnapshot>,
     recovery_epoch: u64,
     price_freshness_budget: Option<Duration>,
     reconcile_blocking: bool,
@@ -191,7 +201,7 @@ impl GateInner {
             ledger: ExposureView::default(),
             rates,
             opening_gates: Vec::new(),
-            account_generation: None,
+            account_snapshot: None,
             recovery_epoch: 0,
             price_freshness_budget: Some(DEFAULT_QUOTE_FRESHNESS_BUDGET),
             reconcile_blocking: false,
@@ -213,13 +223,17 @@ impl GateInner {
     }
 }
 
+#[cfg(debug_assertions)]
+type PersistenceHook = Box<dyn Fn(&str) + Send + Sync>;
+
 // Shared atomics let the market path skip locking when flat. Simulation time has
 // a single writer (the engine thread), independent of wall-clock pacing.
 #[derive(Default)]
 struct GateSignals {
     // Per-fixture scheduling barriers across the velod/core crate boundary.
     #[cfg(debug_assertions)]
-    persistence_hook: std::sync::OnceLock<Box<dyn Fn(&str) + Send + Sync>>,
+    persistence_hook: std::sync::OnceLock<PersistenceHook>,
+    drain_deadline: std::sync::OnceLock<tokio::time::Instant>,
     // Shared with the node's account/order handlers and ordered ingress.
     state_version: Arc<AtomicU64>,
     global_event_sync: AtomicBool,
@@ -378,11 +392,33 @@ impl VeloRiskGuard {
         Err(err)
     }
 
-    /// Pin operator decisions to this account's execution connection.
-    pub fn bind_account_generation(&self, generation: impl Fn() -> u64 + Send + Sync + 'static) {
+    /// Pin a recovery decision to both the execution connection and its
+    /// confirmation. The second callback runs only the final marker unlink.
+    pub fn bind_account_snapshot(
+        &self,
+        read: impl Fn() -> Option<SnapshotEpoch> + Send + Sync + 'static,
+        retire: impl Fn(
+            SnapshotEpoch,
+            &mut dyn FnMut() -> std::io::Result<()>,
+        ) -> Option<std::io::Result<()>>
+        + Send
+        + Sync
+        + 'static,
+    ) {
         let mut inner = self.inner.lock().unwrap();
-        inner.account_generation = Some(Box::new(generation));
+        inner.account_snapshot = Some(AccountSnapshot {
+            read: Box::new(read),
+            retire: Box::new(retire),
+        });
         inner.recovery_epoch += 1;
+    }
+
+    /// IPC, node shutdown and the final checkpoint share one service budget.
+    pub fn live_drain_deadline(&self) -> tokio::time::Instant {
+        *self
+            .signals
+            .drain_deadline
+            .get_or_init(|| tokio::time::Instant::now() + Duration::from_secs(30))
     }
 
     pub fn register_opening_gate(&self, gate: Arc<dyn OpeningGate>) {
