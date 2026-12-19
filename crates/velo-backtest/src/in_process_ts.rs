@@ -499,7 +499,16 @@ enum QuoteBook {
     AtStop,
 }
 
-type ReceiptQueue = VecDeque<(StrategyExecutionEvent, Option<DenialChain>)>;
+type Receipt = (StrategyExecutionEvent, Option<DenialChain>);
+type ReceiptQueue = VecDeque<Receipt>;
+
+fn next_receipt(queue: &mut ReceiptQueue) -> io::Result<Option<Receipt>> {
+    let next = queue.pop_front();
+    if let Some((_, Some(chain))) = &next {
+        chain.charge()?;
+    }
+    Ok(next)
+}
 
 pub struct SyncDirectDriver {
     deferred_start_ns: Option<u64>,
@@ -520,6 +529,36 @@ pub struct SyncDirectDriver {
 }
 
 impl SyncDirectDriver {
+    fn receipt_queue(
+        &self,
+        rejections: &[CommandRejection],
+        executions: Vec<StrategyExecutionEvent>,
+        ts: u64,
+    ) -> ReceiptQueue {
+        let mut events = ReceiptQueue::new();
+        if self.execution_callbacks {
+            // One origin per rejected command, even when a list produces
+            // several callbacks or the first delivery is at shutdown.
+            for rejection in rejections {
+                let chain = self
+                    .receipts
+                    .borrow_mut()
+                    .rejections
+                    .pop_front()
+                    .unwrap_or_default();
+                let denied = rejections_to_order_denied(
+                    self.core.strategy_id(),
+                    self.core.instrument().id(),
+                    std::slice::from_ref(rejection),
+                    ts,
+                );
+                events.extend(denied.into_iter().map(|event| (event, Some(chain.clone()))));
+            }
+            events.extend(executions.into_iter().map(|event| (event, None)));
+        }
+        events
+    }
+
     fn drain_emitted_trades(&self) -> Vec<StrategyTradeAction> {
         let mut pending = self.emitted_trades.borrow_mut();
         pending.bytes.reset();
@@ -551,10 +590,7 @@ impl SyncDirectDriver {
             None,
             &mut queue,
         );
-        while let Some((denial, chain)) = queue.pop_front() {
-            if let Some(chain) = &chain {
-                chain.charge()?;
-            }
+        while let Some((denial, chain)) = next_receipt(&mut queue)? {
             logs.extend(
                 self.tokio_rt
                     .block_on(self.runtime.invoke_execution(&denial))
@@ -789,6 +825,8 @@ impl BacktestStepHandler for SyncDirectDriver {
 
     fn open_trading_window(&mut self) -> io::Result<()> {
         if let Some(start_ns) = self.deferred_start_ns.take() {
+            // A strategy may reach shutdown without a single market step.
+            self.stamp.ts_ns = start_ns;
             let mut logs = self
                 .tokio_rt
                 .block_on(self.runtime.invoke("on_start", None))
@@ -818,7 +856,6 @@ impl BacktestStepHandler for SyncDirectDriver {
         let mut all_commands = self.core.take_startup_commands();
         let ts = input.ts_event_ns;
         let mut step_logs = Vec::new();
-        let mut events = ReceiptQueue::new();
         if self.execution_callbacks {
             let mut context = self.receipts.borrow_mut();
             // The scheduler consumes origins with each returned command batch.
@@ -827,23 +864,8 @@ impl BacktestStepHandler for SyncDirectDriver {
                 context.commands.clear();
             }
             self.awaiting_quote = self.awaiting_quote.or(context.paired_quote.take());
-            for rejection in &input.rejected_commands {
-                let chain = context.rejections.pop_front().unwrap_or_default();
-                let denied = rejections_to_order_denied(
-                    self.core.strategy_id(),
-                    self.core.instrument().id(),
-                    std::slice::from_ref(rejection),
-                    ts,
-                );
-                events.extend(denied.into_iter().map(|event| (event, Some(chain.clone()))));
-            }
-            events.extend(
-                input
-                    .execution_events
-                    .into_iter()
-                    .map(|event| (event, None)),
-            );
         }
+        let mut events = self.receipt_queue(&input.rejected_commands, input.execution_events, ts);
         // Fills can re-enter during the L2 half of a frame. Preserve the
         // originating denial chain until the matching BBO prices the action.
         if let Some((id, sequence, at)) = self.awaiting_quote {
@@ -875,10 +897,8 @@ impl BacktestStepHandler for SyncDirectDriver {
                 // failures created by their callbacks. Drain before exposing
                 // the next market component or advancing the timer.
                 loop {
-                    let (request, chain) = if let Some((event, chain)) = events.pop_front() {
-                        if let Some(chain) = &chain {
-                            chain.charge()?;
-                        }
+                    let (request, chain) = if let Some((event, chain)) = next_receipt(&mut events)?
+                    {
                         (
                             StepBatch {
                                 execution_events: vec![event],
@@ -1015,6 +1035,19 @@ impl BacktestStepHandler for SyncDirectDriver {
 }
 
 impl SyncDirectDriver {
+    fn finish_receipts(&mut self, mut events: ReceiptQueue) -> io::Result<()> {
+        while let Some((event, _)) = next_receipt(&mut events)? {
+            let logs = self
+                .tokio_rt
+                .block_on(self.runtime.invoke_execution(&event))
+                .map_err(io::Error::other)?;
+            // Trailing callbacks may observe receipts but cannot place orders.
+            let _ = self.drain_emitted_trades();
+            self.core.publish_status(&self.status_tx, logs, |_| {});
+        }
+        Ok(())
+    }
+
     fn finish_inner(
         &mut self,
         trailing_exec_events: Vec<StrategyExecutionEvent>,
@@ -1042,25 +1075,11 @@ impl SyncDirectDriver {
                 s.last_error = Some(bounded_message(msg));
             });
         };
-        if self.execution_callbacks {
-            let denials = rejections_to_order_denied(
-                self.core.strategy_id(),
-                self.core.instrument().id(),
-                &trailing_rejections,
-                0,
-            );
-            for ev in denials.iter().chain(&trailing_exec_events) {
-                match self.tokio_rt.block_on(self.runtime.invoke_execution(ev)) {
-                    Ok(logs) => {
-                        let _ = self.drain_emitted_trades();
-                        self.core.publish_status(&self.status_tx, logs, |_| {});
-                    }
-                    Err(err) => {
-                        fault(&self.status_tx, &err);
-                        return Vec::new();
-                    }
-                }
-            }
+        let events =
+            self.receipt_queue(&trailing_rejections, trailing_exec_events, self.stamp.ts_ns);
+        if let Err(err) = self.finish_receipts(events) {
+            fault(&self.status_tx, &err.to_string());
+            return Vec::new();
         }
         // A strategy without a per-quote consumer can still read the final
         // book in on_stop, even if its last trade/bar was many frames ago.

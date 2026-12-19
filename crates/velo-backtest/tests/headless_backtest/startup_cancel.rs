@@ -134,6 +134,178 @@ fn only_the_replacement_fills_at_its_original_deadline() {
 }
 
 #[test]
+fn startup_cancel_denial_keeps_its_chain_with_or_without_a_first_tick() {
+    for scope in ["{}", "{all_owned:true}"] {
+        for active in [false, true] {
+            for denials in [31, 32] {
+                check_denial_chain(scope, active, denials);
+            }
+        }
+    }
+}
+
+fn staggered_trades(root: &Path, end: u64) -> velo_backtest::replay::Dataset {
+    use arrow_array::StringArray;
+    use velo_command::manifest::RunFile;
+
+    // Unlike L2, trades allow a symbol to have no rows inside the window.
+    let instruments = [("BTC", 60200_i64), ("ETH", 60000)].map(|(symbol, ms)| {
+        let file = format!("{symbol}.parquet");
+        let path = root.join(&file);
+        let batch = RecordBatch::try_from_iter([
+            ("time", Arc::new(Int64Array::from(vec![ms])) as _),
+            ("tid", Arc::new(StringArray::from(vec!["1"])) as _),
+            ("side", Arc::new(StringArray::from(vec!["B"])) as _),
+            ("px", Arc::new(StringArray::from(vec!["100"])) as _),
+            ("sz", Arc::new(StringArray::from(vec!["1"])) as _),
+        ])
+        .unwrap();
+        let mut writer =
+            ArrowWriter::try_new(fs::File::create(&path).unwrap(), batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let hash = Sha256::digest(fs::read(path).unwrap());
+        json!({
+            "instrument_id":format!("{symbol}-USD-PERP.HYPERLIQUID"),"aliases":[symbol],
+            "specs":[{"version":1,"from":0,"to":61000,"szDecimals":5}],
+            "shards":[{"source":"trades","from":1,"to":61000,"time_unit":"ms",
+                "path":file,"sha256":format!("{hash:x}")}]
+        })
+    });
+    fs::write(
+        root.join("catalog.json"),
+        json!({"version":1,"instruments":instruments}).to_string(),
+    )
+    .unwrap();
+    let run: RunFile = serde_json::from_value(json!({
+        "version":1,"data_dir":root,"strategy":"BTC.ts","symbols":["BTC","ETH"],
+        "from":START,"to":end
+    }))
+    .unwrap();
+    velo_backtest::replay::Dataset::load(root, Some(&run)).unwrap()
+}
+
+fn check_denial_chain(scope: &str, active: bool, denials: u32) {
+    use nautilus_model::identifiers::InstrumentId;
+
+    // ETH opens the trading window even if replay ends before BTC's first tick.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let end = if active { 60250 } else { 60050 };
+    let dataset = staggered_trades(root, end);
+    let risk = VeloRiskGuard::in_memory_with_config(velo_storage::PersistedRiskConfig {
+        max_cancel_rate: Some("1/00:00:10".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    let script = r#"
+        let count = 0, id;
+        function market(c) {
+            id = c.trade.market({side:"BUY", amount:"0.01", slippage_bps:100});
+        }
+        export default {
+            on_start(c) { c.trade.cancelAll({all_owned:true}); market(c); },
+            on_trade(c) { c.log("trade"); },
+            on_order_event(c, e) {
+                if (e.type !== "OrderDenied" || e.client_order_id !== id) throw Error("wrong receipt");
+                if (++count > 32) throw Error("entered callback 33");
+                if (count >= 31) c.log(count + " id=" + id.split("-")[1] + " " +
+                    e.reason.split(":")[0] + " @" + e.ts_event);
+                if (count < DENIALS) market(c);
+                else if (count === DENIALS) id = c.trade.cancelAll(SCOPE);
+                else if (!ACTIVE) {
+                    // Neither a valid limit nor a locally rejected market may be planned at shutdown.
+                    c.trade.limit({side:"BUY", amount:"0.01", price:"101"});
+                    market(c);
+                    c.log("attempted");
+                }
+            },
+            on_stop(c) { c.log("stop " + count); }
+        }"#
+        .replace("DENIALS", &denials.to_string())
+        .replace("SCOPE", scope)
+        .replace("ACTIVE", &active.to_string());
+    let mut strategies = Vec::new();
+    let mut states = Vec::new();
+    for (symbol, sid, source) in [
+        ("BTC", "VELO-BT-1", script.as_str()),
+        (
+            "ETH",
+            "VELO-BT-2",
+            "export default {on_trade(c){c.log('peer')}}",
+        ),
+    ] {
+        let strategy_id = StrategyId::from(sid);
+        let id = InstrumentId::from(format!("{symbol}-USD-PERP.HYPERLIQUID").as_str());
+        let path = root.join(format!("{symbol}.ts"));
+        fs::write(&path, source).unwrap();
+        let (staged, hash) = stage_strategy_file(&path, None).unwrap();
+        let (tx, rx) = initial_status(sid, sid, id, hash);
+        states.push(rx);
+        let factory = SyncDirectDriverFactory::new(
+            staged,
+            strategy_id,
+            dataset.instrument_by_id(id).unwrap().clone(),
+            None,
+            BTreeMap::new(),
+            RuntimeGuardConfig::default(),
+            tx,
+        )
+        .with_catalog_start(Some(START as u64));
+        strategies.push(MountedBacktestStrategy {
+            strategy_id,
+            handler: MountedHandler::Factory(Box::new(factory)),
+            telemetry: BridgeTelemetry::default(),
+        });
+    }
+    let initial_balance = Money::new(10000.0, Currency::USDC());
+    let venue = hyperliquid_simulated_venue_spec(initial_balance).unwrap();
+    let config = BacktestRunConfig {
+        job_id: 1,
+        trader_id: TraderId::from("TRADER-BT"),
+        venue: venue.venue,
+        parquet_path: root.to_owned(),
+        from_ms: START as u64,
+        to_ms: end,
+        initial_balance,
+        latency_ms: 0,
+        chunk_frames: 1,
+        risk_gate: risk.clone(),
+        strategies,
+    };
+    let (out, snap) = BacktestHostHandle::spawn(venue, dataset, config)
+        .unwrap()
+        .finish();
+    let state = states[0].borrow();
+    let case = format!("{scope} active={active} denials={denials} {state:?}");
+    assert!(out.error.is_none(), "{case} {:?}", out.error);
+    assert_eq!(states[1].borrow().recent_logs, ["peer"], "{case}");
+    assert_eq!(snap.summary.pending_unsubmitted_commands, 0, "{case}");
+    assert_eq!(snap.summary.order_count, 0, "{case}");
+    assert_eq!(snap.summary.fill_count, 0, "{case}");
+    assert_eq!(risk.status().open_orders_count, 0, "{case}");
+    assert!(risk.status().total_open_notional.is_zero(), "{case}");
+    let mut logs = vec!["31 id=32 market_data_unavailable @59000000000".to_owned()];
+    if denials == 32 {
+        assert_eq!(state.state, StrategyState::Faulted, "{case}");
+        assert_eq!(
+            state.last_error.as_deref(),
+            Some("Local rejection callback limit exceeded"),
+            "{case}"
+        );
+        logs.push("32 id=33 market_data_unavailable @59000000000".into());
+    } else {
+        assert_eq!(state.state, StrategyState::Stopped, "{case}");
+        assert!(state.last_error.is_none(), "{case}");
+        let ms = if active { 60200 } else { START };
+        logs.push(format!("32 id=33 cancel_rate_limited @{ms}000000"));
+        logs.push(if active { "trade" } else { "attempted" }.into());
+        logs.push("stop 32".into());
+    }
+    assert_eq!(state.recent_logs, logs, "{case}");
+}
+
+#[test]
 fn startup_cancellation_respects_risk_budget_owner_and_denial_order() {
     check_risk(false);
     check_risk(true);
