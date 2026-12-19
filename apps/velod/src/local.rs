@@ -111,8 +111,22 @@ pub async fn run(
     .await
 }
 
+// Exercise the actual accept loop with a bounded duplex connection and
+// deterministic listener failures on both Unix sockets and Windows pipes.
+pub(crate) trait IpcListener {
+    type Stream: AsyncRead + AsyncWrite + Unpin + 'static;
+    async fn accept(&mut self) -> io::Result<Self::Stream>;
+}
+
+impl IpcListener for LocalListener {
+    type Stream = velo_command::ipc::LocalConnection;
+    async fn accept(&mut self) -> io::Result<Self::Stream> {
+        LocalListener::accept(self).await
+    }
+}
+
 pub async fn run_with_node_exit(
-    listener: &mut LocalListener,
+    listener: &mut impl IpcListener,
     environment: Environment,
     shutdown: impl Future<Output = io::Result<()>>,
     backend: LocalBackend,
