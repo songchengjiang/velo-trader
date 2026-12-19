@@ -674,6 +674,126 @@ fn build_status(inner: &GateInner, audit: Option<&AuditLog>) -> RiskStatus {
 mod resume_tests {
     use super::*;
 
+    #[derive(Debug, Default)]
+    struct Snapshot {
+        stale: AtomicBool,
+        generation: AtomicU64,
+    }
+
+    impl OpeningGate for Snapshot {
+        fn close(&self) {}
+        fn open(&self) {}
+        fn account_snapshot_current(&self) -> bool {
+            !self.stale.load(Ordering::Acquire)
+        }
+    }
+
+    fn staged(gate: &VeloRiskGuard) -> (Arc<Snapshot>, ResumeEpoch, PreparedResume) {
+        let snapshot = Arc::new(Snapshot::default());
+        gate.register_opening_gate(snapshot.clone());
+        let current = snapshot.clone();
+        gate.bind_account_generation(move || current.generation.load(Ordering::Acquire));
+        let epoch = gate.resume_epoch().unwrap();
+        let mut pending = gate.prepare_resume(epoch).unwrap();
+        pending.verify().unwrap();
+        pending.commit().unwrap();
+        (snapshot, epoch, pending)
+    }
+
+    fn restart(store: &RiskConfigStore, paused: bool) {
+        for wallet in ["wallet-a", "wallet-b"] {
+            let mut same_environment = RiskConfigStore::new(store.path().to_owned());
+            same_environment.scope_checkpoint(wallet).unwrap();
+            let gate = VeloRiskGuard::with_store(Arc::new(same_environment), None).unwrap();
+            gate.on_equity_update(100.into());
+            assert_eq!(gate.config().paused, paused);
+            assert_eq!(gate.is_paused(), paused);
+            gate.flush_risk_state().unwrap();
+        }
+    }
+
+    #[test]
+    fn disconnect_before_marker_retirement_preserves_pause() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, gate) = paused_gate(&dir);
+        let (snapshot, _, mut pending) = staged(&gate);
+        let result = pending.publish_with(|| {
+            assert_crash_paused(&store, false);
+            snapshot.stale.store(true, Ordering::Release);
+        });
+        assert!(result.is_err(), "stale snapshot retired the veto");
+        drop(pending);
+        assert!(gate.config().paused && store.load().unwrap().paused);
+        gate.flush_risk_state().unwrap();
+        restart(&store, true);
+    }
+
+    #[test]
+    fn reconnect_before_marker_retirement_expires_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, gate) = paused_gate(&dir);
+        let (snapshot, _, mut pending) = staged(&gate);
+        let result = pending.publish_with(|| {
+            snapshot.generation.fetch_add(1, Ordering::Release);
+        });
+        assert!(
+            result.is_err(),
+            "new account generation accepted old resume"
+        );
+        drop(pending);
+        assert!(gate.config().paused && store.load().unwrap().paused);
+    }
+
+    #[test]
+    fn disconnect_after_marker_retirement_reports_committed_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, gate) = paused_gate(&dir);
+        let (snapshot, epoch, mut pending) = staged(&gate);
+        pending.publish().unwrap();
+        assert!(!resume_marker(&store).exists());
+        snapshot.stale.store(true, Ordering::Release);
+        let err = pending.finish().unwrap_err();
+        assert_eq!(err.code, "resume_committed_reconciling");
+        assert!(!gate.resume_is_current(epoch));
+        assert!(gate.is_paused() && !gate.config().paused);
+        gate.flush_risk_state().unwrap();
+        restart(&store, false);
+    }
+
+    #[test]
+    fn old_receipt_expires_after_full_reconciliation() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, gate) = paused_gate(&dir);
+        let (_, epoch, mut pending) = staged(&gate);
+        pending.publish().unwrap();
+        pending.finish().unwrap();
+        assert!(gate.resume_is_current(epoch));
+        gate.set_reconcile_blocking(true);
+        gate.set_reconcile_blocking(false);
+        assert!(!gate.resume_is_current(epoch));
+    }
+
+    #[test]
+    fn cold_equity_then_snapshot_then_unblock_and_paper_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(RiskConfigStore::new(dir.path().join("risk.json")));
+        let gate = VeloRiskGuard::with_store(store, None).unwrap();
+        let snapshot = Arc::new(Snapshot::default());
+        snapshot.stale.store(true, Ordering::Release);
+        gate.register_opening_gate(snapshot.clone());
+        gate.set_reconcile_blocking(true);
+        gate.on_equity_update(100.into());
+        assert_eq!(gate.status().current_equity, Some(100.into()));
+        snapshot.stale.store(false, Ordering::Release);
+        assert!(gate.set_paused(false, None).is_err());
+        gate.set_reconcile_blocking(false);
+        gate.set_paused(false, None).unwrap();
+        let paper = VeloRiskGuard::in_memory();
+        assert!(paper.live_store().is_none());
+        paper.set_paused(true, None).unwrap();
+        paper.set_paused(false, None).unwrap();
+    }
+
     fn paused_gate(dir: &tempfile::TempDir) -> (Arc<RiskConfigStore>, VeloRiskGuard) {
         let mut store = RiskConfigStore::new(dir.path().join("risk.json"));
         store.scope_checkpoint("wallet-a").unwrap();

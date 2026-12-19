@@ -47,6 +47,10 @@ const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+#[path = "../tests/supervision/ipc.rs"]
+mod supervision_tests;
+
 /// Live `LiveNodeContext` slot shared between IPC dispatch and `VeloStrategySupervisor`.
 #[derive(Clone)]
 pub struct LiveBackendSlot {

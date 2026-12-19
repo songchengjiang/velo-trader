@@ -31,6 +31,10 @@ use super::{
 
 const ACCOUNT_EVENT_PATTERN: &str = "events.account.*";
 
+#[cfg(test)]
+#[path = "../../tests/supervision/host.rs"]
+mod supervision_tests;
+
 struct AccountEventSubscription(TypedHandler<AccountState>);
 impl Drop for AccountEventSubscription {
     fn drop(&mut self) {
@@ -388,11 +392,12 @@ fn spawn_ready_watcher(
     mut cancel_rx: watch::Receiver<bool>,
     initial_ready_tx: Option<watch::Sender<bool>>,
 ) -> WatcherGuard {
-    WatcherGuard::new(tokio::task::spawn_local(async move {
+    let run = async move {
         let _order_audit_guard = subscribe_order_audit_and_equity(&ready_ctx);
-        let _fault_monitor = WatcherGuard::new(tokio::task::spawn_local(
-            ready_ctx.clone().monitor_fault_orders(),
-        ));
+        let monitor = ready_ctx.clone().monitor_fault_orders();
+        #[cfg(test)]
+        let monitor = supervision_tests::monitor(monitor);
+        let _fault_monitor = WatcherGuard::new(tokio::task::spawn_local(monitor));
         let (mut changes, manual_sid, mut claimed) = (
             None,
             StrategyId::from(MANUAL_DESK_STRATEGY_ID),
@@ -439,6 +444,11 @@ fn spawn_ready_watcher(
                     {
                         gate.open(generation);
                     }
+                    #[cfg(test)]
+                    if supervision_tests::close_ready() {
+                        drop(initial_ready_tx);
+                        return std::future::pending().await;
+                    }
                     if let Some(tx) = &initial_ready_tx { let _ = tx.send(true); }
                     if let Some(fut) = pending_reconcile.take() {
                         let cancelled = tokio::select! { biased; () = wait_watcher_cancel(&mut cancel_rx) => true, _ = fut => false };
@@ -473,7 +483,10 @@ fn spawn_ready_watcher(
         } else {
             wait_watcher_cancel(&mut cancel_rx).await;
         }
-    }))
+    };
+    #[cfg(test)]
+    let run = supervision_tests::watcher(run);
+    WatcherGuard::new(tokio::task::spawn_local(run))
 }
 
 async fn monitor_live_account(
@@ -702,7 +715,10 @@ impl LiveNodeHost {
         let node_task = tokio::task::spawn_local(async move {
             let mut watcher = spawn_ready_watcher(ready_ctx, cancel_rx, Some(initial_ready_tx));
             let node_result = {
-                let mut node_fut = Box::pin(self.node.run_with_mode(NodeRunMode::Hosted));
+                let run = self.node.run_with_mode(NodeRunMode::Hosted);
+                #[cfg(test)]
+                let run = supervision_tests::node(run);
+                let mut node_fut = Box::pin(run);
                 tokio::select! { biased; () = wait_watcher_cancel(&mut abort_rx) => Ok(()), res = &mut node_fut => res }
             };
             // Capture the reason before yielding: a concurrent stop during

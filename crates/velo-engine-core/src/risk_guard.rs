@@ -126,6 +126,7 @@ struct GateInner {
     ledger: ExposureView,
     rates: RateLimits,
     opening_gates: Vec<Arc<dyn OpeningGate>>,
+    account_generation: Option<Box<dyn Fn() -> u64 + Send + Sync>>,
     price_freshness_budget: Option<Duration>,
     reconcile_blocking: bool,
 }
@@ -189,6 +190,7 @@ impl GateInner {
             ledger: ExposureView::default(),
             rates,
             opening_gates: Vec::new(),
+            account_generation: None,
             price_freshness_budget: Some(DEFAULT_QUOTE_FRESHNESS_BUDGET),
             reconcile_blocking: false,
         })
@@ -356,6 +358,11 @@ impl VeloRiskGuard {
             self.audit_breach(&err, None);
         }
         Err(err)
+    }
+
+    /// Pin operator decisions to this account's execution connection.
+    pub fn bind_account_generation(&self, generation: impl Fn() -> u64 + Send + Sync + 'static) {
+        self.inner.lock().unwrap().account_generation = Some(Box::new(generation));
     }
 
     pub fn register_opening_gate(&self, gate: Arc<dyn OpeningGate>) {
