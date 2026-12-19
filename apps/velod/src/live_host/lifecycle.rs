@@ -342,10 +342,15 @@ impl WatcherGuard {
             // Fence openings in the failing task's own poll, before another
             // LocalSet command can run. The host also observes the join.
             let mut fence = FailureFence(Some(gate));
-            tokio::select! {
+            let stopping = tokio::select! {
                 biased;
-                () = wait_watcher_cancel(&mut cancelled) => fence.0 = None,
-                () = run => {}
+                () = wait_watcher_cancel(&mut cancelled) => true,
+                () = run => false,
+            };
+            // Dropping the cancelled future can itself panic. Disarm only
+            // once its destructors have completed.
+            if stopping {
+                fence.0 = None;
             }
         }))
     }
@@ -623,6 +628,13 @@ struct ExitSentinel {
 }
 
 impl ExitSentinel {
+    fn observe(&mut self, result: &mut anyhow::Result<()>, next: anyhow::Result<()>) {
+        if let Err(err) = next {
+            self.fail(&format!("{err:#}"));
+            *result = combine(std::mem::replace(result, Ok(())), Err(err));
+        }
+    }
+
     fn fail(&mut self, reason: &str) {
         let phase = self.phase.get();
         if matches!(phase, HostPhase::Failed | HostPhase::Stopped) {
@@ -647,10 +659,11 @@ impl Drop for ExitSentinel {
 
 pub struct HostedLiveNode {
     stop_handle: LiveNodeHandle,
+    gate: VeloRiskGuard,
     shutdown: watch::Sender<bool>,
     initial_ready_rx: watch::Receiver<bool>,
     phase: Rc<Cell<HostPhase>>,
-    node_task: Option<tokio::task::JoinHandle<anyhow::Result<()>>>,
+    node_task: Option<tokio::task::JoinHandle<anyhow::Result<ExitSentinel>>>,
 }
 
 impl HostedLiveNode {
@@ -698,6 +711,7 @@ impl HostedLiveNode {
     }
 
     pub async fn stop_and_dispose(mut self) -> anyhow::Result<()> {
+        let deadline = self.gate.live_drain_deadline();
         self.shutdown.send_replace(true);
         let Some(task) = self.node_task.as_mut() else {
             return Ok(());
@@ -705,13 +719,26 @@ impl HostedLiveNode {
         // Keep ownership on cancellation so Drop can still abort the task.
         let result = task.await;
         self.node_task = None;
-        result.map_err(|e| anyhow::anyhow!("LiveNode supervisor failed: {e}"))?
+        let mut exit = result.map_err(|e| anyhow::anyhow!("LiveNode supervisor failed: {e}"))??;
+        // Keep both the sentinel and clean publication in the stop caller.
+        // Cancellation drops this future and cannot leave an authorized job.
+        if let Err(err) = self
+            .gate
+            .finish_live_session(true, deadline.saturating_duration_since(Instant::now()))
+            .await
+        {
+            exit.fail(&err.message);
+            anyhow::bail!("{}", err.message);
+        }
+        exit.phase.set(HostPhase::Stopped);
+        Ok(())
     }
 }
 
 impl Drop for HostedLiveNode {
     fn drop(&mut self) {
         if let Some(task) = self.node_task.take() {
+            self.gate.fail_live_session();
             self.stop_handle.stop();
             task.abort();
         }
@@ -747,8 +774,9 @@ impl LiveNodeHost {
         let (ready_tx, initial_ready_rx) = watch::channel(false);
         let ready = initial_ready_rx.clone();
         let phase = Rc::new(Cell::new(HostPhase::Starting));
+        let gate = ctx.execution.risk_gate.clone();
         let mut exit = ExitSentinel {
-            gate: ctx.execution.risk_gate.clone(),
+            gate: gate.clone(),
             stop: stop_handle.clone(),
             phase: phase.clone(),
             tx: unexpected_exit,
@@ -787,20 +815,27 @@ impl LiveNodeHost {
                 if let Err(err) = &result {
                     exit.fail(&format!("{err:#}"));
                 }
+                let deadline = exit.gate.live_drain_deadline();
                 let state = exit.stop.state();
                 exit.stop.stop();
                 #[cfg(test)]
                 supervision_tests::stopping();
-                let watch_result = watcher.finish(&cancel).await;
-                let monitor_result = monitor.finish(&cancel).await;
-                result = result
-                    .and(watch_result.map_err(Into::into))
-                    .and(monitor_result.map_err(Into::into));
+                exit.observe(
+                    &mut result,
+                    watcher.finish(&cancel).await.map_err(Into::into),
+                );
+                exit.observe(
+                    &mut result,
+                    monitor.finish(&cancel).await.map_err(Into::into),
+                );
                 if !done && !matches!(state, NodeState::Idle | NodeState::Starting) {
-                    let stopped = timeout(NODE_STOP_TIMEOUT, node)
-                        .await
-                        .unwrap_or_else(|_| Err(anyhow::anyhow!("Timed out stopping LiveNode")));
-                    result = result.and(stopped);
+                    let stopped = tokio::time::timeout_at(
+                        deadline.min(Instant::now() + NODE_STOP_TIMEOUT),
+                        node,
+                    )
+                    .await
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("Timed out stopping LiveNode")));
+                    exit.observe(&mut result, stopped);
                 }
                 result
             };
@@ -808,19 +843,27 @@ impl LiveNodeHost {
             #[cfg(test)]
             supervision_tests::before_yield(&exit.gate);
             tokio::task::yield_now().await;
-            let result = finish_session(&exit.gate, result).await;
-            drop(self);
-            if let Err(err) = &result {
-                exit.fail(&format!("{err:#}"));
-            } else {
-                exit.phase.set(HostPhase::Stopped);
+            if let Err(err) = result {
+                // An abnormal supervisor must drain even without a waiter.
+                let remaining = exit
+                    .gate
+                    .live_drain_deadline()
+                    .saturating_duration_since(Instant::now());
+                return Err(
+                    match exit.gate.finish_live_session(false, remaining).await {
+                        Ok(()) => err,
+                        Err(flush) => err.context(format!("Risk flush failed: {}", flush.message)),
+                    },
+                );
             }
-            result
+            drop(self);
+            Ok(exit)
         });
         (
             ctx,
             HostedLiveNode {
                 stop_handle,
+                gate,
                 shutdown,
                 initial_ready_rx,
                 phase,
@@ -847,19 +890,17 @@ impl LiveNodeHost {
             result = host_task(ctx) => result,
         };
         if result.is_err() {
-            gate.mark_abnormal_exit();
+            gate.fail_live_session();
         }
-        result.and(hosted.stop_and_dispose().await)
+        combine(result, hosted.stop_and_dispose().await)
     }
 }
 
-async fn finish_session(gate: &VeloRiskGuard, result: anyhow::Result<()>) -> anyhow::Result<()> {
-    let flushed = gate
-        .finish_live_session(result.is_ok(), Duration::from_secs(30))
-        .await;
-    match (result, flushed) {
-        (result, Ok(())) => result,
-        (Ok(()), Err(error)) => anyhow::bail!("{}", error.message),
-        (Err(err), Err(error)) => Err(err.context(format!("Risk flush failed: {}", error.message))),
+fn combine(first: anyhow::Result<()>, later: anyhow::Result<()>) -> anyhow::Result<()> {
+    match (first, later) {
+        (Err(err), Err(later)) => {
+            Err(err.context(format!("LiveNode shutdown also failed: {later:#}")))
+        }
+        (first, later) => first.and(later),
     }
 }

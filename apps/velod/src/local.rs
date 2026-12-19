@@ -199,12 +199,28 @@ pub async fn run_with_node_exit(
     };
 
     drop(accepting);
-    supervisor.shutdown().await;
-    let _drained = connection_permits
-        .acquire_many(total_connection_slots as u32)
-        .await
-        .map_err(io::Error::other)?;
-    result
+    let drain = async {
+        supervisor.shutdown().await;
+        let _drained = connection_permits
+            .acquire_many(total_connection_slots as u32)
+            .await
+            .map_err(io::Error::other)?;
+        result
+    };
+    let LocalBackend::Live { state } = &backend else {
+        return drain.await;
+    };
+    let gate = state.borrow().ctx.execution.risk_gate.clone();
+    match tokio::time::timeout_at(gate.live_drain_deadline(), drain).await {
+        Ok(result) => result,
+        Err(_) => {
+            gate.fail_live_session();
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Timed out draining live IPC",
+            ))
+        }
+    }
 }
 
 // REPL and watch sessions can idle indefinitely between requests. Replay the

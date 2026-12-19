@@ -69,7 +69,9 @@ pub struct OrderGateState {
 #[derive(Debug)]
 struct AccountSnapshotGate {
     connection: OrderGate,
-    confirmed: std::sync::atomic::AtomicU64,
+    // Confirmed connection generation and revision of the confirmation.
+    // Revoking and confirming on the same socket must expire old leases.
+    confirmed: RwLock<(u64, u64)>,
 }
 
 /// A synchronous readiness edge, with leases that expire permanently when it closes.
@@ -166,7 +168,7 @@ impl OrderGate {
         self.snapshot
             .set(AccountSnapshotGate {
                 connection: connection.clone(),
-                confirmed: std::sync::atomic::AtomicU64::new(u64::MAX),
+                confirmed: RwLock::new((u64::MAX, 0)),
             })
             .expect("account connection already bound");
     }
@@ -177,15 +179,41 @@ impl OrderGate {
 
     pub fn confirm_account_snapshot(&self, generation: u64) {
         if let Some(snapshot) = self.snapshot.get() {
-            snapshot.confirmed.store(generation, Ordering::Release);
+            let mut confirmed = snapshot.confirmed.write();
+            if confirmed.0 != generation {
+                confirmed.0 = generation;
+                confirmed.1 += 1;
+            }
         }
     }
 
     pub fn account_snapshot_current(&self) -> bool {
-        self.snapshot.get().is_none_or(|snapshot| {
-            let state = *snapshot.connection.state.borrow();
-            state.ready && snapshot.confirmed.load(Ordering::Acquire) == state.generation
-        })
+        self.snapshot.get().is_none() || self.account_snapshot_epoch().is_some()
+    }
+
+    /// Lease of the confirmed snapshot, including same-connection revocations.
+    pub fn account_snapshot_epoch(&self) -> Option<(u64, u64)> {
+        self.read_account_snapshot(|epoch| epoch)
+    }
+
+    /// Serialize one synchronous commit with both snapshot revocation and
+    /// connection close. The callback must not re-enter any gate or await.
+    pub fn with_current_account_snapshot<T>(
+        &self,
+        expected: (u64, u64),
+        commit: impl FnOnce() -> T,
+    ) -> Option<T> {
+        self.read_account_snapshot(|epoch| (epoch == expected).then(commit))?
+    }
+
+    fn read_account_snapshot<T>(&self, read: impl FnOnce((u64, u64)) -> T) -> Option<T> {
+        let snapshot = self.snapshot.get()?;
+        // Always confirmation before watch. Never call state() or borrow the
+        // watch again here: a queued writer can prevent a nested read.
+        let confirmed = snapshot.confirmed.read();
+        let connection = snapshot.connection.state.borrow();
+        (connection.ready && confirmed.0 != u64::MAX && confirmed.0 == connection.generation)
+            .then(|| read(*confirmed))
     }
 
     pub(crate) fn set_dms_deadline(&self, deadline: u64) {
