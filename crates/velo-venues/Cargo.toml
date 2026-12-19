@@ -20,6 +20,9 @@ tokio = { workspace = true, features = ["sync", "time"] }
 ustr.workspace = true
 velo-venues-core.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 futures-util = { version = "0.3", features = ["sink"] }
 tempfile.workspace = true

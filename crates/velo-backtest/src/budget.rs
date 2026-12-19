@@ -8,7 +8,10 @@ use velo_command::{
     ipc::MAX_FRAME_BYTES,
     jobs::{CHUNK_BYTES, JobRequest},
 };
-use velo_ts_runtime::guard::{DEFAULT_HEAP_LIMIT_BYTES, DEFAULT_OOM_HEADROOM_BYTES};
+use velo_ts_runtime::guard::{
+    DEFAULT_BUFFER_LIMIT_BYTES, DEFAULT_HEAP_LIMIT_BYTES, DEFAULT_HOST_BUFFER_BYTES,
+    DEFAULT_OOM_HEADROOM_BYTES,
+};
 
 use crate::WorkerBudget;
 
@@ -95,10 +98,13 @@ pub(crate) fn batch_bytes(chunk: usize) -> usize {
     (4 * MIB).saturating_add(chunk.saturating_mul(16 * 1024))
 }
 
-// V8's soft heap limit plus two OOM headroom grants, engine/cache overhead,
-// and an owned copy of one batch per concurrently executing engine.
+// Each isolate has its own heap, two OOM grants and external backing stores.
+// Engine/cache overhead and a copy of one batch are charged once per lane.
 pub(crate) fn lane_bytes(instances: usize, chunk: usize) -> usize {
-    let isolate = DEFAULT_HEAP_LIMIT_BYTES + 2 * DEFAULT_OOM_HEADROOM_BYTES;
+    let isolate = DEFAULT_HEAP_LIMIT_BYTES
+        + 2 * DEFAULT_OOM_HEADROOM_BYTES
+        + DEFAULT_BUFFER_LIMIT_BYTES
+        + DEFAULT_HOST_BUFFER_BYTES;
     instances
         .saturating_mul(isolate)
         .saturating_add(32 * MIB)
@@ -228,6 +234,18 @@ impl WorkerBudget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_isolate_includes_strategy_and_host_backing_stores() {
+        assert_eq!(DEFAULT_BUFFER_LIMIT_BYTES, 16 * MIB);
+        assert_eq!(DEFAULT_HOST_BUFFER_BYTES, 65_544);
+        let heap = DEFAULT_HEAP_LIMIT_BYTES + 2 * DEFAULT_OOM_HEADROOM_BYTES;
+        assert_eq!(
+            lane_bytes(3, 2048),
+            3 * (heap + 16 * MIB + 65_544) + 32 * MIB + batch_bytes(2048)
+        );
+        assert_eq!(lane_bytes(usize::MAX, 1), usize::MAX);
+    }
 
     #[test]
     fn overlapping_jobs_release_only_their_own_allocations() {

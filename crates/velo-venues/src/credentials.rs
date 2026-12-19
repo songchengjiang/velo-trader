@@ -3,6 +3,7 @@
 use std::{
     collections::HashMap,
     env, fmt, fs, io,
+    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -167,11 +168,9 @@ impl CredentialsStore {
                 .base_dir
                 .as_ref()
                 .map_or_else(|| Path::new(file_name).to_path_buf(), |d| d.join(file_name));
-            match fs::read_to_string(&path) {
-                Ok(content) => content,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
-                Err(e) => return Err(cred_err(format!("Could not read {file_name}: {e}"))),
-            }
+            read_private_credentials_file(&path)
+                .map_err(|e| cred_err(format!("Could not read {file_name}: {e}")))?
+                .unwrap_or_default()
         } else {
             String::new()
         };
@@ -192,6 +191,73 @@ impl CredentialsStore {
             api_key: None,
         })
     }
+}
+
+fn read_private_credentials_file(path: &Path) -> io::Result<Option<String>> {
+    let symlink = || {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "credentials must not be a symlink",
+        )
+    };
+    let check_type = |meta: &fs::Metadata| {
+        if meta.is_symlink() {
+            return Err(symlink());
+        }
+        if !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "credentials must be a regular file",
+            ));
+        }
+        Ok(())
+    };
+    match fs::symlink_metadata(path) {
+        Ok(meta) => check_type(&meta)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // A FIFO swapped in after the path check must not block startup.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = match options.open(path) {
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Err(symlink()),
+        result => result?,
+    };
+    let meta = file.metadata()?;
+    check_type(&meta)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // SAFETY: geteuid has no arguments or preconditions.
+        if meta.uid() != unsafe { libc::geteuid() } {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "credentials must be owned by the current user",
+            ));
+        }
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "credentials must be private (use chmod 600)",
+            ));
+        }
+    }
+    let mut content = String::new();
+    file.read_to_string(&mut content)?;
+    Ok(Some(content))
 }
 
 fn optional_value(name: &str, inherited: Option<String>, file: &str) -> Option<String> {
@@ -274,4 +340,66 @@ fn required_value(
                 format!("Set {name} in {path} or in the process environment"),
             )
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_credentials_are_optional_but_directories_are_invalid() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".env");
+        assert!(read_private_credentials_file(&path).unwrap().is_none());
+        fs::create_dir(&path).unwrap();
+        assert_eq!(
+            read_private_credentials_file(&path).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reject_public_credentials_without_chmod_and_accept_owner_only_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".env.mainnet");
+        fs::write(&path, "fixture").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let err = read_private_credentials_file(&path).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(err.to_string().contains("chmod 600"));
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        for mode in [0o600, 0o400] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(
+                read_private_credentials_file(&path).unwrap().as_deref(),
+                Some("fixture")
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reject_symlinks_even_to_private_or_missing_credentials() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("private");
+        let link = dir.path().join(".env");
+        fs::write(&target, "fixture").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&target, &link).unwrap();
+        assert_eq!(
+            read_private_credentials_file(&link).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        fs::remove_file(target).unwrap();
+        assert_eq!(
+            read_private_credentials_file(&link).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
 }
