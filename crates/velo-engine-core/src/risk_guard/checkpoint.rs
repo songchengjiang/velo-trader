@@ -103,6 +103,8 @@ struct Publication {
     acknowledged: bool,
     abandoned: bool,
     late_failure: bool,
+    #[cfg(test)]
+    directory_error_caller: Option<thread::ThreadId>,
 }
 
 impl Publication {
@@ -538,7 +540,20 @@ impl VeloRiskGuard {
         }
         #[cfg(debug_assertions)]
         self.persistence_point("clean-persist");
+        #[cfg(not(test))]
         let result = checkpoint.publish();
+        #[cfg(test)]
+        let result = {
+            let caller = writer.publication.lock().unwrap().directory_error_caller;
+            if let Some(caller) = caller {
+                checkpoint.publish_with(|_| {
+                    assert_ne!(thread::current().id(), caller);
+                    Err(std::io::Error::other("injected directory sync failure"))
+                })
+            } else {
+                checkpoint.publish()
+            }
+        };
         #[cfg(debug_assertions)]
         if result.is_ok() {
             self.persistence_point("clean-replaced");
@@ -687,6 +702,31 @@ mod tests {
     }
 
     const BUDGET: Duration = Duration::from_secs(5);
+
+    #[tokio::test]
+    async fn published_directory_error_survives_service_receipt_and_restart() {
+        let (dir, store, gate) = session();
+        gate.writer
+            .as_ref()
+            .unwrap()
+            .publication
+            .lock()
+            .unwrap()
+            .directory_error_caller = Some(thread::current().id());
+        let error = gate.finish_live_session(true, BUDGET).await.unwrap_err();
+        assert_eq!(error.code, "risk_persist_failed");
+        assert_eq!(
+            error.message,
+            format!(
+                "Clean checkpoint {} replaced but failed to sync directory {}: injected directory sync failure",
+                store.checkpoint_path().display(),
+                dir.path().display()
+            )
+        );
+        assert!(gate.finish_live_session(true, BUDGET).await.is_err());
+        assert!(store.load_checkpoint().unwrap().unwrap().clean_shutdown);
+        assert!(!VeloRiskGuard::with_store(store, None).unwrap().is_paused());
+    }
 
     fn session() -> (tempfile::TempDir, Arc<RiskConfigStore>, VeloRiskGuard) {
         let dir = tempfile::tempdir().unwrap();
