@@ -116,7 +116,11 @@ impl LiveNodeContext {
         if !self.execution.risk_gate.reconcile_blocking() {
             return Ok(());
         }
-        self.run_account_recovery_locked().await
+        self.run_account_recovery_locked().await?;
+        if self.execution.twaps.borrow().has_unclaimed_active() {
+            return Err("Waiting for identity of observed active TWAP".into());
+        }
+        Ok(())
     }
 
     async fn run_account_recovery_locked(&self) -> Result<(), String> {
@@ -127,12 +131,14 @@ impl LiveNodeContext {
         }
         self.execution.risk_gate.set_reconcile_blocking(true);
         let result = self.sync_reconciled_account().await;
-        if result.is_ok() {
+        // A verified account image can still leave a missing, ambiguous
+        // ACK candidate. Never reopen risk until all observed active IDs
+        // are accounted for, including ones absent from the latest history.
+        let blocked = result.is_err() || self.execution.twaps.borrow().has_unclaimed_active();
+        if !blocked {
             self.service_fault_orders(true);
         }
-        self.execution
-            .risk_gate
-            .set_reconcile_blocking(result.is_err());
+        self.execution.risk_gate.set_reconcile_blocking(blocked);
         self.execution
             .risk_gate
             .sync_to_risk_engine(&self.node.risk_engine);
@@ -186,6 +192,10 @@ impl LiveNodeContext {
         {
             return Err(format!("Unresolved resting order {oid}"));
         }
+        self.execution
+            .twaps
+            .borrow_mut()
+            .record_projection(&fill, report);
         Ok(())
     }
 
@@ -240,6 +250,12 @@ impl LiveNodeContext {
             Default::default(),
         )?;
         let result = manager.reconcile_execution_mass_status(mass, &self.node.exec_engine);
+        // Keep the report that actually caused each order correction. A
+        // retry with the same quantity is not evidence of its cause.
+        self.execution
+            .twaps
+            .borrow_mut()
+            .record_projection_reports(&self.node.cache.borrow(), mass);
         let engine = self.node.exec_engine.borrow();
         let client = engine
             .get_client(&mass.client_id)
@@ -290,9 +306,7 @@ impl LiveNodeContext {
         let private = gates.private_revision();
         // A plan's terminal event must precede the position snapshot that releases its hold.
         let mut twaps = self.twap_snapshot().await.map_err(|e| e.message)?;
-        let initial = initial.filter(|(_, snapshot)| {
-            !twaps.needs_fresh_positions(snapshot.mass.ts_init.as_millis())
-        });
+        let initial = initial.filter(|_| !twaps.needs_fresh_positions());
         let current = || {
             let state = gates.connection.state();
             let recovered = gates.recovery.state();

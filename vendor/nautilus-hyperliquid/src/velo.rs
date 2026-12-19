@@ -788,6 +788,27 @@ fn position_deltas(cache: &Cache, mass: &ExecutionMassStatus) -> HashMap<Instrum
 }
 
 impl HyperliquidExecutionHandle {
+    /// Native trade ID and optional WS parent hint for a cached WS/REST execution.
+    #[must_use]
+    pub fn native_fill_identity(
+        &self,
+        fill: &nautilus_model::events::OrderFilled,
+    ) -> Option<(u64, Option<u64>)> {
+        self.native_fill_boundary(fill)
+            .map(|(tid, parent, _)| (tid, parent))
+    }
+
+    /// The same validated WS/REST identity with its signed pre-fill position.
+    #[must_use]
+    pub fn native_fill_boundary(
+        &self,
+        fill: &nautilus_model::events::OrderFilled,
+    ) -> Option<(u64, Option<u64>, Decimal)> {
+        (fill.account_id == self.account_id)
+            .then(|| self.http_client.fill_ids.native_identity(fill))
+            .flatten()
+    }
+
     /// Collect one native snapshot after the private stream has replayed the gap.
     /// Balances and position reports use the same clearinghouse responses.
     ///

@@ -41,6 +41,19 @@ pub struct VenueTwapRequest {
     pub randomize: bool,
 }
 
+/// Child execution from the account-scoped userTwapSliceFills response.
+/// The enclosing VenueTwap carries the outer parent ID and market.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct VenueTwapSlice {
+    pub oid: u64,
+    pub time: u64,
+    pub tid: u64,
+    pub side: OrderSide,
+    pub qty: Decimal,
+    pub start_position: Decimal,
+    pub price: Decimal,
+}
+
 /// Latest account history event for an exchange-scheduled TWAP, including unmapped coins.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VenueTwap {
@@ -56,6 +69,8 @@ pub struct VenueTwap {
     pub started_at_ms: u64,
     pub updated_at_ms: u64,
     pub status: String,
+    pub slices: Vec<VenueTwapSlice>,
+    pub slices_truncated: bool,
 }
 
 impl VenueTwap {
@@ -179,12 +194,31 @@ impl HyperliquidAdapter {
         let handle = self.require_exec_handle()?;
         let mut history = query_history(&handle).await?;
         observe(&history);
-        if history.iter().any(|t| t.executed_quantity < t.quantity) {
-            let response =
-                query_account(&handle, HyperliquidInfoRequestType::UserTwapSliceFills).await?;
-            update_progress(&mut history, response)?;
-        }
+        self.query_twap_slices(&mut history).await?;
         Ok(history)
+    }
+
+    /// Also resolve fully executed rows. Their children may have already
+    /// arrived via the ordinary private stream or REST replay.
+    pub async fn query_twap_slices(&self, history: &mut [VenueTwap]) -> VenueResult<()> {
+        self.query_twap_slices_with_retained(history, &mut []).await
+    }
+
+    /// One account window for both fresh history and previously validated
+    /// identities missing from that history. Keep the latter separate: a
+    /// child execution proves neither current parent status nor cancellation.
+    pub async fn query_twap_slices_with_retained(
+        &self,
+        history: &mut [VenueTwap],
+        retained: &mut [VenueTwap],
+    ) -> VenueResult<()> {
+        if history.is_empty() && retained.is_empty() {
+            return Ok(());
+        }
+        let handle = self.require_exec_handle()?;
+        let response =
+            query_account(&handle, HyperliquidInfoRequestType::UserTwapSliceFills).await?;
+        update_progress(history, retained, response)
     }
 }
 
@@ -264,12 +298,17 @@ fn latest_twaps(response: Value, user: &str) -> VenueResult<Vec<VenueTwap>> {
             started_at_ms: event.state_timestamp.as_millis(),
             updated_at_ms: event.ts_event.as_millis(),
             status: event.status.to_string(),
+            slices: Vec::new(),
+            slices_truncated: false,
         };
         if let Some(prev) = latest.get(&id) {
             if prev.coin != next.coin
                 || prev.side != next.side
                 || prev.quantity != next.quantity
                 || prev.reduce_only != next.reduce_only
+                || prev.minutes != next.minutes
+                || prev.randomize != next.randomize
+                || prev.started_at_ms != next.started_at_ms
             {
                 return Err(invalid_snapshot("Conflicting TWAP history for the same ID"));
             }
@@ -286,15 +325,24 @@ fn latest_twaps(response: Value, user: &str) -> VenueResult<Vec<VenueTwap>> {
     Ok(result)
 }
 
-fn update_progress(history: &mut [VenueTwap], response: Value) -> VenueResult<()> {
+fn update_progress(
+    history: &mut [VenueTwap],
+    retained: &mut [VenueTwap],
+    response: Value,
+) -> VenueResult<()> {
     let fills: Vec<WsTwapSliceFillData> = serde_json::from_value(response)
         .map_err(|_| invalid_snapshot("Malformed Hyperliquid TWAP slice fills"))?;
+    let cutoff = (fills.len() >= 2000)
+        .then(|| fills.iter().map(|s| s.fill.time).min())
+        .flatten();
     let mut seen = HashMap::new();
     let mut by_plan = HashMap::<_, Vec<_>>::new();
     for slice in &fills {
         by_plan.entry(slice.twap_id).or_default().push(slice);
     }
-    for plan in history.iter_mut() {
+    for plan in history.iter_mut().chain(retained) {
+        plan.slices.clear();
+        plan.slices_truncated = cutoff.is_some_and(|time| plan.started_at_ms <= time);
         let Some(slices) = by_plan.get(&plan.twap_id) else {
             continue;
         };
@@ -308,22 +356,43 @@ fn update_progress(history: &mut [VenueTwap], response: Value) -> VenueResult<()
             {
                 return Err(invalid_snapshot("Invalid or mismatched TWAP slice fill"));
             }
-            // Match the adapter's numeric fill identity. Split fills can share a tid.
+            // Split fills can share a tid. A single child cannot belong
+            // to two parents, even if the nested fill has no twapId.
+            let child = VenueTwapSlice {
+                oid: fill.oid,
+                time: fill.time,
+                tid: fill.tid,
+                side: plan.side,
+                qty: fill.sz,
+                start_position: fill.start_position,
+                price: fill.px,
+            };
+            if fill.oid == 0
+                || fill.time == 0
+                || fill.tid == 0
+                || fill.twap_id.as_ref().is_some_and(|id| {
+                    !id.is_null()
+                        && id.as_u64().or_else(|| id.as_str()?.parse().ok()) != Some(plan.twap_id)
+                })
+            {
+                return Err(invalid_snapshot(
+                    "Missing or conflicting TWAP child identity",
+                ));
+            }
             let key = (
-                slice.twap_id,
-                fill.hash.as_str(),
+                plan.coin.clone(),
                 fill.oid,
-                fill.px,
-                fill.sz,
                 fill.time,
+                fill.tid,
                 fill.start_position,
             );
-            if let Some(previous) = seen.insert(key, fill.tid) {
-                if previous != fill.tid {
+            if let Some(previous) = seen.insert(key, (slice.twap_id, child)) {
+                if previous != (slice.twap_id, child) {
                     return Err(invalid_snapshot("Conflicting duplicate TWAP slice fill"));
                 }
                 continue;
             }
+            plan.slices.push(child);
             quantity = quantity
                 .checked_add(fill.sz)
                 .filter(|&q| q <= plan.quantity)
@@ -422,6 +491,7 @@ mod tests {
         late["fill"]["time"] = json!(1_700_000_001_050_u64);
         update_progress(
             &mut history,
+            &mut [],
             json!([slice(4, 1), split, slice(4, 1), late, late]),
         )
         .unwrap();
@@ -434,12 +504,42 @@ mod tests {
         assert_eq!(history[1].executed_quantity, Decimal::new(1, 3));
         assert_eq!(history[1].executed_notional, Decimal::from(43));
         assert_eq!(history[1].updated_at_ms, 1_700_000_001_050);
-        let expected = history.clone();
-        update_progress(&mut history, json!([slice(4, 2)])).unwrap();
-        assert_eq!(history, expected);
+        assert_eq!(history[0].slices.len(), 2);
+        assert_eq!(history[0].slices[0].oid, 900);
+        assert_eq!(history[0].slices[0].tid, 1);
+        assert_eq!(history[1].slices[0].tid, 3);
+        // An empty history must still expose a late child for a retained
+        // parent. A competing fresh parent cannot claim that same child.
+        let mut retained = latest_twaps(json!([event(5, "terminated")]), "0xabc").unwrap();
+        update_progress(&mut [], &mut retained, json!([slice(5, 3)])).unwrap();
+        assert_eq!(retained[0].executed_quantity, Decimal::new(1, 3));
+        assert_eq!(retained[0].slices[0].tid, 3);
+        assert!(!retained[0].is_active());
+        assert!(
+            update_progress(
+                &mut history[..1],
+                &mut retained,
+                json!([slice(4, 1), slice(5, 1)])
+            )
+            .is_err()
+        );
+        let mut other = latest_twaps(json!([event(4, "activated")]), "0xabc").unwrap();
+        update_progress(&mut other, &mut [], json!([slice(4, 1), slice(4, 2)])).unwrap();
+        assert_eq!(other[0].slices.len(), 2);
+        assert_eq!(other[0].executed_quantity, history[0].executed_quantity);
+        let expected = other.clone();
+        update_progress(&mut other, &mut [], json!([slice(4, 1), slice(4, 2)])).unwrap();
+        assert_eq!(other, expected);
+        update_progress(&mut other, &mut [], json!([slice(4, 2)])).unwrap();
+        assert_eq!(other[0].executed_quantity, expected[0].executed_quantity);
+        assert_eq!(other[0].executed_notional, expected[0].executed_notional);
+        assert!(update_progress(&mut history, &mut [], json!([slice(4, 1), slice(5, 1)])).is_err());
+        let mut bad = slice(4, 1);
+        bad["fill"]["twapId"] = json!(5);
+        assert!(update_progress(&mut history, &mut [], json!([bad])).is_err());
         let mut bad = slice(4, 1);
         bad["fill"]["coin"] = json!("ETH");
-        assert!(update_progress(&mut history, json!([bad])).is_err());
+        assert!(update_progress(&mut history, &mut [], json!([bad])).is_err());
     }
 
     #[test]
