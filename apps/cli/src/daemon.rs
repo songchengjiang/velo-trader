@@ -10,7 +10,7 @@ use std::{
 };
 
 use clap::{Parser, error::ErrorKind};
-use tokio::time::{Instant, sleep, timeout, timeout_at};
+use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 use velo_command::{
     data_dir::{
         DEFAULT_LOG_ROTATE_BYTES, current_ipc_namespace, daemon_log_path_in, ensure_private_dir,
@@ -673,28 +673,53 @@ async fn ensure_daemon_started_inner(spec: &StartArgs, strict: bool) -> io::Resu
     let deadline = Instant::now() + DAEMON_READY_TIMEOUT;
     let probe = || async {
         let info = query_daemon_info(&endpoint, deadline).await?;
-        if strict && let Some(info) = &info {
+        if (strict || spec.environment == Environment::Backtest)
+            && let Some(info) = &info
+        {
             check_daemon_compatibility(spec, info)?;
         }
         Ok::<_, io::Error>(info)
     };
-    if let Some(info) = probe().await? {
-        return Ok(info);
+    match probe().await {
+        Ok(Some(info)) => return Ok(info),
+        Ok(None) => {}
+        Err(e) if transient_probe(&e) => {}
+        Err(e) => return Err(e),
     }
 
     let data_dir = velo_data_dir()?;
     let namespace = current_ipc_namespace()?;
-    let mut backoff = INITIAL_BACKOFF;
+    start_under_lock(spec, &data_dir, namespace.as_deref(), deadline, probe).await
+}
 
+pub(super) fn peer_closed(err: &io::Error) -> bool {
+    #[cfg(windows)]
+    if let Some(code) = err.raw_os_error() {
+        use windows_sys::Win32::Foundation::{ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED};
+        if matches!(code as u32, ERROR_NO_DATA | ERROR_PIPE_NOT_CONNECTED) {
+            return true;
+        }
+    }
+    is_reconnectable(err) || err.kind() == io::ErrorKind::NotConnected
+}
+
+fn transient_probe(err: &io::Error) -> bool {
+    peer_closed(err)
+        || matches!(
+            err.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+        )
+}
+
+async fn start_under_lock(
+    spec: &StartArgs,
+    data_dir: &Path,
+    namespace: Option<&str>,
+    deadline: Instant,
+    probe: impl AsyncFn() -> io::Result<Option<DaemonInfo>>,
+) -> io::Result<DaemonInfo> {
+    let mut backoff = INITIAL_BACKOFF;
     let _lock = loop {
-        if let Some(lock) =
-            try_acquire_daemon_launch_lock_in(&data_dir, spec.environment, namespace.as_deref())?
-        {
-            break lock;
-        }
-        if let Some(info) = probe().await? {
-            return Ok(info);
-        }
         if Instant::now() >= deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -704,13 +729,23 @@ async fn ensure_daemon_started_inner(spec: &StartArgs, strict: bool) -> io::Resu
                 ),
             ));
         }
-        sleep(backoff).await;
+        let lock = try_acquire_daemon_launch_lock_in(data_dir, spec.environment, namespace)?;
+        // A launcher can crash after binding. Only a fresh absence probe
+        // while holding the lock authorizes a spawn, never a broken pipe.
+        match probe().await {
+            Ok(Some(info)) => return Ok(info),
+            Ok(None) => {
+                if let Some(lock) = lock {
+                    break lock;
+                }
+            }
+            Err(e) if transient_probe(&e) => {}
+            Err(e) => return Err(e),
+        }
+        drop(lock);
+        sleep_until(deadline.min(Instant::now() + backoff)).await;
         backoff = (backoff * 2).min(MAX_BACKOFF);
     };
-
-    if let Some(info) = probe().await? {
-        return Ok(info);
-    }
 
     if Instant::now() >= deadline {
         return Err(io::Error::new(
@@ -718,57 +753,87 @@ async fn ensure_daemon_started_inner(spec: &StartArgs, strict: bool) -> io::Resu
             "Daemon startup deadline elapsed",
         ));
     }
-    let (mut child, log_path, log_start_offset) =
-        spawn_detached_velod(spec, &data_dir, namespace.as_deref())?;
-    backoff = INITIAL_BACKOFF;
+    let (mut child, log_path, log_start_offset) = spawn_detached_velod(spec, data_dir, namespace)?;
+    wait_for_startup(
+        &mut child,
+        spec.environment,
+        &log_path,
+        log_start_offset,
+        deadline,
+        probe,
+    )
+    .await
+}
+
+// Dropping the startup future (e.g. Ctrl-C in the caller's select!) must
+// reap the child before releasing the launch lock. Never signal a probe PID.
+struct PendingChild<'a> {
+    child: &'a mut Child,
+    handed_off: bool,
+}
+
+impl Drop for PendingChild<'_> {
+    fn drop(&mut self) {
+        if !self.handed_off {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+async fn wait_for_startup(
+    child: &mut Child,
+    environment: Environment,
+    log_path: &Path,
+    log_start_offset: u64,
+    deadline: Instant,
+    probe: impl AsyncFn() -> io::Result<Option<DaemonInfo>>,
+) -> io::Result<DaemonInfo> {
+    let mut pending = PendingChild {
+        child,
+        handed_off: false,
+    };
+    let mut backoff = INITIAL_BACKOFF;
     loop {
         match probe().await {
-            Ok(Some(info)) => return Ok(info),
+            Ok(Some(info)) => {
+                pending.handed_off = info.pid == pending.child.id();
+                return Ok(info);
+            }
             // A failed startup can close the pipe before the child exits.
             // Preserve its exit status, log tail and startup timeout cleanup.
             Ok(None) => {}
-            Err(e)
-                if is_reconnectable(&e)
-                    || matches!(
-                        e.kind(),
-                        io::ErrorKind::TimedOut
-                            | io::ErrorKind::NotFound
-                            | io::ErrorKind::ConnectionRefused
-                    ) => {}
+            Err(e) if transient_probe(&e) || e.kind() == io::ErrorKind::TimedOut => {}
             Err(e) => return Err(e),
         }
-        if let Some(status) = child.try_wait()? {
-            let tail = read_log_tail(&log_path, log_start_offset);
+        if let Some(status) = pending.child.try_wait()? {
+            let tail = read_log_tail(log_path, log_start_offset);
             let detail = if tail.is_empty() {
-                format!("velod ({}) exited early with {status}", spec.environment)
+                format!("velod ({environment}) exited early with {status}")
             } else {
-                format!(
-                    "velod ({}) exited early with {status}:\n{tail}",
-                    spec.environment
-                )
+                format!("velod ({environment}) exited early with {status}:\n{tail}")
             };
             return Err(io::Error::other(detail));
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            let tail = read_log_tail(&log_path, log_start_offset);
+            drop(pending);
+            let tail = read_log_tail(log_path, log_start_offset);
             let detail = if tail.is_empty() {
                 format!(
                     "Timed out waiting for velod ({}) startup after {}s",
-                    spec.environment,
+                    environment,
                     DAEMON_READY_TIMEOUT.as_secs()
                 )
             } else {
                 format!(
                     "Timed out waiting for velod ({}) startup after {}s:\n{tail}",
-                    spec.environment,
+                    environment,
                     DAEMON_READY_TIMEOUT.as_secs()
                 )
             };
             return Err(io::Error::new(io::ErrorKind::TimedOut, detail));
         }
-        sleep(backoff).await;
+        sleep_until(deadline.min(Instant::now() + backoff)).await;
         backoff = (backoff * 2).min(MAX_BACKOFF);
     }
 }
@@ -778,7 +843,10 @@ fn check_daemon_compatibility(spec: &StartArgs, info: &DaemonInfo) -> io::Result
         if info.environment == Environment::Backtest
             && !spec.live
             && !info.execute_enabled
-            && info.server_instance_id.is_some()
+            && info
+                .server_instance_id
+                .as_ref()
+                .is_some_and(|id| !id.is_empty())
             && info
                 .capabilities
                 .iter()
@@ -1051,6 +1119,141 @@ mod tests {
     };
 
     use super::*;
+
+    fn paper_info(pid: u32) -> DaemonInfo {
+        serde_json::from_value(serde_json::json!({
+            "pid": pid, "environment": "paper", "execute_enabled": false,
+            "offline": false, "book_feed": "l2"
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn eof_while_waiting_retries_and_reacquires_launch_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = auto_start_spec(Environment::Paper);
+        let acquire =
+            || try_acquire_daemon_launch_lock_in(dir.path(), spec.environment, None).unwrap();
+        let previous = std::cell::Cell::new(Some(acquire().unwrap()));
+        let attempts = std::cell::Cell::new(0);
+        let info = start_under_lock(
+            &spec,
+            dir.path(),
+            None,
+            Instant::now() + Duration::from_secs(2),
+            async || {
+                attempts.set(attempts.get() + 1);
+                if let Some(lock) = previous.take() {
+                    drop(lock);
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                assert!(acquire().is_none(), "the retry must own the launch lock");
+                Ok(Some(paper_info(7)))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(attempts.get(), 2);
+        assert_eq!(info.pid, 7);
+        assert!(acquire().is_some());
+    }
+
+    #[tokio::test]
+    async fn repeated_disconnects_do_not_reset_launch_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = auto_start_spec(Environment::Paper);
+        let _held = try_acquire_daemon_launch_lock_in(dir.path(), spec.environment, None)
+            .unwrap()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_millis(80);
+        let start = start_under_lock(&spec, dir.path(), None, deadline, async || {
+            Err(io::ErrorKind::ConnectionReset.into())
+        });
+        let err = timeout(Duration::from_secs(2), start)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(Instant::now() >= deadline);
+    }
+
+    #[tokio::test]
+    async fn pending_child_error_cancellation_and_handoff() {
+        // Use this test executable as a private, inert daemon stand-in.
+        const CHILD: &str = "VELO_TEST_PENDING_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            std::thread::sleep(Duration::from_secs(30));
+            return;
+        }
+        let spawn = || {
+            ProcessCommand::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "daemon::tests::pending_child_error_cancellation_and_handoff",
+                ])
+                .env(CHILD, "1")
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        let assert_reaped = |child: &mut Child| {
+            #[cfg(unix)]
+            {
+                // SAFETY: only inspect our own child and do not request status storage.
+                let rc = unsafe {
+                    libc::waitpid(child.id() as i32, std::ptr::null_mut(), libc::WNOHANG)
+                };
+                assert_eq!(rc, -1);
+                assert_eq!(
+                    io::Error::last_os_error().raw_os_error(),
+                    Some(libc::ECHILD)
+                );
+            }
+            assert!(
+                !child
+                    .try_wait()
+                    .unwrap()
+                    .expect("child still running")
+                    .success()
+            );
+        };
+        let env = Environment::Paper;
+        let path = Path::new("");
+        let deadline = Instant::now() + DAEMON_READY_TIMEOUT;
+        let mut failed = spawn();
+        let err = wait_for_startup(&mut failed, env, path, 0, deadline, async || {
+            Err(io::ErrorKind::InvalidData.into())
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_reaped(&mut failed);
+
+        let mut canceled = spawn();
+        tokio::select! {
+            biased;
+            _ = wait_for_startup(&mut canceled, env, path, 0, deadline, std::future::pending) => panic!("probe completed"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_reaped(&mut canceled);
+
+        let mut live = spawn();
+        let pid = live.id();
+        let probe = async || Ok(Some(paper_info(pid)));
+        wait_for_startup(&mut live, env, path, 0, deadline, probe)
+            .await
+            .unwrap();
+        assert!(live.try_wait().unwrap().is_none());
+        let mut lost_race = spawn();
+        let attached = wait_for_startup(&mut lost_race, env, path, 0, deadline, probe)
+            .await
+            .unwrap();
+        assert_eq!(attached.pid, pid);
+        assert_reaped(&mut lost_race);
+        assert!(live.try_wait().unwrap().is_none());
+        live.kill().unwrap();
+        live.wait().unwrap();
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn bound_but_silent_daemon_is_a_timeout_not_an_absent_daemon() {

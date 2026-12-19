@@ -1693,6 +1693,129 @@ mod tests {
     use super::*;
 
     #[test]
+    fn opt_manifest_rejects_explicit_defaults_and_requires_a_search_axis() {
+        use clap::{Parser, error::ErrorKind};
+        #[derive(Parser, Debug)]
+        struct Opt {
+            #[command(flatten)]
+            args: OptArgs,
+        }
+        let base = ["opt", "--manifest", "run.json"];
+        let missing = Opt::try_parse_from(base).unwrap_err();
+        assert_eq!(missing.kind(), ErrorKind::MissingRequiredArgument);
+        assert!(missing.to_string().contains("--param <KEY=SPEC>"));
+
+        let parse = |extra: &[&str]| {
+            Opt::try_parse_from(
+                base.into_iter()
+                    .chain(["--param", "bias=1,2"])
+                    .chain(extra.iter().copied()),
+            )
+        };
+        let args = parse(&[]).unwrap().args;
+        assert_eq!((args.latency_ms, args.seed, args.warmup_ms), (0, 0, 0));
+        assert_eq!(args.balance, Decimal::from(10_000));
+        assert_eq!(args.funding, FundingMode::Required);
+        assert_eq!(
+            args.market.bar_source,
+            velo_command::manifest::BarSource::Auto
+        );
+        for (flag, default) in [
+            ("--latency-ms", "0"),
+            ("--seed", "0"),
+            ("--warmup-ms", "0"),
+            ("--balance", "10000"),
+            ("--funding", "required"),
+            ("--bar-source", "auto"),
+        ] {
+            let err = parse(&[flag, default]).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ArgumentConflict, "{flag}: {err}");
+            let text = err.to_string();
+            let reason = text.lines().next().unwrap();
+            assert!(
+                reason.contains("--manifest") && reason.contains(flag),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn run_opt_merges_manifest_parameters_with_unique_cli_axes() {
+        use serde_json::{Value, json};
+        use sha2::{Digest, Sha256};
+        use std::fs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let book = include_bytes!("../../../../apps/cli/tests/fixtures/opt_l2.parquet");
+        let mut catalog: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/short-funding/catalog.json"
+        ))
+        .unwrap();
+        catalog["instruments"][0]["shards"].as_array_mut().unwrap().push(json!({
+            "source":"l2_book", "from":1704083260000_u64, "to":1704085200000_u64,
+            "time_unit":"ms", "path":"book.parquet", "sha256":format!("{:x}", Sha256::digest(book))
+        }));
+        fs::write(root.join("book.parquet"), book).unwrap();
+        fs::write(
+            root.join("BTC-funding.json"),
+            include_bytes!("../../tests/fixtures/short-funding/BTC-funding.json"),
+        )
+        .unwrap();
+        fs::write(root.join("catalog.json"), catalog.to_string()).unwrap();
+        fs::write(root.join("opt.ts"), r#"export default {
+            params: { bias: { type: "integer", default: 0 }, period: { type: "integer", default: 1 } },
+            on_quote() {}
+        }"#).unwrap();
+        fs::write(
+            root.join("run.json"),
+            json!({
+                "version":1, "strategy":"opt.ts", "symbols":["BTC"], "data_dir":".",
+                "from":1704083260000_u64, "to":1704083267000_u64, "seed":9, "latency_ms":3,
+                "params":["period=3"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let pool = WorkerBudget::for_host(1);
+        let run = |axes: &[&str]| {
+            let mut out = Vec::new();
+            let code = crate::execute(
+                ["opt", "--manifest", "run.json", "--jobs", "1", "--json"]
+                    .into_iter()
+                    .chain(axes.iter().copied())
+                    .map(String::from)
+                    .collect(),
+                root,
+                Arc::default(),
+                &mut out,
+                &mut io::sink(),
+                &pool,
+                &mut Default::default(),
+            )?;
+            let report: Value = serde_json::from_slice(&out).unwrap();
+            assert_eq!(code, 0, "{report}");
+            Ok::<_, String>(report)
+        };
+        assert_eq!(
+            run(&["--param", "period=1,2"]).unwrap_err(),
+            "Duplicate --param key 'period'"
+        );
+        assert_eq!(
+            run(&["--param", "bias=1", "--param", "bias=2"]).unwrap_err(),
+            "Duplicate --param key 'bias'"
+        );
+        let report = run(&["--param", "bias=1,2"]).unwrap();
+        assert_eq!(report["completed_trials"], 2, "{report}");
+        for (i, bias) in ["1", "2"].into_iter().enumerate() {
+            let trial = &report["trials"][i];
+            assert_eq!(trial["params"], json!({"bias":bias, "period":"3"}));
+            assert_eq!(trial["train"]["manifest"]["seed"], 9);
+            assert_eq!(trial["train"]["manifest"]["latency_ms"], 3);
+        }
+    }
+
+    #[test]
     fn budget_rejects_an_oversized_cartesian_product_before_grid_allocation() {
         let pool = HostMemory::new(1024 * 1024);
         let mut memory = pool.reserve(0).unwrap();

@@ -3096,8 +3096,8 @@ export default VeloStrategy({{
                 "mode `{mode}` exited with STATUS_CONTROL_C_EXIT (0xC000013A): stdout={stdout:?}, stderr={stderr:?}"
             );
             assert_eq!(
-                exit_code, 1,
-                "mode `{mode}` expected exit code 1 after Ctrl+C cancellation: stdout={stdout:?}, stderr={stderr:?}"
+                exit_code, 130,
+                "mode `{mode}` expected exit code 130 after Ctrl+C cancellation: stdout={stdout:?}, stderr={stderr:?}"
             );
 
             let json: Value = serde_json::from_str(&stdout).unwrap_or_else(|err| {

@@ -160,31 +160,57 @@ fn service_state(
     })
 }
 async fn serve(idle_secs: u64, workers: Arc<velo_backtest::WorkerBudget>) -> io::Result<()> {
-    let job_slots = workers.job_slots();
-    let mut listener = LocalListener::bind(&Endpoint::for_environment(Environment::Backtest)?)?;
-    let (shutdown, mut shutting_down) = watch::channel(false);
-    let state = service_state(shutdown, workers);
+    let listener = LocalListener::bind(&Endpoint::for_environment(Environment::Backtest)?)?;
+    let state = service_state(watch::channel(false).0, workers);
+    serve_until(idle_secs, listener, state, shutdown_signal()).await
+}
+
+async fn shutdown_signal() -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = signal(SignalKind::terminate())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            event = terminate.recv() => event.ok_or_else(|| io::Error::other("SIGTERM listener closed")),
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await
+}
+
+async fn serve_until(
+    idle_secs: u64,
+    mut listener: LocalListener,
+    state: Rc<State>,
+    signal: impl Future<Output = io::Result<()>>,
+) -> io::Result<()> {
+    let job_slots = state.workers.job_slots();
+    let mut shutting_down = state.shutdown.subscribe();
     let mut connections = JoinSet::new();
     let mut last = Instant::now();
     let mut tick = interval(Duration::from_secs(1));
-    let signal = tokio::signal::ctrl_c();
     tokio::pin!(signal);
-    loop {
+    let result = loop {
         tokio::select! {
-            _=&mut signal=>break,
-            _=shutting_down.changed()=>break,
+            biased;
+            result = &mut signal => break result,
+            _ = shutting_down.changed() => break Ok(()),
             _=tick.tick()=>{
                 if !connections.is_empty() || state.permits.available_permits()!=job_slots{last=Instant::now();}
-                if idle_secs>0 && last.elapsed()>=Duration::from_secs(idle_secs){break}
+                if idle_secs>0 && last.elapsed()>=Duration::from_secs(idle_secs){break Ok(())}
             }
             _=connections.join_next(),if !connections.is_empty()=>{last=Instant::now();}
             conn=listener.accept(),if connections.len()<MAX_ACTIVE=>{
-                let stream=conn?;
+                let stream = match conn {
+                    Ok(stream) => stream,
+                    Err(err) => break Err(err),
+                };
                 let shared=state.clone();
                 connections.spawn_local(async move{let _=session(stream,shared).await;});
             }
         }
-    }
+    };
     drop(listener);
     state.shutdown.send_replace(true);
     timeout(DRAIN_TIMEOUT, async {
@@ -197,7 +223,7 @@ async fn serve(idle_secs: u64, workers: Arc<velo_backtest::WorkerBudget>) -> io:
     })
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Backtest shutdown did not drain"))?;
-    Ok(())
+    result
 }
 async fn send<W: AsyncWrite + Unpin, T: serde::Serialize>(w: &mut W, msg: &T) -> io::Result<()> {
     timeout(FRAME_TIMEOUT, write_frame(w, msg))
@@ -287,6 +313,7 @@ async fn session(mut stream: LocalConnection, state: Rc<State>) -> io::Result<()
     let workers = state.workers.clone();
     let worker_memory = memory.clone();
     let worker_ticket = ticket.clone();
+    let worker_shutdown = shutdown.clone();
     let mut worker = tokio::task::spawn(async move {
         let admission = permits.acquire_owned();
         tokio::pin!(admission);
@@ -296,6 +323,10 @@ async fn session(mut stream: LocalConnection, state: Rc<State>) -> io::Result<()
                 _=tokio::time::sleep(Duration::from_millis(25))=>if job_stop.load(Ordering::Acquire){return Ok((130,velo_backtest::JobDiagnostics::default()))}
             }
         };
+        // A slot may be released before the session polls shutdown.changed().
+        if *worker_shutdown.borrow() {
+            job_stop.store(true, Ordering::Release);
+        }
         if job_stop.load(Ordering::Acquire) {
             return Ok((130, velo_backtest::JobDiagnostics::default()));
         }
@@ -493,6 +524,145 @@ impl Write for ChunkWriter<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn isolated_service(name: &str) -> (Endpoint, LocalListener, Rc<State>) {
+        let endpoint = Endpoint::with_namespace(
+            Environment::Backtest,
+            &format!("bt-{name}-{}", std::process::id()),
+        )
+        .unwrap();
+        let listener = LocalListener::bind(&endpoint).unwrap();
+        let state = service_state(
+            watch::channel(false).0,
+            Arc::new(velo_backtest::WorkerBudget::for_host(1)),
+        );
+        (endpoint, listener, state)
+    }
+
+    #[tokio::test]
+    async fn shutdown_stops_accepting_cancels_queue_and_waits_for_reaping() {
+        use velo_command::ipc::connect;
+        let (endpoint, listener, state) = isolated_service("drain");
+        // A disconnected worker still owns the only slot.
+        let reaping = state.permits.clone().acquire_owned().await.unwrap();
+        let (signal, received) = tokio::sync::oneshot::channel();
+        let server = serve_until(0, listener, state.clone(), async {
+            received.await.map_err(io::Error::other)
+        });
+        let client = async {
+            let mut peer = connect(&endpoint).await.unwrap();
+            let job = JobRequest {
+                server_instance_id: state.info.server_instance_id.clone().unwrap(),
+                session_id: "queued".into(),
+                request_id: 1,
+                args: vec!["run".into(), "--help".into()],
+                cwd: std::env::current_dir().unwrap(),
+            };
+            send(&mut peer, &IpcRequest::Backtest(job)).await.unwrap();
+            assert!(matches!(
+                read_frame(&mut peer).await.unwrap(),
+                Some(JobEvent::BacktestAccepted { job_id: 1 })
+            ));
+            signal.send(()).unwrap();
+            loop {
+                match read_frame(&mut peer).await.unwrap() {
+                    Some(JobEvent::Heartbeat) => {}
+                    Some(JobEvent::BacktestCanceled {
+                        job_id: 1,
+                        partial: None,
+                    }) => break,
+                    event => panic!("unexpected queued result: {event:?}"),
+                }
+            }
+            assert!(*state.shutdown.borrow());
+            assert!(connect(&endpoint).await.is_err());
+        };
+        let exercise = async {
+            tokio::pin!(server);
+            tokio::select! {
+                result = &mut server => panic!("returned with a slot still held: {result:?}"),
+                _ = client => {}
+            }
+            drop(reaping);
+            server.await.unwrap();
+            assert_eq!(state.history.lock().unwrap().active, 0);
+            assert_eq!(state.permits.available_permits(), 1);
+        };
+        timeout(
+            Duration::from_secs(5),
+            tokio::task::LocalSet::new().run_until(exercise),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_does_not_report_a_stuck_slot_as_drained() {
+        let (_, listener, state) = isolated_service("stuck");
+        let _reaping = state.permits.clone().acquire_owned().await.unwrap();
+        let start = Instant::now();
+        let err = serve_until(0, listener, state.clone(), std::future::ready(Ok(())))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() >= DRAIN_TIMEOUT);
+        assert!(*state.shutdown.borrow());
+        assert_eq!(state.permits.available_permits(), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_signals_enter_the_same_drain_in_a_private_child() {
+        use tokio::process::Command;
+        const READY: &str = "VELO_TEST_BT_SIGNAL_READY";
+        if let Some(marker) = std::env::var_os(READY) {
+            let (_, listener, state) = isolated_service("signal");
+            let mut stopped = state.shutdown.subscribe();
+            let slot = state.permits.clone().acquire_owned().await.unwrap();
+            let server = serve_until(0, listener, state, shutdown_signal());
+            let release = async {
+                // join! polls the listener first, installing both handlers.
+                std::fs::write(marker, b"ready").unwrap();
+                stopped.changed().await.unwrap();
+                assert!(*stopped.borrow());
+                drop(slot);
+            };
+            let (result, ()) = tokio::join!(biased; server, release);
+            result.unwrap();
+            return;
+        }
+        for signal in ["INT", "TERM"] {
+            let dir = tempfile::tempdir().unwrap();
+            let ready = dir.path().join("ready");
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "backtest_service::tests::unix_signals_enter_the_same_drain_in_a_private_child",
+                ])
+                .env(READY, &ready)
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            timeout(Duration::from_secs(10), async {
+                while !ready.exists() {
+                    assert!(child.try_wait().unwrap().is_none());
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                let pid = child.id().unwrap().to_string();
+                assert!(
+                    Command::new("kill")
+                        .args(["-s", signal, &pid])
+                        .status()
+                        .await
+                        .unwrap()
+                        .success()
+                );
+                assert!(child.wait().await.unwrap().success());
+            })
+            .await
+            .unwrap();
+        }
+    }
 
     #[tokio::test]
     async fn terminal_cancellation_omits_settlement_but_preserves_frame_progress() {
