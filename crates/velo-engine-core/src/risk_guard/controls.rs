@@ -246,7 +246,14 @@ impl PreparedResume {
                 .save_config(&config)
                 .map(|()| after_write())
                 .and_then(|()| gate.inner.lock().unwrap().check_resume(self.expected))
-                .and_then(|()| retire(&resume_marker(store)));
+                .and_then(|()| {
+                    #[cfg(debug_assertions)]
+                    gate.persistence_point("resume-before");
+                    retire(&resume_marker(store))?;
+                    #[cfg(debug_assertions)]
+                    gate.persistence_point("resume-after");
+                    Ok(())
+                });
             if let Err(error) = result {
                 // Normalize the JSON for readers. Safety on crash or repair
                 // failure comes from the environment marker, not this write.
@@ -469,7 +476,14 @@ impl VeloRiskGuard {
         let result = check()
             .and_then(|()| self.save_config(candidate))
             .and_then(|()| check())
-            .and_then(|()| retire(backup.path()));
+            .and_then(|()| {
+                #[cfg(debug_assertions)]
+                self.persistence_point("strategy-before");
+                retire(backup.path())?;
+                #[cfg(debug_assertions)]
+                self.persistence_point("strategy-after");
+                Ok(())
+            });
         if result.is_err() {
             // Never copy the candidate back into memory. Leave a durable
             // veto and fence further edits if even the repair fails.

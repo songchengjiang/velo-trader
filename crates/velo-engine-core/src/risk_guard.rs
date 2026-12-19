@@ -217,6 +217,9 @@ impl GateInner {
 // a single writer (the engine thread), independent of wall-clock pacing.
 #[derive(Default)]
 struct GateSignals {
+    // Per-fixture scheduling barriers across the velod/core crate boundary.
+    #[cfg(debug_assertions)]
+    persistence_hook: std::sync::OnceLock<Box<dyn Fn(&str) + Send + Sync>>,
     // Shared with the node's account/order handlers and ordered ingress.
     state_version: Arc<AtomicU64>,
     global_event_sync: AtomicBool,
@@ -257,6 +260,19 @@ impl fmt::Debug for VeloRiskGuard {
 }
 
 impl VeloRiskGuard {
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn on_persistence_for_test(&self, hook: impl Fn(&str) + Send + Sync + 'static) {
+        assert!(self.signals.persistence_hook.set(Box::new(hook)).is_ok());
+    }
+
+    #[cfg(debug_assertions)]
+    fn persistence_point(&self, point: &str) {
+        if let Some(hook) = self.signals.persistence_hook.get() {
+            hook(point);
+        }
+    }
+
     #[must_use]
     pub fn in_memory() -> Self {
         Self::in_memory_with_config(PersistedRiskConfig::default())

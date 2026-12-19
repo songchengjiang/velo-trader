@@ -789,6 +789,8 @@ impl LiveNodeHost {
                 }
                 let state = exit.stop.state();
                 exit.stop.stop();
+                #[cfg(test)]
+                supervision_tests::stopping();
                 let watch_result = watcher.finish(&cancel).await;
                 let monitor_result = monitor.finish(&cancel).await;
                 result = result
@@ -803,6 +805,8 @@ impl LiveNodeHost {
                 result
             };
             drop(subscriptions);
+            #[cfg(test)]
+            supervision_tests::before_yield(&exit.gate);
             tokio::task::yield_now().await;
             let result = finish_session(&exit.gate, result).await;
             drop(self);

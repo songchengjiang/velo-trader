@@ -363,6 +363,8 @@ impl VeloRiskGuard {
             if let Some(checkpoint) = gate.drain_writer(normal_exit)? {
                 let (publish, authorized) = tokio::sync::oneshot::channel();
                 if prepared.send(publish).is_ok() && authorized.blocking_recv().is_ok() {
+                    #[cfg(debug_assertions)]
+                    gate.persistence_point("clean-ready");
                     checkpoint.publish()?;
                 }
             }
