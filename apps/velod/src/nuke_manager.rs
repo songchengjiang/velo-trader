@@ -703,6 +703,20 @@ async fn cancel_twaps(
     unresolved.map_or(Ok(()), Err)
 }
 
+// Created only after a successful dispatch and borrowed by the final
+// verification of that invocation. Never stored in session state.
+#[derive(Clone, Copy)]
+pub(crate) struct SubmittedClose {
+    pub(crate) attempt: usize,
+    pub(crate) cid: ClientOrderId,
+    pub(crate) position_id: PositionId,
+    pub(crate) opening_order_id: ClientOrderId,
+    pub(crate) strategy_id: StrategyId,
+    pub(crate) instrument_id: InstrumentId,
+    pub(crate) position_side: OrderSide,
+    pub(crate) qty: Decimal,
+}
+
 async fn run_kill_switch_inner(
     ctx: &LiveNodeContext,
     scope: Option<InstrumentId>,
@@ -811,13 +825,14 @@ async fn run_kill_switch_inner(
     {
         failure_reasons.push("cancel confirmation timed out".into());
     }
+    let mut submitted_closes = Vec::new();
     if force_close && failure_reasons.is_empty() {
-        let mut submitted_closes = Vec::new();
         let targets = collect_close_targets(
             ctx,
             scope,
             generation,
             Instant::now() + VENUE_QUERY_TIMEOUT,
+            None,
             &mut failure_reasons,
             &mut residual_positions,
         )
@@ -843,18 +858,21 @@ async fn run_kill_switch_inner(
                 qty,
                 owner,
                 position_id,
-                ..
+                opening_order_id,
             } = target;
             let (inst_id, side_s) = (inst.id(), format!("{side:?}").to_lowercase());
             match submit_reduce_only_close(ctx, &inst, side, qty, owner, position_id) {
                 Ok(cid) => {
-                    submitted_closes.push((
-                        close_attempts.len(),
+                    submitted_closes.push(SubmittedClose {
+                        attempt: close_attempts.len(),
                         cid,
-                        inst_id,
-                        side_s.clone(),
-                        qty.normalize(),
-                    ));
+                        position_id,
+                        opening_order_id,
+                        strategy_id: owner,
+                        instrument_id: inst_id,
+                        position_side: side,
+                        qty: qty.normalize(),
+                    });
                     close_attempts.push(NukeCloseAttempt {
                         instrument: inst_id.to_string(),
                         action_id: format!("close-{idx}-{cid}"),
@@ -890,19 +908,21 @@ async fn run_kill_switch_inner(
         if !submitted_closes.is_empty() {
             let deadline = Instant::now() + CANCEL_CONFIRM_WAIT;
             while Instant::now() < deadline
-                && submitted_closes.iter().any(|(_, cid, ..)| {
+                && submitted_closes.iter().any(|sent| {
                     ctx.node
                         .cache
                         .borrow()
-                        .order(cid)
+                        .order(&sent.cid)
                         .is_none_or(|o| !o.is_closed())
                 })
             {
                 sleep(Duration::from_millis(25)).await;
             }
             let cache = ctx.node.cache.borrow();
-            for (pos, cid, inst_id, side_s, req_qty) in submitted_closes {
-                let attempt = &mut close_attempts[pos];
+            for sent in &submitted_closes {
+                let attempt = &mut close_attempts[sent.attempt];
+                let (cid, inst_id, req_qty) = (sent.cid, sent.instrument_id, sent.qty);
+                let side_s = attempt.side.clone();
                 if let Some(ord) = cache.order(&cid) {
                     attempt.filled_qty = ord.filled_qty().as_decimal().normalize();
                     attempt.venue_order_id = ord.venue_order_id().map(|v| v.to_string());
@@ -948,6 +968,7 @@ async fn run_kill_switch_inner(
             scope,
             generation,
             Instant::now() + VENUE_QUERY_TIMEOUT,
+            Some(&submitted_closes),
             &mut failure_reasons,
             &mut residual_positions,
         )
@@ -1187,6 +1208,7 @@ async fn collect_close_targets(
     scope: Option<InstrumentId>,
     generation: AccountGeneration,
     deadline: Instant,
+    final_submissions: Option<&[SubmittedClose]>,
     failures: &mut Vec<String>,
     residuals: &mut Vec<NukeResidualPosition>,
 ) -> Vec<CloseTarget> {
@@ -1215,11 +1237,15 @@ async fn collect_close_targets(
         }
     };
     let net = venue.as_ref().map(|v| &v.net);
-    if let Some(net) = net
-        && let Err(reason) = ctx.verify_nuke_twaps(net, scope, observation)
-    {
-        failures.push(reason);
-        return Vec::new();
+    if let Some(net) = net {
+        let verified = match final_submissions {
+            None => ctx.verify_nuke_twaps(net, scope, observation),
+            Some(sent) => ctx.verify_nuke_with_submissions(net, scope, observation, sent),
+        };
+        if let Err(reason) = verified {
+            failures.push(reason);
+            return Vec::new();
+        }
     }
     if net.is_none() && !ctx.uncovered_twaps(scope).is_empty() {
         failures.push("No venue image to verify TWAP execution".into());

@@ -2232,6 +2232,14 @@ fn local_submission_separates_old_ordinary_timestamps_from_the_retained_child() 
         ledger.add(&row, Some(local)).unwrap();
         ledger.check_archive(&book, "BTC", &mut ordinary).unwrap();
         assert!(ledger.verify("BTC", &mut ordinary, None).is_err());
+        // Both new orders claim to start at 0.002. The verified send
+        // alone cannot make either execution follow the other.
+        assert!(ledger.verify("BTC", &mut ordinary, Some(local)).is_err());
+        // Supply the missing sell boundary for the positive control.
+        // The private round trip now runs 0.002 -> 0.004 -> 0.002,
+        // then the retained child can advance the account to 0.004.
+        ordinary.executions[1].1 = buy.qty + buy.signed();
+        ledger.check_archive(&book, "BTC", &mut ordinary).unwrap();
         let replay = ledger
             .verify("BTC", &mut ordinary, Some(local))
             .unwrap()
@@ -2549,4 +2557,272 @@ fn rejected_window_contradictions_survive_absence_reconnect_and_old_commits() {
             assert!(ctx.execution.twaps.borrow().conflicts.contains(&parent));
         });
     }
+}
+
+#[test]
+fn same_millisecond_ordinary_reversals_must_link_each_execution_after_submission() {
+    with_book(async |ctx, id| {
+        let mut exit = completed(2);
+        exit.side = OrderSide::Sell;
+        exit.slices[0].side = exit.side;
+        ctx.apply_twap_snapshot(certify(ctx, id, vec![completed(1), exit], 0).await);
+        ctx.apply_twap_snapshot(outside_snapshot(ctx, id, 0).await);
+        let basis = ctx
+            .submission_basis(id, "BTC", Decimal::ZERO, None, 2030)
+            .unwrap();
+        ctx.execution
+            .twaps
+            .borrow_mut()
+            .position_basis
+            .insert("BTC".into(), basis);
+        let book = ctx.execution.twaps.borrow();
+        assert!(book.progress.values().all(|p| p.archived));
+        let local = book.position_basis["BTC"].local.as_ref();
+        for filled in [false, true] {
+            let mut parent = if filled { completed(42) } else { active(42) };
+            parent.started_at_ms = 2030;
+            if filled {
+                parent.slices[0].start_position = Decimal::ZERO;
+            }
+            let mut ledger = SliceLedger::default();
+            ledger.add(&parent, local).unwrap();
+            let qty = parent.quantity;
+            for time in [2005, 2030, 2035] {
+                let buy = FillKey {
+                    oid: 90000,
+                    tid: 90000,
+                    time,
+                    qty,
+                    side: OrderSide::Buy,
+                };
+                let sell = FillKey {
+                    oid: 90001,
+                    tid: 90001,
+                    side: OrderSide::Sell,
+                    ..buy
+                };
+                for reverse in [false, true] {
+                    for (buy_start, sell_start) in [
+                        (Decimal::ZERO, Decimal::ZERO),
+                        (Decimal::ZERO, qty),
+                        (-qty, Decimal::ZERO),
+                    ] {
+                        let mut ordinary = OrdinaryFills::default();
+                        for (key, start) in [(buy, buy_start), (sell, sell_start)] {
+                            ordinary.executions.push((key, start));
+                            ordinary.trades.insert(key, 1);
+                            ordinary.totals.insert(
+                                ClientOrderId::from(key.oid.to_string().as_str()),
+                                key.signed(),
+                            );
+                        }
+                        if reverse {
+                            ordinary.executions.reverse();
+                        }
+                        ledger.check_archive(&book, "BTC", &mut ordinary).unwrap();
+                        let result = ledger.verify("BTC", &mut ordinary, local);
+                        if buy_start == sell_start {
+                            assert!(
+                                result.is_err(),
+                                "shared start at {time}, filled={filled}, reverse={reverse}: {result:?}"
+                            );
+                        } else {
+                            let end = result.unwrap().unwrap();
+                            assert_eq!(end.net, parent.executed_quantity);
+                            assert_eq!(ordinary.executions.len(), 2);
+                            assert!(ordinary.overlap.is_zero());
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn scoped_emergency_rejects_unverified_or_conflicting_evidence_on_other_markets() {
+    for conflict in [false, true] {
+        with_book(async |ctx, id| {
+            let mut eth = completed(99);
+            eth.coin = "ETH".into();
+            if conflict {
+                eth.executed_quantity = Decimal::ZERO;
+                eth.slices.clear();
+                ctx.record_twap_evidence(&[eth.clone()]);
+                eth.randomize = !eth.randomize;
+            }
+            ctx.record_twap_evidence(&[eth]);
+            ctx.record_twap_evidence(&[]);
+            let obs = ctx.twap_observation();
+            assert!(
+                ctx.verify_nuke_twaps(&HashMap::new(), Some(id), obs)
+                    .is_err()
+            );
+        });
+    }
+}
+
+fn cached_close(
+    ctx: &LiveNodeContext,
+    id: InstrumentId,
+    qty: Quantity,
+    last: Quantity,
+) -> (OrderAny, OrderFilled) {
+    use nautilus_model::orders::MarketOrder;
+    let mut f = projected_fill(ctx, id, 90001);
+    f.order_type = OrderType::Market;
+    f.order_side = OrderSide::Sell;
+    f.reconciliation = false;
+    f.last_qty = last;
+    let mut order = OrderAny::Market(MarketOrder::new(
+        ctx.trader_id,
+        f.strategy_id,
+        id,
+        f.client_order_id,
+        f.order_side,
+        qty,
+        TimeInForce::Ioc,
+        UUID4::new(),
+        f.ts_init,
+        true,
+        false,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    ));
+    order
+        .apply(OrderEventAny::Accepted(OrderAccepted::new(
+            ctx.trader_id,
+            f.strategy_id,
+            id,
+            f.client_order_id,
+            f.venue_order_id,
+            ctx.account_id,
+            UUID4::new(),
+            f.ts_event,
+            f.ts_init,
+            false,
+        )))
+        .unwrap();
+    order.apply(OrderEventAny::Filled(f.clone())).unwrap();
+    (order, f)
+}
+
+#[test]
+fn emergency_cannot_infer_a_full_close_from_totals_without_native_fill_evidence() {
+    with_book(async |ctx, id| {
+        ctx.apply_twap_snapshot(certify(ctx, id, vec![completed(1)], 2).await);
+        ctx.apply_twap_snapshot(outside_snapshot(ctx, id, 2).await);
+        let basis = ctx
+            .submission_basis(id, "BTC", Decimal::new(2, 3), None, 2003)
+            .unwrap();
+        ctx.execution
+            .twaps
+            .borrow_mut()
+            .position_basis
+            .insert("BTC".into(), basis);
+        let mut next = completed(2);
+        next.slices[0].time = 2004;
+        ctx.apply_twap_snapshot(certify(ctx, id, vec![next], 4).await);
+        let qty = Quantity::from("0.00400");
+        let (order, f) = cached_close(ctx, id, qty, qty);
+        ctx.node
+            .cache
+            .borrow_mut()
+            .add_order(order, f.position_id, None, false)
+            .unwrap();
+        let now = ctx.ordinary_fills(id).unwrap();
+        assert_eq!(now.totals[&f.client_order_id], -qty.as_decimal());
+        assert!(now.executions.is_empty());
+        for scope in [Some(id), None] {
+            assert!(
+                ctx.verify_nuke_twaps(&HashMap::new(), scope, ctx.twap_observation())
+                    .is_err()
+            );
+        }
+    });
+}
+
+#[test]
+fn emergency_close_receipt_requires_exact_owner_order_and_complete_fill() {
+    use crate::nuke_manager::SubmittedClose;
+    with_book(async |ctx, id| {
+        let qty = Quantity::from("0.00600");
+        let (order, fill) = cached_close(ctx, id, qty, qty);
+        let receipt = SubmittedClose {
+            attempt: 0,
+            cid: fill.client_order_id,
+            position_id: fill.position_id.unwrap(),
+            opening_order_id: ClientOrderId::from("BTC-open"),
+            strategy_id: fill.strategy_id,
+            instrument_id: id,
+            position_side: OrderSide::Buy,
+            qty: qty.as_decimal(),
+        };
+        let mut basis = PositionBasis {
+            net: receipt.qty,
+            ordinary: OrdinaryFills::default(),
+            local: None,
+            folded: None,
+            owner: Some(ReductionOwner {
+                retired: HashSet::from([42]),
+                pid: receipt.position_id,
+                opening: receipt.opening_order_id,
+                since_ns: 1,
+                adjustment: Decimal::new(-2, 3),
+                last_repair: None,
+            }),
+        };
+        assert!(receipt.matches_execution(&basis, &order, &fill));
+        for foreign in [
+            SubmittedClose {
+                cid: ClientOrderId::from("prior-close"),
+                ..receipt
+            },
+            SubmittedClose {
+                position_id: PositionId::from("wrong-pid"),
+                ..receipt
+            },
+            SubmittedClose {
+                opening_order_id: ClientOrderId::from("another-opening"),
+                ..receipt
+            },
+            SubmittedClose {
+                strategy_id: StrategyId::from("S-OTHER"),
+                ..receipt
+            },
+            SubmittedClose {
+                instrument_id: InstrumentId::from("ETH-USD-PERP.HYPERLIQUID"),
+                ..receipt
+            },
+            SubmittedClose {
+                position_side: OrderSide::Sell,
+                ..receipt
+            },
+            SubmittedClose {
+                qty: Decimal::new(3, 3),
+                ..receipt
+            },
+        ] {
+            assert!(!foreign.matches_execution(&basis, &order, &fill));
+        }
+        let mut imported = fill.clone();
+        imported.reconciliation = true;
+        assert!(!receipt.matches_execution(&basis, &order, &imported));
+        let mut unassigned = fill.clone();
+        unassigned.position_id = None;
+        assert!(!receipt.matches_execution(&basis, &order, &unassigned));
+        let (partial, part) = cached_close(ctx, id, qty, Quantity::from("0.00300"));
+        assert!(!receipt.matches_execution(&basis, &partial, &part));
+        basis.ordinary.totals.insert(receipt.cid, -receipt.qty);
+        assert!(!receipt.matches_execution(&basis, &order, &fill));
+        basis.ordinary.totals.clear();
+        basis.owner = None;
+        assert!(!receipt.matches_execution(&basis, &order, &fill));
+    });
 }

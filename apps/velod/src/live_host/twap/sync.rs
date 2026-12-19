@@ -1,4 +1,85 @@
 use super::*;
+use crate::nuke_manager::SubmittedClose;
+
+impl SubmittedClose {
+    // The successful dispatch binds the order to this invocation. The
+    // original opening CID distinguishes different uses of the same PID.
+    pub(super) fn matches_execution(
+        &self,
+        basis: &PositionBasis,
+        order: &OrderAny,
+        fill: &OrderFilled,
+    ) -> bool {
+        let Some(owner) = &basis.owner else {
+            return false;
+        };
+        let (position, exit) = if basis.net > Decimal::ZERO {
+            (OrderSide::Buy, OrderSide::Sell)
+        } else {
+            (OrderSide::Sell, OrderSide::Buy)
+        };
+        self.position_id == owner.pid
+            && self.opening_order_id == owner.opening
+            && self.position_side == position
+            && self.qty == basis.net.abs()
+            && !basis.ordinary.totals.contains_key(&self.cid)
+            && self.cid == order.client_order_id()
+            && self.cid == fill.client_order_id
+            && self.instrument_id == order.instrument_id()
+            && self.instrument_id == fill.instrument_id
+            && self.strategy_id == order.strategy_id()
+            && self.strategy_id == fill.strategy_id
+            && order.account_id() == Some(fill.account_id)
+            && order.position_id() == Some(self.position_id)
+            && fill.position_id == Some(self.position_id)
+            && order.venue_order_id() == Some(fill.venue_order_id)
+            && !order.init_event().reconciliation
+            && !fill.reconciliation
+            && order.is_reduce_only()
+            && order.order_type() == OrderType::Market
+            && fill.order_type == OrderType::Market
+            && order.time_in_force() == TimeInForce::Ioc
+            && order.order_side() == exit
+            && fill.order_side == exit
+            && order.status() == OrderStatus::Filled
+            && order.quantity() == fill.last_qty
+            && order.filled_qty() == fill.last_qty
+            && fill.last_qty.as_decimal() == self.qty
+    }
+}
+
+impl TwapBook {
+    // A cumulative parent alone cannot establish the prefix to which
+    // the exceptional closing execution would be appended.
+    fn proven_reduction(&self, coin: &str, basis: &PositionBasis) -> bool {
+        let Some(owner) = &basis.owner else {
+            return false;
+        };
+        let mut adjustment = Decimal::ZERO;
+        for id in &owner.retired {
+            let Some(plan) = self.progress.get(id) else {
+                return false;
+            };
+            let row = &plan.highest;
+            if !self.local_ids.contains(id)
+                || !self.terminal.contains(id)
+                || row.coin != coin
+                || !row.reduce_only
+                || row.is_active()
+                || plan.needs_verification()
+                || row.slices.iter().map(|s| s.qty).sum::<Decimal>() != plan.covered
+            {
+                return false;
+            }
+            adjustment += if row.side == OrderSide::Buy {
+                plan.covered
+            } else {
+                -plan.covered
+            };
+        }
+        !adjustment.is_zero() && adjustment == owner.adjustment
+    }
+}
 
 #[derive(Default)]
 struct VerifiedNet {
@@ -430,7 +511,7 @@ impl LiveNodeContext {
     fn collect_ordinary(
         &self,
         id: InstrumentId,
-        final_close: Option<&PositionBasis>,
+        final_close: Option<(&PositionBasis, &SubmittedClose)>,
     ) -> Result<OrdinaryFills, String> {
         let cache = self.node.cache.borrow();
         let handle = self
@@ -516,27 +597,14 @@ impl LiveNodeContext {
                     side: f.order_side,
                     qty: f.last_qty.as_decimal(),
                 };
-                // A local reduce-only IOC can carry a stale venue clock
-                // and a zero start. The order itself must prove it was sent
-                // later, for the verified owner and the entire residual.
-                // Never apply this to imported trades or to normal recovery.
-                if let Some(basis) = final_close
+                // The timestamp identifies the skewed-clock case only.
+                // It cannot establish which task submitted an order.
+                if let Some((basis, receipt)) = final_close
                     && let Some((sent, _)) = basis.ordinary.verified_opening
                     && key.time < sent
                     && start.is_zero()
                     && parent.is_none()
-                    && !o.init_event().reconciliation
-                    && o.init_event().ts_init.as_millis() > sent
-                    && o.is_reduce_only()
-                    && o.order_type() == OrderType::Market
-                    && o.time_in_force() == TimeInForce::Ioc
-                    && o.quantity() == f.last_qty
-                    && key.signed() == -basis.net
-                    && basis
-                        .owner
-                        .as_ref()
-                        .is_some_and(|owner| f.position_id == Some(owner.pid))
-                    && !basis.ordinary.totals.contains_key(&cid)
+                    && receipt.matches_execution(basis, &o, f)
                 {
                     fills.closing_ioc = Some(key);
                 }
@@ -609,7 +677,7 @@ impl LiveNodeContext {
             }
             net.insert(id, rows.iter().map(|r| r.signed_decimal_qty).sum());
         }
-        let verified = self.verify_twap_net(&net, None, false)?;
+        let verified = self.verify_twap_net(&net, None, None)?;
         snapshot.settled = verified.settled;
         snapshot.certified = verified.certified;
         snapshot.verified_revision = Some(self.execution.execution_revision.get());
@@ -624,11 +692,22 @@ impl LiveNodeContext {
         scope: Option<InstrumentId>,
         observation: u64,
     ) -> Result<(), String> {
+        self.verify_nuke_with_submissions(net, scope, observation, &[])
+    }
+
+    pub(crate) fn verify_nuke_with_submissions(
+        &self,
+        net: &HashMap<InstrumentId, Decimal>,
+        scope: Option<InstrumentId>,
+        observation: u64,
+        submissions: &[SubmittedClose],
+    ) -> Result<(), String> {
         let book = self.execution.twaps.borrow();
         if book.readers != 0 || observation != book.observation {
             return Err("TWAP progress changed during emergency verification".into());
         }
-        self.verify_twap_net(net, scope, true).map(|_| ())
+        self.verify_twap_net(net, scope, Some(submissions))
+            .map(|_| ())
     }
 
     pub(crate) fn uncovered_twaps(&self, scope: Option<InstrumentId>) -> Vec<String> {
@@ -661,8 +740,12 @@ impl LiveNodeContext {
         &self,
         net: &HashMap<InstrumentId, Decimal>,
         scope: Option<InstrumentId>,
-        emergency: bool,
+        submissions: Option<&[SubmittedClose]>,
     ) -> Result<VerifiedNet, String> {
+        let emergency = submissions.is_some();
+        let scoped_flat = net
+            .iter()
+            .all(|(id, qty)| scope.is_some_and(|s| s != *id) || qty.is_zero());
         let book = self.execution.twaps.borrow();
         let cache = self.node.cache.borrow();
         let scope = scope
@@ -680,6 +763,25 @@ impl LiveNodeContext {
         }
         if book.conflicts.iter().any(|id| book.possibly_evicted(*id)) {
             return Err("Possible replay of an evicted TWAP".into());
+        }
+        if emergency && let Some(target) = scope {
+            // The scoped position image cannot settle an unrelated TWAP.
+            // Unverified evidence there still invalidates the account read.
+            if !book.conflicts.is_empty() || book.has_unclaimed_active() {
+                return Err("Unresolved account TWAP evidence during scoped close".into());
+            }
+            for p in book.progress.values() {
+                let row = &p.highest;
+                if row.coin != target.as_str()
+                    && !p.archived
+                    && (p.needs_verification()
+                        || (row.slices_truncated && row.executed_quantity < row.quantity)
+                        || row.slices.iter().map(|s| s.qty).sum::<Decimal>()
+                            != row.executed_quantity)
+                {
+                    return Err(format!("Unconfirmed TWAP {} on {}", row.twap_id, row.coin));
+                }
+            }
         }
         let mut verified = VerifiedNet::default();
         let mut coins: HashSet<_> =
@@ -728,19 +830,45 @@ impl LiveNodeContext {
             }
             let instrument = self.resolve_instrument(coin).map_err(|e| e.message)?.id();
             let actual = net.get(&instrument).copied().unwrap_or_default();
-            let final_close = prior.filter(|_| emergency && !changed && actual.is_zero());
+            let final_close = submissions.and_then(|sent| {
+                let mut matches = sent.iter().filter(|s| s.instrument_id == instrument);
+                let receipt = matches.next()?;
+                let basis = prior?;
+                (matches.next().is_none()
+                    && scoped_flat
+                    && !changed
+                    && children.missing.is_empty()
+                    && book.proven_reduction(coin, basis))
+                .then_some((basis, receipt))
+            });
             let mut ordinary = self.collect_ordinary(instrument, final_close)?;
             children.check_archive(&book, coin, &mut ordinary)?;
             let replay = children.verify(coin, &mut ordinary, local)?;
             if let Some(exit) = ordinary.closing_ioc
-                && let Some(basis) = final_close
+                && let Some((basis, _)) = final_close
                 && (ordinary.executions.len() != basis.ordinary.executions.len() + 1
+                    || ordinary.trades.get(&exit) != Some(&1)
+                    || ordinary.totals.len() != basis.ordinary.totals.len() + 1
+                    || basis
+                        .ordinary
+                        .totals
+                        .iter()
+                        .any(|(cid, qty)| ordinary.totals.get(cid) != Some(qty))
                     || children.ordinary_changes(basis, &ordinary) != [(exit, Decimal::ZERO)]
                     || replay.as_ref().is_none_or(|path| path.net != basis.net))
             {
                 return Err(format!("Cannot link closing TWAP IOC on {coin}"));
             }
             if !changed && let Some(basis) = prior {
+                if emergency
+                    && actual.is_zero()
+                    && !basis.net.is_zero()
+                    && basis.ordinary.verified_opening.is_some()
+                    && ordinary.closing_ioc.is_none()
+                    && replay.as_ref().is_none_or(|path| !path.net.is_zero())
+                {
+                    return Err(format!("Cannot link closing TWAP IOC on {coin}"));
+                }
                 // No native delta does not automatically certify a new net.
                 // Only an exact independent ordinary change allows collection.
                 if basis

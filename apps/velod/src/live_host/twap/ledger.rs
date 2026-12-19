@@ -595,7 +595,6 @@ impl SliceLedger {
             trades.push((start, key.signed()));
         }
         let mut peers = HashMap::new();
-        let mut private_openings = HashMap::<u64, (u64, usize)>::new();
         // Only instances proven at the opening can be skipped. This
         // includes known same-ms fills, but not a new private execution
         // stamped before the send. Match an overlapping child once.
@@ -622,30 +621,15 @@ impl SliceLedger {
             // the next trade's opening, even on a later replay. Never fold
             // a conflicting copy, or two different child executions.
             let trades = timeline.entry(key.time).or_default();
-            if opening.is_some_and(|s| key.time < s.at_ms && start == s.net)
-                && ordinary.external.is_empty()
-                && !self.counts.contains_key(&key)
-                && ordinary.trades.get(&key) == Some(&1)
-            {
-                // Two independent local orders can share an older private
-                // snapshot. Only a balanced pair at the proven opening can
-                // join as a zero-change group. Keep both real identities.
-                if let Some((other, index)) = private_openings.remove(&key.time)
-                    && other != key.oid
-                    && trades[index] == (start, -key.signed())
-                {
-                    trades[index] = (start, Decimal::ZERO);
-                } else {
-                    private_openings.insert(key.time, (key.oid, trades.len()));
-                    trades.push((start, key.signed()));
-                }
-            } else if since.is_some_and(|time| key.time >= time)
+            if since.is_some_and(|time| key.time >= time)
                 && !self.counts.contains_key(&key)
                 && let Some(&index) = groups.get(&(key.time, start, key.side))
             {
                 trades[index].1 += key.signed();
                 peers.insert(key, index);
             } else {
+                // Opposite orders need consecutive starting positions even
+                // when their quantities cancel at the same millisecond.
                 trades.push((start, key.signed()));
             }
         }
