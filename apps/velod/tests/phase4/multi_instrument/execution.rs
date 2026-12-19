@@ -2,6 +2,113 @@ use super::market_fixture::{opt, setup, write_stream};
 use super::*;
 
 #[test]
+fn startup_cancel_precedes_the_first_trade_of_each_role() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    // Trade-only bindings can plan limits without a warmed quote. Each
+    // symbol receives its own first executable price in a separate chunk.
+    let instruments = [("BTC", 60200), ("ETH", 60000), ("SOL", 60100)].map(|(asset, ms)| {
+        let path = root.join(asset);
+        fs::create_dir(&path).unwrap();
+        let mut shard = write_stream(&path, "trades", &[ms, ms + 300], &[]);
+        shard["path"] = json!(format!("{asset}/trades.parquet"));
+        json!({
+            "instrument_id":format!("{asset}-USD-PERP.HYPERLIQUID"), "aliases":[asset],
+            "specs":[{"version":1, "from":0, "to":360000, "szDecimals":5}],
+            "shards":[shard]
+        })
+    });
+    fs::write(
+        root.join("catalog.json"),
+        json!({"version":1,"instruments":instruments}).to_string(),
+    )
+    .unwrap();
+    let strategy = root.join("startup.ts");
+    let a = ("BTC-USD-PERP.HYPERLIQUID", 60200);
+    let b = ("ETH-USD-PERP.HYPERLIQUID", 60000);
+    let c = ("SOL-USD-PERP.HYPERLIQUID", 60100);
+    let all = "ctx.trade.cancelAll({all_owned:true});";
+    let over_limit = "ctx.trade.cancelAll({instrument:'b'}); buy('b','1');";
+    for (cancel, end, ticks, pending, expected) in [
+        ("", "61000", 6, 0, vec![b, c, a]),
+        (
+            "ctx.trade.cancelAll({instrument:'a'});",
+            "61000",
+            6,
+            0,
+            vec![b, c],
+        ),
+        (all, "61000", 6, 0, vec![c]),
+        // Stop before A receives any price. Only a withdrawal may clear it.
+        ("", "60150", 2, 1, vec![b, c]),
+        (all, "60150", 2, 0, vec![c]),
+        // B's replacement is denied at B's first price, without waiting for A.
+        (over_limit, "60150", 2, 1, vec![c]),
+    ] {
+        fs::write(
+            &strategy,
+            r#"
+            export default {
+                roles: ["a","b","c"].map(name => ({name,permission:"trade",inputs:["trade"]})),
+                on_start(ctx) {
+                    const buy = (instrument,amount="0.01") => ctx.trade.limit({
+                        instrument,side:"BUY",price:"50010",amount
+                    });
+                    buy("a"); buy("b"); CANCEL buy("c");
+                },
+                on_trade() {},
+                on_order_event(ctx,e) {
+                    if (e.type === "OrderDenied") ctx.log(e.reason.split(":")[0]+" "+e.ts_event);
+                }
+            }"#
+            .replace("CANCEL", cancel),
+        )
+        .unwrap();
+        let run = run_headless_backtest_json(&[
+            "--data-dir",
+            root.to_str().unwrap(),
+            "--strategy",
+            strategy.to_str().unwrap(),
+            "--bind",
+            "a=BTC,b=ETH,c=SOL",
+            "--from",
+            "59000",
+            "--to",
+            end,
+            "--max-order-notional",
+            "1000",
+            "--chunk-frames",
+            "1",
+        ]);
+        assert_eq!(run["strategies"][0]["trades_processed"], ticks, "{run}");
+        let logs = if cancel == over_limit {
+            json!(["risk_order_limit 60000000000"])
+        } else {
+            json!([])
+        };
+        assert_eq!(run["strategies"][0]["recent_logs"], logs, "{run}");
+        assert_eq!(
+            run["summary"]["pending_unsubmitted_commands"], pending,
+            "{run}"
+        );
+        assert_eq!(run["summary"]["order_count"], expected.len(), "{run}");
+        let fills: Vec<_> = run["ledger"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e.get("fill").is_some())
+            .map(|e| {
+                (
+                    e["instrument"].as_str().unwrap(),
+                    e["time_ns"].as_u64().unwrap() / 1_000_000,
+                )
+            })
+            .collect();
+        assert_eq!(fills, expected, "{cancel} {run}");
+    }
+}
+
+#[test]
 fn all_owned_cancel_follows_the_resting_market_when_the_primary_goes_quiet() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
