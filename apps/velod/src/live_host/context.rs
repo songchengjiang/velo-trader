@@ -111,8 +111,8 @@ impl LiveNodeContext {
     async fn resume_trading(&self) -> Result<RiskStatus, CommandError> {
         // No yield between sampling, account checks and accepting the command.
         let gate = self.execution.risk_gate.clone();
-        let expected = gate.resume_epoch()?;
         self.check_resume()?;
+        let expected = gate.resume_epoch()?;
         #[cfg(test)]
         let mut hook = super::tests::resume_races::take_hook();
         #[cfg(test)]
@@ -161,12 +161,7 @@ impl LiveNodeContext {
         })
         .await
         .map_err(persistence_error)??;
-        if !self.execution.risk_gate.resume_is_current(expected) {
-            return Err(CommandError::new(
-                "resume_superseded",
-                "Trading was paused again during resume",
-            ));
-        }
+        self.execution.risk_gate.check_resume_receipt(expected)?;
         Ok(status)
     }
 
@@ -181,18 +176,14 @@ impl LiveNodeContext {
         })
         .await
         .map_err(persistence_error)??;
-        self.check_resume()?;
-        let status = staged.finish()?;
-        if status.paused
-            || !self.execution.risk_gate.resume_is_current(expected)
-            || self.is_nuke_in_progress()
-            || self.execution.nuke_state.blocks_resume()
-        {
+        if self.is_nuke_in_progress() || self.execution.nuke_state.blocks_resume() {
             return Err(CommandError::new(
                 "resume_superseded",
-                "Trading was paused again during resume",
+                "Resume was published but a newer emergency freeze superseded it",
             ));
         }
+        let status = staged.finish_if_ready(self.require_current_account().is_ok())?;
+        self.execution.risk_gate.check_resume_receipt(expected)?;
         self.execution.nuke_state.sync_latched_flag(false);
         Ok(status)
     }

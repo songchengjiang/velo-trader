@@ -225,6 +225,9 @@ fn finalize_node(builder: LiveNodeBuilder, args: FinalizeArgs) -> anyhow::Result
     if let Some(gate) = &args.opening_gate {
         if let Some(connection) = &args.connection_gate {
             gate.bind_account_connection(connection);
+            let connection = connection.clone();
+            args.risk_gate
+                .bind_account_generation(move || connection.state().generation);
         }
         args.risk_gate
             .register_opening_gate(crate::engine_adapters::VenueOpeningGate::into_arc(

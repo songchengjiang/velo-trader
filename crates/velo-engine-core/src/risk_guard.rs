@@ -127,6 +127,7 @@ struct GateInner {
     rates: RateLimits,
     opening_gates: Vec<Arc<dyn OpeningGate>>,
     account_generation: Option<Box<dyn Fn() -> u64 + Send + Sync>>,
+    recovery_epoch: u64,
     price_freshness_budget: Option<Duration>,
     reconcile_blocking: bool,
 }
@@ -191,6 +192,7 @@ impl GateInner {
             rates,
             opening_gates: Vec::new(),
             account_generation: None,
+            recovery_epoch: 0,
             price_freshness_budget: Some(DEFAULT_QUOTE_FRESHNESS_BUDGET),
             reconcile_blocking: false,
         })
@@ -362,7 +364,9 @@ impl VeloRiskGuard {
 
     /// Pin operator decisions to this account's execution connection.
     pub fn bind_account_generation(&self, generation: impl Fn() -> u64 + Send + Sync + 'static) {
-        self.inner.lock().unwrap().account_generation = Some(Box::new(generation));
+        let mut inner = self.inner.lock().unwrap();
+        inner.account_generation = Some(Box::new(generation));
+        inner.recovery_epoch += 1;
     }
 
     pub fn register_opening_gate(&self, gate: Arc<dyn OpeningGate>) {
@@ -376,13 +380,30 @@ impl VeloRiskGuard {
             gate.open();
         }
         inner.opening_gates.push(gate);
+        inner.recovery_epoch += 1;
         inner.refresh_liquidation_buffer();
     }
     pub fn set_reconcile_blocking(&self, blocking: bool) {
         let mut i = self.inner.lock().unwrap();
+        if blocking {
+            i.recovery_epoch += 1;
+        }
         i.reconcile_blocking = blocking;
         self.publish_change();
         i.sync_gates();
+    }
+
+    /// Terminal host failure. A reconciliation already in flight may still
+    /// clear its own latch, but cannot reopen this session during drain.
+    pub fn fail_live_session(&self) {
+        self.mark_abnormal_exit();
+        let mut inner = self.inner.lock().unwrap();
+        if !inner.shutting_down {
+            inner.shutting_down = true;
+            inner.invalidate_openings();
+            inner.close_opening_gates();
+            self.publish_change();
+        }
     }
     #[must_use]
     pub fn reconcile_blocking(&self) -> bool {

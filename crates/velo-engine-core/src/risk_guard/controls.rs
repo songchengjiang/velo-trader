@@ -47,6 +47,8 @@ impl RiskLimitUpdate {
 pub struct ResumeEpoch {
     halt: u64,
     emergency: bool,
+    recovery: u64,
+    connection: Option<u64>,
 }
 
 impl GateInner {
@@ -54,11 +56,25 @@ impl GateInner {
         ResumeEpoch {
             halt: self.halt_epoch,
             emergency: self.emergency_latched,
+            recovery: self.recovery_epoch,
+            connection: self.account_generation.as_ref().map(|read| read()),
         }
     }
 
-    fn check_resume(&self, expected: ResumeEpoch) -> Result<(), CommandError> {
-        if self.resume_epoch() != expected {
+    // Read the connection generation last. A fresh snapshot on a new socket
+    // must not validate a decision made before the disconnect.
+    fn account_current(&self, expected: ResumeEpoch) -> bool {
+        !self.recovering()
+            && self.recovery_epoch == expected.recovery
+            && self
+                .opening_gates
+                .iter()
+                .all(|g| g.account_snapshot_current())
+            && self.account_generation.as_ref().map(|read| read()) == expected.connection
+    }
+
+    fn check_recovery(&self, expected: ResumeEpoch) -> Result<(), CommandError> {
+        if self.halt_epoch != expected.halt || self.emergency_latched != expected.emergency {
             return Err(rerr("resume_superseded", "A newer halt superseded resume"));
         }
         if self.pending_halts != 0 {
@@ -67,12 +83,17 @@ impl GateInner {
         if let Some(err) = &self.persistence_error {
             return Err(err.clone());
         }
-        if self.recovering() {
+        if !self.account_current(expected) {
             return Err(rerr(
                 "recovery_in_progress",
                 "Verify the account before resuming trading",
             ));
         }
+        Ok(())
+    }
+
+    fn check_resume(&self, expected: ResumeEpoch) -> Result<(), CommandError> {
+        self.check_recovery(expected)?;
         if let Some((_, detail)) = policy::check_drawdown_breach(&self.config, &self.ledger) {
             return Err(rerr("risk_breach_halted", detail));
         }
@@ -84,10 +105,27 @@ fn halt_pending() -> CommandError {
     rerr("halt_pending", "An accepted halt is still being persisted")
 }
 
+fn committed_recovery() -> CommandError {
+    rerr(
+        "resume_committed_reconciling",
+        "Operator resume was committed, but account verification changed. Check recovery and pause status before trading.",
+    )
+}
+
 // The operator pause belongs to the environment. Never key this marker by the
 // wallet-specific checkpoint path. Even an unreadable marker is a veto.
 fn resume_marker(store: &RiskConfigStore) -> std::path::PathBuf {
     store.path().with_extension("resume-pending")
+}
+
+// Strategy recovery (including clear) can remove entire limit entries. Keep
+// the preimage until the post-write check has authorized that exact change.
+fn strategy_backup(store: &RiskConfigStore) -> RiskConfigStore {
+    RiskConfigStore::new(store.path().with_extension("strategy-pending"))
+}
+
+fn retire(path: &std::path::Path) -> Result<(), CommandError> {
+    std::fs::remove_file(path).map_err(|e| rerr("risk_persist_failed", e.to_string()))
 }
 
 pub(super) fn load_operator_config(
@@ -95,6 +133,15 @@ pub(super) fn load_operator_config(
     on_repair: impl FnOnce(&std::path::Path),
 ) -> anyhow::Result<PersistedRiskConfig> {
     let mut config = store.load()?;
+    let backup = strategy_backup(store);
+    if backup.path().try_exists()? {
+        let mut previous = backup.load()?;
+        // A halt may have persisted after a failed rollback.
+        previous.paused |= config.paused;
+        store.save(&previous)?;
+        std::fs::remove_file(backup.path())?;
+        config = previous;
+    }
     if resume_marker(store).try_exists()? && !config.paused {
         config.paused = true;
         on_repair(store.path());
@@ -108,9 +155,17 @@ pub(super) fn load_operator_config(
 #[must_use]
 pub struct PendingHalt(VeloRiskGuard);
 
+#[derive(Clone, Copy, PartialEq)]
+enum ConfigChange<'a> {
+    Edit,
+    Halt,
+    Resume(&'a str),
+    Clear,
+}
+
 impl PendingHalt {
     pub fn persist(self) -> Result<RiskStatus, CommandError> {
-        self.0.mutate_config(None, false, true, None, |c| {
+        self.0.mutate_config(None, false, ConfigChange::Halt, |c| {
             c.paused = true;
             Ok(())
         })
@@ -191,10 +246,7 @@ impl PreparedResume {
                 .save_config(&config)
                 .map(|()| after_write())
                 .and_then(|()| gate.inner.lock().unwrap().check_resume(self.expected))
-                .and_then(|()| {
-                    std::fs::remove_file(resume_marker(store))
-                        .map_err(|e| rerr("risk_persist_failed", e.to_string()))
-                });
+                .and_then(|()| retire(&resume_marker(store)));
             if let Err(error) = result {
                 // Normalize the JSON for readers. Safety on crash or repair
                 // failure comes from the environment marker, not this write.
@@ -211,12 +263,42 @@ impl PreparedResume {
     }
 
     /// The LocalSet alone retires the emergency latch and reopens trading.
-    pub fn finish(mut self) -> Result<RiskStatus, CommandError> {
+    pub fn finish(self) -> Result<RiskStatus, CommandError> {
+        self.finish_if_ready(true)
+    }
+
+    /// Deleting the veto commits the operator decision. A lost account
+    /// between that point and the LocalSet receipt keeps the session closed,
+    /// but cannot turn the durable decision back into a failed write.
+    pub fn finish_if_ready(mut self, account_ready: bool) -> Result<RiskStatus, CommandError> {
         let mut inner = self.gate.inner.lock().unwrap();
         if self.phase != ResumePhase::Published {
             return Err(rerr("resume_superseded", "Resume was not published"));
         }
-        inner.check_resume(self.expected)?;
+        if let Err(err) = inner.check_resume(self.expected) {
+            if self.operator_paused && self.gate.live_store().is_some() {
+                if err.code == "recovery_in_progress" {
+                    return Err(committed_recovery());
+                }
+                return Err(rerr(
+                    &err.code,
+                    format!("Operator resume was committed. {}", err.message),
+                ));
+            }
+            return Err(err);
+        }
+        if !account_ready {
+            return Err(
+                if self.operator_paused && self.gate.live_store().is_some() {
+                    committed_recovery()
+                } else {
+                    rerr(
+                        "recovery_in_progress",
+                        "Account verification changed during resume",
+                    )
+                },
+            );
+        }
         inner.session_paused = false;
         inner.emergency_latched = false;
         inner.resume_pending = false;
@@ -268,10 +350,9 @@ impl VeloRiskGuard {
 
     pub fn resume_epoch(&self) -> Result<ResumeEpoch, CommandError> {
         let inner = self.inner.lock().unwrap();
-        if inner.pending_halts != 0 {
-            return Err(halt_pending());
-        }
-        Ok(inner.resume_epoch())
+        let expected = inner.resume_epoch();
+        inner.check_recovery(expected)?;
+        Ok(expected)
     }
 
     pub fn begin_halt(&self, engine: Option<&Rc<RefCell<RiskEngine>>>) -> PendingHalt {
@@ -291,8 +372,21 @@ impl VeloRiskGuard {
 
     #[must_use]
     pub fn resume_is_current(&self, expected: ResumeEpoch) -> bool {
+        self.check_resume_receipt(expected).is_ok()
+    }
+
+    pub fn check_resume_receipt(&self, expected: ResumeEpoch) -> Result<(), CommandError> {
         let inner = self.inner.lock().unwrap();
-        inner.halt_epoch == expected.halt && !inner.paused() && !inner.recovering()
+        if inner.halt_epoch != expected.halt || inner.paused() {
+            return Err(rerr(
+                "resume_superseded",
+                "Resume committed but trading was paused again",
+            ));
+        }
+        if !inner.account_current(expected) {
+            return Err(committed_recovery());
+        }
+        Ok(())
     }
 
     #[must_use]
@@ -348,16 +442,78 @@ impl VeloRiskGuard {
         Ok(prepared)
     }
 
+    /// Called under persist_lock, never under the projection lock. The same
+    /// lock serializes halt, resume, startup overrides and strategy edits.
+    fn save_strategy_change(
+        &self,
+        candidate: &PersistedRiskConfig,
+        expected: ResumeEpoch,
+        resume: Option<&str>,
+    ) -> Result<(), CommandError> {
+        let check = || {
+            let inner = self.inner.lock().unwrap();
+            inner.check_recovery(expected)?;
+            if let Some(sid) = resume {
+                inner.check_strategy_resume(sid)?;
+            }
+            Ok(())
+        };
+        let Some(store) = self.live_store() else {
+            return check();
+        };
+        let previous = self.config();
+        let backup = strategy_backup(store);
+        backup
+            .save(&previous)
+            .map_err(|e| rerr("risk_persist_failed", e.to_string()))?;
+        let result = check()
+            .and_then(|()| self.save_config(candidate))
+            .and_then(|()| check())
+            .and_then(|()| retire(backup.path()));
+        if result.is_err() {
+            // Never copy the candidate back into memory. Leave a durable
+            // veto and fence further edits if even the repair fails.
+            if let Err(repair) = self
+                .save_config(&previous)
+                .and_then(|()| retire(backup.path()))
+            {
+                let mut inner = self.inner.lock().unwrap();
+                inner.persistence_error = Some(repair.clone());
+                inner.invalidate_openings();
+                inner.close_opening_gates();
+                self.publish_change();
+                return Err(repair);
+            }
+        }
+        result
+    }
+
     fn mutate_config(
         &self,
         risk_engine: Option<&Rc<RefCell<RiskEngine>>>,
         refresh_limiters: bool,
-        halt: bool,
-        resume_strategy: Option<&str>,
+        change: ConfigChange<'_>,
         f: impl FnOnce(&mut PersistedRiskConfig) -> Result<(), CommandError>,
     ) -> Result<RiskStatus, CommandError> {
+        let halt = change == ConfigChange::Halt;
+        let resume_strategy = match change {
+            ConfigChange::Resume(sid) => Some(sid),
+            _ => None,
+        };
+        // Capture before waiting behind another writer. Startup may clear
+        // account limits before gates are bound, but cannot release a strategy.
+        let expected = {
+            let inner = self.inner.lock().unwrap();
+            let epoch = inner.resume_epoch();
+            if resume_strategy.is_some()
+                || (change == ConfigChange::Clear && !inner.opening_gates.is_empty())
+            {
+                inner.check_recovery(epoch)?;
+            }
+            epoch
+        };
         let _persist_guard = self.persist_lock.lock().unwrap();
-        let (candidate, limiters) = {
+        let (candidate, limiters, releasing) = {
             let inner = self.inner.lock().unwrap();
             // Do not overwrite a staged operator config. Halt is always allowed
             // and invalidates the outstanding resume even if already paused.
@@ -366,17 +522,17 @@ impl VeloRiskGuard {
             }
             let mut candidate = inner.config.clone();
             f(&mut candidate)?;
-            if let Some(sid) = resume_strategy {
-                if let Some(err) = &inner.persistence_error {
-                    return Err(err.clone());
+            let releasing = resume_strategy.is_some()
+                || (change == ConfigChange::Clear
+                    && (!inner.opening_gates.is_empty()
+                        || !inner.config.per_strategy.is_empty()
+                        || inner.reconcile_blocking
+                        || inner.shutting_down));
+            if releasing {
+                inner.check_recovery(expected)?;
+                if let Some(sid) = resume_strategy {
+                    inner.check_strategy_resume(sid)?;
                 }
-                if inner.recovering() {
-                    return Err(rerr(
-                        "recovery_in_progress",
-                        "Verify the account before resuming trading",
-                    ));
-                }
-                inner.check_strategy_resume(sid)?;
             }
             let limiters = if refresh_limiters {
                 candidate
@@ -386,9 +542,13 @@ impl VeloRiskGuard {
             } else {
                 None
             };
-            (candidate, limiters)
+            (candidate, limiters, releasing)
         };
-        self.save_config(&candidate)?;
+        if releasing {
+            self.save_strategy_change(&candidate, expected, resume_strategy)?;
+        } else {
+            self.save_config(&candidate)?;
+        }
         let status = {
             let mut inner = self.inner.lock().unwrap();
             inner.invalidate_resumed_strategies(&candidate, resume_strategy);
@@ -498,7 +658,12 @@ impl VeloRiskGuard {
         strategy_id: &str,
         paused: bool,
     ) -> Result<RiskStatus, CommandError> {
-        self.mutate_config(None, false, false, (!paused).then_some(strategy_id), |c| {
+        let change = if paused {
+            ConfigChange::Edit
+        } else {
+            ConfigChange::Resume(strategy_id)
+        };
+        self.mutate_config(None, false, change, |c| {
             c.per_strategy
                 .entry(strategy_id.to_owned())
                 .or_default()
@@ -517,7 +682,7 @@ impl VeloRiskGuard {
                 "Specify at least one risk limit to set",
             ));
         }
-        self.mutate_config(risk_engine, true, false, None, |c| {
+        self.mutate_config(risk_engine, true, ConfigChange::Edit, |c| {
             if let Some(sid) = u.strategy {
                 if u.max_account_exposure.is_some()
                     || u.max_adverse_price_bps.is_some()
@@ -592,7 +757,7 @@ impl VeloRiskGuard {
         &self,
         risk_engine: Option<&Rc<RefCell<RiskEngine>>>,
     ) -> Result<RiskStatus, CommandError> {
-        self.mutate_config(risk_engine, true, false, None, |c| {
+        self.mutate_config(risk_engine, true, ConfigChange::Clear, |c| {
             *c = PersistedRiskConfig {
                 paused: c.paused,
                 ..Default::default()
@@ -601,7 +766,7 @@ impl VeloRiskGuard {
         })
     }
     pub fn clear_strategy_limits(&self, strategy_id: &str) -> Result<RiskStatus, CommandError> {
-        self.mutate_config(None, false, false, None, |c| {
+        self.mutate_config(None, false, ConfigChange::Clear, |c| {
             c.per_strategy.remove(strategy_id);
             Ok(())
         })
@@ -771,6 +936,67 @@ mod resume_tests {
         gate.set_reconcile_blocking(true);
         gate.set_reconcile_blocking(false);
         assert!(!gate.resume_is_current(epoch));
+    }
+
+    #[test]
+    fn interrupted_strategy_clear_recovers_limits_and_keeps_newer_halt() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RiskConfigStore::new(dir.path().join("risk.json"));
+        let mut previous = PersistedRiskConfig::default();
+        previous
+            .per_strategy
+            .entry("S-001".into())
+            .or_default()
+            .paused = true;
+        strategy_backup(&store).save(&previous).unwrap();
+        store
+            .save(&PersistedRiskConfig {
+                paused: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let recovered = load_operator_config(&store, |_| {}).unwrap();
+        assert!(recovered.paused && recovered.per_strategy["S-001"].paused);
+        assert_eq!(recovered, store.load().unwrap());
+        assert!(!strategy_backup(&store).path().exists());
+    }
+
+    #[test]
+    fn stale_snapshot_allows_reduce_cancel_and_verified_account_recovery() {
+        let gate = VeloRiskGuard::in_memory();
+        let snapshot = Arc::new(Snapshot::default());
+        snapshot.stale.store(true, Ordering::Release);
+        gate.register_opening_gate(snapshot.clone());
+        assert!(gate.clear_limits(None).is_err());
+        gate.set_reconcile_blocking(true);
+        let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let cid = ClientOrderId::from("R-001");
+        gate.admit(&[ProposedRiskOrder {
+            client_order_id: cid,
+            instrument_id: id,
+            strategy_id: None,
+            side: OrderSide::Sell,
+            price: Price::from("100"),
+            quantity: Decimal::ONE,
+            reduce_only: true,
+            notional: Some(100.into()),
+            is_resting_limit: true,
+        }])
+        .unwrap();
+        gate.admit_cancel(1).unwrap();
+        gate.on_order_canceled(&cid);
+        gate.sync_verified_account(
+            &Cache::default(),
+            &id.venue,
+            &AccountId::from("HYPERLIQUID-001"),
+            1000,
+            100.into(),
+            &[],
+        )
+        .unwrap();
+        snapshot.stale.store(false, Ordering::Release);
+        gate.set_reconcile_blocking(false);
+        assert!(gate.resume_epoch().is_ok());
     }
 
     #[test]

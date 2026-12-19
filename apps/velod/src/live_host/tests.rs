@@ -313,7 +313,7 @@ fn watcher_guard_aborts_in_flight_task_when_finish_is_cancelled() {
             let mut finish_fut = Box::pin(guard.finish(&cancel_tx));
             tokio::select! {
                 biased;
-                () = &mut finish_fut => panic!("watcher should still be blocked in flight"),
+                _ = &mut finish_fut => panic!("watcher should still be blocked in flight"),
                 () = tokio::time::sleep(Duration::from_millis(10)) => {}
             }
         }
