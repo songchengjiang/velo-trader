@@ -78,10 +78,17 @@ struct PositionBasis {
     net: Decimal,
     // Cumulative signed fills, keyed by local order, at the same boundary as net.
     ordinary: OrdinaryFills,
-    // No local pre-submit boundary. Late children can precede the very
-    // first observed fill, even after an apparent zero-fill termination.
-    from_slices: bool,
+    local: Option<LocalBoundary>,
     owner: Option<ReductionOwner>,
+}
+
+// A local submission anchors subsequent changes, but cannot establish
+// whether the opening image already contained an older external fill.
+#[derive(Clone)]
+struct LocalBoundary {
+    at_ms: u64,
+    net: Decimal,
+    external: HashSet<u64>,
 }
 
 #[derive(Clone)]
@@ -176,6 +183,17 @@ struct FillKey {
 }
 
 impl FillKey {
+    fn child(row: &VenueTwap, index: usize) -> Self {
+        let child = &row.slices[index];
+        Self {
+            oid: child.oid,
+            time: child.time,
+            tid: child.tid,
+            side: child.side,
+            qty: child.qty,
+        }
+    }
+
     fn signed(self) -> Decimal {
         if self.side == OrderSide::Buy {
             self.qty
@@ -211,6 +229,29 @@ impl OrdinaryFills {
 }
 
 impl PositionBasis {
+    // Limit a correction to the newly revealed pre-submission children
+    // of earlier external parents. Prior ordinary copies were already
+    // removed by the change in overlap, so they cannot be credited again.
+    fn late_prefix(&self, anchor: &LocalBoundary, plans: &[&PlanProgress]) -> Decimal {
+        let prior: HashSet<_> = self.ordinary.executions.iter().copied().collect();
+        let mut amount = Decimal::ZERO;
+        for plan in plans {
+            let row = &plan.highest;
+            if !anchor.external.contains(&row.twap_id) || plan.delta().is_zero() {
+                continue;
+            }
+            for index in plan.verified_children..row.slices.len() {
+                let key = FillKey::child(row, index);
+                if key.time < anchor.at_ms
+                    && !prior.contains(&(key, row.slices[index].start_position))
+                {
+                    amount += key.signed();
+                }
+            }
+        }
+        amount
+    }
+
     fn ordinary_delta(&self, current: &OrdinaryFills) -> Result<Decimal, String> {
         // Do not infer a reverse trade from a missing order or a reset CID.
         for (cid, previous) in &self.ordinary.totals {
@@ -231,6 +272,13 @@ impl PositionBasis {
     }
 }
 
+#[derive(Debug)]
+struct Replay {
+    first_ms: u64,
+    at_submission: Option<Decimal>,
+    net: Decimal,
+}
+
 #[derive(Default)]
 struct SliceLedger {
     counts: HashMap<FillKey, usize>,
@@ -242,14 +290,8 @@ struct SliceLedger {
 impl SliceLedger {
     fn add(&mut self, row: &VenueTwap) -> Result<(), String> {
         let mut total = Decimal::ZERO;
-        for child in &row.slices {
-            let key = FillKey {
-                oid: child.oid,
-                time: child.time,
-                tid: child.tid,
-                side: child.side,
-                qty: child.qty,
-            };
+        for (index, child) in row.slices.iter().enumerate() {
+            let key = FillKey::child(row, index);
             if self
                 .parents
                 .insert(key, row.twap_id)
@@ -328,13 +370,29 @@ impl SliceLedger {
         Ok(())
     }
 
-    // A cold image has no reliable pre-submit position. Replay the union,
-    // not merely the latest delta: a later response can extend the prefix.
-    fn initial_net(&self, coin: &str, ordinary: &OrdinaryFills) -> Result<Decimal, String> {
-        if let Some((id, _, qty)) = self.missing.first() {
-            return Err(format!(
-                "Missing initial TWAP slices for {id} on {coin}: {qty} uncovered"
-            ));
+    fn verify(
+        &self,
+        coin: &str,
+        ordinary: &mut OrdinaryFills,
+        local: Option<&LocalBoundary>,
+    ) -> Result<Option<Replay>, String> {
+        self.check_parents(coin, ordinary)?;
+        let replay = self.replay(coin, ordinary, local)?;
+        ordinary.match_slices(&self.counts);
+        Ok(replay)
+    }
+
+    // A cumulative quantity cannot prove the path between two fills. Check
+    // all observed children, including covered ones and other parents, before
+    // accepting any new boundary or computing cross-stream overlap.
+    fn replay(
+        &self,
+        coin: &str,
+        ordinary: &OrdinaryFills,
+        local: Option<&LocalBoundary>,
+    ) -> Result<Option<Replay>, String> {
+        if self.executions.is_empty() {
+            return Ok(None);
         }
         let mut timeline = BTreeMap::<u64, Vec<(Decimal, Decimal)>>::new();
         let mut copies = HashMap::<_, usize>::new();
@@ -346,10 +404,8 @@ impl SliceLedger {
             *copies.entry((key, start)).or_default() += 1;
         }
         let mut matched = HashMap::<_, usize>::new();
-        let first = *timeline
-            .first_key_value()
-            .ok_or_else(|| format!("No initial TWAP boundary for {coin}"))?
-            .0;
+        let first = *timeline.first_key_value().expect("nonempty ledger").0;
+        let mut simultaneous = Decimal::ZERO;
         for &(key, start) in &ordinary.executions {
             if key.time < first {
                 continue;
@@ -361,10 +417,22 @@ impl SliceLedger {
                 *matched.entry(key).or_default() += 1;
                 continue;
             }
-            timeline
-                .entry(key.time)
-                .or_default()
-                .push((start, key.signed()));
+            // Distinct same-direction trades can share one millisecond
+            // and opening image. Their sum must still agree with the local
+            // cumulative. Never use this to bridge two child executions.
+            if let [(only, opening)] = self.executions.as_slice()
+                && local.is_some_and(|b| key.time >= b.at_ms)
+                && key.time == only.time
+                && key.side == only.side
+                && start == *opening
+            {
+                simultaneous += key.signed();
+            } else {
+                timeline
+                    .entry(key.time)
+                    .or_default()
+                    .push((start, key.signed()));
+            }
         }
 
         // Split trades can share all five fields. Do not silently count
@@ -382,6 +450,7 @@ impl SliceLedger {
         // Across milliseconds the order is fixed. Within a millisecond
         // startPosition -> endPosition must form a single provable path.
         let mut expected = None;
+        let mut at_submission = None;
         for (time, trades) in timeline {
             let gap = || format!("Ambiguous or discontinuous TWAP fills on {coin} at {time}");
             let mut next = HashMap::new();
@@ -399,6 +468,11 @@ impl SliceLedger {
                     .keys()
                     .filter(|p| !ends.contains(*p))
                     .min()
+                    .or_else(|| {
+                        local
+                            .filter(|b| first >= b.at_ms && next.contains_key(&b.net))
+                            .map(|b| &b.net)
+                    })
                     .ok_or_else(gap)?,
             };
             while !next.is_empty() {
@@ -408,8 +482,24 @@ impl SliceLedger {
                 ))?;
             }
             expected = Some(position);
+            if local.is_some_and(|b| time < b.at_ms) {
+                at_submission = expected;
+            }
         }
-        expected.ok_or_else(|| format!("No initial TWAP boundary for {coin}"))
+        Ok(Some(Replay {
+            first_ms: first,
+            at_submission,
+            net: expected.expect("nonempty ledger") + simultaneous,
+        }))
+    }
+
+    fn complete_replay(&self, coin: &str, replay: Option<Replay>) -> Result<Replay, String> {
+        if let Some((id, _, qty)) = self.missing.first() {
+            return Err(format!(
+                "Missing initial TWAP slices for {id} on {coin}: {qty} uncovered"
+            ));
+        }
+        replay.ok_or_else(|| format!("No initial TWAP boundary for {coin}"))
     }
 }
 
@@ -417,9 +507,16 @@ struct PlanProgress {
     highest: VenueTwap,
     // Only advanced by a successfully verified account image.
     covered: Decimal,
+    // Children are append-only. A newly proved execution can expose a
+    // gap or an overlap conflict even at an unchanged parent cumulative.
+    verified_children: usize,
 }
 
 impl PlanProgress {
+    fn needs_verification(&self) -> bool {
+        self.highest.slices.len() != self.verified_children || !self.delta().is_zero()
+    }
+
     fn delta(&self) -> Decimal {
         let qty = self.highest.executed_quantity - self.covered;
         if self.highest.side == OrderSide::Buy {
@@ -523,6 +620,7 @@ impl TwapBook {
                     PlanProgress {
                         highest: row.clone(),
                         covered: Decimal::ZERO,
+                        verified_children: 0,
                     },
                 );
                 self.observation += 1;
@@ -568,7 +666,7 @@ impl TwapBook {
     fn has_uncovered_terminal(&self) -> bool {
         self.progress
             .values()
-            .any(|p| !p.highest.is_active() && !p.delta().is_zero())
+            .any(|p| !p.highest.is_active() && p.needs_verification())
     }
 
     pub(super) fn unconfirmed_count(&self) -> u32 {
@@ -604,11 +702,24 @@ impl TwapBook {
             .then_some((pending.hold.order.client_order_id, row.twap_id))
     }
 
+    fn unclaimed_active(&self) -> impl Iterator<Item = &VenueTwap> {
+        self.progress.values().map(|p| &p.highest).filter(|r| {
+            r.is_active()
+                && !self.live.contains_key(&r.twap_id)
+                && !self.terminal.contains(&r.twap_id)
+        })
+    }
+
+    pub(super) fn has_unclaimed_active(&self) -> bool {
+        self.unclaimed_active().next().is_some()
+    }
+
     fn changed(&self, history: &[VenueTwap]) -> bool {
-        self.has_uncovered_terminal()
+        self.has_unclaimed_active()
+            || self.has_uncovered_terminal()
             || !self.conflicts.is_empty()
             || self.progress.values().any(|p| {
-                (p.highest.is_active() && !p.delta().is_zero())
+                (p.highest.is_active() && p.needs_verification())
                     || (p.highest.slices_truncated
                         && p.highest.executed_quantity < p.highest.quantity)
             })
@@ -951,6 +1062,21 @@ impl LiveNodeContext {
         Ok(risk)
     }
 
+    fn require_no_pending_twap(&self) -> Result<(), CommandError> {
+        if let Some(pending) = &self.execution.twaps.borrow().pending {
+            let reason = if pending.candidates.len() > 1 {
+                "Multiple venue plans match this request and its identity remains ambiguous."
+            } else {
+                "Unconfirmed TWAP submission."
+            };
+            return Err(CommandError::new(
+                "twap_unconfirmed",
+                format!("{reason} Check query twap and positions. Do not resubmit automatically."),
+            ));
+        }
+        Ok(())
+    }
+
     async fn place_twap(
         &self,
         inst: &InstrumentAny,
@@ -960,6 +1086,9 @@ impl LiveNodeContext {
         if !(TWAP_MIN_MINUTES..=TWAP_MAX_MINUTES).contains(&args.minutes) {
             return Err(invalid("TWAP duration must be 5 to 10080 whole minutes"));
         }
+        // Report the unresolved original attempt even when that same
+        // ambiguity is keeping the general opening gate closed.
+        self.require_no_pending_twap()?;
         self.require_current_account()?;
         let adapter = self.venue.require_adapter(self.primary_venue)?;
         let handle = adapter.execution_handle().ok_or_else(|| {
@@ -976,17 +1105,7 @@ impl LiveNodeContext {
                 "Emergency stop in progress",
             ));
         }
-        if let Some(pending) = &self.execution.twaps.borrow().pending {
-            let reason = if pending.candidates.len() > 1 {
-                "Multiple venue plans match this request and its identity remains ambiguous."
-            } else {
-                "Unconfirmed TWAP submission."
-            };
-            return Err(CommandError::new(
-                "twap_unconfirmed",
-                format!("{reason} Check query twap and positions. Do not resubmit automatically."),
-            ));
-        }
+        self.require_no_pending_twap()?;
         let history = self.twap_history().await?;
         self.request_sync_if_changed(&history);
         let before = {
@@ -1074,26 +1193,30 @@ impl LiveNodeContext {
             let mut ordinary = self
                 .ordinary_fills(inst.id())
                 .map_err(|e| CommandError::new("recovery_in_progress", e))?;
+            let book = self.execution.twaps.borrow();
+            let symbol = inst.raw_symbol();
+            let coin = symbol.as_str();
             let mut children = SliceLedger::default();
-            for progress in self
-                .execution
-                .twaps
-                .borrow()
-                .progress
-                .values()
-                .filter(|p| p.highest.coin == inst.raw_symbol().as_str())
-            {
+            let prior = book.position_basis.get(coin).and_then(|b| b.local.as_ref());
+            let mut local = LocalBoundary {
+                at_ms: get_atomic_clock_realtime().get_time_ms(),
+                net,
+                external: prior.map_or_else(HashSet::new, |b| b.external.clone()),
+            };
+            for progress in book.progress.values().filter(|p| p.highest.coin == coin) {
+                if prior.is_none() {
+                    local.external.insert(progress.highest.twap_id);
+                }
                 children
                     .add(&progress.highest)
                     .map_err(|e| CommandError::new("recovery_in_progress", e))?;
             }
             children
-                .check_parents(inst.raw_symbol().as_str(), &ordinary)
+                .verify(coin, &mut ordinary, prior)
                 .map_err(|e| CommandError::new("recovery_in_progress", e))?;
-            ordinary.match_slices(&children.counts);
             Some(PositionBasis {
                 net,
-                from_slices: false,
+                local: Some(local),
                 ordinary,
                 owner,
             })
@@ -1365,7 +1488,10 @@ impl LiveNodeContext {
             tokio::time::sleep(Duration::from_secs(6)).await;
             let due = {
                 let book = self.execution.twaps.borrow();
-                !book.live.is_empty() || book.pending.is_some() || book.terminal_follow_up()
+                !book.live.is_empty()
+                    || book.pending.is_some()
+                    || book.terminal_follow_up()
+                    || book.has_unclaimed_active()
             };
             if !due || self.execution.risk_gate.reconcile_blocking() || self.is_nuke_in_progress() {
                 continue;
@@ -1463,11 +1589,37 @@ impl LiveNodeContext {
 
     async fn prepare_twap_snapshot(
         &self,
-        history: Vec<VenueTwap>,
+        mut history: Vec<VenueTwap>,
     ) -> Result<TwapSnapshot, CommandError> {
         let (binding, observation) = {
             let book = self.execution.twaps.borrow();
-            (book.recovery_binding(&history), book.observation)
+            // Only a fresh row can bind an unknown ACK. A previously seen
+            // active plan missing from this bounded read still needs risk
+            // coverage before account recovery can unblock openings.
+            let binding = book.recovery_binding(&history);
+            let visible: HashSet<_> = history.iter().map(|r| r.twap_id).collect();
+            for row in book
+                .unclaimed_active()
+                .filter(|r| !visible.contains(&r.twap_id))
+            {
+                if book
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| p.candidates.contains(&row.twap_id))
+                {
+                    // Keep the original reservation and admission block.
+                    // A missing candidate must not take a second risk ID.
+                    continue;
+                }
+                if book.conflicts.contains(&row.twap_id) {
+                    return Err(invalid(format!(
+                        "Cannot verify missing active TWAP {}",
+                        row.twap_id
+                    )));
+                }
+                history.push(row.clone());
+            }
+            (binding, book.observation)
         };
         let mut restored = HashMap::new();
         for row in &history {
@@ -1739,8 +1891,8 @@ impl LiveNodeContext {
                 .collect();
             let terminal = plans
                 .iter()
-                .any(|p| !p.highest.is_active() && !p.delta().is_zero());
-            let changed = plans.iter().any(|p| !p.delta().is_zero());
+                .any(|p| !p.highest.is_active() && p.needs_verification());
+            let changed = plans.iter().any(|p| p.needs_verification());
             let mut children = SliceLedger::default();
             for p in &plans {
                 let row = &p.highest;
@@ -1752,23 +1904,53 @@ impl LiveNodeContext {
             let instrument = self.resolve_instrument(coin).map_err(|e| e.message)?.id();
             let actual = net.get(&instrument).copied().unwrap_or_default();
             let mut ordinary = self.ordinary_fills(instrument)?;
-            children.check_parents(coin, &ordinary)?;
+            let local = prior.and_then(|basis| basis.local.as_ref());
+            let replay = children.verify(coin, &mut ordinary, local)?;
             if !changed && prior.is_some() {
                 continue;
             }
-            ordinary.match_slices(&children.counts);
             let delta: Decimal = plans.iter().map(|p| p.delta()).sum();
-            let cold = prior.is_none_or(|p| p.from_slices);
-            let expected = match prior {
-                Some(basis) if !cold => {
+            let expected = match (prior, local) {
+                (Some(basis), Some(anchor)) => {
                     children.check_ambiguity(coin, &ordinary, &basis.ordinary)?;
-                    basis.net + basis.ordinary_delta(&ordinary)? + delta
+                    let cumulative = basis.net + basis.ordinary_delta(&ordinary)? + delta;
+                    let late = plans.iter().any(|p| {
+                        !p.delta().is_zero() && anchor.external.contains(&p.highest.twap_id)
+                    });
+                    if late {
+                        let path = children.complete_replay(coin, replay)?;
+                        // Time selects a candidate prefix, never proof of
+                        // coverage. Its signed endpoint must reproduce the
+                        // actual pre-submit net before replacing a delta.
+                        if path.net != cumulative
+                            && (path.at_submission != Some(anchor.net)
+                                || path.net != cumulative - basis.late_prefix(anchor, &plans))
+                        {
+                            return Err(format!(
+                                "Cannot verify late TWAP prefix on {coin} at local net {}",
+                                anchor.net
+                            ));
+                        }
+                        path.net
+                    } else {
+                        if let Some(path) = replay
+                            && path.first_ms >= anchor.at_ms
+                            && children.missing.is_empty()
+                            && path.net != cumulative
+                        {
+                            return Err(format!(
+                                "TWAP fill gap on {coin}: replay ends at {}, expected {cumulative}",
+                                path.net
+                            ));
+                        }
+                        cumulative
+                    }
                 }
-                _ if changed => children.initial_net(coin, &ordinary)?,
+                _ if changed => children.complete_replay(coin, replay)?.net,
                 _ => actual,
             };
             if actual != expected {
-                if terminal || emergency || cold {
+                if terminal || emergency || local.is_none() {
                     return Err(format!(
                         "TWAP fills not reflected in {coin} position: expected {expected}, observed {actual}, uncovered {delta}"
                     ));
@@ -1812,7 +1994,7 @@ impl LiveNodeContext {
                     net: actual,
                     ordinary,
                     owner,
-                    from_slices: cold,
+                    local: local.cloned(),
                 },
             );
         }
@@ -1851,6 +2033,7 @@ impl LiveNodeContext {
         for p in book.progress.values_mut() {
             if snapshot.settled.contains_key(&p.highest.coin) {
                 p.covered = p.highest.executed_quantity;
+                p.verified_children = p.highest.slices.len();
             }
         }
         book.position_basis.extend(snapshot.settled);
@@ -2060,7 +2243,7 @@ mod tests {
             net: qty * Decimal::TWO,
             ordinary: OrdinaryFills::default(),
             owner: None,
-            from_slices: false,
+            local: None,
         };
         // Both slices were covered before any ordinary report. The
         // first late trade and the next one on that OID cost zero.
@@ -2141,11 +2324,14 @@ mod tests {
         let mut ordinary = OrdinaryFills::default();
         ordinary.executions.extend([(sell, qty), (first, -qty)]);
         ordinary.trades.extend([(sell, 1), (first, 1)]);
-        assert_eq!(slices.initial_net("BTC", &ordinary).unwrap(), Decimal::ZERO);
+        assert_eq!(
+            slices.replay("BTC", &ordinary, None).unwrap().unwrap().net,
+            Decimal::ZERO
+        );
         ordinary.executions[1].1 = Decimal::ZERO;
         assert!(
             slices
-                .initial_net("BTC", &ordinary)
+                .replay("BTC", &ordinary, None)
                 .unwrap_err()
                 .contains("Conflicting TWAP start")
         );

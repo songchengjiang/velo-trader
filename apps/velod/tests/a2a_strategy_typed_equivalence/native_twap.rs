@@ -12,6 +12,7 @@ use velod::live_host::LiveNodeContext;
 #[derive(Default)]
 pub(super) struct MockPlans {
     pub start: Option<u64>,
+    pub sides: std::collections::HashMap<u64, &'static str>,
     pub coins: std::collections::HashMap<u64, &'static str>,
     pub starts: std::collections::HashMap<u64, u64>,
     pub executed_by_id: std::collections::HashMap<u64, &'static str>,
@@ -55,6 +56,7 @@ pub(super) fn history(state: &MockLiveState, user: &Value) -> Value {
     Value::Array(
         rows.iter()
             .map(|&(id, status)| {
+                let side = plans.sides.get(&id).copied().unwrap_or(side);
                 let start = plans.starts.get(&id).copied().unwrap_or(start);
                 let executed = plans
                     .executed_by_id
@@ -542,6 +544,7 @@ fn cancel_only_evidence(interleaved: bool) {
             for _ in 0..2 {
                 ctx.reconcile_account_recovery().await.unwrap();
                 verify();
+                assert!(gate.reconcile_blocking());
             }
             let err = other
                 .execute_manual_command(&place, None)

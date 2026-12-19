@@ -2,6 +2,9 @@
 use super::*;
 use velo_command::protocol::NukeTaskState;
 
+#[path = "native_twap_coverage.rs"]
+mod coverage;
+
 const BUY: &str = "twap buy 0.002 --minutes 5 -s BTC";
 const SELL: &str = "twap sell 0.006 --minutes 5 --reduce-only -s BTC";
 
@@ -1028,6 +1031,15 @@ fn discontinuous_same_ms_fills_cannot_verify_a_flat_account() {
 
 #[test]
 fn cold_gap_needs_the_intervening_trade_and_the_updated_net() {
+    delayed_ordinary(false);
+}
+
+#[test]
+fn local_gap_keeps_both_reservations_until_the_intervening_fill() {
+    delayed_ordinary(true);
+}
+
+fn delayed_ordinary(local: bool) {
     for same_ms in [false, true] {
         run_isolated_local_test(move || async move {
             let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
@@ -1037,9 +1049,14 @@ fn cold_gap_needs_the_intervening_trade_and_the_updated_net() {
                 let _market = ctx.subscribe_manual_market(id).unwrap();
                 state.btc_tick(50001, true);
                 import_limit(&ctx, &state, false, false).await;
+                if local {
+                    place(&ctx, &state, BUY).await;
+                }
                 let now = get_atomic_clock_realtime().get_time_ms();
                 let time = |offset: u64| if same_ms { now } else { now + offset };
-                state.native_twap.lock().unwrap().start = Some(now);
+                if !local {
+                    state.native_twap.lock().unwrap().start = Some(now);
+                }
                 end_parent(&state, "0.002");
                 set_slice(&state, "0.002");
                 {
@@ -1059,6 +1076,16 @@ fn cold_gap_needs_the_intervening_trade_and_the_updated_net() {
                 let err = ctx.reconcile_account_recovery().await.unwrap_err();
                 assert!(err.contains("TWAP fill gap"), "{err}");
                 assert!(ctx.risk_gate().reconcile_blocking());
+                if local {
+                    assert_eq!(
+                        ctx.risk_gate().status().total_open_notional,
+                        Decimal::from(201)
+                    );
+                    assert_eq!(
+                        open_limit(&ctx, "0.002").await.unwrap_err(),
+                        "recovery_in_progress"
+                    );
+                }
                 state.native_twap.lock().unwrap().orders[0]["sz"] = json!("0.001");
                 *state.current_qty.lock().unwrap() = Some("0.003");
                 *state.entry_price.lock().unwrap() = "49666.7";

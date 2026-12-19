@@ -116,7 +116,11 @@ impl LiveNodeContext {
         if !self.execution.risk_gate.reconcile_blocking() {
             return Ok(());
         }
-        self.run_account_recovery_locked().await
+        self.run_account_recovery_locked().await?;
+        if self.execution.twaps.borrow().has_unclaimed_active() {
+            return Err("Waiting for identity of observed active TWAP".into());
+        }
+        Ok(())
     }
 
     async fn run_account_recovery_locked(&self) -> Result<(), String> {
@@ -127,12 +131,14 @@ impl LiveNodeContext {
         }
         self.execution.risk_gate.set_reconcile_blocking(true);
         let result = self.sync_reconciled_account().await;
-        if result.is_ok() {
+        // A verified account image can still leave a missing, ambiguous
+        // ACK candidate. Never reopen risk until all observed active IDs
+        // are accounted for, including ones absent from the latest history.
+        let blocked = result.is_err() || self.execution.twaps.borrow().has_unclaimed_active();
+        if !blocked {
             self.service_fault_orders(true);
         }
-        self.execution
-            .risk_gate
-            .set_reconcile_blocking(result.is_err());
+        self.execution.risk_gate.set_reconcile_blocking(blocked);
         self.execution
             .risk_gate
             .sync_to_risk_engine(&self.node.risk_engine);
