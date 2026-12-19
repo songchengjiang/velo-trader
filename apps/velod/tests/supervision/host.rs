@@ -103,6 +103,11 @@ fn exercise(fault: Option<Fault>) {
                     .expect("missing exit notification");
                 assert!(result.is_err(), "unexpected node success");
                 assert!(gate.reconcile_blocking());
+                gate.set_reconcile_blocking(false);
+                assert!(
+                    gate.reconcile_blocking(),
+                    "late reconciliation reopened a failed host"
+                );
             }
         }
         let result = timeout(Duration::from_secs(10), hosted.stop_and_dispose())
@@ -115,6 +120,7 @@ fn exercise(fault: Option<Fault>) {
             fault.is_none()
         );
         assert!(rx.recv().await.is_none(), "duplicate or spurious exit");
+        TRIGGER.with(|tx| tx.send_replace(None));
     });
 }
 
@@ -147,13 +153,82 @@ fn requested_stop_is_clean() {
     exercise(None);
 }
 
+#[test]
+fn startup_failure_is_not_a_serving_exit() {
+    let _guard = crate::live_host::LIVE_NODE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    LocalSet::new().block_on(&rt, async {
+        let host = LiveNodeHost::build_offline_live_for_test(
+            TraderId::from("TRADER-TEST"),
+            HyperliquidAdapter::venue_id(),
+            AccountId::from("HYPERLIQUID-001"),
+            false,
+            None,
+            None,
+            None,
+            false,
+            None,
+            None,
+            Some("injected startup failure".to_owned()),
+        )
+        .unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ctx, mut hosted) = host.spawn_hosted(Some(tx));
+        let ready = hosted.wait_until_ready(&ctx, Duration::from_secs(10)).await;
+        assert!(ready.is_err());
+        assert!(ctx.execution.risk_gate.reconcile_blocking());
+        assert!(hosted.stop_and_dispose().await.is_err());
+        assert!(rx.recv().await.is_none());
+    });
+}
+
+#[test]
+fn supervisor_abort_still_notifies_and_fences() {
+    let _guard = crate::live_host::LIVE_NODE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    LocalSet::new().block_on(&rt, async {
+        let host = LiveNodeHost::build_paper(
+            TraderId::from("TRADER-TEST"),
+            HyperliquidAdapter::venue_id(),
+            nautilus_model::types::Money::from("10000 USDC"),
+            true,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ctx, mut hosted) = host.spawn_hosted(Some(tx));
+        hosted
+            .wait_until_ready(&ctx, Duration::from_secs(5))
+            .await
+            .unwrap();
+        hosted.arm_unexpected_exit();
+        hosted.node_task.as_ref().unwrap().abort();
+        let err = timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(err.to_string().contains("supervisor"));
+        assert!(ctx.execution.risk_gate.reconcile_blocking());
+        assert!(hosted.stop_and_dispose().await.is_err());
+    });
+}
+
 #[tokio::test]
 async fn finish_propagates_join_error() {
     let (cancel, _) = watch::channel(false);
     let mut guard = WatcherGuard::new(tokio::spawn(async { panic!("watcher join") }));
-    let result = guard.finish(&cancel).await;
-    assert!(
-        format!("{result:?}").contains("JoinError"),
-        "missing JoinError"
-    );
+    assert!(guard.finish(&cancel).await.unwrap_err().is_panic());
 }

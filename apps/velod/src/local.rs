@@ -142,22 +142,27 @@ pub async fn run_with_node_exit(
 
     let result = loop {
         tokio::select! {
-            result = &mut shutdown => break result,
-            changed = ipc_shutdown_rx.changed() => {
-                if changed.is_err() || *ipc_shutdown_rx.borrow() {
-                    break Ok(());
-                }
-            }
+            biased;
             node_exit = async {
                 match unexpected_exit_rx.as_mut() {
                     Some(rx) => rx.recv().await,
                     None => std::future::pending().await,
                 }
             } => {
-                match node_exit {
-                    Some(Ok(())) => break Ok(()),
-                    Some(Err(err)) => break Err(io::Error::other(err.to_string())),
-                    None => unexpected_exit_rx = None,
+                let error = match node_exit {
+                    Some(Ok(())) => io::Error::other("LiveNode exited unexpectedly"),
+                    Some(Err(err)) => io::Error::other(err),
+                    None => io::Error::other("LiveNode exit channel closed unexpectedly"),
+                };
+                if let LocalBackend::Live { state } = &backend {
+                    state.borrow().ctx.execution.risk_gate.fail_live_session();
+                }
+                break Err(error);
+            }
+            result = &mut shutdown => break result,
+            changed = ipc_shutdown_rx.changed() => {
+                if changed.is_err() || *ipc_shutdown_rx.borrow() {
+                    break Ok(());
                 }
             }
             connection = listener.accept() => {
