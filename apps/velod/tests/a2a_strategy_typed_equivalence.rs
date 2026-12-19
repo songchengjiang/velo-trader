@@ -323,6 +323,7 @@ struct MockLiveState {
     status_reads: AtomicUsize,
     history_reads: AtomicUsize,
     native_twap: Mutex<native_twap::MockPlans>,
+    twap_reads: Mutex<Option<Vec<Value>>>,
     current_qty: std::sync::Mutex<Option<&'static str>>,
     report_flat: tokio::sync::Notify,
     spread: AtomicU64,
@@ -576,6 +577,11 @@ async fn spawn_minimal_mock_http(
                         _ => json!({}),
                     }
                 };
+                if matches!(req_type, "twapHistory" | "userTwapSliceFills")
+                    && let Some(reads) = state.twap_reads.lock().unwrap().as_mut()
+                {
+                    reads.push(json!([req_type, resp_json]));
+                }
                 let body = serde_json::to_vec(&resp_json).unwrap();
                 let header = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -1295,6 +1301,7 @@ async fn mock_host(
         status_reads: AtomicUsize::new(0),
         history_reads: AtomicUsize::new(0),
         native_twap: Mutex::default(),
+        twap_reads: Mutex::default(),
         current_qty: std::sync::Mutex::new(btc_position),
         report_flat: tokio::sync::Notify::new(),
         spread: AtomicU64::new(1),

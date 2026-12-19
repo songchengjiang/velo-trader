@@ -1,6 +1,9 @@
 //! A later submission must preserve proof of the path into its account image.
 use super::*;
 
+#[path = "native_twap_queue.rs"]
+mod queue;
+
 fn half(id: u64, oid: u64, sell: bool, time: u64, start: &str) -> Value {
     let mut fill = child(id, oid, sell, time, start);
     fill["fill"]["sz"] = json!("0.001");
@@ -128,46 +131,71 @@ fn a_previously_counted_private_trade_still_constrains_a_late_first_child() {
     }
 }
 
+async fn prepare_intervals(ctx: &LiveNodeContext, state: &MockLiveState) -> u64 {
+    place(ctx, state, BUY).await;
+    let first = state.native_twap.lock().unwrap().starts[&42];
+    state
+        .native_twap
+        .lock()
+        .unwrap()
+        .executed_by_id
+        .insert(42, "0.001");
+    for net in ["0.001", "0.002"] {
+        *state.current_qty.lock().unwrap() = Some(net);
+        recover_when_stable(ctx).await.unwrap();
+    }
+    place(ctx, state, BUY).await;
+    {
+        let mut p = state.native_twap.lock().unwrap();
+        p.rows = Some(vec![(42, "activated"), (43, "terminated")]);
+        p.executed_by_id.insert(43, "0.002");
+    }
+    *state.current_qty.lock().unwrap() = Some("0.004");
+    first
+}
+
+fn publish_children(state: &MockLiveState, first: u64, split: bool, bad: bool) {
+    let mut p = state.native_twap.lock().unwrap();
+    let second = p.starts[&43];
+    assert!(first + 2 < second);
+    p.rows = Some(vec![(42, "terminated"), (43, "terminated")]);
+    p.executed_by_id.insert(42, "0.002");
+    p.slices = vec![child(43, 943, false, second + 1, "0.002")];
+    let from = if bad { "0.001" } else { "0" };
+    if split {
+        p.slices.push(half(42, 942, false, first + 2, "0.001"));
+        p.slices.push(half(42, 941, false, first + 1, from));
+    } else {
+        p.slices.push(child(42, 941, false, first + 1, from));
+    }
+}
+
 #[test]
 fn an_execution_can_finish_between_two_covered_intervals_without_changing_identity() {
+    check_interval_recovery(false);
+}
+
+#[test]
+fn explicit_progress_preserves_the_same_interval_constraints() {
+    check_interval_recovery(true);
+}
+
+fn check_interval_recovery(explicit: bool) {
     for (split, bad) in [(false, false), (true, false), (false, true), (true, true)] {
         with_market(move |ctx, state| async move {
-            place(&ctx, &state, BUY).await;
-            let first = state.native_twap.lock().unwrap().starts[&42];
-            tokio::time::sleep(Duration::from_millis(8)).await;
-            state
-                .native_twap
-                .lock()
-                .unwrap()
-                .executed_by_id
-                .insert(42, "0.001");
-            for net in ["0.001", "0.002"] {
-                *state.current_qty.lock().unwrap() = Some(net);
-                recover_when_stable(&ctx).await.unwrap();
-            }
-            place(&ctx, &state, BUY).await;
-            {
-                let mut p = state.native_twap.lock().unwrap();
-                p.rows = Some(vec![(42, "activated"), (43, "terminated")]);
-                p.executed_by_id.insert(43, "0.002");
-            }
-            *state.current_qty.lock().unwrap() = Some("0.004");
+            let first = prepare_intervals(&ctx, &state).await;
             recover_when_stable(&ctx).await.unwrap();
-            {
-                let mut p = state.native_twap.lock().unwrap();
-                let second = p.starts[&43];
-                p.rows = Some(vec![(42, "terminated"), (43, "terminated")]);
-                p.executed_by_id.insert(42, "0.002");
-                p.slices = vec![child(43, 943, false, second + 1, "0.002")];
-                let from = if bad { "0.001" } else { "0" };
-                if split {
-                    p.slices.push(half(42, 942, false, first + 2, "0.001"));
-                    p.slices.push(half(42, 941, false, first + 1, from));
-                } else {
-                    p.slices.push(child(42, 941, false, first + 1, from));
-                }
+            publish_children(&state, first, split, bad);
+            if explicit {
+                query_account_twaps(&ctx).await;
             }
             settle_twice(&ctx, !bad).await;
+            if bad {
+                assert_eq!(
+                    ctx.risk_gate().status().total_open_notional,
+                    Decimal::from(103)
+                );
+            }
         });
     }
 }

@@ -53,6 +53,9 @@ pub(super) struct TwapBook {
     // Signed net at the covered quantities, including pre-existing positions.
     position_basis: HashMap<String, PositionBasis>,
     observation: u64,
+    // Account-wide completion sequence shared by all recovery callers. A
+    // TWAP observation can change without an account read and vice versa.
+    pub(super) completed_recoveries: u64,
     readers: usize,
     slice_read: Option<SliceRead>,
     conflicts: HashSet<u64>,
@@ -3812,6 +3815,39 @@ mod tests {
             None,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn an_idle_background_waiter_cannot_substitute_for_recovery() {
+        let _lock = crate::live_host::LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(tokio::task::LocalSet::new().run_until(async {
+            let host = paper();
+            let ctx = &host.ctx;
+            let gate = ctx.risk_gate();
+            let prior = ctx.execution.reconcile_lock.lock().await;
+            gate.set_reconcile_blocking(true);
+            let mut background = std::pin::pin!(ctx.reconcile_account_recovery_if_needed());
+            assert!(futures_util::poll!(&mut background).is_pending());
+            gate.set_reconcile_blocking(false);
+            drop(prior);
+
+            // The background task owns the next FIFO permit, but the
+            // previous request already cleared its reason to read.
+            let mut next = std::pin::pin!(ctx.reconcile_account_recovery());
+            assert!(futures_util::poll!(&mut next).is_pending());
+            background.await.unwrap();
+            // The paper recovery has one observable effect. It must run
+            // despite the intervening permit handoff.
+            gate.set_reconcile_blocking(true);
+            next.await.unwrap();
+            assert!(!gate.reconcile_blocking());
+        }));
     }
 
     async fn stage_history(

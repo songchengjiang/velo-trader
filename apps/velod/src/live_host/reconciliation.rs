@@ -92,10 +92,12 @@ impl LiveNodeContext {
     }
 
     pub async fn reconcile_account_recovery(&self) -> Result<(), String> {
-        let Ok(_guard) = self.execution.reconcile_lock.try_lock() else {
-            // A concurrent trigger shares the current attempt, including its
-            // failure. Only the recovery loop owns the retry/backoff budget.
-            let _completed = self.execution.reconcile_lock.lock().await;
+        // A queued permit may belong to TWAP admission, a cancelled
+        // waiter, or a background check that finds nothing left to do.
+        // Share a result only if an actual recovery finished while we waited.
+        let completed = self.execution.twaps.borrow().completed_recoveries;
+        let _guard = self.execution.reconcile_lock.lock().await;
+        if self.execution.twaps.borrow().completed_recoveries != completed {
             if let Some(error) = self.execution.last_reconcile_error.borrow().clone() {
                 return Err(error);
             }
@@ -107,7 +109,7 @@ impl LiveNodeContext {
                 return Err("Account recovery has not completed on this connection".into());
             }
             return Ok(());
-        };
+        }
         self.run_account_recovery_locked().await
     }
 
@@ -143,6 +145,9 @@ impl LiveNodeContext {
             .risk_gate
             .sync_to_risk_engine(&self.node.risk_engine);
         *self.execution.last_reconcile_error.borrow_mut() = result.as_ref().err().cloned();
+        // Publish both success and failure under the same permit. A
+        // cancelled read never gets here and cannot certify its successor.
+        self.execution.twaps.borrow_mut().completed_recoveries += 1;
         result
     }
 
