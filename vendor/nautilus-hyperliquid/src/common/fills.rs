@@ -86,6 +86,8 @@ struct Binding {
     id: TradeId,
     terms: Terms,
     cloid: Option<String>,
+    // Optional WS metadata only. Never changes dispatch or deduplication.
+    twap_id: Option<u64>,
 }
 
 #[derive(Default)]
@@ -97,7 +99,7 @@ pub(crate) struct FillBatch {
 // Both wire types expose the same economic fields. Retain the raw evidence
 // until all rows in a response have been checked, before accepting any alias.
 macro_rules! add_fill {
-    ($method:ident, $raw:ty) => {
+    ($method:ident, $raw:ty, $parent:expr) => {
         pub(crate) fn $method(&mut self, fill: &$raw, report: FillReport, size_precision: u8) {
             if fill.sz <= Decimal::ZERO
                 || fill.px <= Decimal::ZERO
@@ -132,6 +134,7 @@ macro_rules! add_fill {
                     builder_fee: fill.builder_fee,
                 },
                 cloid: fill.cloid.as_deref().map(str::to_ascii_lowercase),
+                twap_id: ($parent)(fill),
             };
             self.rows.push((key, binding, report));
         }
@@ -139,8 +142,14 @@ macro_rules! add_fill {
 }
 
 impl FillBatch {
-    add_fill!(http, HyperliquidFill);
-    add_fill!(ws, WsFillData);
+    add_fill!(http, HyperliquidFill, |_| None);
+    add_fill!(ws, WsFillData, |fill: &WsFillData| {
+        fill.twap_id.as_ref().filter(|id| !id.is_null()).map(|id| {
+            id.as_u64()
+                .or_else(|| id.as_str()?.parse().ok())
+                .unwrap_or_default()
+        })
+    });
 
     pub(crate) fn reject(&mut self, oid: u64) {
         self.invalid.insert(VenueOrderId::new(oid.to_string()));
@@ -179,6 +188,28 @@ impl Drop for FillSubscription {
 impl FillIds {
     fn registry(&self) -> &Mutex<Registry> {
         self.0.get_or_init(Mutex::default)
+    }
+
+    // Both REST and WS bind their native tid to the same engine TradeId.
+    // Consult the pinned delivery too, since the speculative FIFO can expire.
+    pub(crate) fn native_identity(
+        &self,
+        fill: &nautilus_model::events::OrderFilled,
+    ) -> Option<(u64, Option<u64>, Decimal)> {
+        let state = self.registry().lock();
+        let (key, binding) = state
+            .reverse
+            .get(&fill.trade_id)
+            .and_then(|key| state.recent.get(key).map(|binding| (key, binding)))
+            .or_else(|| state.delivered.iter().find(|(_, b)| b.id == fill.trade_id))?;
+        (binding.id == fill.trade_id
+            && key.account == fill.account_id
+            && binding.terms.instrument == fill.instrument_id
+            && key.oid == fill.venue_order_id
+            && key.time == fill.ts_event.as_millis()
+            && key.sz == fill.last_qty.as_decimal()
+            && nautilus_model::enums::OrderSide::from(binding.terms.side) == fill.order_side)
+            .then_some((binding.terms.tid, binding.twap_id, key.start))
     }
 
     // Pin before handing a report to the engine. An unrelated burst must
@@ -383,6 +414,13 @@ impl FillIds {
             }
             if bound.cloid.is_none() {
                 bound.cloid = candidate.cloid;
+            }
+            if let Some(id) = candidate.twap_id {
+                bound.twap_id = Some(if bound.twap_id.is_some_and(|old| old != id) {
+                    0
+                } else {
+                    id
+                });
             }
             report.trade_id = bound.id;
             reports.push(report);

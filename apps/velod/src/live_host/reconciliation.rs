@@ -92,10 +92,12 @@ impl LiveNodeContext {
     }
 
     pub async fn reconcile_account_recovery(&self) -> Result<(), String> {
-        let Ok(_guard) = self.execution.reconcile_lock.try_lock() else {
-            // A concurrent trigger shares the current attempt, including its
-            // failure. Only the recovery loop owns the retry/backoff budget.
-            let _completed = self.execution.reconcile_lock.lock().await;
+        // A queued permit may belong to TWAP admission, a cancelled
+        // waiter, or a background check that finds nothing left to do.
+        // Share a result only if an actual recovery finished while we waited.
+        let completed = self.execution.twaps.borrow().completed_recoveries;
+        let _guard = self.execution.reconcile_lock.lock().await;
+        if self.execution.twaps.borrow().completed_recoveries != completed {
             if let Some(error) = self.execution.last_reconcile_error.borrow().clone() {
                 return Err(error);
             }
@@ -107,7 +109,7 @@ impl LiveNodeContext {
                 return Err("Account recovery has not completed on this connection".into());
             }
             return Ok(());
-        };
+        }
         self.run_account_recovery_locked().await
     }
 
@@ -116,7 +118,11 @@ impl LiveNodeContext {
         if !self.execution.risk_gate.reconcile_blocking() {
             return Ok(());
         }
-        self.run_account_recovery_locked().await
+        self.run_account_recovery_locked().await?;
+        if self.execution.twaps.borrow().has_unclaimed_active() {
+            return Err("Waiting for identity of observed active TWAP".into());
+        }
+        Ok(())
     }
 
     async fn run_account_recovery_locked(&self) -> Result<(), String> {
@@ -127,16 +133,21 @@ impl LiveNodeContext {
         }
         self.execution.risk_gate.set_reconcile_blocking(true);
         let result = self.sync_reconciled_account().await;
-        if result.is_ok() {
+        // A verified account image can still leave a missing, ambiguous
+        // ACK candidate. Never reopen risk until all observed active IDs
+        // are accounted for, including ones absent from the latest history.
+        let blocked = result.is_err() || self.execution.twaps.borrow().has_unclaimed_active();
+        if !blocked {
             self.service_fault_orders(true);
         }
-        self.execution
-            .risk_gate
-            .set_reconcile_blocking(result.is_err());
+        self.execution.risk_gate.set_reconcile_blocking(blocked);
         self.execution
             .risk_gate
             .sync_to_risk_engine(&self.node.risk_engine);
         *self.execution.last_reconcile_error.borrow_mut() = result.as_ref().err().cloned();
+        // Publish both success and failure under the same permit. A
+        // cancelled read never gets here and cannot certify its successor.
+        self.execution.twaps.borrow_mut().completed_recoveries += 1;
         result
     }
 
@@ -186,6 +197,10 @@ impl LiveNodeContext {
         {
             return Err(format!("Unresolved resting order {oid}"));
         }
+        self.execution
+            .twaps
+            .borrow_mut()
+            .record_projection(&fill, report);
         Ok(())
     }
 
@@ -240,6 +255,12 @@ impl LiveNodeContext {
             Default::default(),
         )?;
         let result = manager.reconcile_execution_mass_status(mass, &self.node.exec_engine);
+        // Keep the report that actually caused each order correction. A
+        // retry with the same quantity is not evidence of its cause.
+        self.execution
+            .twaps
+            .borrow_mut()
+            .record_projection_reports(&self.node.cache.borrow(), mass);
         let engine = self.node.exec_engine.borrow();
         let client = engine
             .get_client(&mass.client_id)
@@ -290,9 +311,7 @@ impl LiveNodeContext {
         let private = gates.private_revision();
         // A plan's terminal event must precede the position snapshot that releases its hold.
         let mut twaps = self.twap_snapshot().await.map_err(|e| e.message)?;
-        let initial = initial.filter(|(_, snapshot)| {
-            !twaps.needs_fresh_positions(snapshot.mass.ts_init.as_millis())
-        });
+        let initial = initial.filter(|_| !twaps.needs_fresh_positions());
         let current = || {
             let state = gates.connection.state();
             let recovered = gates.recovery.state();

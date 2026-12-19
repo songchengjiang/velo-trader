@@ -1,5 +1,8 @@
 //! Exercise the real WS timeout, account reconciliation and cancel ACK.
 use super::*;
+
+#[path = "native_twap_g1.rs"]
+mod g1;
 use nautilus_core::time::get_atomic_clock_realtime;
 use nautilus_model::identifiers::ClientOrderId;
 use velo_command::{command::Command, protocol::ExchangeResult};
@@ -9,6 +12,8 @@ use velod::live_host::LiveNodeContext;
 #[derive(Default)]
 pub(super) struct MockPlans {
     pub start: Option<u64>,
+    pub sides: std::collections::HashMap<u64, &'static str>,
+    pub coins: std::collections::HashMap<u64, &'static str>,
     pub starts: std::collections::HashMap<u64, u64>,
     pub executed_by_id: std::collections::HashMap<u64, &'static str>,
     pub exits: Vec<Decimal>,
@@ -26,6 +31,7 @@ pub(super) struct MockPlans {
         tokio::sync::oneshot::Receiver<()>,
     )>,
     pub reduction: bool,
+    pub non_reducing_sell: bool,
     pub terminate_on_cancel: bool,
     pub rows_after_cancel: Option<Vec<(u64, &'static str)>>,
     pub rows: Option<Vec<(u64, &'static str)>>,
@@ -42,7 +48,7 @@ pub(super) fn history(state: &MockLiveState, user: &Value) -> Value {
     };
     let reduce = plans.reduction;
     let rows = plans.rows.as_deref().unwrap_or(&[(42, "activated")]);
-    let (side, size) = if reduce {
+    let (side, size) = if reduce || plans.non_reducing_sell {
         ("A", "0.006")
     } else {
         ("B", "0.002")
@@ -50,6 +56,7 @@ pub(super) fn history(state: &MockLiveState, user: &Value) -> Value {
     Value::Array(
         rows.iter()
             .map(|&(id, status)| {
+                let side = plans.sides.get(&id).copied().unwrap_or(side);
                 let start = plans.starts.get(&id).copied().unwrap_or(start);
                 let executed = plans
                     .executed_by_id
@@ -57,12 +64,16 @@ pub(super) fn history(state: &MockLiveState, user: &Value) -> Value {
                     .copied()
                     .or(plans.executed)
                     .unwrap_or("0");
-                json!({
+                let mut event = json!({
                     "twapId":id,"time":start/1000,"status":{"status":status},
                     "state":{"user":user,"coin":"BTC","side":side,"sz":size,
                         "executedSz":executed,"executedNtl":"0",
                         "reduceOnly":reduce,"minutes":5,"randomize":false,"timestamp":start}
-                })
+                });
+                if let Some(coin) = plans.coins.get(&id) {
+                    event["state"]["coin"] = json!(coin);
+                }
+                event
             })
             .collect(),
     )
@@ -533,6 +544,7 @@ fn cancel_only_evidence(interleaved: bool) {
             for _ in 0..2 {
                 ctx.reconcile_account_recovery().await.unwrap();
                 verify();
+                assert!(gate.reconcile_blocking());
             }
             let err = other
                 .execute_manual_command(&place, None)
