@@ -310,12 +310,16 @@ pub(super) fn before_yield(gate: &VeloRiskGuard) {
 }
 
 fn offline(path: &std::path::Path) -> LiveNodeHost {
+    offline_with_path(Some(path))
+}
+
+fn offline_with_path(path: Option<&std::path::Path>) -> LiveNodeHost {
     LiveNodeHost::build_offline_live_for_test(
         TraderId::from("TRADER-TEST"),
         HyperliquidAdapter::venue_id(),
         AccountId::from("HYPERLIQUID-001"),
         false,
-        Some(path),
+        path,
         None,
         None,
         false,
@@ -492,4 +496,183 @@ fn cancel_after_clean_authorization() {
 #[cfg(debug_assertions)]
 fn total_checkpoint_budget() {
     clean_barrier(false);
+}
+
+#[cfg(debug_assertions)]
+#[derive(Clone, Copy, PartialEq)]
+enum CommitCase {
+    Persist,
+    Directory,
+    ReplaceError,
+    LateFailure,
+}
+
+#[cfg(debug_assertions)]
+fn abandoned_commit(case: CommitCase) {
+    use std::sync::{Arc, Mutex, mpsc};
+    use tokio::runtime::Builder;
+    use velo_command::{
+        ipc::{Endpoint, LocalListener},
+        protocol::Environment,
+    };
+
+    let _guard = crate::live_host::LIVE_NODE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(RiskConfigStore::new(dir.path().join("risk.json")));
+    let path = store.checkpoint_path();
+    let rt = Builder::new_current_thread().enable_all().build().unwrap();
+    let endpoint = Endpoint::with_namespace(
+        Environment::Paper,
+        &format!("finalize-{}", std::process::id()),
+    )
+    .unwrap();
+    let listener = {
+        let _entered = rt.enter();
+        LocalListener::bind(&endpoint).unwrap()
+    };
+    let mut service = VeloRiskGuard::own_checkpoint_writers(rt, listener);
+    let (rt, _) = service.parts();
+    // The offline builder cannot open stores inside Tokio. Install the
+    // service's registered gate before starting the actual hosted supervisor.
+    let disk = store.clone();
+    let gate = rt
+        .block_on(rt.spawn_blocking(move || VeloRiskGuard::with_store(disk, None)))
+        .unwrap()
+        .unwrap();
+    gate.on_equity_update(100.into());
+    let mut host = offline_with_path(None);
+    host.ctx.execution.risk_gate = gate.clone();
+    let local = LocalSet::new();
+    let (release, wait) = mpsc::channel();
+    let (entered, reached) = tokio::sync::oneshot::channel();
+    let hook = Mutex::new(Some((entered, wait)));
+    let point = if case == CommitCase::Directory {
+        "clean-replaced"
+    } else {
+        "clean-persist"
+    };
+    let target = path.clone();
+    gate.on_persistence_for_test(move |p| {
+        if p == point {
+            if case == CommitCase::ReplaceError {
+                // Force a real persist error after staging, retaining dirty.
+                std::fs::rename(&target, target.with_extension("old")).unwrap();
+                std::fs::create_dir(&target).unwrap();
+            }
+            let (entered, wait) = hook.lock().unwrap().take().unwrap();
+            entered.send(std::thread::current().id()).unwrap();
+            wait.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+    });
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let phase = local.block_on(rt, async {
+        let (ctx, mut hosted) = host.spawn_hosted(Some(tx));
+        hosted
+            .wait_until_ready(&ctx, Duration::from_secs(5))
+            .await
+            .unwrap();
+        hosted.arm_unexpected_exit();
+        let phase = hosted.phase.clone();
+        let request = tokio::task::spawn_local(hosted.stop_and_dispose());
+        assert_ne!(reached.await.unwrap(), std::thread::current().id());
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        if matches!(case, CommitCase::ReplaceError | CommitCase::LateFailure) {
+            gate.mark_abnormal_exit();
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(31)).await;
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            gate.finish_live_session(true, Duration::from_secs(1))
+                .await
+                .is_err()
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+        assert!(phase.get() == HostPhase::Serving);
+        phase
+    });
+    // Only the service owner can now drive this LocalSet. The other runtime
+    // probes the same endpoint before unblocking the publisher.
+    let (start, drive) = mpsc::channel();
+    local.spawn_local(async move {
+        start.send(()).unwrap();
+    });
+    let probe = std::thread::spawn(move || {
+        let rt = Builder::new_current_thread().enable_all().build().unwrap();
+        let _entered = rt.enter();
+        drive.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(LocalListener::bind(&endpoint).is_err());
+        release.send(()).unwrap();
+        endpoint
+    });
+    let result = service.shutdown_with_local_set(local);
+    let endpoint = probe.join().unwrap();
+    let probe_rt = Builder::new_current_thread().enable_all().build().unwrap();
+    let _rebound = {
+        let _entered = probe_rt.enter();
+        LocalListener::bind(&endpoint).unwrap()
+    };
+    if matches!(case, CommitCase::ReplaceError | CommitCase::LateFailure) {
+        let message = result.unwrap_err().message;
+        assert!(
+            message.contains("Service failure")
+                && message.contains("deadline")
+                && message.contains(&path.display().to_string()),
+            "{message}"
+        );
+        if case == CommitCase::ReplaceError {
+            assert!(
+                message.contains("not replaced") && message.contains("persist"),
+                "{message}"
+            );
+            std::fs::remove_dir(&path).unwrap();
+            std::fs::rename(path.with_extension("old"), &path).unwrap();
+        } else {
+            assert!(message.contains("replaced"));
+        }
+        assert!(phase.get() == HostPhase::Failed);
+        assert_eq!(rx.try_recv().unwrap().unwrap_err().to_string(), message);
+    } else {
+        result.unwrap();
+        assert!(phase.get() == HostPhase::Stopped);
+    }
+    assert!(matches!(
+        rx.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+    ));
+    assert_eq!(
+        store.load_checkpoint().unwrap().unwrap().clean_shutdown,
+        case != CommitCase::ReplaceError
+    );
+    assert_eq!(
+        VeloRiskGuard::with_store(store, None).unwrap().is_paused(),
+        case == CommitCase::ReplaceError
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn owner_collects_after_cancel_during_persist() {
+    abandoned_commit(CommitCase::Persist);
+}
+#[cfg(debug_assertions)]
+#[test]
+fn owner_collects_after_cancel_during_directory_sync() {
+    abandoned_commit(CommitCase::Directory);
+}
+#[cfg(debug_assertions)]
+#[test]
+fn owner_preserves_replacement_error_and_late_failure() {
+    abandoned_commit(CommitCase::ReplaceError);
+}
+#[cfg(debug_assertions)]
+#[test]
+fn owner_reports_failure_after_authorization() {
+    abandoned_commit(CommitCase::LateFailure);
 }

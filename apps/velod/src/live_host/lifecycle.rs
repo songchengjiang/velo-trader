@@ -657,6 +657,23 @@ impl Drop for ExitSentinel {
     }
 }
 
+// The request owns cancellation before commit. After commit the terminal
+// observer and its sentinel belong to the service, even on requester abort.
+struct StopWait {
+    gate: VeloRiskGuard,
+    cancel: Option<tokio::task::AbortHandle>,
+}
+
+impl Drop for StopWait {
+    fn drop(&mut self) {
+        if let Some(task) = self.cancel.take()
+            && self.gate.cancel_live_stop()
+        {
+            task.abort();
+        }
+    }
+}
+
 pub struct HostedLiveNode {
     stop_handle: LiveNodeHandle,
     gate: VeloRiskGuard,
@@ -720,18 +737,27 @@ impl HostedLiveNode {
         let result = task.await;
         self.node_task = None;
         let mut exit = result.map_err(|e| anyhow::anyhow!("LiveNode supervisor failed: {e}"))??;
-        // Keep both the sentinel and clean publication in the stop caller.
-        // Cancellation drops this future and cannot leave an authorized job.
-        if let Err(err) = self
-            .gate
-            .finish_live_session(true, deadline.saturating_duration_since(Instant::now()))
-            .await
-        {
-            exit.fail(&err.message);
-            anyhow::bail!("{}", err.message);
-        }
-        exit.phase.set(HostPhase::Stopped);
-        Ok(())
+        let observer = self.gate.live_stop_observer();
+        let terminal = tokio::task::spawn_local(async move {
+            let _observer = observer;
+            if let Err(err) = exit
+                .gate
+                .finish_live_session(true, deadline.saturating_duration_since(Instant::now()))
+                .await
+            {
+                exit.fail(&err.message);
+                anyhow::bail!("{}", err.message);
+            }
+            exit.phase.set(HostPhase::Stopped);
+            Ok(())
+        });
+        let mut wait = StopWait {
+            gate: self.gate.clone(),
+            cancel: Some(terminal.abort_handle()),
+        };
+        let result = terminal.await;
+        wait.cancel = None;
+        result.map_err(|err| anyhow::anyhow!("LiveNode finalizer failed: {err}"))?
     }
 }
 

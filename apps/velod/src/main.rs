@@ -685,11 +685,16 @@ fn run(args: Args) -> Result<(), RunError> {
         .await
     }));
 
-    drop(local_set);
-    let drained = writers
-        .shutdown()
-        .map_err(|err| RunError::Execution(args.environment, err.message.into()));
-    let result = result.and(drained);
+    // Keep the LocalSet and exclusive endpoint through any irreversible
+    // publication, including one whose original stop request disappeared.
+    let result = match (result, writers.shutdown_with_local_set(local_set)) {
+        (result, Ok(())) => result,
+        (Ok(()), Err(err)) => Err(RunError::Execution(args.environment, err.message.into())),
+        (Err(first), Err(err)) => Err(RunError::Execution(
+            args.environment,
+            format!("{first}. Risk shutdown also failed: {}", err.message).into(),
+        )),
+    };
     let output = reporter.finish(result.is_ok()).map_err(RunError::Status);
     result.and(output)
 }

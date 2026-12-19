@@ -82,14 +82,60 @@ enum Request {
 pub(super) struct RiskWriter {
     tx: SyncSender<Request>,
     task: WriterSlot,
-    abnormal_exit: AtomicBool,
+    publication: Arc<Mutex<Publication>>,
+}
+
+#[derive(Default, PartialEq)]
+enum Decision {
+    #[default]
+    Pending,
+    Revoked,
+    Publishing,
+}
+
+// The critical section covers only the decision, never staging, replacement,
+// directory sync, temp-file cleanup, or a join. Publishing is irreversible.
+#[derive(Default)]
+struct Publication {
+    decision: Decision,
+    job: Option<tokio::task::JoinHandle<WriteResult>>,
+    observer: Option<tokio::sync::oneshot::Receiver<()>>,
+    acknowledged: bool,
+    abandoned: bool,
+    late_failure: bool,
+}
+
+impl Publication {
+    fn revoke(&mut self) -> bool {
+        if self.decision == Decision::Publishing {
+            return false;
+        }
+        self.decision = Decision::Revoked;
+        true
+    }
+}
+
+struct CancelWait<'a>(Option<&'a Mutex<Publication>>);
+
+impl Drop for CancelWait<'_> {
+    fn drop(&mut self) {
+        if let Some(publication) = self.0 {
+            publication.lock().unwrap().revoke();
+        }
+    }
 }
 
 // Register at creation, including inside a blocking startup loader that
 // fails before it can return a gate to the service. Tokio enters the same
 // runtime on its blocking workers. Independent runtimes never share a drain.
 type WriterSlot = Arc<Mutex<Option<WriterTask>>>;
-static SERVICE_WRITERS: LazyLock<Mutex<HashMap<Id, Vec<WriterSlot>>>> =
+#[derive(Clone)]
+struct RegisteredWriter {
+    slot: WriterSlot,
+    publication: Arc<Mutex<Publication>>,
+}
+
+static SERVICE_WRITERS: LazyLock<Mutex<HashMap<Id, Vec<RegisteredWriter>>>> =
     LazyLock::new(Mutex::default);
 
 struct WriterTask {
@@ -127,27 +173,67 @@ impl<T> CheckpointRuntime<T> {
     }
 
     pub fn shutdown(mut self) -> WriteResult {
-        self.drain()
+        self.drain(None)
     }
 
-    fn drain(&mut self) -> WriteResult {
+    /// Keep the live executor available to the terminal observer while
+    /// collecting any publication whose requester has disappeared.
+    pub fn shutdown_with_local_set(mut self, local: tokio::task::LocalSet) -> WriteResult {
+        self.drain(Some(local))
+    }
+
+    fn drain(&mut self, local: Option<tokio::task::LocalSet>) -> WriteResult {
         let Some(runtime) = self.runtime.take() else {
             return Ok(());
         };
         let handle = runtime.handle().clone();
-        // Started drains (including an authorized rename) finish first.
-        // Cancelled jobs never took the writer out of its slot.
+        let writers = SERVICE_WRITERS.lock().unwrap()[&handle.id()].clone();
+        // Seal every pending decision before waiting. Queued drains may
+        // depend on runtime cancellation, so only join committed jobs here.
+        let drive_observers = local.is_some();
+        let commits: Vec<_> = writers
+            .iter()
+            .filter_map(|writer| {
+                let mut state = writer.publication.lock().unwrap();
+                if state.revoke() {
+                    return None;
+                }
+                state
+                    .job
+                    .take()
+                    .map(|task| (writer, task, state.observer.take()))
+            })
+            .collect();
+        let collect = async {
+            let mut result = Ok(());
+            for (writer, task, observer) in commits {
+                let published = task.await.map_err(persist_failed).and_then(|r| r);
+                if drive_observers && let Some(observer) = observer {
+                    let _ = observer.await;
+                }
+                let state = writer.publication.lock().unwrap();
+                if state.abandoned || !state.acknowledged {
+                    result = merge_errors(result, published);
+                }
+            }
+            result
+        };
+        let mut result = match local {
+            Some(local) => local.block_on(&runtime, collect),
+            None => runtime.block_on(collect),
+        };
+        drop(writers);
+        // Also wait out revoked workers, including temporary file cleanup.
         drop(runtime);
         let writers = SERVICE_WRITERS
             .lock()
             .unwrap()
             .remove(&handle.id())
             .unwrap();
-        let mut result = Ok(());
-        for slot in writers {
-            let task = slot.lock().unwrap().take();
+        for writer in writers {
+            let task = writer.slot.lock().unwrap().take();
             if let Some(mut task) = task {
-                result = result.and(task.join().map(drop));
+                result = merge_errors(result, task.join().map(drop));
             }
         }
         result
@@ -156,7 +242,17 @@ impl<T> CheckpointRuntime<T> {
 
 impl<T> Drop for CheckpointRuntime<T> {
     fn drop(&mut self) {
-        let _ = self.drain();
+        let _ = self.drain(None);
+    }
+}
+
+fn merge_errors(first: WriteResult, second: WriteResult) -> WriteResult {
+    match (first, second) {
+        (Err(first), Err(second)) => Err(persist_failed(format!(
+            "{}; {}",
+            first.message, second.message
+        ))),
+        (first, second) => first.and(second),
     }
 }
 
@@ -236,15 +332,19 @@ impl RiskWriter {
             tx: tx.clone(),
             handle: Some(task),
         })));
+        let publication = Arc::new(Mutex::new(Publication::default()));
         if let Ok(runtime) = Handle::try_current()
             && let Some(writers) = SERVICE_WRITERS.lock().unwrap().get_mut(&runtime.id())
         {
-            writers.push(Arc::clone(&task));
+            writers.push(RegisteredWriter {
+                slot: task.clone(),
+                publication: publication.clone(),
+            });
         }
         Ok(Self {
             tx,
             task,
-            abnormal_exit: AtomicBool::new(false),
+            publication,
         })
     }
 }
@@ -349,11 +449,38 @@ impl VeloRiskGuard {
         Ok(())
     }
 
-    /// Latch a service failure before requesting an otherwise orderly node stop.
+    /// Latch a service failure using the same decision as the publisher.
     pub fn mark_abnormal_exit(&self) {
         if let Some(writer) = &self.writer {
-            writer.abnormal_exit.store(true, Ordering::Release);
+            let mut state = writer.publication.lock().unwrap();
+            if !state.revoke() {
+                state.late_failure = true;
+            }
         }
+    }
+
+    /// The stop requester disappeared. Once committed, its observer must
+    /// survive and the runtime owner must collect the actual outcome.
+    pub fn cancel_live_stop(&self) -> bool {
+        let Some(writer) = &self.writer else {
+            return true;
+        };
+        let mut state = writer.publication.lock().unwrap();
+        if state.revoke() {
+            return true;
+        }
+        state.abandoned = true;
+        false
+    }
+
+    /// The service drives the LocalSet until this sender is dropped by the
+    /// terminal observer, even when the stop request itself was cancelled.
+    pub fn live_stop_observer(&self) -> tokio::sync::oneshot::Sender<()> {
+        let (done, observer) = tokio::sync::oneshot::channel();
+        if let Some(writer) = &self.writer {
+            writer.publication.lock().unwrap().observer = Some(observer);
+        }
+        done
     }
 
     fn drain_writer(&self, normal_exit: bool) -> WriteResult<Option<CleanCheckpoint>> {
@@ -363,7 +490,7 @@ impl VeloRiskGuard {
         let _persist = self.persist_lock.lock().unwrap();
         let mut task = writer.task.lock().unwrap().take().ok_or_else(stopped)?;
         let state = task.join()?;
-        if normal_exit && !writer.abnormal_exit.load(Ordering::Acquire) {
+        if normal_exit && writer.publication.lock().unwrap().decision == Decision::Pending {
             return CleanCheckpoint::stage(store.checkpoint_path(), state).map(Some);
         }
         Ok(None)
@@ -378,8 +505,73 @@ impl VeloRiskGuard {
         Ok(())
     }
 
-    /// A detached blocking worker may drain and stage, never publish. The
-    /// owner alone commits the staged file in its final, non-yielding poll.
+    /// Neither the staged file nor its destructors cross the blocking
+    /// boundary. Linearize cancellation, abnormal exit and the authorization
+    /// deadline immediately before entering the irreversible operation.
+    fn publish_final(&self, normal_exit: bool, deadline: tokio::time::Instant) -> WriteResult {
+        let Some(checkpoint) = self.drain_writer(normal_exit)? else {
+            // A previously known failure requested a dirty drain. A veto
+            // arriving while a normal stop is queued must fail that stop.
+            if normal_exit {
+                return Err(persist_failed(
+                    "Clean checkpoint revoked before replacement",
+                ));
+            }
+            return Ok(());
+        };
+        let writer = self.writer.as_ref().unwrap();
+        #[cfg(debug_assertions)]
+        self.persistence_point("clean-ready");
+        let path = checkpoint.path.clone();
+        {
+            let mut state = writer.publication.lock().unwrap();
+            if state.decision != Decision::Pending {
+                return Err(persist_failed(
+                    "Clean checkpoint revoked before replacement",
+                ));
+            }
+            if tokio::time::Instant::now() >= deadline {
+                state.revoke();
+                return Err(checkpoint_timeout());
+            }
+            state.decision = Decision::Publishing;
+        }
+        #[cfg(debug_assertions)]
+        self.persistence_point("clean-persist");
+        let result = checkpoint.publish();
+        #[cfg(debug_assertions)]
+        if result.is_ok() {
+            self.persistence_point("clean-replaced");
+        }
+        let late = tokio::time::Instant::now() >= deadline;
+        let abnormal = writer.publication.lock().unwrap().late_failure;
+        let mut detail = match result {
+            Ok(()) if !late && !abnormal => return Ok(()),
+            Ok(()) => format!("Clean checkpoint {} replaced", path.display()),
+            Err(err)
+                if err
+                    .message
+                    .starts_with(&format!("Clean checkpoint {} replaced", path.display())) =>
+            {
+                err.message
+            }
+            Err(err) => format!(
+                "Clean checkpoint {} not replaced: {}",
+                path.display(),
+                err.message
+            ),
+        };
+        if late {
+            detail.push_str(". Publication completed after the shutdown deadline");
+        }
+        if abnormal {
+            detail.push_str(". Service failure during publication");
+        }
+        Err(persist_failed(detail))
+    }
+
+    /// A stop request can stop waiting before authorization. After it, even
+    /// timeout must wait for the actual replacement and directory-sync result.
     pub async fn finish_live_session(&self, normal_exit: bool, budget: Duration) -> WriteResult {
         let Some(writer) = &self.writer else {
             return Ok(());
@@ -387,36 +579,40 @@ impl VeloRiskGuard {
         let deadline = self
             .live_drain_deadline()
             .min(tokio::time::Instant::now() + budget);
+        let (send, mut receipt) = tokio::sync::oneshot::channel();
         let gate = self.clone();
-        let drain = tokio::task::spawn_blocking(move || {
-            let staged = gate.drain_writer(normal_exit)?;
-            #[cfg(debug_assertions)]
-            if staged.is_some() {
-                gate.persistence_point("clean-ready");
+        let mut cancel = {
+            let mut state = writer.publication.lock().unwrap();
+            if state.job.is_some() || state.decision == Decision::Publishing {
+                return Err(stopped());
             }
-            Ok::<_, CommandError>(staged)
-        });
-        // timeout_at can still return a completed task on a late first poll.
-        let staged = match tokio::time::timeout_at(deadline, drain).await {
-            Ok(result) if tokio::time::Instant::now() < deadline => {
-                result.map_err(persist_failed)??
-            }
-            _ => {
-                self.mark_abnormal_exit();
-                return Err(persist_failed("Timed out flushing risk checkpoint"));
-            }
+            let normal_exit = normal_exit && state.decision == Decision::Pending;
+            state.job = Some(tokio::task::spawn_blocking(move || {
+                let result = gate.publish_final(normal_exit, deadline);
+                let _ = send.send(result.clone());
+                result
+            }));
+            CancelWait(Some(&writer.publication))
         };
-        if let Some(checkpoint) = staged
-            && !writer.abnormal_exit.load(Ordering::Acquire)
-        {
-            #[cfg(debug_assertions)]
-            self.persistence_point("clean-persist");
-            checkpoint.publish()?;
-            #[cfg(debug_assertions)]
-            self.persistence_point("clean-replaced");
-        }
-        Ok(())
+        let result = tokio::select! {
+            biased;
+            () = tokio::time::sleep_until(deadline) => {
+                if writer.publication.lock().unwrap().revoke() {
+                    return Err(checkpoint_timeout());
+                }
+                receipt.await
+            }
+            result = &mut receipt => result,
+        };
+        cancel.0 = None;
+        let result = result.map_err(persist_failed)?;
+        writer.publication.lock().unwrap().acknowledged = true;
+        result
     }
+}
+
+fn checkpoint_timeout() -> CommandError {
+    persist_failed("Timed out flushing risk checkpoint before publication. File not replaced")
 }
 
 #[cfg(test)]

@@ -36,10 +36,12 @@ fn slow_publish(point: &'static str) {
     let active = busy.clone();
     // The releaser cannot depend on progress in the executor under test.
     let releaser = thread::spawn(move || {
-        started.recv_timeout(LIMIT).unwrap();
+        // Start the measured stall only once both sides reached the barrier.
+        // The independent watchdog still releases a blocked executor.
+        let _ = started.recv_timeout(LIMIT);
         thread::sleep(Duration::from_millis(540));
         active.store(false, Ordering::Release);
-        release.send(()).unwrap();
+        let _ = release.send(());
     });
     let barrier = Mutex::new(Some((entered, wait)));
     let active = busy.clone();
@@ -47,14 +49,15 @@ fn slow_publish(point: &'static str) {
         if p == point {
             let (entered, wait) = barrier.lock().unwrap().take().unwrap();
             active.store(true, Ordering::Release);
-            entered
-                .send((thread::current().id(), Instant::now()))
-                .unwrap();
-            start.send(()).unwrap();
-            wait.recv_timeout(LIMIT).unwrap();
+            entered.send(thread::current().id()).unwrap();
+            wait.recv_timeout(LIMIT * 2).unwrap();
         }
     });
     let (worker, ticks, timer, elapsed, result) = LocalSet::new().block_on(rt, async {
+        // Isolate the publication budget from time waiting for a blocking
+        // thread or for staging under machine load. Keep the clock stationary
+        // until the publisher is inside the irreversible operation.
+        tokio::time::pause();
         let work = tokio::task::spawn_local(async move {
             let at = Instant::now();
             let result = gate
@@ -62,20 +65,32 @@ fn slow_publish(point: &'static str) {
                 .await;
             (at.elapsed(), result)
         });
-        let (worker, start) = reached.await.unwrap();
-        let mut ticks = 0;
+        tokio::pin!(reached);
+        let worker = loop {
+            tokio::select! {
+                biased;
+                worker = &mut reached => break worker.unwrap(),
+                () = tokio::task::yield_now() => {}
+            }
+        };
+        tokio::time::resume();
         let mut heartbeat = tokio::time::interval(Duration::from_millis(7));
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let timer = tokio::time::sleep_until((start + Duration::from_millis(125)).into());
+        heartbeat.tick().await;
+        assert!(busy.load(Ordering::Acquire));
+        let mut ticks = 0;
+        let start_time = Instant::now();
+        start.send(()).unwrap();
+        let timer = tokio::time::sleep(Duration::from_millis(125));
         tokio::pin!(timer);
         loop {
             tokio::select! {
                 biased;
-                () = &mut timer => break,
                 _ = heartbeat.tick() => ticks += usize::from(busy.load(Ordering::Acquire)),
+                () = &mut timer => break,
             }
         }
-        let timer = start.elapsed();
+        let timer = start_time.elapsed();
         let (elapsed, result) = work.await.unwrap();
         (worker, ticks, timer, elapsed, result)
     });
@@ -105,4 +120,103 @@ fn slow_persist() {
 #[test]
 fn slow_directory_callback() {
     slow_publish("clean-replaced");
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Veto {
+    Cancel,
+    Abnormal,
+    Deadline,
+}
+
+fn before_authorization(queued: bool, veto: Veto) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(RiskConfigStore::new(dir.path().join("risk.json")));
+    let rt = Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    let mut service = VeloRiskGuard::own_checkpoint_writers(rt, ());
+    let (rt, _) = service.parts();
+    let disk = store.clone();
+    let gate = rt
+        .block_on(rt.spawn_blocking(move || VeloRiskGuard::with_store(disk, None)))
+        .unwrap()
+        .unwrap();
+    gate.on_equity_update(100.into());
+    let (entered, reached) = oneshot::channel();
+    let (release, wait) = mpsc::channel();
+    let barrier = Mutex::new(Some((entered, wait)));
+    let hold = move || {
+        let (entered, wait) = barrier.lock().unwrap().take().unwrap();
+        entered.send(thread::current().id()).unwrap();
+        wait.recv_timeout(LIMIT).unwrap();
+    };
+    LocalSet::new().block_on(rt, async {
+        let mut reached = Some(reached);
+        if queued {
+            rt.spawn_blocking(hold);
+            assert_ne!(
+                thread::current().id(),
+                reached.take().unwrap().await.unwrap()
+            );
+        } else {
+            gate.on_persistence_for_test(move |point| {
+                if point == "clean-ready" {
+                    hold();
+                }
+            });
+        }
+        let mut stop = Box::pin(gate.finish_live_session(true, LIMIT));
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(stop.as_mut().poll(cx).is_pending()))
+                .await
+        );
+        if let Some(reached) = reached {
+            assert_ne!(thread::current().id(), reached.await.unwrap());
+        }
+        match veto {
+            Veto::Cancel => drop(stop),
+            Veto::Abnormal => {
+                gate.mark_abnormal_exit();
+                release.send(()).unwrap();
+                assert!(stop.await.unwrap_err().message.contains("revoked"));
+                return;
+            }
+            Veto::Deadline => {
+                tokio::time::pause();
+                // Advance past the timer wheel's millisecond rounding even
+                // if the blocking pool is full and cannot auto-advance.
+                tokio::time::advance(LIMIT + Duration::from_millis(2)).await;
+                assert!(stop.await.unwrap_err().message.contains("not replaced"));
+            }
+        }
+        release.send(()).unwrap();
+    });
+    service.shutdown().unwrap();
+    assert!(
+        !store.load_checkpoint().unwrap().unwrap().clean_shutdown,
+        "{veto:?}"
+    );
+    assert_eq!(
+        std::fs::read_dir(dir.path()).unwrap().count(),
+        1,
+        "staged file leaked"
+    );
+    assert!(VeloRiskGuard::with_store(store, None).unwrap().is_paused());
+}
+
+#[test]
+fn queued_workers_cannot_publish_after_veto() {
+    for veto in [Veto::Cancel, Veto::Abnormal, Veto::Deadline] {
+        before_authorization(true, veto);
+    }
+}
+
+#[test]
+fn staged_workers_cannot_publish_after_veto() {
+    for veto in [Veto::Cancel, Veto::Abnormal, Veto::Deadline] {
+        before_authorization(false, veto);
+    }
 }
