@@ -623,6 +623,15 @@ fn adapter_and_credentials_store_isolate_environments_and_default_dms() {
         "HYPERLIQUID_TESTNET_PK=test-pk\nHYPERLIQUID_ACCOUNT_ADDRESS=0xtest\n",
     )
     .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            tmp.path().join(".env"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
     let mut store = CredentialsStore::with_base_dir(tmp.path());
     store.insert(
         *HYPERLIQUID_VENUE,

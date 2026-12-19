@@ -453,16 +453,20 @@ fn execute_run(
         })
         .transpose()
         .map_err(|e| e.to_string())?;
+    let instances = dataset
+        .as_ref()
+        .map_or(args.strategies.len(), |ds| ds.bindings.len());
+    let Some((cpu, mut engine_memory)) = workers.run_engine(
+        crate::budget::lane_bytes(instances, args.chunk_frames),
+        &stop_flag,
+    )?
+    else {
+        return Ok(130);
+    };
     let decoder_memory = workers.memory.decoder(
         args.chunk_frames,
         dataset.as_ref().map_or(1, Dataset::source_count),
     )?;
-    let instances = dataset
-        .as_ref()
-        .map_or(args.strategies.len(), |ds| ds.bindings.len());
-    let mut engine_memory = workers
-        .memory
-        .reserve(crate::budget::lane_bytes(instances, args.chunk_frames))?;
     let raw_params = parse_raw_params(&args.params)?;
     if !raw_params.is_empty() && args.strategies.len() > 1 {
         return Err("--param overrides are only supported for single-strategy runs; specify a single --strategy".to_owned());
@@ -693,6 +697,7 @@ fn execute_run(
             + snapshot.positions.capacity()
                 * size_of::<nautilus_model::reports::PositionStatusReport>(),
     )?;
+    drop(cpu);
     // A cancellation racing normal settlement intentionally has no snapshot.
     let has_partial = final_status.summary.is_some();
     let summary = final_status.summary.unwrap_or(snapshot.summary);

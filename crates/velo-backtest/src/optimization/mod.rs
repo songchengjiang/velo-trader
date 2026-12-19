@@ -162,12 +162,13 @@ fn positive_usize(s: &str) -> Result<usize, &'static str> {
         .filter(|&v| v > 0)
         .ok_or("Enter a positive integer")
 }
-/// Each admitted run/opt already has one worker. Only surplus lanes are shared.
-/// Never wait on the IPC runtime, or acquire a partial set while waiting for more.
+/// Job slots admit requests. Every running engine must also lease a lane.
+/// Only block job threads, never the IPC runtime or a partial set of lanes.
 pub struct WorkerBudget {
     job_slots: usize,
-    surplus: tokio::sync::Semaphore,
+    lanes: tokio::sync::Semaphore,
     ceiling: usize,
+    auto_ceiling: usize,
     pub(crate) memory: Arc<HostMemory>,
     cache: crate::window_cache::WindowCache,
 }
@@ -181,13 +182,14 @@ impl WorkerBudget {
         // Leave one CPU for realtime work even on small hosts when possible.
         let capacity = cpus.saturating_sub(1).max(1);
         let job_slots = capacity.min(max_jobs.max(1));
-        let extra = (capacity - job_slots).min(30);
+        let ceiling = capacity.min(31);
         Self {
             job_slots,
             memory,
             cache: Default::default(),
-            surplus: tokio::sync::Semaphore::new(extra),
-            ceiling: extra + 1,
+            lanes: tokio::sync::Semaphore::new(ceiling),
+            ceiling,
+            auto_ceiling: capacity.saturating_sub(job_slots - 1).max(1),
         }
     }
     pub fn job_slots(&self) -> usize {
@@ -203,14 +205,17 @@ impl WorkerBudget {
         &self,
         requested: Option<usize>,
         trials: usize,
-        stop: &AtomicBool,
+        mut stopped: impl FnMut() -> bool,
     ) -> Result<Option<tokio::sync::SemaphorePermit<'_>>, String> {
         self.validate_jobs(requested)?;
-        while !stop.load(AtomicOrdering::Acquire) {
-            let lanes = requested
-                .unwrap_or_else(|| self.surplus.available_permits() + 1)
+        while !stopped() {
+            // Only explicit requests can borrow lanes set aside for later jobs.
+            let want = requested
+                .unwrap_or_else(|| self.lanes.available_permits().min(self.auto_ceiling))
                 .min(trials.max(1));
-            if let Ok(lease) = self.surplus.try_acquire_many((lanes - 1) as u32) {
+            if want > 0
+                && let Ok(lease) = self.lanes.try_acquire_many(want as u32)
+            {
                 return Ok(Some(lease));
             }
             thread::sleep(std::time::Duration::from_millis(10));
@@ -218,6 +223,8 @@ impl WorkerBudget {
         Ok(None)
     }
 
+    // Both run and opt wait for CPU first. Memory reservations never wait,
+    // so failure releases the whole CPU lease before retry or return.
     fn engines(
         &self,
         requested: Option<usize>,
@@ -229,11 +236,13 @@ impl WorkerBudget {
             if requested.is_none() {
                 trials = trials.min(self.memory.free() / lane);
             }
-            let Some(cpu) = self.lease(requested, trials, stop)? else {
+            let Some(cpu) = self.lease(requested, trials, || stop.load(AtomicOrdering::Acquire))?
+            else {
                 return Ok(None);
             };
-            let jobs = cpu.num_permits() + 1;
+            let jobs = cpu.num_permits();
             match self.memory.reserve(lane.saturating_mul(jobs)) {
+                Ok(_) if stop.load(AtomicOrdering::Acquire) => return Ok(None),
                 Ok(memory) => return Ok(Some((cpu, memory))),
                 // A competing reservation can invalidate the free-space sample.
                 // Return these permits before retrying with fewer automatic lanes.
@@ -241,6 +250,14 @@ impl WorkerBudget {
                 Err(e) => return Err(e),
             }
         }
+    }
+
+    pub(crate) fn run_engine(
+        &self,
+        lane: usize,
+        stop: &AtomicBool,
+    ) -> Result<Option<(tokio::sync::SemaphorePermit<'_>, MemoryLease)>, String> {
+        self.engines(Some(1), 1, lane, stop)
     }
 
     // Only a running phase owns engine capacity. In particular the holdout
@@ -256,7 +273,7 @@ impl WorkerBudget {
         let Some((cpu, _memory)) = self.engines(requested, trials, lane, stop)? else {
             return Ok(None);
         };
-        let jobs = cpu.num_permits() + 1;
+        let jobs = cpu.num_permits();
         thread::scope(|scope| {
             for _ in 0..jobs {
                 scope.spawn(&run);
@@ -1836,16 +1853,16 @@ mod tests {
         let pool = WorkerBudget::new(12, 2, HostMemory::new(300));
         assert_eq!(pool.job_slots(), 2);
         let stop = AtomicBool::new(false);
-        let run = pool.memory.reserve(100).unwrap();
+        let run = pool.run_engine(100, &stop).unwrap().unwrap();
         assert!(pool.engines(Some(3), 8, 100, &stop).is_err());
         assert!(pool.engines(None, 8, usize::MAX, &stop).is_err());
-        assert_eq!(pool.surplus.available_permits(), 9);
+        assert_eq!(pool.lanes.available_permits(), 10);
         assert_eq!(pool.memory.free(), 200);
         let (cpu, opt) = pool.engines(None, 8, 100, &stop).unwrap().unwrap();
-        assert_eq!(cpu.num_permits(), 1);
+        assert_eq!(cpu.num_permits(), 2);
         assert_eq!(pool.memory.free(), 0);
         drop((cpu, opt, run));
-        assert_eq!(pool.surplus.available_permits(), 9);
+        assert_eq!(pool.lanes.available_permits(), 11);
         assert_eq!(pool.memory.free(), 300);
     }
 
@@ -1860,7 +1877,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(train, Some(2));
-        assert_eq!(pool.surplus.available_permits(), 9);
+        assert_eq!(pool.lanes.available_permits(), 11);
         let decoder = pool.memory.decoder(DEFAULT_CHUNK_FRAMES, 1).unwrap();
         drop(decoder);
         let holdout = pool
@@ -1923,21 +1940,84 @@ mod tests {
     fn optimizer_shares_spare_workers_and_releases_on_cancel() {
         let pool = WorkerBudget::new(12, 2, HostMemory::new(1024));
         let stop = AtomicBool::new(false);
-        let a = pool.lease(None, 20, &stop).unwrap().unwrap();
-        assert_eq!(a.num_permits(), 9);
-        let b = pool.lease(None, 10, &stop).unwrap().unwrap();
-        assert_eq!(b.num_permits(), 0);
-        assert!(pool.lease(Some(11), 20, &stop).is_err());
+        let stopped = || stop.load(AtomicOrdering::Acquire);
+        let a = pool.lease(None, 20, stopped).unwrap().unwrap();
+        assert_eq!(a.num_permits(), 10);
+        let b = pool.lease(None, 10, stopped).unwrap().unwrap();
+        assert_eq!(b.num_permits(), 1);
+        assert!(pool.lease(Some(12), 20, stopped).is_err());
         stop.store(true, AtomicOrdering::Release);
-        assert!(pool.lease(Some(2), 20, &stop).unwrap().is_none());
+        assert!(pool.lease(Some(2), 20, stopped).unwrap().is_none());
         drop(a);
         stop.store(false, AtomicOrdering::Release);
-        let c = pool.lease(None, 3, &stop).unwrap().unwrap();
-        assert_eq!(c.num_permits(), 2);
+        let c = pool.lease(None, 3, stopped).unwrap().unwrap();
+        assert_eq!(c.num_permits(), 3);
         assert_eq!(
-            pool.lease(None, 20, &stop).unwrap().unwrap().num_permits(),
+            pool.lease(None, 20, stopped)
+                .unwrap()
+                .unwrap()
+                .num_permits(),
             7
         );
+    }
+
+    #[test]
+    fn explicit_jobs_can_borrow_idle_slots_but_never_the_realtime_core() {
+        for (cpus, ceiling) in [(1, 1), (2, 1), (3, 2), (4, 3), (12, 11), (64, 31)] {
+            let pool = WorkerBudget::new(cpus, 2, HostMemory::new(1024));
+            assert_eq!(pool.job_slots(), ceiling.min(2));
+            assert_eq!(pool.ceiling, ceiling);
+            assert!(pool.validate_jobs(Some(0)).is_err());
+            assert!(pool.validate_jobs(Some(ceiling + 1)).is_err());
+            let all = pool.lease(Some(ceiling), 40, || false).unwrap().unwrap();
+            assert_eq!(all.num_permits(), ceiling);
+            assert_eq!(pool.lanes.available_permits(), 0);
+        }
+    }
+
+    #[test]
+    fn three_cpus_leave_one_lane_for_a_later_automatic_job() {
+        let pool = WorkerBudget::new(3, 2, HostMemory::new(300));
+        let stop = AtomicBool::new(false);
+        let first = pool.engines(None, 20, 100, &stop).unwrap().unwrap();
+        assert_eq!(first.0.num_permits(), 1);
+        let second = pool.engines(None, 20, 100, &stop).unwrap().unwrap();
+        assert_eq!(second.0.num_permits(), 1);
+        assert_eq!(pool.lanes.available_permits(), 0);
+        assert_eq!(pool.memory.free(), 100);
+        drop((first, second));
+        assert_eq!(pool.lanes.available_permits(), 2);
+    }
+
+    #[test]
+    fn run_blocks_two_lane_opt_without_a_partial_lease_and_waiters_can_cancel() {
+        let pool = WorkerBudget::new(3, 2, HostMemory::new(300));
+        let stop = AtomicBool::new(false);
+        let run = pool.run_engine(100, &stop).unwrap().unwrap();
+        // Cancel on the second poll, after a failed acquisition, without a timer race.
+        let cancel_wait = |jobs, available| {
+            let mut polls = 0;
+            let lease = pool
+                .lease(jobs, 8, || {
+                    polls += 1;
+                    assert_eq!(pool.lanes.available_permits(), available);
+                    polls == 2
+                })
+                .unwrap();
+            assert!(lease.is_none());
+            assert_eq!(polls, 2);
+        };
+        cancel_wait(Some(2), 1);
+        assert_eq!(pool.memory.free(), 200);
+        drop(run);
+        let opt = pool.engines(Some(2), 8, 100, &stop).unwrap().unwrap();
+        assert_eq!(opt.0.num_permits(), 2);
+        cancel_wait(None, 0);
+        cancel_wait(Some(1), 0);
+        assert_eq!(pool.memory.free(), 100);
+        drop(opt);
+        assert_eq!(pool.lanes.available_permits(), 2);
+        assert_eq!(pool.memory.free(), 300);
     }
     fn mk_metrics(
         pnl: &str,

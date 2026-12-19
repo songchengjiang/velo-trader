@@ -11,6 +11,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub use crate::allocator::DEFAULT_HOST_BUFFER_BYTES;
+
 pub const DEFAULT_BUFFER_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_HEAP_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_OOM_HEADROOM_BYTES: usize = 8 * 1024 * 1024;

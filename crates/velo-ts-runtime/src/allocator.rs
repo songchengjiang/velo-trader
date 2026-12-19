@@ -17,6 +17,8 @@ use std::{
 const TRADE_BUFFER_BYTES: usize = 64 * 1024;
 // deno_core 0.371.0, 01_core.js:446, callSiteRetBuf = new Uint32Array(2).
 const CALL_SITE_BYTES: usize = 2 * size_of::<u32>();
+/// Fixed backing stores allocated in addition to the strategy's buffer limit.
+pub const DEFAULT_HOST_BUFFER_BYTES: usize = TRADE_BUFFER_BYTES + CALL_SITE_BYTES;
 // JSTypedArray::GetBuffer may fatally materialize an on-heap array. The
 // pinned rusty_v8 build already puts every nonempty array off heap.
 const _: () = assert!(v8::TYPED_ARRAY_MAX_SIZE_IN_HEAP == 0);
@@ -30,7 +32,7 @@ pub(crate) struct BufferBudget {
 impl BufferBudget {
     pub(crate) fn new(strategy_bytes: usize) -> Arc<Self> {
         Arc::new(Self {
-            limit: strategy_bytes.saturating_add(TRADE_BUFFER_BYTES + CALL_SITE_BYTES),
+            limit: strategy_bytes.saturating_add(DEFAULT_HOST_BUFFER_BYTES),
             used: AtomicUsize::new(0),
             oom: AtomicBool::new(false),
         })

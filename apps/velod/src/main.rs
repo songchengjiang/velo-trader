@@ -14,7 +14,7 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 use thiserror::Error;
 use tokio::{
-    runtime::Builder,
+    runtime::{Builder, Runtime},
     sync::{mpsc, oneshot},
     task::LocalSet,
 };
@@ -29,7 +29,7 @@ use velo_storage::{AuditLog, RiskConfigStore};
 use velo_venues::{
     AccountProfile, BookFeedMode, CredentialsStore, DEFAULT_DMS_TIMEOUT_SECS,
     DEFAULT_WS_ACTION_LIMIT, HyperliquidAdapter, HyperliquidLiveOptions, MAX_WS_ACTION_LIMIT,
-    MIN_DMS_TIMEOUT_SECS, VenueEnvironment,
+    MIN_DMS_TIMEOUT_SECS, VenueCredentials, VenueEnvironment,
 };
 use velod::{
     Environment, Service, ServiceError,
@@ -434,6 +434,60 @@ fn main() -> ExitCode {
     }
 }
 
+#[derive(Default)]
+struct LiveStartup {
+    testnet_http_url: Option<String>,
+    testnet_ws_url: Option<String>,
+    credentials: Option<VenueCredentials>,
+    risk_config_store: Option<RiskConfigStore>,
+    service_audit: Option<AuditLog>,
+}
+
+// Called synchronously under the exclusive IPC binding, before starting the
+// local executor. A rejected configuration must never open the audit file.
+fn prepare_live_startup(
+    environment: Environment,
+    live_env: Option<VenueEnvironment>,
+    live_exec: bool,
+) -> Result<LiveStartup, RunError> {
+    let Some(env) = live_env else {
+        return Ok(LiveStartup::default());
+    };
+    let mut startup = LiveStartup::default();
+    if environment == Environment::Testnet {
+        startup.testnet_http_url = resolve_testnet_override_url("VELO_TESTNET_HTTP_URL", "http")?;
+        startup.testnet_ws_url = resolve_testnet_override_url("VELO_TESTNET_WS_URL", "ws")?;
+    }
+    if velo_venues::HYPERLIQUID_LOOPBACK_ONLY
+        && (startup.testnet_http_url.is_none() || startup.testnet_ws_url.is_none())
+    {
+        return Err(RunError::Execution(
+            environment,
+            "This CI build only accepts loopback exchange endpoints. For online use, rebuild velod without VELO_CI_LOOPBACK_ONLY.".into(),
+        ));
+    }
+    if live_exec {
+        startup.credentials = Some(
+            CredentialsStore::new()
+                .load(
+                    HyperliquidAdapter::venue_id(),
+                    env,
+                    &AccountProfile::default(),
+                )
+                .map_err(|e| RunError::Execution(environment, e.into()))?,
+        );
+        startup.risk_config_store = Some(
+            RiskConfigStore::for_environment(environment)
+                .map_err(|e| RunError::Execution(environment, e.into()))?,
+        );
+        startup.service_audit = Some(
+            AuditLog::for_environment(environment)
+                .map_err(|e| RunError::Execution(environment, e.into()))?,
+        );
+    }
+    Ok(startup)
+}
+
 fn run(args: Args) -> Result<(), RunError> {
     if args.environment == Environment::Backtest {
         return backtest_service::run(args.idle_timeout_secs).map_err(RunError::IpcSetup);
@@ -502,6 +556,17 @@ fn run(args: Args) -> Result<(), RunError> {
         )
         .map_err(RunError::IpcSetup)?
     };
+    let LiveStartup {
+        testnet_http_url,
+        testnet_ws_url,
+        credentials,
+        risk_config_store,
+        service_audit,
+    } = prepare_live_startup(
+        args.environment,
+        live_env.filter(|_| !args.offline),
+        live_exec,
+    )?;
     let service = Service::start(args.environment)?;
     let stdin_eof = args
         .shutdown_on_stdin_eof
@@ -511,12 +576,7 @@ fn run(args: Args) -> Result<(), RunError> {
     let reporter = Reporter::start().map_err(RunError::Status)?;
     let reports = reporter.sender();
 
-    // AuditLogInner::drop joins its thread. Keep the original handle outside
-    // all gate/builder paths and drop it before releasing the IPC endpoint.
-    let mut writers = VeloRiskGuard::own_checkpoint_writers(runtime, (None, listener));
-    let (runtime, (service_audit, listener)) = writers.parts();
-    let local_set = LocalSet::new();
-    let result = runtime.block_on(local_set.run_until(async {
+    let serve = async move |listener: &mut LocalListener, service_audit: &Option<AuditLog>| {
         let shutdown = wait_for_shutdown(
             Signals::register().map_err(RunError::ShutdownSetup)?,
             stdin_eof,
@@ -579,46 +639,14 @@ fn run(args: Args) -> Result<(), RunError> {
             };
             if !extra.is_empty() {
                 host.ctx
-                    .execution.risk_gate
+                    .execution
+                    .risk_gate
                     .configure(extra, None)
                     .map_err(|e| RunError::InvalidConfig(e.message))?;
             }
             (host, false, None)
         } else {
             let env = live_env.expect("testnet or mainnet maps to VenueEnvironment");
-            let (testnet_http_url, testnet_ws_url) = if args.environment == Environment::Testnet {
-                (
-                    resolve_testnet_override_url("VELO_TESTNET_HTTP_URL", "http")?,
-                    resolve_testnet_override_url("VELO_TESTNET_WS_URL", "ws")?,
-                )
-            } else {
-                (None, None)
-            };
-            if velo_venues::HYPERLIQUID_LOOPBACK_ONLY
-                && (testnet_http_url.is_none() || testnet_ws_url.is_none())
-            {
-                return Err(RunError::Execution(
-                    args.environment,
-                    "This CI build only accepts loopback exchange endpoints. For online use, rebuild velod without VELO_CI_LOOPBACK_ONLY.".into(),
-                ));
-            }
-            let credentials = args
-                .live
-                .then(|| {
-                    CredentialsStore::new().load(primary_venue, env, &AccountProfile::default())
-                })
-                .transpose()
-                .map_err(|e| RunError::Execution(args.environment, e.into()))?;
-            let risk_config_store = args
-                .live
-                .then(|| RiskConfigStore::for_environment(args.environment))
-                .transpose()
-                .map_err(|e| RunError::Execution(args.environment, e.into()))?;
-            *service_audit = args
-                .live
-                .then(|| AuditLog::for_environment(args.environment))
-                .transpose()
-                .map_err(|e| RunError::Execution(args.environment, e.into()))?;
             let trader_id = TraderId::from(if args.environment == Environment::Mainnet {
                 "TRADER-MAINNET"
             } else {
@@ -665,7 +693,10 @@ fn run(args: Args) -> Result<(), RunError> {
                     ..Default::default()
                 };
                 if !extra.is_empty() {
-                    host = host.with_startup_limits(extra).await.map_err(RunError::InvalidConfig)?;
+                    host = host
+                        .with_startup_limits(extra)
+                        .await
+                        .map_err(RunError::InvalidConfig)?;
                 }
             }
             (host, args.live, Some(ws_action_limit))
@@ -683,20 +714,37 @@ fn run(args: Args) -> Result<(), RunError> {
             daemon_info,
         )
         .await
-    }));
+    };
+    let result = run_service(args.environment, runtime, service_audit, listener, serve);
+    let output = reporter.finish(result.is_ok()).map_err(RunError::Status);
+    result.and(output)
+}
+
+fn run_service<L>(
+    environment: Environment,
+    runtime: Runtime,
+    service_audit: Option<AuditLog>,
+    listener: L,
+    serve: impl AsyncFnOnce(&mut L, &Option<AuditLog>) -> Result<(), RunError>,
+) -> Result<(), RunError> {
+    // CheckpointRuntime drains the runtime and joins checkpoint writers before
+    // dropping its resources in tuple order. The final AuditLog joins its
+    // writer before the listener can drop, including during unwind.
+    let mut writers = VeloRiskGuard::own_checkpoint_writers(runtime, (service_audit, listener));
+    let (runtime, (service_audit, listener)) = writers.parts();
+    let local_set = LocalSet::new();
+    let result = runtime.block_on(local_set.run_until(serve(listener, service_audit)));
 
     // Keep the LocalSet and exclusive endpoint through any irreversible
     // publication, including one whose original stop request disappeared.
-    let result = match (result, writers.shutdown_with_local_set(local_set)) {
+    match (result, writers.shutdown_with_local_set(local_set)) {
         (result, Ok(())) => result,
-        (Ok(()), Err(err)) => Err(RunError::Execution(args.environment, err.message.into())),
+        (Ok(()), Err(err)) => Err(RunError::Execution(environment, err.message.into())),
         (Err(first), Err(err)) => Err(RunError::Execution(
-            args.environment,
+            environment,
             format!("{first}. Risk shutdown also failed: {}", err.message).into(),
         )),
-    };
-    let output = reporter.finish(result.is_ok()).map_err(RunError::Status);
-    result.and(output)
+    }
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -825,6 +873,88 @@ fn received_signal(event: Option<()>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn final_audit_record_is_flushed_before_ipc_release_on_every_exit() {
+        use std::{cell::Cell, fs, panic::catch_unwind, path::Path};
+        use velo_storage::{AuditEvent, AuditRecord};
+
+        // Exercise the actual resource owner. Observe the file in Drop while
+        // the listener field is still bound, before another process can start.
+        struct Probe<'a> {
+            _listener: LocalListener,
+            endpoint: &'a Endpoint,
+            path: &'a Path,
+            observed: &'a Cell<Option<(Vec<u8>, bool)>>,
+        }
+        impl Drop for Probe<'_> {
+            fn drop(&mut self) {
+                let record = fs::read(self.path).unwrap_or_default();
+                let still_bound = LocalListener::bind(self.endpoint).is_err();
+                self.observed.set(Some((record, still_bound)));
+            }
+        }
+
+        struct LastRecord(AuditLog);
+        impl Drop for LastRecord {
+            fn drop(&mut self) {
+                self.0.record(AuditRecord::now(AuditEvent::RiskBreach {
+                    rule: "final_record".into(),
+                    detail: "local task teardown".into(),
+                    strategy_id: None,
+                }));
+            }
+        }
+
+        let env = Environment::Testnet;
+        let endpoint =
+            Endpoint::with_namespace(env, &format!("audit-{}", std::process::id())).unwrap();
+        let probe_runtime = Builder::new_current_thread().enable_all().build().unwrap();
+        let _entered = probe_runtime.enter();
+        for exit in ["success", "error", "unwind"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("audit.jsonl");
+            let observed = Cell::new(None);
+            let outcome = catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+                let listener = {
+                    let _entered = runtime.enter();
+                    LocalListener::bind(&endpoint).unwrap()
+                };
+                let probe = Probe {
+                    _listener: listener,
+                    endpoint: &endpoint,
+                    path: &path,
+                    observed: &observed,
+                };
+                let audit = AuditLog::open(&path).unwrap();
+                run_service(env, runtime, Some(audit), probe, async |_, audit| {
+                    let last = LastRecord(audit.clone().unwrap());
+                    tokio::task::spawn_local(async move {
+                        std::future::pending::<()>().await;
+                        drop(last);
+                    });
+                    match exit {
+                        "success" => Ok(()),
+                        "error" => Err(RunError::Ipc(io::Error::other("test"))),
+                        _ => panic!("test unwind"),
+                    }
+                })
+            }));
+            assert!(matches!(
+                (exit, outcome),
+                ("success", Ok(Ok(()))) | ("error", Ok(Err(RunError::Ipc(_)))) | ("unwind", Err(_))
+            ));
+            let (bytes, still_bound) = observed.take().unwrap();
+            assert!(still_bound, "{exit}");
+            assert!(bytes.ends_with(b"\n"), "{exit}");
+            let record: AuditRecord = serde_json::from_slice(&bytes).unwrap();
+            assert!(
+                matches!(record.event, AuditEvent::RiskBreach {rule, ..} if rule == "final_record")
+            );
+            let _rebound = LocalListener::bind(&endpoint).unwrap();
+        }
+    }
 
     #[test]
     fn backtest_rejects_each_unconsumed_option_before_run() {
