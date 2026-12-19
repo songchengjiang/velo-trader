@@ -464,6 +464,25 @@ fn truncated_slice_window_holds_until_complete_evidence() {
     });
 }
 
+// A cache update or a simulated reconnect can precede the execution
+// and connection gates. Only resample those two transient results.
+// In particular, never retry a quantity, identity or timeline error.
+async fn recover_when_stable(ctx: &LiveNodeContext) -> Result<(), String> {
+    for attempt in 1..=2 {
+        let result = ctx.reconcile_account_recovery().await;
+        if !matches!(
+            result.as_ref().map_err(String::as_str),
+            Err("Execution changed during account recovery, retrying"
+                | "Account recovery has not completed on this connection")
+        ) {
+            return result;
+        }
+        eprintln!("Transient recovery sample {attempt}: {result:?}");
+        tokio::time::sleep(Duration::from_millis(90)).await;
+    }
+    ctx.reconcile_account_recovery().await
+}
+
 #[test]
 fn reconnect_rest_user_fills_replay_counts_the_slice_once() {
     run_isolated_local_test(|| async {
@@ -503,7 +522,7 @@ fn reconnect_rest_user_fills_replay_counts_the_slice_once() {
                 ctx.node.exec_engine.borrow_mut().reconcile_fill_report(&rows[0]);
                 let cached = ctx.node.cache.borrow().order(&ClientOrderId::from("42")).unwrap().filled_qty();
                 assert_eq!(cached.as_decimal(),Decimal::new(1,3));
-                ctx.reconcile_account_recovery().await.unwrap();
+                recover_when_stable(&ctx).await.unwrap();
                 assert!(ctx.risk_gate().close_reservations(id,OrderSide::Sell).is_empty());
             }
             Ok(())

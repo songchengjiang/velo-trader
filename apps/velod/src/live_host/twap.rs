@@ -245,6 +245,7 @@ struct PositionBasis {
 struct LocalBoundary {
     // Retain the start of the locally anchored stream across submissions.
     since_ms: u64,
+    opening: Decimal,
     at_ms: u64,
     net: Decimal,
     earlier: HashSet<u64>,
@@ -285,12 +286,14 @@ impl CoveredInterval {
         basis: &PositionBasis,
         plans: &[&PlanProgress],
         ordinary: &OrdinaryFills,
+        current: &[(FillKey, Decimal)],
+        ordinary_delta: Decimal,
         replay: Option<&Replay>,
     ) -> Option<Self> {
         let anchor = basis.local.as_ref()?;
-        if ordinary.totals != basis.ordinary.totals {
-            return None;
-        }
+        let movement: Decimal = current.iter().map(|(key, _)| key.signed()).sum();
+        let from = basis.net + movement;
+        let last_trade = current.iter().map(|(key, _)| key.time).max();
         let mut parents = Vec::new();
         let mut total = Decimal::ZERO;
         let mut prefix = Decimal::ZERO;
@@ -303,14 +306,19 @@ impl CoveredInterval {
                 if !anchor.earlier.contains(&row.twap_id)
                     || row.slices.iter().any(|child| child.time >= anchor.at_ms)
                     || path.at_submission != Some(anchor.net)
-                    || path.net != basis.net
+                    || path.net != from
                 {
                     return None;
                 }
                 prefix += plan.delta();
                 continue;
             }
-            if !total.is_zero() && plan.delta().is_sign_positive() != total.is_sign_positive() {
+            // Record a separate summary interval only if every new
+            // ordinary trade is known to precede all contributing parents.
+            // Otherwise the ordinary boundaries need the joint gap proof.
+            if last_trade.is_some_and(|time| time >= row.started_at_ms)
+                || (!total.is_zero() && plan.delta().is_sign_positive() != total.is_sign_positive())
+            {
                 return None;
             }
             total += plan.delta();
@@ -322,8 +330,8 @@ impl CoveredInterval {
             });
         }
         if total.is_zero()
-            || prefix - (ordinary.overlap - basis.ordinary.overlap)
-                != basis.late_prefix(anchor, plans)
+            || prefix + ordinary_delta - movement != basis.late_prefix(anchor, plans)
+            || (last_trade.is_some() && replay.is_some_and(|path| path.net != from))
         {
             return None;
         }
@@ -343,8 +351,8 @@ impl CoveredInterval {
                 .map(|p| p.last_ms)
                 .max(ordinary.executions.iter().map(|(k, _)| k.time).max()),
             parents,
-            from: basis.net,
-            to: basis.net + total,
+            from,
+            to: from + total,
         })
     }
 
@@ -802,6 +810,32 @@ impl SliceLedger {
         Ok((opening, position))
     }
 
+    // Real ordinary fills provide independent boundaries. Subtract
+    // prior instances and proven native copies before using them again.
+    fn ordinary_changes(
+        &self,
+        basis: &PositionBasis,
+        ordinary: &OrdinaryFills,
+    ) -> Vec<(FillKey, Decimal)> {
+        let mut previous = HashMap::<_, usize>::new();
+        for entry in &basis.ordinary.executions {
+            *previous.entry(*entry).or_default() += 1;
+        }
+        let mut current = Vec::new();
+        for &(key, start) in &ordinary.executions {
+            if let Some(count) = previous.get_mut(&(key, start))
+                && *count > 0
+            {
+                *count -= 1;
+                continue;
+            }
+            if !self.counts.contains_key(&key) {
+                current.push((key, start));
+            }
+        }
+        current
+    }
+
     // With summary-only progress the account change can prove one side
     // but never the portion bought and sold between two equal readings.
     // Charge each gap between independent, newly evidenced fills against
@@ -811,7 +845,7 @@ impl SliceLedger {
         coin: &str,
         plans: &[&PlanProgress],
         basis: &PositionBasis,
-        ordinary: &OrdinaryFills,
+        current: &[(FillKey, Decimal)],
         ordinary_delta: Decimal,
     ) -> Result<(), String> {
         // Only the venue's plan creation time is a lower bound on
@@ -837,22 +871,6 @@ impl SliceLedger {
                 "TWAP fill gap on {coin}: missing execution boundaries for uncovered buy {buy}, sell {sell}"
             )
         };
-        let mut previous = HashMap::<_, usize>::new();
-        for entry in &basis.ordinary.executions {
-            *previous.entry(*entry).or_default() += 1;
-        }
-        let mut current = Vec::new();
-        for &(key, start) in &ordinary.executions {
-            if let Some(count) = previous.get_mut(&(key, start))
-                && *count > 0
-            {
-                *count -= 1;
-                continue;
-            }
-            if !self.counts.contains_key(&key) {
-                current.push((key, start));
-            }
-        }
         // A new detailed parent is also a witness. Its starting
         // position cannot be funded by a summary from a later plan.
         // Reuse the already validated same-millisecond grouping when
@@ -874,7 +892,7 @@ impl SliceLedger {
                 trades.push((start, key.signed()));
             }
         }
-        for (key, start) in current {
+        for &(key, start) in current {
             let trades = timeline.entry(key.time).or_default();
             if let Some(&index) = groups.get(&(key.time, start, key.side)) {
                 trades[index].1 += key.signed();
@@ -1015,13 +1033,6 @@ impl SliceLedger {
                         assigned[index].push(Replacement { cut, qty });
                         cursor += qty;
                     }
-                    if cursor < end
-                        && assigned[index]
-                            .last()
-                            .is_some_and(|p| p.cut + 1 != intervals.len())
-                    {
-                        return Err(gap());
-                    }
                 }
                 offset += key.qty;
             }
@@ -1044,6 +1055,9 @@ impl SliceLedger {
         }
         let assigned = self.replacements(coin, intervals)?;
         let mut details = vec![Vec::new(); intervals.len()];
+        // An execution extending beyond its parent's last covered part
+        // continues immediately at that cut, before any subsequent cut.
+        let mut suffixes = vec![None; intervals.len()];
         let mut unassigned = HashMap::<u64, Vec<u64>>::new();
         let mut timeline = BTreeMap::<u64, Vec<(Decimal, Decimal)>>::new();
         let mut copies = HashMap::<_, usize>::new();
@@ -1052,6 +1066,7 @@ impl SliceLedger {
             *copies.entry((key, start)).or_default() += 1;
             let mut remaining = key.qty;
             let mut start = start;
+            let last_cut = parts.last().map(|p| p.cut);
             for Replacement { cut, qty } in parts {
                 let piece = FillKey { qty, ..key };
                 details[cut].push((self.parents[&key], piece, start));
@@ -1067,6 +1082,18 @@ impl SliceLedger {
                 }
             }
             if remaining.is_zero() {
+                continue;
+            }
+            if let Some(cut) = last_cut {
+                let suffix = FillKey {
+                    qty: remaining,
+                    ..key
+                };
+                if suffixes[cut].replace(suffix).is_some() {
+                    return Err(format!(
+                        "TWAP fill gap on {coin}: multiple trades cross one boundary"
+                    ));
+                }
                 continue;
             }
             if !intervals.is_empty() {
@@ -1095,15 +1122,10 @@ impl SliceLedger {
         }
         let mut matched = HashMap::<_, usize>::new();
         let first_child = self.executions.iter().map(|(key, _)| key.time).min();
-        // A later submission may have a settled ordinary trade between
-        // two retained cuts. Keep it even if the first child arrives last.
-        let since = local.map(|b| {
-            if intervals.is_empty() {
-                b.at_ms
-            } else {
-                b.since_ms
-            }
-        });
+        // The latest account image includes earlier ordinary trades in
+        // its quantity, but they still constrain the path of late children.
+        // Re-anchoring must not discard them even before the first cut.
+        let since = local.map(|b| b.since_ms);
         for &(key, start) in &ordinary.executions {
             if first_child.is_none_or(|first| key.time < first)
                 && since.is_none_or(|time| key.time < time)
@@ -1161,6 +1183,7 @@ impl SliceLedger {
         let Some(last_ms) = last_ms else {
             return Ok(None);
         };
+        let mut opening = None;
         let mut expected = None;
         let mut at_submission = None;
         let mut previous_ms = 0;
@@ -1184,8 +1207,19 @@ impl SliceLedger {
                         span.from
                     ));
                 }
+                opening.get_or_insert(span.from);
                 previous_ms = span.verify(coin, fills, previous_ms)?;
-                expected = Some(span.to);
+                let mut end = span.to;
+                if let Some(tail) = suffixes[index] {
+                    if previous_ms != tail.time {
+                        return Err(format!(
+                            "TWAP fill gap on {coin}: another execution interrupts oid {} tid {}",
+                            tail.oid, tail.tid
+                        ));
+                    }
+                    end += tail.signed();
+                }
+                expected = Some(end);
                 if local.is_some_and(|b| index < b.cuts_at_submission) {
                     at_submission = expected;
                 }
@@ -1200,12 +1234,23 @@ impl SliceLedger {
             let fallback = local
                 .filter(|b| first.is_some_and(|time| time >= b.at_ms))
                 .map(|b| b.net);
-            let (_, position) = Self::segment(coin, time, trades, expected, fallback)?;
+            let (start, position) = Self::segment(coin, time, trades, expected, fallback)?;
+            opening.get_or_insert(start);
             expected = Some(position);
             previous_ms = time;
             if local.is_some_and(|b| time < b.at_ms) {
                 at_submission = expected;
             }
+        }
+        // Reproducing the latest submission net can justify credit only
+        // when the local stream also starts at the original account net.
+        // A true additional execution is still checked against cumulative
+        // changes, and cold history may predate the first local image.
+        if let Some(anchor) = local
+            && first.is_some_and(|time| time >= anchor.since_ms)
+            && opening != Some(anchor.opening)
+        {
+            at_submission = None;
         }
         Ok(Some(Replay {
             last_ms,
@@ -2075,6 +2120,7 @@ impl LiveNodeContext {
             let at_ms = get_atomic_clock_realtime().get_time_ms();
             let mut local = LocalBoundary {
                 since_ms: prior.map_or(at_ms, |b| b.since_ms),
+                opening: prior.map_or(net, |b| b.opening),
                 at_ms,
                 net,
                 intervals: prior.map(|b| b.intervals.clone()).unwrap_or_default(),
@@ -2813,6 +2859,7 @@ impl LiveNodeContext {
                     children.check_ambiguity(coin, &ordinary, &basis.ordinary)?;
                     let ordinary_delta = basis.ordinary_delta(&ordinary)?;
                     let cumulative = basis.net + ordinary_delta + delta;
+                    let current = children.ordinary_changes(basis, &ordinary);
                     let earlier = |p: &&PlanProgress| {
                         let row = &p.highest;
                         !p.delta().is_zero()
@@ -2826,23 +2873,30 @@ impl LiveNodeContext {
                         .iter()
                         .any(|p| earlier(p) && p.highest.slices.is_empty())
                     {
-                        next_cut =
-                            CoveredInterval::propose(basis, &plans, &ordinary, replay.as_ref());
+                        next_cut = CoveredInterval::propose(
+                            basis,
+                            &plans,
+                            &ordinary,
+                            &current,
+                            ordinary_delta,
+                            replay.as_ref(),
+                        );
                     }
-                    // A proven pre-submission prefix belongs to the old
-                    // boundary. Only summary amounts are new in this cut.
+                    // A proven prefix belongs to the submission image.
+                    // Verify the independent executions from there to the
+                    // proposed opening before checking the new summary.
                     let summaries;
-                    let (increments, change) = if next_cut.is_some() {
+                    let (increments, change) = if let Some(cut) = &next_cut {
                         summaries = plans
                             .iter()
                             .copied()
                             .filter(|p| p.highest.slices.is_empty())
                             .collect::<Vec<_>>();
-                        (summaries.as_slice(), Decimal::ZERO)
+                        (summaries.as_slice(), cut.from - basis.net)
                     } else {
                         (plans.as_slice(), ordinary_delta)
                     };
-                    children.verify_summary_changes(coin, increments, basis, &ordinary, change)?;
+                    children.verify_summary_changes(coin, increments, basis, &current, change)?;
                     if let Some(cut) = &next_cut {
                         if let Some(path) = &replay
                             && children.has_new_distinct_child(&plans, &ordinary)
@@ -3213,7 +3267,8 @@ mod tests {
             local: None,
         };
         let check = |basis: &PositionBasis, ordinary: &OrdinaryFills, delta| {
-            ledger.verify_summary_changes("BTC", &[&buy, &sell], basis, ordinary, delta)
+            let changes = ledger.ordinary_changes(basis, ordinary);
+            ledger.verify_summary_changes("BTC", &[&buy, &sell], basis, &changes, delta)
         };
         // Same oid, same time. The two buys prove a 0.002 -> 0.004
         // segment, irrespective of which trade the private stream delivered first.
@@ -3283,7 +3338,7 @@ mod tests {
                 "BTC",
                 &[&sell, &buy2, &buy1],
                 &basis,
-                &current,
+                &ledger.ordinary_changes(&basis, &current),
                 unit * Decimal::TWO,
             )
         };
@@ -3381,6 +3436,7 @@ mod tests {
         ledger.executions.push((key, Decimal::ZERO));
         let mut anchor = LocalBoundary {
             since_ms: 10,
+            opening: Decimal::ZERO,
             at_ms: 10,
             net: Decimal::ZERO,
             earlier: HashSet::new(),

@@ -8,6 +8,9 @@ mod intervals;
 #[path = "native_twap_timeline.rs"]
 mod timeline;
 
+#[path = "native_twap_continuity.rs"]
+mod continuity;
+
 fn with_market<F, Fut>(run: F)
 where
     F: FnOnce(LiveNodeContext, Arc<MockLiveState>) -> Fut + Send + 'static,
