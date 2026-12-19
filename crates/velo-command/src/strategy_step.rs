@@ -588,14 +588,33 @@ impl<'a> BinReader<'a> {
     }
     #[inline]
     fn read_opt_str(&mut self) -> Result<Option<String>, StrategyStepError> {
-        let p = self.read_u8()?;
-        self.read_if(p != 0, Self::read_str)
+        self.read_optional(Self::read_str)
+    }
+    fn read_optional<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, StrategyStepError>,
+    ) -> Result<Option<T>, StrategyStepError> {
+        match self.read_u8()? {
+            0 => Ok(None),
+            1 => f(self).map(Some),
+            value => Err(StrategyStepError::InvalidEnumDiscriminant {
+                kind: "optional field",
+                value,
+            }),
+        }
     }
     fn read_u16_vec<T>(
         &mut self,
         mut f: impl FnMut(&mut Self) -> Result<T, StrategyStepError>,
     ) -> Result<Vec<T>, StrategyStepError> {
         let n = usize::from(self.read_u16()?);
+        // Even the shortest leg (an empty length-prefixed string) needs
+        // two bytes. Reject impossible counts before reserving capacity.
+        if n > self.remaining() / size_of::<u16>() {
+            return Err(StrategyStepError::InvalidPayload(
+                "truncated trade list".into(),
+            ));
+        }
         let mut out = Vec::with_capacity(n);
         for _ in 0..n {
             out.push(f(self)?);
@@ -730,8 +749,7 @@ fn read_ro_ttl(r: &mut BinReader<'_>) -> Result<(bool, Option<u64>), StrategySte
     Ok(((f & 1) != 0, r.read_if((f & 2) != 0, BinReader::read_u64)?))
 }
 fn read_opt_ttl(r: &mut BinReader<'_>) -> Result<Option<u64>, StrategyStepError> {
-    let f = r.read_u8()?;
-    r.read_if((f & 1) != 0, BinReader::read_u64)
+    r.read_optional(BinReader::read_u64)
 }
 fn put_trade_hdr(
     buf: &mut Vec<u8>,
@@ -1009,6 +1027,13 @@ pub fn decode_trade_action_binary(
     bytes: &[u8],
     session: &Session,
 ) -> Result<StrategyTradeAction, StrategyStepError> {
+    // Match the SDK scratch buffer. A wrapped u16 length must never turn
+    // a larger payload into a second frame or an ignored suffix.
+    if bytes.len() > 64 * 1024 {
+        return Err(StrategyStepError::InvalidPayload(
+            "trade frame exceeds 64 KiB".into(),
+        ));
+    }
     let mut r = BinReader::new(bytes);
     let action = read_trade_action(&mut r, session)?;
     r.ensure_eof()?;
@@ -1147,4 +1172,49 @@ fn read_trade_action(
         }
     };
     Ok(StrategyTradeAction { cloid, trade })
+}
+
+#[cfg(test)]
+mod trade_decode_tests {
+    use super::*;
+
+    fn decode(frame: &[u8]) -> Result<StrategyTradeAction, StrategyStepError> {
+        let session = Session::all(InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"));
+        decode_trade_action_binary(frame, &session)
+    }
+
+    #[test]
+    fn frame_limit_counts_headers_and_rejects_wrapped_lengths() {
+        let mut frame = vec![TRADE_TAG_CANCEL, 0, 0, 0, 0];
+        write_str(&mut frame, &"x".repeat(65536 - 7)).unwrap();
+        assert_eq!(frame.len(), 65536);
+        assert!(decode(&frame).is_ok());
+        frame.push(b'x');
+        frame[5..7].copy_from_slice(&65530_u16.to_le_bytes());
+        assert!(decode(&frame).is_err()); // well-formed, one byte over
+        frame.resize(65536 + 7, b'x');
+        frame[5..7].fill(0);
+        assert!(decode(&frame).is_err());
+        assert!(decode(&frame[..8]).is_err()); // one unconsumed byte
+    }
+
+    #[test]
+    fn last_field_must_be_complete_utf8_and_exactly_consume_frame() {
+        let mut frame = vec![TRADE_TAG_CLOSE, 0, 0, 0, 0, 0, 1];
+        write_str(&mut frame, "\u{1f680}").unwrap();
+        assert!(decode(&frame).is_ok());
+        for n in 0..frame.len() {
+            assert!(decode(&frame[..n]).is_err(), "prefix {n}");
+        }
+        frame[6] = 2;
+        assert!(decode(&frame).is_err());
+        frame[6] = 1;
+        frame[7] = 3;
+        assert!(decode(&frame[..frame.len() - 1]).is_err()); // split scalar
+        frame[7] = 4;
+        frame.push(0);
+        assert!(decode(&frame).is_err());
+        assert!(decode(&[TRADE_TAG_BATCH, 0, 0, 0, 0, 0, 255, 255]).is_err());
+        assert!(decode(&[TRADE_TAG_CANCEL, 0, 0, 0, 0, 255, 255, 1]).is_err());
+    }
 }

@@ -405,7 +405,7 @@ async fn run_loop(
                             | StepRequest::Warmup(_)
                             | StepRequest::StepBatch(_)
                     );
-                let result = match other {
+                let mut result = match other {
                     StepRequest::FinishStop if stopping => Ok(Vec::new()),
                     _ if stopping => {
                         Err("Unexpected request while the strategy is stopping".to_owned())
@@ -464,7 +464,9 @@ async fn run_loop(
                 };
                 if maybe_updates_warmed && result.is_ok() {
                     let next = runtime.warmed_indicators().await;
-                    if next != last_warmed {
+                    if let Some(fault) = runtime.guard_fault() {
+                        result = Err(fault.message().to_owned());
+                    } else if next != last_warmed {
                         last_warmed = next.clone();
                         connection.borrow_mut().send(StepReply::Warmed(next))?;
                     }
