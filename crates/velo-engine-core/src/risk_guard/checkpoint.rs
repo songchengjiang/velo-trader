@@ -3,6 +3,7 @@
 //! checkpoint requires operator acknowledgement on the next startup.
 use super::*;
 use std::{
+    path::{Path, PathBuf},
     sync::{
         LazyLock,
         mpsc::{self, SyncSender, TrySendError},
@@ -262,25 +263,52 @@ impl Drop for RiskWriter {
 }
 
 // Stage the clean copy of the already validated, durable final snapshot on
-// the same filesystem. A failed write or sync can only affect this temp file.
+// the same filesystem. Only staging errors are confined to the temp file.
 struct CleanCheckpoint {
     file: tempfile::NamedTempFile,
-    path: std::path::PathBuf,
+    path: PathBuf,
 }
 
 impl CleanCheckpoint {
-    fn stage(path: std::path::PathBuf, mut state: RiskCheckpoint) -> WriteResult<Self> {
+    fn parent(path: &Path) -> &Path {
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+    }
+
+    fn stage(path: PathBuf, mut state: RiskCheckpoint) -> WriteResult<Self> {
         state.clean_shutdown = true;
-        let mut file =
-            tempfile::NamedTempFile::new_in(path.parent().unwrap()).map_err(persist_failed)?;
+        let parent = Self::parent(&path);
+        // Don't change the permissions of an existing working directory.
+        if !parent.try_exists().map_err(persist_failed)? {
+            velo_command::data_dir::ensure_private_dir(parent).map_err(persist_failed)?;
+        }
+        let mut file = tempfile::NamedTempFile::new_in(parent).map_err(persist_failed)?;
         serde_json::to_writer_pretty(&mut file, &state).map_err(persist_failed)?;
         file.as_file().sync_all().map_err(persist_failed)?;
         Ok(Self { file, path })
     }
 
     fn publish(self) -> WriteResult {
-        self.file.persist(self.path).map_err(persist_failed)?;
-        Ok(())
+        self.publish_with(|_parent| {
+            #[cfg(unix)]
+            std::fs::File::open(_parent)?.sync_all()?;
+            Ok(())
+        })
+    }
+
+    fn publish_with(self, sync_parent: impl FnOnce(&Path) -> std::io::Result<()>) -> WriteResult {
+        self.file.persist(&self.path).map_err(persist_failed)?;
+        // The clean file is already visible. A failed directory sync leaves
+        // crash durability uncertain and cannot undo the atomic replacement.
+        let parent = Self::parent(&self.path);
+        sync_parent(parent).map_err(|error| {
+            persist_failed(format!(
+                "Clean checkpoint {} replaced but failed to sync directory {}: {error}",
+                self.path.display(),
+                parent.display()
+            ))
+        })
     }
 }
 
@@ -352,7 +380,8 @@ impl VeloRiskGuard {
 
     /// Always drain on exit, including failures. Cancelling the wait cannot
     /// cancel spawn_blocking. Grant permission to publish only after the
-    /// worker has staged the file in time, then await its atomic rename.
+    /// worker has staged the file in time, then await publication and
+    /// directory sync. A sync error may leave the clean file visible.
     pub async fn finish_live_session(&self, normal_exit: bool, budget: Duration) -> WriteResult {
         if self.writer.is_none() {
             return Ok(());
@@ -393,6 +422,68 @@ mod tests {
         ipc::{Endpoint, LocalListener},
         protocol::Environment,
     };
+
+    #[test]
+    fn clean_checkpoint_normalizes_empty_and_missing_parents() {
+        for path in ["risk.state.json", ""] {
+            assert_eq!(CleanCheckpoint::parent(Path::new(path)), Path::new("."));
+        }
+        let (dir, store, gate) = session();
+        gate.drain_writer(false).unwrap();
+        let state = store.load_checkpoint().unwrap().unwrap();
+        let nested = RiskConfigStore::new(dir.path().join("new/risk.json"));
+        let staged = CleanCheckpoint::stage(nested.checkpoint_path(), state).unwrap();
+        assert!(nested.load_checkpoint().unwrap().is_none());
+        staged.publish().unwrap();
+        assert!(nested.load_checkpoint().unwrap().unwrap().clean_shutdown);
+    }
+
+    #[test]
+    fn clean_checkpoint_only_replaces_dirty_file_at_publish() {
+        let (_dir, store, gate) = session();
+        gate.drain_writer(false).unwrap();
+        let state = store.load_checkpoint().unwrap().unwrap();
+        let staged = CleanCheckpoint::stage(store.checkpoint_path(), state).unwrap();
+        assert!(!store.load_checkpoint().unwrap().unwrap().clean_shutdown);
+        staged.publish().unwrap();
+        let published = store.load_checkpoint().unwrap().unwrap();
+        assert!(published.clean_shutdown);
+        assert_eq!(published.watermarks.unwrap().peak_equity, 123.into());
+    }
+
+    #[test]
+    fn failed_replace_does_not_attempt_directory_sync() {
+        let (dir, store, gate) = session();
+        gate.drain_writer(false).unwrap();
+        let state = store.load_checkpoint().unwrap().unwrap();
+        let path = dir.path().join("destination");
+        let staged = CleanCheckpoint::stage(path.clone(), state).unwrap();
+        std::fs::create_dir(path).unwrap();
+        let error = staged
+            .publish_with(|_| panic!("directory sync must follow a successful replacement"))
+            .unwrap_err();
+        assert_eq!(error.code, "risk_persist_failed");
+        assert!(!store.load_checkpoint().unwrap().unwrap().clean_shutdown);
+    }
+
+    #[test]
+    fn directory_sync_failure_reports_already_visible_clean_checkpoint() {
+        let (dir, store, gate) = session();
+        let staged = gate.drain_writer(true).unwrap().unwrap();
+        assert!(!store.load_checkpoint().unwrap().unwrap().clean_shutdown);
+        let error = staged
+            .publish_with(|parent| {
+                assert_eq!(parent, dir.path());
+                assert!(store.load_checkpoint().unwrap().unwrap().clean_shutdown);
+                Err(std::io::Error::other("injected directory sync failure"))
+            })
+            .unwrap_err();
+        assert_eq!(error.code, "risk_persist_failed");
+        assert!(error.message.contains("replaced"));
+        assert!(error.message.contains("injected directory sync failure"));
+        assert!(store.load_checkpoint().unwrap().unwrap().clean_shutdown);
+        assert!(gate.flush_risk_state().is_err());
+    }
 
     const BUDGET: Duration = Duration::from_secs(5);
 
