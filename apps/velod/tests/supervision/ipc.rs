@@ -398,8 +398,8 @@ resume_cases! {
     followup_ipc_simultaneous_host_and_shutdown: Both
 }
 
-// Pause the first blocking worker before it can run the history open. No
-// history writer or strategy implementation is substituted. The offline host
+// Pause the history-open worker before it can take its job. No history
+// writer or strategy implementation is substituted. The offline host
 // has its own exit guard. Only the IPC notification is injected.
 fn during_history(stop: Stop) {
     let _serial = LIVE_NODE_TEST_LOCK
@@ -413,11 +413,14 @@ fn during_history(stop: Stop) {
     let (entered, mut reached) = oneshot::channel();
     let (release, wait) = sync::channel();
     let mut release = Some(release);
-    let barrier = std::sync::Mutex::new(Some((entered, wait)));
+    let barrier = Arc::new(std::sync::Mutex::new(
+        None::<(oneshot::Sender<()>, sync::Receiver<()>)>,
+    ));
+    let hook = barrier.clone();
     let rt = Builder::new_current_thread()
         .enable_all()
         .on_thread_start(move || {
-            let first = barrier.lock().unwrap().take();
+            let first = hook.lock().unwrap().take();
             if let Some((entered, wait)) = first {
                 entered.send(()).unwrap();
                 let _ = wait.recv_timeout(Duration::from_secs(15));
@@ -436,6 +439,20 @@ fn during_history(stop: Stop) {
     };
     let mut service = VeloRiskGuard::own_checkpoint_writers(rt, listener);
     let (rt, listener) = service.parts();
+    // Keep an actual write to a temporary history file in flight across
+    // IPC return and Runtime::drop. A second blocking worker may legally
+    // take the queued open when the checkpoint finalizer starts.
+    let history_path = dir.path().join("strategy-runs.json");
+    let (writing, active) = sync::channel();
+    let (complete, resume) = sync::channel();
+    let writer = rt.spawn_blocking(move || {
+        let history =
+            velo_storage::run_history::RunHistory::open(history_path, "ipc-fixture").unwrap();
+        writing.send(()).unwrap();
+        resume.recv_timeout(Duration::from_secs(20)).unwrap();
+        history.save().unwrap();
+    });
+    active.recv_timeout(Duration::from_secs(5)).unwrap();
     let observations = LocalSet::new().block_on(rt, async {
         let (ctx, mut hosted) = host.spawn_hosted(None);
         hosted
@@ -462,6 +479,7 @@ fn during_history(stop: Stop) {
             info(),
             Some(events),
         ));
+        *barrier.lock().unwrap() = Some((entered, wait));
         assert!(matches!(
             reached.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
@@ -505,6 +523,7 @@ fn during_history(stop: Stop) {
     });
     let (immediate, fenced, ready, calls, result, terminal) = observations;
     if let Some(release) = release {
+        release.send(()).unwrap();
         // Runtime cancellation begins before the old worker is released.
         let (guard, dropped) = sync::channel::<()>();
         rt.spawn(async move {
@@ -520,10 +539,13 @@ fn during_history(stop: Stop) {
         );
         assert!(LocalListener::bind(&endpoint).is_err());
         assert!(!closing.is_finished());
-        release.send(()).unwrap();
+        complete.send(()).unwrap();
         closing.join().unwrap().unwrap();
+        probe.block_on(writer).unwrap();
         let _rebound = LocalListener::bind(&endpoint).unwrap();
     } else {
+        complete.send(()).unwrap();
+        rt.block_on(writer).unwrap();
         service.shutdown().unwrap();
     }
     let store = Arc::new(RiskConfigStore::new(path));

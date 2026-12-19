@@ -449,6 +449,12 @@ impl VeloRiskGuard {
     /// clear its own latch, but cannot reopen this session during drain.
     pub fn fail_live_session(&self) {
         self.mark_abnormal_exit();
+        self.begin_live_drain();
+    }
+
+    /// Retire pending recoveries as soon as IPC stops accepting work. A
+    /// requested stop still permits an orderly final checkpoint.
+    pub fn begin_live_drain(&self) {
         let mut inner = self.inner.lock().unwrap();
         if !inner.shutting_down {
             inner.shutting_down = true;
