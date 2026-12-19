@@ -147,6 +147,7 @@ flowchart LR
    - Live / Paper 的 [ThreadIsolatedDriver](../../crates/velo-ts-runtime/src/driver.rs) 在线程边界传 `StrategyStepEnvelope<StepRequest>`，覆盖启动、行情步、改参和停止。冷查询复用原步戳。行情步的 `state_version` 来自入队时的账户修订号，冷读需命中同版快照或在读取前后验证版本与来源，冲突拒绝。该字段不表示已复制整份 Cache。
    - Backtest / Opt 的 [SyncDirectDriver](../../crates/velo-backtest/src/in_process_ts.rs) 以步序号标识同步可见版本，回调期间直接借用引擎 Cache。启用执行回调的 TS 策略在每次原生回报到达时处理，按发生顺序交付拒绝与成交。首笔回调不能读取随后才入账的成交。L2 半帧回报仍即时调用策略。[宿主](../../crates/velo-backtest/src/execution/host.rs)按回放顺序记录品种、L2 帧序及可见时间，[驱动](../../crates/velo-backtest/src/execution/driver.rs)逐帧核对盘口序号与紧随的同品种 BBO，错配拒绝。即使成交先于盘口更新、旧盘口与旧报价仍一致，或相邻帧时间相同，等待报价期间的动作仍占用原有 8 条、4 MiB 预算。需定价的动作在本帧报价入账后、行情回调前按配对价格规划。指令经准入后缓冲，等后续合格行情再派发。原生处理器默认维持行情步节奏。
    - 等待配对报价期间，[全撤](../../crates/velo-backtest/src/execution/driver/schedule.rs)通过归属校验和撤单限频后，在本帧释放到期指令前撤回同策略、目标品种范围内更早的本地待发提交，命令组整体撤回，逐腿释放预占。限频被拒不撤回。配对报价到达时沿用这次准入，只补处理同批排在撤令之前的提交，不重扫其他批次。撤令后的新单继续按原顺序规划，原生撤单仍需后续合格行情。按 ID 撤单仍依赖原生 Cache 中可查的归属，未入账可返回 `order_not_owned`。
+   - 冷启动时，`on_start` 中尚无首价的提交按顺序进入 `startup_orders`。品种全撤和 `all_owned` 全撤通过准入后，只撤回同一策略在相应范围内排在撤令之前的提交及其待处理回执。尚未定价的提交没有风控预占。撤令被拒时保留原单，撤令后的替换单仍按原决定时间计算延迟（#66）。
    - 本地规划与准入拒绝按决定顺序迭代交付。回调新产生的拒绝排在已决定的事件之后，保留各自原因和原事件时间，不依赖客户单号或时间排序，不补发 timer，不跨帧补发或在收尾改写为零时刻。
    - 每个独立根动作的拒绝链最多执行 32 次回调。多腿逐条计入同一链，回调发出的动作继承该链。等待 BBO、穿插成交或接单回报、行情步和空的拒绝列表均不重置次数。第 33 次调用前即令策略故障，释放尚未派发的预占，已成交部分仍可见。
    - [回放驱动](../../crates/velo-backtest/src/execution/driver.rs) 在可见行情步检查策略 `timer_ms`，首次及到期时各触发一次。空窗不造行情、不补发错过的周期，下一次从实际触发时刻起算。独立的成交回报不驱动该定时器。交易所改撤到期、聚合 Bar 和资金费时钟各按自己的调度规则执行。
@@ -162,7 +163,7 @@ flowchart LR
      - `LocalSet` 按请求携带的可见版本答复或显式返回版本不可用错误；停机/封禁时立刻关闭并唤醒所有已取走的在途查询；**跨等待全程严禁持有任何锁、`RefCell` 或 Nautilus actor 借用**。
    - **Watchdog、内存边界与物理限制声明**：
      - Watchdog 独立通知并核验 `(instance_id, generation, step_seq)`，防止误杀下一轮回调；`v8::IsolateHandle::terminate_execution()` 只能打断 JS 执行，**不能打断 Rust 同步阻塞**（故冷查询必须自带剩余截止时间超时），且现有 [guard.rs](../../crates/velo-ts-runtime/src/guard.rs) 默认轮询间隔 50ms（实盘可调短，但规格不承诺毫秒级精确到点打断）。
-     - `64 MiB` 为 V8 软堆阈值：保留退栈 headroom（`OomGuard`），同时限制外部 `ArrayBuffer`/输入输出缓冲大小、单节点并发策略实例数与进程总 RSS 监控。
+     - 每个策略 Isolate 的 [V8 软堆阈值](../../crates/velo-ts-runtime/src/guard.rs)默认为 64 MiB，保留退栈空间。固定长度 `ArrayBuffer` 的[底层存储配额](../../crates/velo-ts-runtime/src/allocator.rs)默认为 16 MiB，另为宿主预留 65,544 字节（交易缓冲 65,536 字节及调用点缓冲 8 字节）。策略模块执行前[禁用](../../crates/velo-ts-runtime/src/bootstrap.js) WebAssembly、SharedArrayBuffer、ShadowRealm 和可伸缩 ArrayBuffer。上述配额分别约束堆和固定缓冲，不构成进程级 RSS 上限（#68）。
      - **显式边界声明**：V8 内部 C++ `abort()` 与 OS OOM Killer 不在线程隔离保护范围内；DMS 默认 `off` 时无进程崩溃自动撤单保证，CLI 自动重启亦不能作为崩溃安全保证。
 
 4. **队列背压与显式合并边界**：
@@ -265,7 +266,10 @@ flowchart LR
 1. **版本协商、环境路由与防误拉起**：
    - 保留 `CLI IPC v8.0` 帧头及既有实时消息不变（不触发现 `ipc.rs:24-27` 拒绝更高 minor 版本）；通过在向后兼容的 `DaemonInfo` 中扩展可选能力列表（如 `backtest_jobs_v1`）与 `server_instance_id`，客户端在发送独立带标签的回测作业消息前先核验目标端点的**环境、能力与协议版本**；旧端、错环境或能力缺失必须**明确报错**。
    - `velod` 支持 4 个互斥环境：`mainnet`、`testnet`、`paper`、`backtest`，按 `(environment, VELO_IPC_NAMESPACE)` 隔离同用户本地端点；`velod --environment backtest` 仅用于回测服务、作业与服务管理，**禁止 `--live` 及任何实时交易命令**，且在凭据加载、网络与 `LiveNode` 初始化之前完成分流；实时 `velod` 同样拒绝全部回测作业（`wrong_environment`）。
-   - `velo` CLI 同时保留 **`velo backtest`** 与 **`velo bt`** 两个入口；修复 `apps/cli/src/daemon.rs:625-644` 将多种探测失败折叠为 `None` 的问题，**严格区分“端点未监听”与“超时 / 版本错误 / 服务端身份校验失败 / 权限拒绝”**——仅确认未监听时才加锁复查并后台无窗口拉起 `velod --environment backtest`，**严禁静默再次拉起或回退到已移除的 runner**。
+   - `velo backtest` 与 `velo bt` 共用[服务探测和启动流程](../../apps/cli/src/daemon.rs)。自动和显式启动依次取得数据目录内的日志锁和按 IPC 端点划分的启动锁，再重新探测。同一端点的启动者即使配置了不同的 `VELO_DATA_DIR`，也须等待交接。持锁时确认兼容才能复用，确认端点未监听才能拉起服务。探测遇瞬态断连或意外 EOF 时退避并重新竞争锁，等待、探测与启动共用原始 25 秒期限。版本、身份、能力和明确的权限错误直接报错。
+   - 启动锁使用与服务相同的 `Endpoint` 名称作为键，包含环境和可选的命名空间摘要。Windows 通过 `LocalListener` 独占 `launch-<端点名>` 对应命名管道的首个实例，沿用服务的用户 SID 和 AppContainer 前缀规则，不另按登录会话、主目录或临时目录分锁。Unix 在套接字所在的私有 `velo-ipc-<有效 UID>` 目录中锁定 `<端点名>.launch` 文件，使用绝对的 `XDG_RUNTIME_DIR`，缺失或为相对路径时使用 `/tmp`。文件随锁释放保留，指向同一目录的路径别名共用同一文件锁。
+   - Windows 绑定启动管道首实例时，其他启动者持锁也会导致 `ERROR_ACCESS_DENIED`（OS 5）。即使随后连续多次查询都发现管道空闲，也可能是持锁者在绑定失败与查询之间释放了锁。只要查询本身成功，启动者就释放日志锁，退避后重新竞争两把锁。等待时间从 25 毫秒起逐次翻倍，最多 100 毫秒且不超过原期限内的剩余时间。若反复查空直至超时，诊断保留绑定错误与查空信息。占用查询失败、日志锁权限错误和其他绑定错误直接返回。
+   - 端点可连接时，启动者可能仍在等待交接。两个锁都由启动者持有，不传给服务。启动失败、超时或等待被取消时，CLI 只终止自己拉起且尚未交接的子进程，等子进程退出后再释放锁。绝不按探测返回的 PID 杀进程。
 
 2. **单作业专用双向有界会话、去重与取消状态机**：
    - 严禁复用现 `daemon.rs:93-138` 一写一读或 `velod/local.rs:198-275` 等 `dispatch` 完再读下一帧的模型（否则 `Cancel` 与 EOF 被长任务堵死）。每个回测/寻优作业在 CLI 与 `velod --environment backtest` 间建立**一条专用双向异步连接**：独立持续读任务 + 单写者串行有界发送，所有计算与文件 I/O 彻底脱离 IPC 事件循环。
@@ -279,20 +283,24 @@ flowchart LR
    - 回测取消语义为 **“立即请求，协作停止，回收后确认”**（鉴于 Nautilus `0.69.0` `kernel.rs:674` 的 `shutdown_flag` 为 `!Send` 的 `Rc<Cell<bool>>`，跨线程 `AtomicBool` 不会自动中断 `BacktestEngine::run`）。
    - 协作取消标志必须在 **数据解码、预热、完整同刻批次边界、trial 调度与结果导出** 五处显式检查，由引擎所属工作线程执行停机，V8 回调则由 `ExecutionWatchdog` 打断。
    - [回测宿主](../../crates/velo-backtest/src/execution/host.rs) 观察到取消后跳过尾部推进，已启动则由 `kernel_mut().stop_trader()` 触发 `on_stop`，释放本地未发预占，在当前虚拟时刻截取 partial，再 `dispose()`。0.69.0 的 `end()` 会推进到最晚在途改撤时刻，仅正常收尾可调用。流式运行遇原生 shutdown 可能已自行结束，禁止再次 end。取消与正常 end 竞争且已无法确认取消前快照时，`BacktestCanceled` 省略 `partial`，CLI 不输出统计。普通帧取消仍可输出可信 partial，禁止用初始化的零值快照填补缺失统计。Opt 取消不发布排名，禁止误报成功。
-   - 所有终态路径（成功/失败/取消）必须完成 `engine.dispose()`、释放 `v8::Isolate`（遵循 `GuardedJsRuntime` `enter`/`exit`/`drop` 顺序）并回收子线程后，才归还并发配额；**移除现 `opt.rs:1060` 逐作业注册进程级 `Ctrl-C` 监听的做法**；超时未能回收的作业必须**上报错误并隔离该槽位**，严禁假称额度已释放。
-   - 服务端 `Shutdown` 按序执行：**停接新作业 → 取消全部排队作业 → 限时排空运行中与回收中作业**；`--idle-timeout-secs` 空闲判定必须排除**排队中、导出中与回收中**的作业；必测“作业 A 取消或失败绝不干扰并发作业 B”。
+   - 工作线程完成引擎与 Isolate 清理后才归还并发配额。取消排空超时的作业仍占用工作槽，连接断开也不会提前释放。
+   - [回测服务](../../apps/velod/src/backtest_service.rs)统一处理 IPC `Shutdown` 和 `Ctrl-C`，Unix 同时监听 SIGINT 与 SIGTERM。停机后停止监听和作业准入，向发起停机的连接回复 `ShutdownAck`，结束其他空闲或持续查询 `DaemonInfo` 的连接。排队作业取消，运行中的作业协作停止，服务等待作业终态发送和全部工作槽归还。排队、导出或回收期间不计为空闲。
+   - 首次进入停机流程时确定 30 秒的绝对期限。连接与工作槽排空超时报错，Tokio 运行时的 `shutdown_timeout` 仅使用剩余时间，错误退出也不重新计时。正常服务时间不计入预算。该期限限制协作等待，无法保证操作系统在此刻强制终止阻塞线程或进程。
 
 4. **大结果统一有界分块校验、路径解析与最小环境白名单**：
    - `4 MiB` 单帧上限按 **JSON 编码后字节** 计算；除 `--export-trades` CSV 外，含完整 `ledger`/归因的大 JSON（`backtest_cli.rs:574-599`）与大 `Opt` trials 报告（`opt.rs:1512-1549`）同样可能超限，因此 **CSV、完整 JSON 与大报告统一走有界分块流**。
    - 每个分块流携带 `(job_id, stream_kind, seq)`，结束帧携带 `total_bytes` 与 SHA-256 摘要，流结束校验后再发小型终态帧；CLI 写入目标同目录临时文件，校验完整与摘要通过后**原子替换**，任何断连、缺块、取消或写盘失败立即删除临时文件并保持原文件不动，且**导出失败绝不得退出 0**。
-   - 保留既有 CLI 契约：`--json` 标准输出纯净、`Opt` 取消退出码 `130`、holdout 部分失败返回非零退出码。
+   - [CLI](../../apps/cli/src/backtest.rs) 在等待服务启动时收到 `Ctrl-C` 可直接取消启动并返回 130。Windows 从启动监听到作业终态排空结束持续持有同一 `Ctrl-C` 订阅。提交作业后仅首次信号触发 `Cancel`，后续信号不会中断等待终帧。
+   - 若取消或心跳写入时对端已关管，停用写端并继续读取已缓冲的帧，其他写错误直接报错。心跳间隔 2 秒，单帧限时 8 秒。从请求取消或发现断管起，排空总时限 30 秒，心跳、数据块、`CancelAck` 与重复信号均不续期。缺少终态的 EOF 或超时按通信错误处理。
+   - 以服务端终态为准。输出校验完成且 `Finished` 成功时保留成功结果。收到 `BacktestCanceled` 时 `bt run` 和 `bt opt` 均退出 `130`，只有 `run` 可输出服务端提供的 `partial`。保持 `--json` 标准输出纯净，holdout 部分失败仍返回非零退出码。
    - 路径解析规范：裸路径按**调用端 CLI `cwd`** 解析，清单内路径按 **manifest 父目录** 解析（`manifest.rs:72-75`），服务端重新校验路径范围并**严禁修改服务端进程 `cwd`**。
    - 拉起 `velod --environment backtest` 必须采用**最小环境变量白名单**（克服 `daemon.rs:855` 默认继承父进程环境变量导致实盘凭据透传的风险）。
    - **当前仅开放同用户本地 IPC**；未来开放远程回测服务时须另行定义认证授权、数据集 ID 映射与策略包上传协议，严禁远程服务端直接解释客户端本地绝对路径。
 
 5. **强内容缓存一致性与全宿主资源预算**：
    - 单纯 `size + mtime` 无法识别同大小且时间戳不变的文件替换；若启用跨作业缓存并承诺零脏读，缓存键必须基于**强内容身份（内容哈希或不可变内容版本）**，否则默认不跨作业复用；`--verify-hash` 每次必须校验当前磁盘内容，失配立即失败，**绝不降级重载**。
-   - 缓存键完整覆盖：**实际预热窗口、请求的数据流与解码参数、单文件 Parquet 以及涉及的全部资金费输入**；策略源码与自定义指标按作业固定快照现读现转译（同一 `opt` 作业内共享该作业不可变 `PreparedStrategy`，跨作业不复用可能已改动的源码）。
+   - [WindowCache](../../crates/velo-backtest/src/window_cache.rs) 目前仅复用单文件 `--parquet` 寻优的原始 L2 批次，键为 `(digest, instrument, window, chunk)`。资金费输入与派生流按作业解析，目录和清单路径不复用该缓存。同一寻优作业共享已编译的 `PreparedStrategy`。
+   - 扩展至多源缓存前，键必须覆盖全部输入的强内容身份（含参与缓存的资金费输入）、实际预热窗口、请求的数据流及解码参数。
    - `512 MiB` 仅限制 LRU 缓存条目（驱逐后仍在活跃作业中持有的 `Arc` 仍占内存）；须额外实施**全宿主资源预算**（覆盖全部并发 `run`/`opt`、排队作业、解码缓冲、在用数据集、V8 堆与导出缓冲），确保为同机实时 `velod` 进程预留充足 CPU 与内存余量。
 
 ---
