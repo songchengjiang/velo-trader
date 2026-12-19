@@ -3,10 +3,15 @@
 //! Hot-path callers invoke [`AuditLog::record`] which uses `try_send` on a bounded channel
 //! (`8,192` slots). If the channel is saturated, records are dropped atomically and counted via
 //! [`AuditLog::dropped_count`] so disk I/O can never block or back-pressure trading.
+//!
+//! Each log needs one writer per file and read access to check the last byte.
+//! Before appending, the worker terminates a previous unfinished line with LF
+//! and reports it via [`AuditLogHealth::write_errors`]. The old bytes remain
+//! intact, so readers may encounter an invalid line before the new records.
 
 use std::{
     fs::{File, OpenOptions},
-    io::{self, BufWriter, Write},
+    io::{self, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -135,11 +140,11 @@ fn now_ms() -> u64 {
 /// estimates nor queue rejections (see [`AuditLog::dropped_count`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AuditLogHealth {
-    /// Failed JSONL record writes, including the line terminator.
+    /// Failed JSONL writes and unterminated tails isolated before appending.
     pub write_errors: u64,
     /// Failed buffer flushes or file data syncs, including retries.
     pub flush_errors: u64,
-    /// Failed attempts to open a new day's file. The old file remains active.
+    /// Failed opens or boundary checks on a new day's file. The old file remains active.
     pub rotate_errors: u64,
     /// Nonempty batches with at least one error, counted once per batch.
     pub affected_batches: u64,
@@ -252,10 +257,7 @@ impl AuditLog {
                 format!("failed to create audit log directory {}", parent.display())
             })?;
         }
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
+        let file = open_append(&path)
             .with_context(|| format!("failed to open audit log {}", path.display()))?;
 
         Self::start(path, capacity, move |rx, stats| {
@@ -377,8 +379,50 @@ enum Failure {
     Rotate,
 }
 
-struct AuditWriter {
-    file: BufWriter<File>,
+fn open_append(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(path)
+}
+
+// Tests can short-write to a real file under the same BufWriter as production.
+trait AuditFile: Write + From<File> {
+    fn raw(&self) -> &File;
+}
+
+impl AuditFile for File {
+    fn raw(&self) -> &File {
+        self
+    }
+}
+
+// A previous process may have stopped anywhere, including just before LF.
+// Keep all old bytes, even an invalid fragment. Only inspect the final byte.
+fn ensure_boundary(file: &mut impl AuditFile) -> io::Result<bool> {
+    let mut raw = file.raw();
+    let metadata = raw.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::other(
+            "cannot verify audit log boundary on a non-file",
+        ));
+    }
+    if metadata.len() == 0 {
+        return Ok(false);
+    }
+    raw.seek(SeekFrom::End(-1))?;
+    let mut last = [0];
+    raw.read_exact(&mut last)?;
+    if last == *b"\n" {
+        return Ok(false);
+    }
+    file.write_all(b"\n")?;
+    Ok(true)
+}
+
+struct AuditWriter<W: AuditFile> {
+    file: BufWriter<W>,
     stats: Arc<WriterStats>,
     warnings: Warnings,
     last_flush: Instant,
@@ -388,11 +432,15 @@ struct AuditWriter {
     // across retries even when there have been no new arrivals.
     retry: bool,
     has_record: bool,
+    checked: bool,
+    // At most one encoded line outside BufWriter. For direct writes, keep
+    // the exact offset accepted by the file, even across repeated errors.
     line: Vec<u8>,
+    written: usize,
 }
 
-impl AuditWriter {
-    fn new(file: File, stats: Arc<WriterStats>) -> Self {
+impl<W: AuditFile> AuditWriter<W> {
+    fn new(file: W, stats: Arc<WriterStats>) -> Self {
         Self {
             file: BufWriter::with_capacity(BUFFER_SIZE, file),
             stats,
@@ -402,7 +450,9 @@ impl AuditWriter {
             affected: false,
             retry: false,
             has_record: false,
+            checked: false,
             line: Vec::new(),
+            written: 0,
         }
     }
 
@@ -433,7 +483,10 @@ impl AuditWriter {
         if self.pending == 0 && !self.retry {
             return;
         }
-        let result = self.file.flush().and_then(|()| sync(self.file.get_ref()));
+        let result = self
+            .write_pending()
+            .and_then(|()| self.file.flush())
+            .and_then(|()| sync(self.file.get_ref().raw()));
         self.retry = result.is_err();
         if let Err(error) = result {
             self.failed(Failure::Flush, error);
@@ -448,44 +501,105 @@ impl AuditWriter {
         self.last_flush = Instant::now();
     }
 
-    fn rotate(&mut self, rot: &mut RotationSpec, today: String) -> io::Result<()> {
+    fn rotate(&mut self, rot: &mut RotationSpec, today: String) -> io::Result<bool> {
         if today != rot.current_date {
             let path = rot.logs_dir.join(format!("{}-{today}.jsonl", rot.prefix));
-            let next = OpenOptions::new().create(true).append(true).open(path)?;
+            let mut next = W::from(open_append(&path)?);
             // Don't drop a buffer with outstanding writes or advance the
             // date until the previous file has been flushed successfully.
             self.flush();
             if !self.retry {
+                let repaired = ensure_boundary(&mut next)?;
                 self.file = BufWriter::with_capacity(BUFFER_SIZE, next);
+                self.checked = true;
                 rot.current_date = today;
+                return Ok(repaired);
             }
         }
+        Ok(false)
+    }
+
+    fn record(&mut self, rec: &AuditRecord, rotation: Option<(&mut RotationSpec, String)>) {
+        let rotation = rotation.map(|(rot, today)| self.rotate(rot, today));
+        self.pending += 1;
+        match rotation {
+            Some(Err(error)) => self.failed(Failure::Rotate, error),
+            Some(Ok(true)) => self.report_repair(),
+            _ => {}
+        }
+        // Never append behind a pending prefix. If recovery is still blocked,
+        // fail this write and keep just the one outstanding line.
+        if let Err(error) = self.write_pending() {
+            self.failed(Failure::Write, error);
+            return;
+        }
+        if let Err(error) = serde_json::to_writer(&mut self.line, rec) {
+            self.line.clear();
+            self.failed(Failure::Write, io::Error::other(error));
+            return;
+        }
+        self.line.push(b'\n');
+        if let Err(error) = self.write_pending() {
+            self.failed(Failure::Write, error);
+        }
+    }
+
+    fn report_repair(&mut self) {
+        self.failed(
+            Failure::Write,
+            io::Error::other("isolated unterminated audit tail with LF"),
+        );
+    }
+
+    fn write_pending(&mut self) -> io::Result<()> {
+        if self.line.is_empty() {
+            return Ok(());
+        }
+        if !self.checked {
+            if ensure_boundary(self.file.get_mut())? {
+                self.report_repair();
+            }
+            self.checked = true;
+        }
+        if self.line.len() < self.file.capacity() {
+            // Fits in an empty buffer. On a spill error BufWriter retains
+            // the previous suffix and hasn't accepted any of this line.
+            self.file.write_all(&self.line)?;
+        } else {
+            // BufWriter bypasses its buffer for large inputs. write_all
+            // would hide how much was committed before the first error.
+            self.file.flush()?;
+            while self.written < self.line.len() {
+                let error = match self.file.get_mut().write(&self.line[self.written..]) {
+                    Ok(0) => io::ErrorKind::WriteZero.into(),
+                    Ok(n) => {
+                        self.written += n;
+                        continue;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => e,
+                };
+                if self.written == 0 {
+                    self.line.clear();
+                }
+                return Err(error);
+            }
+            self.written = 0;
+        }
+        self.line.clear();
+        self.has_record = true;
         Ok(())
     }
 
-    fn record(&mut self, rec: &AuditRecord, rotation: Option<&mut RotationSpec>) {
-        let rotation = rotation.map(|rot| self.rotate(rot, utc_yyyymmdd(SystemTime::now())));
-        self.pending += 1;
-        if let Some(Err(error)) = rotation {
-            self.failed(Failure::Rotate, error);
-        }
-        // Assemble the entire line before handing it to the buffered file.
-        self.line.clear();
-        let result = serde_json::to_writer(&mut self.line, rec)
-            .map_err(io::Error::other)
-            .and_then(|()| {
-                self.line.push(b'\n');
-                self.file.write_all(&self.line)
-            });
-        match result {
-            Ok(()) => self.has_record = true,
-            Err(error) => self.failed(Failure::Write, error),
-        }
+    fn finish(mut self) {
+        self.flush();
+        // Disarm BufWriter's implicit, unobservable retry on drop.
+        drop(self.file.into_parts());
     }
 }
 
 fn run_writer(
-    file: File,
+    file: impl AuditFile,
     rx: mpsc::Receiver<AuditRecord>,
     mut rotation: Option<RotationSpec>,
     stats: Arc<WriterStats>,
@@ -499,7 +613,10 @@ fn run_writer(
         };
         match rx.recv_timeout(wait) {
             Ok(rec) => {
-                writer.record(&rec, rotation.as_mut());
+                let target = rotation
+                    .as_mut()
+                    .map(|rot| (rot, utc_yyyymmdd(SystemTime::now())));
+                writer.record(&rec, target);
                 if writer.pending >= FLUSH_BATCH_SIZE
                     || writer.last_flush.elapsed() >= FLUSH_INTERVAL
                 {
@@ -508,9 +625,7 @@ fn run_writer(
             }
             Err(RecvTimeoutError::Timeout) => writer.flush(),
             Err(RecvTimeoutError::Disconnected) => {
-                writer.flush();
-                // Disarm BufWriter's implicit, unobservable retry on drop.
-                drop(writer.file.into_parts());
+                writer.finish();
                 break;
             }
         }
@@ -538,6 +653,359 @@ fn utc_yyyymmdd(now: SystemTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Write a real prefix, fail the next N nonempty writes, then pass through.
+    struct ShortFile(File, usize, usize);
+
+    impl From<File> for ShortFile {
+        fn from(file: File) -> Self {
+            // A rotation candidate fails its first write.
+            Self(file, 0, 1)
+        }
+    }
+
+    impl AuditFile for ShortFile {
+        fn raw(&self) -> &File {
+            &self.0
+        }
+    }
+
+    impl Write for ShortFile {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.2 == 0 || buf.is_empty() {
+                return self.0.write(buf);
+            }
+            if self.1 == 0 {
+                self.2 -= 1;
+                return Err(io::Error::other("injected error after real prefix"));
+            }
+            let n = self.0.write(&buf[..buf.len().min(self.1)])?;
+            self.1 -= n;
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.0.flush()
+        }
+    }
+
+    fn row(ts_ms: u64, len: usize) -> AuditRecord {
+        let rec = AuditRecord {
+            ts_ms,
+            event: AuditEvent::RiskBreach {
+                rule: "R".into(),
+                detail: "x".repeat(len - 76),
+                strategy_id: None,
+            },
+        };
+        assert_eq!(encoded(&rec).len(), len);
+        rec
+    }
+
+    fn encoded(rec: &AuditRecord) -> Vec<u8> {
+        let mut bytes = serde_json::to_vec(rec).unwrap();
+        bytes.push(b'\n');
+        bytes
+    }
+
+    fn check_rows(path: &Path, records: &[&AuditRecord]) {
+        let bytes = std::fs::read(path).unwrap();
+        let mut lines = bytes.split_inclusive(|&b| b == b'\n');
+        for &rec in records {
+            let line = lines.next().unwrap();
+            assert_eq!(line, encoded(rec));
+            assert_eq!(&serde_json::from_slice::<AuditRecord>(line).unwrap(), rec);
+        }
+        assert!(lines.next().is_none());
+    }
+
+    fn health(stats: &WriterStats, counts: [u64; 4], time: Option<u64>) {
+        let [write_errors, flush_errors, rotate_errors, affected_batches] = counts;
+        assert_eq!(
+            stats.snapshot(),
+            AuditLogHealth {
+                write_errors,
+                flush_errors,
+                rotate_errors,
+                affected_batches,
+                last_success_ms: time,
+            }
+        );
+    }
+
+    fn short_writer(path: &Path, cut: usize, failures: usize) -> AuditWriter<ShortFile> {
+        AuditWriter::new(
+            ShortFile(open_append(path).unwrap(), cut, failures),
+            Arc::default(),
+        )
+    }
+
+    #[test]
+    fn resumes_real_short_writes_across_buffer_threshold_and_missing_lf() {
+        let dir = tempfile::tempdir().unwrap();
+        for (len, cut) in [(65535, 17), (65536, 17), (65537, 17), (131148, 131147)] {
+            let path = dir.path().join(len.to_string());
+            let mut writer = short_writer(&path, cut, 1);
+            let a = row(1, len);
+            let b = row(2, 77);
+            writer.record(&a, None);
+            let counts = if len < BUFFER_SIZE {
+                writer.flush_with(File::sync_data, || unreachable!());
+                [0, 1, 0, 1]
+            } else {
+                [1, 0, 0, 1]
+            };
+            assert_eq!(std::fs::read(&path).unwrap(), &encoded(&a)[..cut]);
+            health(&writer.stats, counts, None);
+            writer.flush_with(File::sync_data, || 10);
+            check_rows(&path, &[&a]);
+            health(&writer.stats, counts, Some(10));
+            writer.record(&b, None);
+            writer.flush_with(File::sync_data, || 20);
+            check_rows(&path, &[&a, &b]);
+            health(&writer.stats, counts, Some(20));
+            writer.finish();
+            check_rows(&path, &[&a, &b]);
+        }
+    }
+
+    #[test]
+    fn real_worker_recovers_direct_write_and_joins_with_two_readable_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit");
+        let file = ShortFile(open_append(&path).unwrap(), 17, 1);
+        let a = row(1, 65536);
+        let b = row(2, 77);
+        let log = AuditLog::start(path.clone(), DEFAULT_CHANNEL_CAPACITY, move |rx, stats| {
+            run_writer(file, rx, None, stats)
+        })
+        .unwrap();
+        let stats = log.inner.stats.clone();
+        assert!(log.try_record(a.clone()));
+        assert!(log.try_record(b.clone()));
+        assert_eq!(log.dropped_count(), 0);
+        drop(log);
+        check_rows(&path, &[&a, &b]);
+        let time = stats.snapshot().last_success_ms;
+        assert!(time.is_some());
+        health(&stats, [1, 0, 0, 1], time);
+    }
+
+    #[test]
+    fn same_batch_recovers_prefix_before_next_direct_write_and_sync_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit");
+        let old = row(0, 77);
+        let a = row(1, 65536);
+        let b = row(2, 65537);
+        let mut writer = short_writer(&path, 77 + 17, 1);
+        writer.record(&old, None);
+        writer.record(&a, None);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            [&encoded(&old)[..], &encoded(&a)[..17]].concat()
+        );
+        writer.record(&b, None);
+        for n in 1..=2 {
+            writer.flush_with(|_| Err(io::Error::other("sync failed")), || unreachable!());
+            health(&writer.stats, [1, n, 0, 1], None);
+            check_rows(&path, &[&old, &a, &b]);
+        }
+        writer.flush_with(File::sync_data, || 42);
+        writer.flush_with(File::sync_data, || unreachable!());
+        health(&writer.stats, [1, 2, 0, 1], Some(42));
+        check_rows(&path, &[&old, &a, &b]);
+    }
+
+    #[test]
+    fn spill_failure_keeps_old_buffer_and_next_direct_line_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit");
+        let mut writer = short_writer(&path, 17, 1);
+        let a = row(1, 78);
+        let b = row(2, 65536);
+        writer.record(&a, None);
+        writer.record(&b, None);
+        assert_eq!(writer.file.buffer(), &encoded(&a)[17..]);
+        health(&writer.stats, [1, 0, 0, 1], None);
+        writer.flush_with(File::sync_data, || 20);
+        check_rows(&path, &[&a, &b]);
+        health(&writer.stats, [1, 0, 0, 1], Some(20));
+    }
+
+    #[test]
+    fn repeated_direct_failures_keep_only_one_pending_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit");
+        let mut writer = short_writer(&path, 17, 4);
+        let a = row(1, 65536);
+        let b = row(2, 77);
+        writer.record(&a, None);
+        writer.flush_with(File::sync_data, || unreachable!());
+        health(&writer.stats, [1, 1, 0, 1], None);
+        // While the suffix remains unwritable a new write explicitly fails.
+        writer.record(&row(3, 100), None);
+        writer.flush_with(File::sync_data, || unreachable!());
+        assert_eq!(std::fs::read(&path).unwrap(), &encoded(&a)[..17]);
+        assert_eq!(writer.line, encoded(&a));
+        health(&writer.stats, [2, 2, 0, 2], None);
+        writer.record(&b, None);
+        writer.flush_with(File::sync_data, || 20);
+        check_rows(&path, &[&a, &b]);
+        health(&writer.stats, [2, 2, 0, 2], Some(20));
+    }
+
+    #[test]
+    fn final_flush_prefix_is_isolated_on_public_reopen_without_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = row(0, 77);
+        let a = row(1, 78);
+        let b = row(2, 77);
+        for cut in [17, 77] {
+            let path = dir.path().join(cut.to_string());
+            std::fs::write(&path, encoded(&old)).unwrap();
+            let mut writer = short_writer(&path, cut, 1);
+            writer.record(&a, None);
+            let stats = writer.stats.clone();
+            thread::spawn(move || writer.finish()).join().unwrap();
+            let prefix = [&encoded(&old)[..], &encoded(&a)[..cut]].concat();
+            assert_eq!(std::fs::read(&path).unwrap(), prefix);
+            health(&stats, [0, 1, 0, 1], None);
+            let log = AuditLog::open(&path).unwrap();
+            let stats = log.inner.stats.clone();
+            assert!(log.try_record(b.clone()));
+            assert_eq!(log.dropped_count(), 0);
+            drop(log);
+            let time = stats.snapshot().last_success_ms;
+            assert!(time.is_some());
+            health(&stats, [1, 0, 0, 1], time);
+            let bytes = std::fs::read(&path).unwrap();
+            assert_eq!(bytes, [prefix, vec![b'\n'], encoded(&b)].concat());
+            let rows: Vec<_> = bytes
+                .split_inclusive(|&c| c == b'\n')
+                .map(serde_json::from_slice::<AuditRecord>)
+                .collect();
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows[0].as_ref().unwrap(), &old);
+            if cut == 77 {
+                assert_eq!(rows[1].as_ref().unwrap(), &a);
+            } else {
+                assert!(rows[1].is_err());
+            }
+            assert_eq!(rows[2].as_ref().unwrap(), &b);
+        }
+    }
+
+    #[test]
+    fn failed_boundary_repair_retries_before_first_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit");
+        let a = row(1, 78);
+        let b = row(2, 77);
+        let tail = &encoded(&a)[..77];
+        std::fs::write(&path, tail).unwrap();
+        let mut writer = short_writer(&path, 0, 2);
+        writer.record(&b, None);
+        writer.flush_with(File::sync_data, || unreachable!());
+        health(&writer.stats, [1, 1, 0, 1], None);
+        assert_eq!(std::fs::read(&path).unwrap(), tail);
+        writer.flush_with(File::sync_data, || 20);
+        health(&writer.stats, [2, 1, 0, 1], Some(20));
+        check_rows(&path, &[&a, &b]);
+    }
+
+    #[test]
+    fn isolation_alone_never_counts_as_a_new_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit");
+        let a = row(1, 78);
+        std::fs::write(&path, &encoded(&a)[..77]).unwrap();
+        // Permit just the separator. The entire new direct write fails.
+        let mut writer = short_writer(&path, 1, 1);
+        writer.record(&row(2, 65536), None);
+        writer.flush_with(File::sync_data, || unreachable!());
+        check_rows(&path, &[&a]);
+        health(&writer.stats, [2, 0, 0, 1], None);
+    }
+
+    #[test]
+    fn unreadable_tail_rejects_append_without_claiming_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit");
+        std::fs::write(&path, b"unknown").unwrap();
+        let write_only = OpenOptions::new().append(true).open(&path).unwrap();
+        let mut writer = AuditWriter::new(write_only, Arc::default());
+        writer.record(&row(2, 77), None);
+        writer.flush_with(File::sync_data, || unreachable!());
+        health(&writer.stats, [1, 1, 0, 1], None);
+        assert_eq!(std::fs::read(&path).unwrap(), b"unknown");
+    }
+
+    #[test]
+    fn rotation_isolates_existing_fragment_before_writing_exactly_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("old");
+        let next = dir.path().join("test-next.jsonl");
+        let mut rot = RotationSpec {
+            logs_dir: dir.path().into(),
+            prefix: "test".into(),
+            current_date: "old".into(),
+        };
+        let mut writer = AuditWriter::new(open_append(&old).unwrap(), Arc::default());
+        let o = row(0, 77);
+        let a = row(1, 78);
+        let b = row(2, 77);
+        let prefix = [&encoded(&o)[..], &encoded(&a)[..17]].concat();
+        std::fs::write(&next, &prefix).unwrap();
+        writer.record(&b, Some((&mut rot, "next".into())));
+        health(&writer.stats, [1, 0, 0, 1], None);
+        writer.flush_with(File::sync_data, || 20);
+        health(&writer.stats, [1, 0, 0, 1], Some(20));
+        check_rows(&old, &[]);
+        let data = std::fs::read(&next).unwrap();
+        assert_eq!(data, [prefix, vec![b'\n'], encoded(&b)].concat());
+        let mut rows = data
+            .split_inclusive(|&c| c == b'\n')
+            .map(serde_json::from_slice::<AuditRecord>);
+        assert_eq!(rows.next().unwrap().unwrap(), o);
+        assert!(rows.next().unwrap().is_err());
+        assert_eq!(rows.next().unwrap().unwrap(), b);
+        assert!(rows.next().is_none());
+    }
+
+    #[test]
+    fn failed_rotation_boundary_keeps_the_old_handle_until_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("old");
+        let next = dir.path().join("test-next.jsonl");
+        let mut rot = RotationSpec {
+            logs_dir: dir.path().into(),
+            prefix: "test".into(),
+            current_date: "old".into(),
+        };
+        let mut writer = short_writer(&old, 0, 0);
+        let a = row(1, 78);
+        let b = row(2, 77);
+        let c = row(3, 77);
+        std::fs::write(&next, &encoded(&a)[..77]).unwrap();
+        writer.record(&b, Some((&mut rot, "next".into())));
+        assert_eq!(rot.current_date, "old");
+        writer.flush_with(File::sync_data, || 20);
+        check_rows(&old, &[&b]);
+        health(&writer.stats, [0, 0, 1, 1], Some(20));
+        assert_eq!(std::fs::read(&next).unwrap(), &encoded(&a)[..77]);
+        // Once the target has a boundary, rotation succeeds. The new
+        // handle still faults on its first buffered flush.
+        assert!(ensure_boundary(&mut open_append(&next).unwrap()).unwrap());
+        writer.record(&c, Some((&mut rot, "next".into())));
+        assert_eq!(rot.current_date, "next");
+        writer.flush_with(File::sync_data, || unreachable!());
+        health(&writer.stats, [0, 1, 1, 2], Some(20));
+        writer.flush_with(File::sync_data, || 30);
+        check_rows(&old, &[&b]);
+        check_rows(&next, &[&a, &c]);
+        health(&writer.stats, [0, 1, 1, 2], Some(30));
+    }
 
     fn record(size: usize) -> AuditRecord {
         AuditRecord {
@@ -613,10 +1081,10 @@ mod tests {
             current_date: "old".into(),
         };
         // A large line cannot fit in the buffer and forces a real write.
-        writer.record(&record(BUFFER_SIZE * 2), Some(&mut rot));
+        writer.record(&record(BUFFER_SIZE * 2), Some((&mut rot, "new".into())));
         assert_eq!(writer.stats.snapshot().write_errors, 1);
         // A short line fits, but cannot be flushed to this read-only handle.
-        writer.record(&record(8), Some(&mut rot));
+        writer.record(&record(8), Some((&mut rot, "new".into())));
         writer.flush();
         writer.flush();
         assert_eq!(
@@ -646,7 +1114,7 @@ mod tests {
             current_date: "old".into(),
         };
         for _ in 0..3 {
-            writer.record(&record(8), Some(&mut rot));
+            writer.record(&record(8), Some((&mut rot, "new".into())));
         }
         assert_eq!(rot.current_date, "old");
         assert_eq!(writer.stats.snapshot().last_success_ms, None);
