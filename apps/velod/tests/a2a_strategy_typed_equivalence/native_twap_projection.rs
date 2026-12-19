@@ -193,9 +193,20 @@ fn late_local_prefix_must_reconstruct_the_second_submission() {
 }
 
 async fn private_buy(ctx: &LiveNodeContext, state: &MockLiveState, time: u64, start: &str) {
+    private_fragment(ctx, state, time, 4301, start, "0.001").await;
+}
+
+async fn private_fragment(
+    ctx: &LiveNodeContext,
+    state: &MockLiveState,
+    time: u64,
+    trade: u64,
+    start: &str,
+    size: &str,
+) {
     state.claimed_fill.send_replace(json!({
-        "coin":"BTC","px":"49000","sz":"0.001","side":"B","time":time,
-        "oid":43,"tid":4301,"startPosition":start,"dir":"Open Long",
+        "coin":"BTC","px":"49000","sz":size,"side":"B","time":time,
+        "oid":43,"tid":trade,"startPosition":start,"dir":"Open Long",
         "closedPnl":"0","hash":"0x43","crossed":false,"fee":"0.01","feeToken":"USDC"
     }));
     let handle = ctx
@@ -209,7 +220,7 @@ async fn private_buy(ctx: &LiveNodeContext, state: &MockLiveState, time: u64, st
         loop {
             let seen=ctx.node.cache.borrow().order(&ClientOrderId::from(CLAIMED)).is_some_and(|order|
                 order.events().iter().any(|event|matches!(event, OrderEventAny::Filled(fill)
-                    if handle.native_fill_boundary(fill).is_some_and(|(tid,parent,_)|tid==4301 && parent.is_none()))));
+                    if handle.native_fill_boundary(fill).is_some_and(|(tid,parent,_)|tid==trade && parent.is_none()))));
             if seen { break; }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -371,4 +382,298 @@ fn an_authoritative_decrease_still_voids_the_real_trade() {
             reconnect_account(&ctx);
         }
     });
+}
+
+async fn signed_limit(ctx: &LiveNodeContext, state: &MockLiveState, start: &'static str) -> u64 {
+    let time = get_atomic_clock_realtime().get_time_ms();
+    let id = ctx.resolve_instrument("BTC").unwrap().id();
+    *state.current_qty.lock().unwrap() = Some(start);
+    state.ioc_time_ms.store(time, Ordering::Release);
+    state.native_twap.lock().unwrap().fill_next_limit = true;
+    open_limit(ctx, "0.001").await.unwrap();
+    let handle = ctx
+        .venue
+        .adapter
+        .as_ref()
+        .unwrap()
+        .execution_handle()
+        .unwrap();
+    timeout(Duration::from_secs(4), async {
+        loop {
+            let seen = ctx
+                .node
+                .cache
+                .borrow()
+                .orders_refs(None, Some(&id), None, Some(&ctx.account_id), None)
+                .iter()
+                .any(|o| {
+                    o.events().iter().any(|event| {
+                        matches!(event,
+                    OrderEventAny::Filled(f) if f.ts_event.as_millis() == time &&
+                    handle.native_fill_boundary(f).is_some_and(|(_, parent, qty)|
+                        parent.is_none() && qty == start.parse::<Decimal>().unwrap()))
+                    })
+                });
+            if seen {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    time
+}
+
+fn timed_totals(state: &MockLiveState, time: u64, buy_start: u64, amount: &'static str) {
+    let mut p = state.native_twap.lock().unwrap();
+    p.sides.insert(43, "A");
+    p.starts.insert(43, time - 1);
+    p.starts.insert(44, buy_start);
+    p.executed_by_id
+        .extend([(42, "0"), (43, "0.002"), (44, amount)]);
+    p.rows = Some(vec![
+        (44, "terminated"),
+        (42, "terminated"),
+        (43, "terminated"),
+    ]);
+}
+
+#[test]
+fn only_started_summaries_can_explain_a_private_opening() {
+    for (late, explicit) in [(false, false), (true, false), (true, true)] {
+        with_market(move |ctx, state| async move {
+            let gate = ctx.risk_gate();
+            place(&ctx, &state, BUY).await;
+            tokio::time::sleep(Duration::from_millis(8)).await;
+            let time = signed_limit(&ctx, &state, "0.001").await;
+            *state.current_qty.lock().unwrap() = None;
+            timed_totals(
+                &state,
+                time,
+                if late { time + 1 } else { time - 1 },
+                "0.001",
+            );
+            if explicit {
+                query_account_twaps(&ctx).await;
+            }
+            for pass in 0..2 {
+                if pass == 1 {
+                    reconnect_account(&ctx);
+                }
+                let result = ctx.reconcile_account_recovery().await;
+                assert_eq!(result.is_err(), late, "{result:?}");
+                assert_eq!(gate.reconcile_blocking(), late);
+                assert_eq!(
+                    gate.status().total_open_notional,
+                    Decimal::from(if late { 103 } else { 0 })
+                );
+            }
+            if !late {
+                return;
+            }
+            assert_eq!(
+                open_limit(&ctx, "0.002").await.unwrap_err(),
+                "recovery_in_progress"
+            );
+            let report = ctx
+                .nuke_manager()
+                .execute_nuke(true, true, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                report.state,
+                NukeTaskState::HaltedForManualReview,
+                "{report:?}"
+            );
+            assert!(report.verified_at_ms.is_none() && report.close_attempts.is_empty());
+            // A different, earlier plan accounts for the previously
+            // unexplained opening. The late buy is still owed in full.
+            {
+                let mut p = state.native_twap.lock().unwrap();
+                p.starts.insert(45, time - 3);
+                p.executed_by_id.insert(45, "0.001");
+                p.rows.as_mut().unwrap().push((45, "terminated"));
+                let half = |parent, ts, start| {
+                    let mut row = child(parent, parent + 900, false, ts, start);
+                    row["fill"]["sz"] = json!("0.001");
+                    row
+                };
+                p.slices = vec![
+                    child(43, 943, true, time + 3, "0.003"),
+                    half(44, time + 2, "0.002"),
+                    half(45, time - 2, "0"),
+                ];
+            }
+            query_account_twaps(&ctx).await;
+            assert!(ctx.reconcile_account_recovery().await.is_err());
+            assert_eq!(gate.status().total_open_notional, Decimal::from(103));
+            *state.current_qty.lock().unwrap() = Some("0.001");
+            for _ in 0..2 {
+                ctx.reconcile_account_recovery().await.unwrap();
+                assert_eq!(gate.status().total_open_notional, Decimal::ZERO);
+            }
+        });
+    }
+}
+
+#[test]
+fn force_cannot_spend_a_later_buy_against_an_earlier_opening() {
+    for late in [true, false] {
+        with_market(move |ctx, state| async move {
+            place(&ctx, &state, BUY).await;
+            let time = signed_limit(&ctx, &state, "0.002").await;
+            *state.current_qty.lock().unwrap() = Some("0.001");
+            timed_totals(
+                &state,
+                time,
+                if late { time + 1 } else { time - 1 },
+                "0.002",
+            );
+            let report = ctx
+                .nuke_manager()
+                .execute_nuke(true, true, None)
+                .await
+                .unwrap();
+            let p = state.native_twap.lock().unwrap();
+            if late {
+                assert!(
+                    report.close_attempts.is_empty() && p.exits.is_empty(),
+                    "{report:?}"
+                );
+                assert_eq!(report.state, NukeTaskState::HaltedForManualReview);
+                assert!(report.verified_at_ms.is_none());
+                assert!(
+                    report
+                        .failure_reasons
+                        .iter()
+                        .any(|m| m.contains("TWAP fill gap"))
+                );
+            } else {
+                assert_eq!(p.exits, [Decimal::new(1, 3)]);
+            }
+        });
+    }
+}
+
+#[test]
+fn verified_summary_intervals_connect_only_their_own_endpoints() {
+    for gap in [false, true] {
+        with_market(move |ctx, state| async move {
+            let gate = ctx.risk_gate();
+            let mut all = Vec::new();
+            for (index, net) in ["0.002", "0.004", "0.006", "0.008"].into_iter().enumerate() {
+                place(&ctx, &state, BUY).await;
+                let id = 42 + index as u64;
+                let time = state.native_twap.lock().unwrap().starts[&id];
+                tokio::time::sleep(Duration::from_millis(4)).await;
+                let start = ["0", "0.002", "0.004", if gap { "0.007" } else { "0.006" }][index];
+                let fill = child(id, id + 900, false, time + 1, start);
+                all.push(fill.clone());
+                {
+                    let mut p = state.native_twap.lock().unwrap();
+                    p.rows = Some((42..=id).map(|key| (key, "terminated")).collect());
+                    p.executed_by_id.insert(id, "0.002");
+                    p.slices = if index == 0 || index == 3 {
+                        vec![fill]
+                    } else {
+                        Vec::new()
+                    };
+                }
+                *state.current_qty.lock().unwrap() = Some(net);
+                let res = ctx.reconcile_account_recovery().await;
+                assert_eq!(res.is_err(), gap && index == 3, "{index}: {res:?}");
+                assert_eq!(
+                    gate.status().total_open_notional,
+                    Decimal::from(if gap && index == 3 { 103 } else { 0 })
+                );
+            }
+            reconnect_account(&ctx);
+            for add in [vec![], vec![all[1].clone()], all] {
+                state.native_twap.lock().unwrap().slices.extend(add);
+                query_account_twaps(&ctx).await;
+                let res = ctx.reconcile_account_recovery().await;
+                assert_eq!(res.is_err(), gap, "{res:?}");
+                assert_eq!(gate.reconcile_blocking(), gap);
+                assert_eq!(
+                    gate.status().total_open_notional,
+                    Decimal::from(if gap { 103 } else { 0 })
+                );
+            }
+        });
+    }
+}
+
+#[test]
+fn cumulative_projections_match_complete_compensations_across_reports() {
+    for (split, gap) in [(false, false), (true, false), (false, true)] {
+        with_market(move |ctx, state| async move {
+            let gate = ctx.risk_gate();
+            import_limit(&ctx, &state, false, false).await;
+            place(&ctx, &state, BUY).await;
+            let time = opposing_totals(&state, "0.002");
+            details(&state, time, "0.003");
+            query_account_twaps(&ctx).await;
+            assert!(ctx.reconcile_account_recovery().await.is_err());
+            let cid = ClientOrderId::from(CLAIMED);
+            for leaves in ["0.0016", "0.001"] {
+                state.native_twap.lock().unwrap().orders[0]["sz"] = json!(leaves);
+                assert!(ctx.reconcile_account_recovery().await.is_err());
+            }
+            let ids = {
+                let cache = ctx.node.cache.borrow();
+                let order = cache.order(&cid).unwrap();
+                let ids = inferred_reconciliation_trade_ids(&order).unwrap();
+                assert_eq!(ids.len(), 2);
+                ids
+            };
+            private_fragment(&ctx, &state, time + 2, 4301, "0.002", "0.0004").await;
+            if split {
+                assert!(ctx.reconcile_account_recovery().await.is_err());
+                assert!(gate.reconcile_blocking());
+            }
+            private_fragment(
+                &ctx,
+                &state,
+                time + 3,
+                4302,
+                if gap { "0.0025" } else { "0.0024" },
+                "0.0006",
+            )
+            .await;
+            *state.current_qty.lock().unwrap() = Some("0.001");
+            for pass in 0..3 {
+                if pass == 1 {
+                    reconnect_account(&ctx);
+                }
+                if pass == 2 {
+                    query_account_twaps(&ctx).await;
+                }
+                let res = ctx.reconcile_account_recovery().await;
+                assert_eq!(res.is_err(), gap, "{res:?}");
+                assert_eq!(gate.reconcile_blocking(), gap);
+                assert_eq!(
+                    gate.status().total_open_notional,
+                    Decimal::from(if gap { 103 } else { 49 })
+                );
+                let cache = ctx.node.cache.borrow();
+                let order = cache.order(&cid).unwrap();
+                assert_eq!(order.filled_qty().as_decimal(), Decimal::new(1, 3));
+                assert_eq!(order.leaves_qty().as_decimal(), Decimal::new(1, 3));
+                assert_eq!(inferred_reconciliation_trade_ids(&order).unwrap(), ids);
+                let causes: Vec<_> = order
+                    .events()
+                    .into_iter()
+                    .filter_map(|event| match event {
+                        OrderEventAny::FillVoided(v) if v.reconciliation && v.is_reopened => {
+                            v.causation_id
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(causes.len(), 2);
+                assert_eq!(causes[0] != causes[1], split);
+            }
+        });
+    }
 }

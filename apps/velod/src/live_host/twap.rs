@@ -133,57 +133,79 @@ impl TwapBook {
         }
         let active = order.trade_ids();
         let events = order.events();
-        for (index, event) in events.iter().enumerate() {
-            let OrderEventAny::Filled(projected) = event else {
-                continue;
-            };
-            let Some(proof) = self.projections.get(&projected.event_id) else {
-                continue;
-            };
-            if proof.reports.is_empty() || !active.contains(&&projected.trade_id) {
-                continue;
-            }
-            let mut fills = HashMap::new();
-            let mut identities = Vec::new();
-            let mut amount = Decimal::ZERO;
-            // Only full compensations of later native trades on the
-            // same unchanged projection can supply its missing identity.
-            // An actual bust or another projection ends this interval.
-            for later in &events[index + 1..] {
-                match later {
-                    OrderEventAny::Filled(f)
-                        if is_native(f)
-                            && f.account_id == projected.account_id
-                            && f.instrument_id == projected.instrument_id
-                            && f.venue_order_id == projected.venue_order_id
-                            && f.order_side == projected.order_side
-                            && f.client_order_id == projected.client_order_id =>
+        let voided: HashSet<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                OrderEventAny::FillVoided(v) => Some(v.trade_id),
+                _ => None,
+            })
+            .collect();
+        // Work on one order's event stream, independent of all other
+        // orders (including any reuse of the venue ID). A report attests
+        // to a cumulative amount, not to the last projection increment.
+        let mut pending = HashMap::new();
+        let mut identities = Vec::new();
+        let mut latest: Option<&RestingProjection> = None;
+        let mut outstanding = Decimal::ZERO;
+        for event in events {
+            match event {
+                OrderEventAny::Filled(f)
+                    if Some(f.account_id) == order.account_id()
+                        && f.instrument_id == order.instrument_id()
+                        && Some(f.venue_order_id) == order.venue_order_id()
+                        && f.order_side == order.order_side()
+                        && f.client_order_id == order.client_order_id() =>
+                {
+                    if let Some(proof) = self.projections.get(&f.event_id)
+                        && active.contains(&&f.trade_id)
+                        && !voided.contains(&f.trade_id)
                     {
-                        fills.insert(f.trade_id, f);
-                    }
-                    OrderEventAny::FillVoided(v)
-                        if v.reconciliation
-                            && v.is_reopened
-                            && v.causation_id.is_some_and(|id| proof.reports.contains(&id)) =>
-                    {
-                        let Some(f) = fills.remove(&v.trade_id) else {
-                            break;
-                        };
-                        if v.voided_qty != f.last_qty || active.contains(&&v.trade_id) {
+                        let qty = f.last_qty.as_decimal();
+                        if latest.is_some_and(|p| p.cumulative + qty != proof.cumulative) {
                             break;
                         }
+                        outstanding += qty;
                         identities.push(f.event_id);
-                        amount += f.last_qty.as_decimal();
+                        latest = Some(proof);
+                    } else if latest.is_some()
+                        && is_native(f)
+                        && !active.contains(&&f.trade_id)
+                        && !pending.contains_key(&f.trade_id)
+                    {
+                        pending.insert(f.trade_id, f);
+                    } else if latest.is_some() {
+                        break;
                     }
-                    OrderEventAny::Filled(_) | OrderEventAny::FillVoided(_) => break,
-                    _ => {}
                 }
-            }
-            if amount == projected.last_qty.as_decimal()
-                && !events.iter().any(|event| matches!(event, OrderEventAny::FillVoided(v) if v.trade_id == projected.trade_id))
-            {
-                replace.insert(projected.event_id);
-                replace.extend(identities);
+                OrderEventAny::FillVoided(v) if latest.is_some() => {
+                    let Some(f) = pending.remove(&v.trade_id) else {
+                        break;
+                    };
+                    // Only a full compensation caused by a report with
+                    // unchanged cumulative quantity qualifies. A partial
+                    // bust, a real decrease or an unrelated report is not
+                    // evidence for a substitution.
+                    if !v.reconciliation
+                        || !v.is_reopened
+                        || v.voided_qty != f.last_qty
+                        || !latest.is_some_and(|p| {
+                            v.causation_id.is_some_and(|id| p.reports.contains(&id))
+                        })
+                    {
+                        break;
+                    }
+                    identities.push(f.event_id);
+                    outstanding -= f.last_qty.as_decimal();
+                    if outstanding.is_sign_negative() {
+                        break;
+                    }
+                    if outstanding.is_zero() && pending.is_empty() {
+                        replace.extend(identities.drain(..));
+                        latest = None;
+                    }
+                }
+                OrderEventAny::Filled(_) if latest.is_some() => break,
+                _ => {}
             }
         }
         replace
@@ -226,6 +248,60 @@ struct LocalBoundary {
     at_ms: u64,
     net: Decimal,
     earlier: HashSet<u64>,
+    // Carried across submissions, never inferred from a new order's clock.
+    intervals: Vec<CoveredInterval>,
+}
+
+// An independently verified, one-way change between two account
+// images. Preserve the exact endpoints and parent set, not extra
+// fungible fill quantity for future gaps.
+#[derive(Clone)]
+struct CoveredInterval {
+    after_ms: Option<u64>,
+    started_ms: u64,
+    parents: Vec<u64>,
+    from: Decimal,
+    to: Decimal,
+}
+
+impl CoveredInterval {
+    fn confirmed(
+        basis: &PositionBasis,
+        actual: Decimal,
+        plans: &[&PlanProgress],
+        ordinary: &OrdinaryFills,
+        replay: Option<&Replay>,
+    ) -> Option<Self> {
+        let change = actual - basis.net;
+        if change.is_zero()
+            || ordinary.totals != basis.ordinary.totals
+            || ordinary.overlap != basis.ordinary.overlap
+        {
+            return None;
+        }
+        let mut parents = Vec::new();
+        let mut started_ms = 0;
+        let mut total = Decimal::ZERO;
+        for plan in plans.iter().filter(|p| !p.delta().is_zero()) {
+            if !plan.highest.slices.is_empty()
+                || plan.delta().is_sign_positive() != change.is_sign_positive()
+            {
+                return None;
+            }
+            total += plan.delta();
+            started_ms = started_ms.max(plan.highest.started_at_ms);
+            parents.push(plan.highest.twap_id);
+        }
+        (total == change).then_some(Self {
+            after_ms: replay
+                .map(|p| p.last_ms)
+                .max(ordinary.executions.iter().map(|(k, _)| k.time).max()),
+            started_ms,
+            parents,
+            from: basis.net,
+            to: actual,
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -583,34 +659,29 @@ impl SliceLedger {
         ordinary: &OrdinaryFills,
         ordinary_delta: Decimal,
     ) -> Result<(), String> {
+        // Only the venue's plan creation time is a lower bound on
+        // execution. Keep each uncovered increment pending until that
+        // time, even if the history response has already shown a total.
+        let mut pending = Vec::new();
         let (mut buys, mut sells) = (Decimal::ZERO, Decimal::ZERO);
         for p in plans.iter().filter(|p| p.highest.slices.is_empty()) {
             let delta = p.delta();
-            buys += delta.max(Decimal::ZERO);
-            sells += (-delta).max(Decimal::ZERO);
+            if !delta.is_zero() {
+                pending.push((p.highest.started_at_ms, delta));
+                buys += delta.max(Decimal::ZERO);
+                sells += (-delta).max(Decimal::ZERO);
+            }
         }
-        if buys.is_zero() && sells.is_zero() {
+        if pending.is_empty() {
             return Ok(());
         }
+        pending.sort_unstable_by_key(|&(time, _)| time);
+        let mut pending = pending.into_iter().peekable();
         let gap = |buy, sell| {
             format!(
                 "TWAP fill gap on {coin}: missing execution boundaries for uncovered buy {buy}, sell {sell}"
             )
         };
-        // Detailed parents are checked by the full replay. One proven
-        // endpoint can establish the opposite summary, but cannot prove
-        // an additional pair of unobserved cancelling changes.
-        if plans
-            .iter()
-            .any(|p| !p.delta().is_zero() && !p.highest.slices.is_empty())
-        {
-            return if !buys.is_zero() && !sells.is_zero() {
-                Err(gap(buys, sells))
-            } else {
-                Ok(())
-            };
-        }
-
         let mut previous = HashMap::<_, usize>::new();
         for entry in &basis.ordinary.executions {
             *previous.entry(*entry).or_default() += 1;
@@ -627,33 +698,65 @@ impl SliceLedger {
                 current.push((key, start));
             }
         }
+        // A new detailed parent is also a witness. Its starting
+        // position cannot be funded by a summary from a later plan.
+        // Reuse the already validated same-millisecond grouping when
+        // independent ordinary and native fills share an opening.
+        let mut timeline = BTreeMap::<u64, Vec<(Decimal, Decimal)>>::new();
+        let mut groups = HashMap::new();
+        let mut expected = ordinary_delta;
+        for plan in plans
+            .iter()
+            .filter(|p| !p.delta().is_zero() && !p.highest.slices.is_empty())
+        {
+            let row = &plan.highest;
+            expected += plan.delta();
+            for i in plan.verified_children..row.slices.len() {
+                let key = FillKey::child(row, i);
+                let start = row.slices[i].start_position;
+                let trades = timeline.entry(key.time).or_default();
+                groups.insert((key.time, start, key.side), trades.len());
+                trades.push((start, key.signed()));
+            }
+        }
+        for (key, start) in current {
+            let trades = timeline.entry(key.time).or_default();
+            if let Some(&index) = groups.get(&(key.time, start, key.side)) {
+                trades[index].1 += key.signed();
+            } else {
+                trades.push((start, key.signed()));
+            }
+        }
         // A late replacement of a previous inference carries no extra
         // quantity. Do not use an ambiguous set of copies as a boundary.
-        let known: Decimal = current.iter().map(|(key, _)| key.signed()).sum();
-        if known != ordinary_delta {
-            if !current.is_empty() || (!buys.is_zero() && !sells.is_zero()) {
+        let known: Decimal = timeline.values().flatten().map(|(_, change)| change).sum();
+        if known != expected {
+            if !timeline.is_empty() || (!buys.is_zero() && !sells.is_zero()) {
                 return Err(gap(buys, sells));
             }
             return Ok(());
         }
-        let mut timeline = BTreeMap::<u64, Vec<_>>::new();
-        for (key, start) in current {
-            timeline
-                .entry(key.time)
-                .or_default()
-                .push((start, key.signed()));
-        }
+        let (mut available_buy, mut available_sell) = (Decimal::ZERO, Decimal::ZERO);
         let mut position = basis.net;
         for (time, trades) in timeline {
             let (start, end) = Self::segment(coin, time, trades, None, Some(position))?;
             let movement = start - position;
-            if movement > buys || -movement > sells {
+            // Earlier amounts of the same side are fungible here. The
+            // prefix sum minus prior draws is the entire feasible amount
+            // at this boundary. No later plan can extend that prefix.
+            while let Some((_, delta)) = pending.next_if(|&(started, _)| started <= time) {
+                available_buy += delta.max(Decimal::ZERO);
+                available_sell += (-delta).max(Decimal::ZERO);
+            }
+            if movement > available_buy || -movement > available_sell {
                 return Err(format!(
-                    "TWAP fill gap on {coin}: ordinary group at {time} starts at {start}, reachable {} to {}",
-                    position - sells,
-                    position + buys
+                    "TWAP fill gap on {coin}: group at {time} starts at {start}, reachable {} to {} with parents already started",
+                    position - available_sell,
+                    position + available_buy
                 ));
             }
+            available_buy -= movement.max(Decimal::ZERO);
+            available_sell -= (-movement).max(Decimal::ZERO);
             buys -= movement.max(Decimal::ZERO);
             sells -= (-movement).max(Decimal::ZERO);
             position = end;
@@ -747,6 +850,36 @@ impl SliceLedger {
             }
         }
 
+        // Keep earlier account cuts in order. If a missing parent
+        // acquires real fills, replay those instead and move the cut for
+        // subsequent intervals past the newly visible evidence.
+        let mut last_detail = HashMap::<u64, u64>::new();
+        for (key, id) in &self.parents {
+            let time = last_detail.entry(*id).or_default();
+            *time = (*time).max(key.time);
+        }
+        let mut after = None;
+        let mut intervals = local
+            .into_iter()
+            .flat_map(|b| &b.intervals)
+            .filter_map(|span| {
+                after = after.max(span.after_ms);
+                if let Some(end) = span
+                    .parents
+                    .iter()
+                    .filter_map(|id| last_detail.get(id))
+                    .max()
+                {
+                    after = after.max(Some(*end));
+                    return None;
+                }
+                span.parents
+                    .iter()
+                    .all(|id| self.missing.iter().any(|(p, _, _)| p == id))
+                    .then_some((after, span))
+            })
+            .peekable();
+
         // Across milliseconds the order is fixed. Within a millisecond
         // startPosition -> endPosition must form a single provable path.
         let first = *timeline.first_key_value().expect("nonempty ledger").0;
@@ -754,6 +887,21 @@ impl SliceLedger {
         let mut expected = None;
         let mut at_submission = None;
         for (time, trades) in timeline {
+            // Consume a verified interval at its original cut only. It
+            // cannot be reused later, or added to the unverified budget.
+            while let Some((_, span)) = intervals.next_if(|(after, span)| {
+                after.is_none_or(|last| last < time) && span.started_ms <= time
+            }) {
+                if let Some(position) = expected {
+                    if position != span.from {
+                        return Err(format!(
+                            "TWAP fill gap on {coin}: covered interval starts at {}, previous end {position}",
+                            span.from
+                        ));
+                    }
+                    expected = Some(span.to);
+                }
+            }
             let fallback = local.filter(|b| first >= b.at_ms).map(|b| b.net);
             let (_, position) = Self::segment(coin, time, trades, expected, fallback)?;
             expected = Some(position);
@@ -768,7 +916,11 @@ impl SliceLedger {
         }))
     }
 
-    fn complete_replay(&self, coin: &str, replay: Option<Replay>) -> Result<Replay, String> {
+    fn complete_replay<'a>(
+        &self,
+        coin: &str,
+        replay: Option<&'a Replay>,
+    ) -> Result<&'a Replay, String> {
         if let Some((id, _, qty)) = self.missing.first() {
             return Err(format!(
                 "Missing initial TWAP slices for {id} on {coin}: {qty} uncovered"
@@ -1621,6 +1773,7 @@ impl LiveNodeContext {
                 since_ms: prior.map_or(at_ms, |b| b.since_ms),
                 at_ms,
                 net,
+                intervals: prior.map(|b| b.intervals.clone()).unwrap_or_default(),
                 earlier: book
                     .live
                     .iter()
@@ -2371,8 +2524,9 @@ impl LiveNodeContext {
                         {
                             return Err(format!("Missing TWAP slices for late prefix on {coin}"));
                         }
-                        let path =
-                            replay.ok_or_else(|| format!("No late TWAP boundary for {coin}"))?;
+                        let path = replay
+                            .as_ref()
+                            .ok_or_else(|| format!("No late TWAP boundary for {coin}"))?;
                         // Time selects a candidate prefix, never proof of
                         // coverage. Its signed endpoint must reproduce the
                         // actual pre-submit net before replacing a delta.
@@ -2392,7 +2546,7 @@ impl LiveNodeContext {
                         // start or end position. Already covered summaries
                         // contribute zero. A historical prefix must not hide
                         // a new execution on this side of the boundary.
-                        if let Some(path) = replay
+                        if let Some(path) = &replay
                             && path.net != cumulative
                             && (children.has_new_distinct_child(&plans, &ordinary)
                                 || (path.last_ms >= anchor.at_ms
@@ -2408,7 +2562,7 @@ impl LiveNodeContext {
                         cumulative
                     }
                 }
-                _ if changed => children.complete_replay(coin, replay)?.net,
+                _ if changed => children.complete_replay(coin, replay.as_ref())?.net,
                 _ => actual,
             };
             if actual != expected {
@@ -2451,13 +2605,20 @@ impl LiveNodeContext {
                     .iter()
                     .find_map(|p| proof.repair_id(&cache, p));
             }
+            let mut local = local.cloned();
+            if let (Some(anchor), Some(basis)) = (&mut local, prior)
+                && let Some(interval) =
+                    CoveredInterval::confirmed(basis, actual, &plans, &ordinary, replay.as_ref())
+            {
+                anchor.intervals.push(interval);
+            }
             settled.insert(
                 coin.to_owned(),
                 PositionBasis {
                     net: actual,
                     ordinary,
                     owner,
-                    local: local.cloned(),
+                    local,
                 },
             );
         }
@@ -2703,7 +2864,7 @@ mod tests {
         ledger.add(&sell.highest).unwrap();
         let key = FillKey {
             oid: 7,
-            time: 1000,
+            time: buy.highest.started_at_ms,
             tid: 1,
             side: OrderSide::Buy,
             qty: one,
@@ -2734,6 +2895,69 @@ mod tests {
         now.executions[0].1 -= one;
         basis.ordinary.executions.clone_from(&now.executions);
         assert!(check(&basis, &now, Decimal::ZERO).is_err());
+    }
+
+    #[test]
+    fn summary_amounts_are_eligible_once_and_only_after_venue_creation() {
+        let unit = Decimal::new(1, 3);
+        let parent = |id, side, start, covered| PlanProgress {
+            highest: VenueTwap {
+                side,
+                started_at_ms: start,
+                executed_quantity: unit * Decimal::TWO,
+                ..active(id)
+            },
+            covered,
+            verified_children: 0,
+        };
+        let buy1 = parent(11, OrderSide::Buy, 20, unit);
+        let buy2 = parent(12, OrderSide::Buy, 40, unit);
+        let sell = parent(13, OrderSide::Sell, 70, Decimal::ZERO);
+        let basis = PositionBasis {
+            net: Decimal::ZERO,
+            ordinary: OrdinaryFills::default(),
+            owner: None,
+            local: None,
+        };
+        let first = FillKey {
+            oid: 7,
+            tid: 1,
+            time: 20,
+            side: OrderSide::Buy,
+            qty: unit,
+        };
+        let ledger = SliceLedger::default();
+        let check = |time, start| {
+            let current = OrdinaryFills {
+                executions: vec![
+                    (
+                        FillKey {
+                            time,
+                            tid: 2,
+                            ..first
+                        },
+                        start,
+                    ),
+                    (first, unit),
+                ],
+                ..Default::default()
+            };
+            ledger.verify_summary_changes(
+                "BTC",
+                &[&sell, &buy2, &buy1],
+                &basis,
+                &current,
+                unit * Decimal::TWO,
+            )
+        };
+        // The first group consumes all eligible buys. Neither its
+        // previous draw nor the already covered quantity can be reused.
+        assert!(check(39, unit * Decimal::from(3)).is_err());
+        check(40, unit * Decimal::from(3)).unwrap();
+        assert!(check(41, unit * Decimal::TWO).is_err());
+        // The sell is still ineligible even when both buys have started.
+        assert!(check(69, Decimal::ZERO).is_err());
+        check(70, Decimal::ZERO).unwrap();
     }
 
     #[test]
