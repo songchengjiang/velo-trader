@@ -520,7 +520,14 @@ impl AsyncHost {
     async fn graceful_stop(&mut self, logs: &mut Vec<String>) -> io::Result<()> {
         let (stop_trades, stop_logs) = self.callback(StepRequest::Stop).await?;
         logs.extend(stop_logs);
-        let denials = self.dispatch_trades(&stop_trades);
+        // Report this Stop's denial before yielding to FinishStop or a later
+        // emergency wake. The fault path closes the worker's input in terminate.
+        if let Some((_, _, first_err)) = self.dispatch_trades(&stop_trades).into_iter().next() {
+            return Err(io::Error::other(format!(
+                "Strategy stop cancellation failed: {}",
+                first_err.message
+            )));
+        }
         let (_, finish_logs) = self
             .callback(StepRequest::FinishStop)
             .await
@@ -531,12 +538,6 @@ impl AsyncHost {
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Strategy thread did not exit"))?
             .map_err(io::Error::other)?
             .map_err(io::Error::other)?;
-        if let Some((_, _, first_err)) = denials.into_iter().next() {
-            return Err(io::Error::other(format!(
-                "Strategy stop cancellation failed: {}",
-                first_err.message
-            )));
-        }
         Ok(())
     }
 }

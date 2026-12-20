@@ -743,6 +743,32 @@ fn emergency_wake_does_not_mask_a_prior_independent_revocation() {
     });
 }
 
+fn attach_next_generation(
+    ctx: &LiveNodeContext,
+    owner: StrategyId,
+    id: InstrumentId,
+    generation: u64,
+) -> Result<(), CommandError> {
+    use velo_engine_core::bridge::{
+        BridgeSubscriptions, MailboxDriver, MarketMailbox, VeloStrategyBridge,
+    };
+
+    let mailbox = MarketMailbox::strict_ordered(
+        vec![id],
+        std::sync::Arc::new(generation.into()),
+        generation,
+        ctx.state_version(),
+        false,
+    );
+    ctx.attach_strategy(VeloStrategyBridge::new(
+        owner,
+        BridgeSubscriptions::single(id, true, false, false, vec![]).with_quote_depth(),
+        MailboxDriver::new(mailbox),
+        ctx.risk_gate(),
+        Default::default(),
+    ))
+}
+
 #[test]
 fn stop_rejection_retries_and_reconciliation_rescans_before_id_reuse() {
     use nautilus_common::{
@@ -753,9 +779,6 @@ fn stop_rejection_retries_and_reconciliation_rescans_before_id_reuse() {
     };
     use nautilus_core::{UUID4, time::get_atomic_clock_realtime};
     use nautilus_model::events::{OrderCancelRejected, OrderEventAny};
-    use velo_engine_core::bridge::{
-        BridgeSubscriptions, MailboxDriver, MarketMailbox, VeloStrategyBridge,
-    };
 
     with_stop_orders(STOP_THROW, async |f| {
         let task = f.supervisor.runs.borrow().entries[0]
@@ -778,22 +801,12 @@ fn stop_rejection_retries_and_reconciliation_rescans_before_id_reuse() {
         assert_eq!(first.strategy_id, f.target);
         assert_eq!(f.owners(), f.expected(true));
         let attach = || {
-            let id = f.quote.instrument_id;
-            let generation = task.run.generation + 1;
-            let mailbox = MarketMailbox::strict_ordered(
-                vec![id],
-                std::sync::Arc::new(generation.into()),
-                generation,
-                f.ctx.state_version(),
-                false,
-            );
-            f.ctx.attach_strategy(VeloStrategyBridge::new(
+            attach_next_generation(
+                &f.ctx,
                 f.target,
-                BridgeSubscriptions::single(id, true, false, false, vec![]).with_quote_depth(),
-                MailboxDriver::new(mailbox),
-                f.ctx.risk_gate(),
-                Default::default(),
-            ))
+                f.quote.instrument_id,
+                task.run.generation + 1,
+            )
         };
         assert_eq!(attach().unwrap_err().code, "strategy_cleanup_pending");
         assert_eq!(f.ctx.recovery_status().unverified_fault_orders, 1);
@@ -848,6 +861,203 @@ fn stop_rejection_retries_and_reconciliation_rescans_before_id_reuse() {
         let _ = task.finalize_fault(std::io::Error::other("late fault"));
         f.ctx.remove_strategy(&f.target).unwrap();
         assert!(cancels.try_recv().is_err());
+    });
+}
+
+#[test]
+fn stop_cancel_denial_faults_both_accepted_stops() {
+    exercise_stop_cancel_denial(false);
+}
+
+#[test]
+fn stop_cancel_denial_precedes_a_later_eth_nuke() {
+    exercise_stop_cancel_denial(true);
+}
+
+fn exercise_stop_cancel_denial(nuke_eth: bool) {
+    use nautilus_common::{
+        messages::execution::TradingCommand,
+        msgbus::{self, MessagingSwitchboard, TypedIntoHandler},
+        runner::{TradingCommandMessage, get_trading_cmd_sender},
+    };
+    use velo_command::protocol::ExchangeResult;
+    use velo_engine_core::risk_guard::RiskLimitUpdate;
+
+    with_paper_node(async |ctx, quote| {
+        ctx.risk_gate()
+            .configure(
+                RiskLimitUpdate {
+                    max_cancel_rate: Some("1/00:00:01".into()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let dir = tempfile::tempdir()?;
+        std::fs::create_dir(dir.path().join("strategies"))?;
+        std::fs::write(
+            dir.path().join("strategies/denied.ts"),
+            r#"
+            let placed = false;
+            export default {
+                on_quote(ctx) {
+                    if (placed) return;
+                    placed = true;
+                    ctx.trade.limit({side:'BUY', price:'49000', amount:'0.01', tif:'gtc'});
+                    ctx.trade.limit({side:'BUY', price:'48900', amount:'0.01', tif:'gtc'});
+                },
+                on_stop(ctx) { ctx.trade.cancelAll(); }
+            };
+        "#,
+        )?;
+        let supervisor = Rc::new(VeloStrategySupervisor::new(SupervisorBackend::Live {
+            environment: Environment::Paper,
+            state: new_shared_live_state(ctx.clone(), true, None),
+        }));
+        ctx.register_emergency_participant(
+            Rc::downgrade(&supervisor) as std::rc::Weak<dyn EmergencyStopParticipant>
+        );
+        supervisor
+            .handle(&start("denied"), None, Some(dir.path()))
+            .await
+            .unwrap();
+        let (task, mut state, metrics) = {
+            let runs = supervisor.runs.borrow();
+            let run = &runs.entries[0];
+            (
+                run.task.upgrade().unwrap(),
+                run.status.clone(),
+                run.telemetry.as_ref().unwrap().metrics.clone(),
+            )
+        };
+        assert_eq!(
+            state
+                .wait_for(|s| s.state != StrategyState::Starting)
+                .await?
+                .state,
+            StrategyState::Running
+        );
+        let btc = quote.instrument_id;
+        let eth = InstrumentId::from("ETH-USD-PERP.HYPERLIQUID");
+        let owner = task.run.strategy_id();
+        let generation = task.run.generation;
+        let open = |id| {
+            ctx.node
+                .cache
+                .borrow()
+                .orders_open(None, Some(&id), None, None, None)
+                .into_iter()
+                .map(|o| (o.strategy_id(), o.client_order_id(), o.venue_order_id()))
+                .collect::<Vec<_>>()
+        };
+        publish_quote(get_quotes_topic(btc), &quote);
+        while open(btc).len() != 2 || ctx.node.cache.borrow().quote(&eth).is_none() {
+            tokio::task::yield_now().await;
+        }
+        let manual = Command::parse_repl("limit buy 0.01 2800 -s ETH").unwrap();
+        ctx.execute_manual_command(&manual, None).await.unwrap();
+        while open(eth).len() != 1 {
+            tokio::task::yield_now().await;
+        }
+        let mut originals = open(btc);
+        assert!(originals.iter().all(|o| o.0 == owner && o.2.is_some()));
+        let manual = open(eth);
+        assert_eq!(manual[0].0, StrategyId::from("VELO-MANUAL-001"));
+
+        // Hold only the BTC cancels so the two Paper confirmations can be
+        // delivered separately. ETH still follows the normal deferred path.
+        let forward = |cmd| {
+            get_trading_cmd_sender().execute(TradingCommandMessage::new(
+                MessagingSwitchboard::exec_engine_execute(),
+                cmd,
+            ))
+        };
+        let (tx, mut held) = tokio::sync::mpsc::unbounded_channel();
+        msgbus::register_trading_command_endpoint(
+            MessagingSwitchboard::exec_engine_queue_execute(),
+            TypedIntoHandler::from(move |cmd: TradingCommand| {
+                if cmd.instrument_id() == btc {
+                    tx.send(cmd).unwrap();
+                } else {
+                    forward(cmd);
+                }
+            }),
+        );
+        let pending = || ctx.recovery_status().unverified_fault_orders;
+        let denials = || metrics.local_denials.load(Ordering::Acquire);
+        assert_eq!((denials(), pending()), (0, 0));
+        let nuke = Command::parse_repl("nuke -s ETH").unwrap();
+        let err = two_queued_stops(&supervisor, task.run.id.clone(), async || {
+            // Poll the real command on the same LocalSet as soon as the host
+            // records the denial. The fault may already be terminal by now.
+            while denials() == 0 {
+                tokio::task::yield_now().await;
+            }
+            if nuke_eth {
+                let reply = ctx.execute_manual_command(&nuke, None).await.unwrap();
+                let Some(ExchangeResult::Nuke(report)) = reply.exchange else {
+                    panic!("expected nuke report")
+                };
+                assert_eq!(report.state, NukeTaskState::CompletedLatched);
+                assert_eq!(report.instrument_scope, Some(eth.to_string()));
+                assert_eq!(report.canceled_orders.len(), 1);
+                let canceled = &report.canceled_orders[0];
+                assert_eq!(canceled.instrument, eth.to_string());
+                assert_eq!(
+                    canceled.client_order_id.as_deref(),
+                    Some(manual[0].1.as_str())
+                );
+            }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(denials(), 1);
+        assert_eq!(err.code, "strategy_stop_failed");
+        assert!(
+            err.message.contains("Cancel rate limit exceeded"),
+            "{err:?}"
+        );
+        assert!(err.message.contains(&format!(
+            "{owner} generation {generation}: 2 order(s) awaiting terminal confirmation"
+        )));
+        assert_eq!(state.borrow().state, StrategyState::Faulted);
+        assert_eq!(state.borrow().last_error.as_ref(), Some(&err.message));
+        assert_eq!(task.run.gate.load(Ordering::Acquire), generation + 1);
+        assert!(task.run.stop.load(Ordering::Acquire));
+        assert!(task.live.borrow().is_none());
+        assert!(task.stop_replies.borrow().is_empty());
+        let attach = || attach_next_generation(&ctx, owner, btc, generation + 1);
+        for remaining in [2, 1] {
+            assert_eq!(pending(), remaining);
+            let blocked = attach().unwrap_err();
+            assert_eq!(blocked.code, "strategy_cleanup_pending");
+            assert!(blocked.message.contains(&format!(
+                "{owner} generation {generation} still has {remaining} unconfirmed"
+            )));
+            let cmd = held.try_recv().unwrap();
+            let TradingCommand::CancelOrder(c) = &cmd else {
+                panic!("expected fault cancel")
+            };
+            let key = (c.strategy_id, c.client_order_id, c.venue_order_id);
+            originals.remove(originals.iter().position(|o| *o == key).unwrap());
+            forward(cmd);
+            while pending() == remaining {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(open(btc), originals);
+        }
+        assert_eq!(pending(), 0);
+        attach().unwrap();
+        ctx.remove_strategy(&owner).unwrap();
+        supervisor.shutdown().await;
+        assert!(held.try_recv().is_err());
+        assert_eq!(open(eth), if nuke_eth { vec![] } else { manual });
+        // The worker was waiting for another request after on_stop. Closing
+        // its input must release the V8 guard even without FinishStop.
+        while std::sync::Arc::strong_count(&task.run.stop) > 1 {
+            tokio::task::yield_now().await;
+        }
+        Ok(())
     });
 }
 
@@ -959,6 +1169,7 @@ fn eth_nuke_on_a_second_connection_does_not_cancel_btc_during_stop() {
                 tokio::task::yield_now().await;
             }
             let original = open(btc);
+            let manual = open(eth)[0];
             // Record the actual cancel commands at the queue boundary, then
             // forward them to the real Paper node with its usual deferred sender.
             let commands = Rc::new(std::cell::RefCell::new(Vec::new()));
@@ -985,7 +1196,13 @@ fn eth_nuke_on_a_second_connection_does_not_cancel_btc_during_stop() {
                 .unwrap();
             // No callback other than on_stop queries. The Stop request on A is
             // still outstanding when B observes the query and starts the nuke.
-            while status(&mut b).await.metrics.unwrap().latency["cold_query"].count == 0 {}
+            loop {
+                let metrics = status(&mut b).await.metrics.unwrap();
+                assert_eq!(metrics.local_denials, 0);
+                if metrics.latency["cold_query"].count > 0 {
+                    break;
+                }
+            }
             let ExchangeResult::Nuke(report) = exchange(&mut b, &request("nuke -s ETH")).await
             else {
                 panic!("expected nuke report")
@@ -994,6 +1211,10 @@ fn eth_nuke_on_a_second_connection_does_not_cancel_btc_during_stop() {
             assert_eq!(report.state, NukeTaskState::CompletedLatched, "{report:?}");
             assert_eq!(report.instrument_scope, Some(eth.to_string()));
             assert_eq!(report.canceled_orders.len(), 1);
+            assert_eq!(
+                report.canceled_orders[0].client_order_id.as_deref(),
+                Some(manual.as_str())
+            );
             assert!(open(eth).is_empty());
             assert_eq!(
                 *commands.borrow(),
@@ -1007,9 +1228,11 @@ fn eth_nuke_on_a_second_connection_does_not_cancel_btc_during_stop() {
             let Reply::CommandResult { result, .. } = stop else {
                 panic!("{stop:?}")
             };
-            assert!(
-                matches!(result.exchange, Some(ExchangeResult::StrategyRuns(runs)) if runs[0].state == StrategyState::Stopped)
-            );
+            let Some(ExchangeResult::StrategyRuns(runs)) = result.exchange else {
+                panic!("expected stop status")
+            };
+            assert_eq!(runs[0].state, StrategyState::Stopped);
+            assert!(runs[0].last_error.is_none());
             done.send(()).unwrap();
         };
         let (result, ()) = tokio::join!(server, clients);
