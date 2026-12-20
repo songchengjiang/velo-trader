@@ -93,8 +93,20 @@ struct OpenOrderEntry {
     price: Price,
     remaining_qty: Decimal,
     notional: Decimal,
+    unit_budget: Option<Decimal>,
+    native_market: Option<Box<NativeMarketIdentity>>,
     reduce_only: bool,
     is_resting_limit: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct NativeMarketIdentity {
+    account: AccountId,
+    init_id: nautilus_core::UUID4,
+    venue_order_id: Option<nautilus_model::identifiers::VenueOrderId>,
+    kind: nautilus_model::enums::OrderType,
+    trigger: Price,
+    protection: Option<Price>,
 }
 
 fn sub_decimal<K: Eq + Hash>(map: &mut HashMap<K, Decimal>, key: &K, delta: Decimal) {

@@ -171,6 +171,13 @@ impl VeloRiskGuard {
             (previous - leaves).max(Decimal::ZERO),
             order.is_closed() || leaves.is_zero(),
         );
+        // Only promote an existing hold. A late fill must not recreate a
+        // released reservation. The cache supplies the authoritative leaves.
+        if inner.ledger.reserve.open_order_notional.contains_key(cid)
+            && let Some(snapshot) = OpenOrderSnapshot::triggered_limit(&order)
+        {
+            self.promote_triggered(&mut inner, snapshot);
+        }
         halted
     }
 

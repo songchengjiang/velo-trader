@@ -414,7 +414,13 @@ impl LiveNodeContext {
             ts_init: get_atomic_clock_realtime().get_time_ns(),
         };
 
-        match OrderPlanner::plan_command(&canonical, &plan_ctx)? {
+        let submission = OrderPlanner::plan_command(&canonical, &plan_ctx)?;
+        self.execution.risk_gate.sync_triggered_limits(
+            &self.node.cache.borrow(),
+            inst.id(),
+            &self.account_id,
+        );
+        match submission {
             PlannedSubmission::Single {
                 order,
                 mut params,
@@ -1070,6 +1076,11 @@ impl LiveNodeContext {
             self.bind_opening_quote(&mut params, quote)?;
         }
         let book = self.order_book_freshness(instrument.id(), quote);
+        self.execution.risk_gate.sync_triggered_limits(
+            &self.node.cache.borrow(),
+            instrument.id(),
+            &self.account_id,
+        );
         self.execution.risk_gate.admit_amend(
             &amend_cid,
             plan.price,

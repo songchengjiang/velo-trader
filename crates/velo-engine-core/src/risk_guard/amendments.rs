@@ -13,8 +13,27 @@ struct AmendVersion {
 }
 
 pub(super) struct AmendChain {
-    confirmed: OpenOrderEntry,
+    pub(super) confirmed: OpenOrderEntry,
     possible: Vec<AmendVersion>,
+}
+
+impl OpenOrderEntry {
+    fn notional_at(&self, price: Price, leaves: Decimal) -> Decimal {
+        let unit = self
+            .unit_budget
+            .filter(|_| price == self.price)
+            .unwrap_or_else(|| price.as_decimal());
+        leaves * unit
+    }
+
+    fn resize(&mut self, price: Price, leaves: Decimal) {
+        if self.price != price {
+            self.unit_budget = None;
+        }
+        self.price = price;
+        self.remaining_qty = leaves.max(Decimal::ZERO);
+        self.notional = self.notional_at(price, self.remaining_qty);
+    }
 }
 
 impl AmendChain {
@@ -27,7 +46,9 @@ impl AmendChain {
     fn reserved(&self) -> OpenOrderEntry {
         let mut risk = self.confirmed.clone();
         for v in &self.possible {
-            risk.notional = risk.notional.max(v.leaves * v.price.as_decimal());
+            risk.notional = risk
+                .notional
+                .max(self.confirmed.notional_at(v.price, v.leaves));
             risk.price = if risk.side == OrderSide::Buy {
                 risk.price.max(v.price)
             } else {
@@ -49,16 +70,17 @@ impl GateInner {
     }
 
     pub(super) fn restore_open_order(&mut self, order: &OpenOrderSnapshot) {
-        let cid = order.client_order_id;
+        self.restore_entry(order.client_order_id, order.entry());
+    }
+
+    pub(super) fn restore_entry(&mut self, cid: ClientOrderId, mut entry: OpenOrderEntry) {
         if let Some(chain) = self.amendments.get_mut(&cid) {
-            let rem = order.remaining_qty.abs();
-            chain.confirmed.price = order.price;
-            chain.confirmed.remaining_qty = rem;
-            chain.confirmed.notional = rem * order.price.as_decimal();
-            chain.confirmed.is_resting_limit = order.is_resting_limit;
+            // An in-flight change already has an established local owner.
+            entry.strategy_id = chain.confirmed.strategy_id;
+            chain.confirmed = entry;
             self.publish_amend(&cid);
         } else {
-            self.ledger.reserve.insert_open_order(cid, order.entry());
+            self.ledger.reserve.insert_open_order(cid, entry);
         }
     }
 }
@@ -100,7 +122,7 @@ impl VeloRiskGuard {
                 let confirmed = inner.amendments.get(&cid).map_or(ex, |c| &c.confirmed);
                 let px = new_px.unwrap_or(confirmed.price);
                 let qty = new_qty.unwrap_or(confirmed.remaining_qty);
-                (cid, ex.clone(), px, qty, qty * px.as_decimal())
+                (cid, ex.clone(), px, qty, confirmed.notional_at(px, qty))
             })
             .collect();
         if active.is_empty() {
@@ -255,6 +277,11 @@ impl VeloRiskGuard {
         // The order's own reservation is on the same side and cannot conflict.
         let mut prices = HashMap::new();
         for (_, ex, px, ..) in &active {
+            // A dormant conditional exit has no resting price yet, just as
+            // at submission. Once promoted it participates in both checks.
+            if ex.reduce_only && !ex.is_resting_limit {
+                continue;
+            }
             check_stp_decimal(&inner.ledger, ex.instrument_id, ex.side, px.as_decimal())?;
             check_batch_cross(&mut prices, ex.instrument_id, ex.side, px.as_decimal())?;
         }
@@ -353,13 +380,11 @@ impl VeloRiskGuard {
                 v.leaves = (v.leaves - fill_qty.abs()).max(Decimal::ZERO);
             }
             let ex = &mut chain.confirmed;
-            ex.remaining_qty = (ex.remaining_qty - fill_qty.abs()).max(Decimal::ZERO);
-            ex.notional = ex.remaining_qty * ex.price.as_decimal();
+            ex.resize(ex.price, ex.remaining_qty - fill_qty.abs());
             inner.publish_amend(cid);
         } else if let Some(mut e) = inner.ledger.reserve.remove_open_order(cid) {
-            e.remaining_qty = (e.remaining_qty - fill_qty.abs()).max(Decimal::ZERO);
+            e.resize(e.price, e.remaining_qty - fill_qty.abs());
             if e.remaining_qty > Decimal::ZERO {
-                e.notional = e.remaining_qty * e.price.as_decimal();
                 inner.ledger.reserve.insert_open_order(*cid, e);
             }
         }
@@ -383,22 +408,17 @@ impl VeloRiskGuard {
             let Some(pos) = pos else { return };
             let v = &chain.possible[pos];
             let ex = &mut chain.confirmed;
-            ex.price = new_px.unwrap_or(v.price);
-            ex.remaining_qty = new_qty.unwrap_or(v.leaves).max(Decimal::ZERO);
-            ex.notional = ex.price.as_decimal() * ex.remaining_qty;
+            ex.resize(new_px.unwrap_or(v.price), new_qty.unwrap_or(v.leaves));
             chain.possible.drain(..=pos);
             inner.publish_amend(cid);
             self.publish_change();
         } else if command.is_none()
             && let Some(mut e) = inner.ledger.reserve.remove_open_order(cid)
         {
-            if let Some(px) = new_px {
-                e.price = px;
-            }
-            if let Some(qty) = new_qty {
-                e.remaining_qty = qty.max(Decimal::ZERO);
-            }
-            e.notional = e.remaining_qty * e.price.as_decimal();
+            e.resize(
+                new_px.unwrap_or(e.price),
+                new_qty.unwrap_or(e.remaining_qty),
+            );
             inner.ledger.reserve.insert_open_order(*cid, e);
             self.publish_change();
         }
