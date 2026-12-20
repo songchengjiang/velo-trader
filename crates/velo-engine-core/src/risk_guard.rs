@@ -10,7 +10,7 @@ use std::{
     hash::Hash,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -118,7 +118,13 @@ struct AccountSnapshot {
 
 struct GateInner {
     amendments: HashMap<ClientOrderId, AmendChain>,
+    signals: Arc<GateSignals>,
+    instance_id: u64,
     halt_epoch: u64,
+    // Separate from dispatch leases. Clear must never reset or recycle a
+    // counter while an older command still refers to this strategy.
+    strategy_halt_epoch: Arc<AtomicU64>,
+    strategy_halt_epochs: HashMap<String, Arc<AtomicU64>>,
     dispatch_epoch: u64,
     strategy_resume_epoch: HashMap<StrategyId, u64>,
     breach: Option<CommandError>,
@@ -136,16 +142,25 @@ struct GateInner {
     ledger: ExposureView,
     rates: RateLimits,
     opening_gates: Vec<Arc<dyn OpeningGate>>,
-    account_snapshot: Option<AccountSnapshot>,
-    recovery_epoch: u64,
+    account_snapshot: Option<Arc<AccountSnapshot>>,
     price_freshness_budget: Option<Duration>,
     reconcile_blocking: bool,
 }
 
 impl GateInner {
+    fn set_emergency(&mut self, latched: bool) {
+        self.emergency_latched = latched;
+        self.signals
+            .emergency_latched
+            .store(latched, Ordering::Release);
+    }
+
     fn invalidate_openings(&mut self) {
         self.dispatch_epoch += 1;
         self.halt_epoch = self.dispatch_epoch;
+        self.signals
+            .halt_epoch
+            .store(self.halt_epoch, Ordering::Release);
         self.strategy_resume_epoch.clear();
     }
 
@@ -181,9 +196,19 @@ impl GateInner {
     fn from_config(config: PersistedRiskConfig) -> Result<Self, String> {
         config.validate()?;
         let rates = RateLimits::parse(&config)?;
+        // Allocate only at construction. Counter addresses may be reused
+        // after a guard is dropped, while its Copy receipts still exist.
+        static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
+        let instance_id = NEXT_INSTANCE
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| "risk guard instance IDs exhausted")?;
         Ok(Self {
             amendments: HashMap::new(),
+            signals: Arc::default(),
+            instance_id,
             halt_epoch: 0,
+            strategy_halt_epoch: Arc::default(),
+            strategy_halt_epochs: HashMap::new(),
             dispatch_epoch: 0,
             strategy_resume_epoch: HashMap::new(),
             breach: None,
@@ -202,12 +227,15 @@ impl GateInner {
             rates,
             opening_gates: Vec::new(),
             account_snapshot: None,
-            recovery_epoch: 0,
             price_freshness_budget: Some(DEFAULT_QUOTE_FRESHNESS_BUDGET),
             reconcile_blocking: false,
         })
     }
     fn close_opening_gates(&self) {
+        // Both the host drain and the checkpoint writer close here.
+        self.signals
+            .shutting_down
+            .store(self.shutting_down, Ordering::Release);
         for g in &self.opening_gates {
             g.close();
         }
@@ -230,6 +258,14 @@ type PersistenceHook = Box<dyn Fn(&str) + Send + Sync>;
 // a single writer (the engine thread), independent of wall-clock pacing.
 #[derive(Default)]
 struct GateSignals {
+    // The marker callback can hold venue locks. Never acquire inner from it.
+    halt_epoch: AtomicU64,
+    // Admission is unlocked during unlink, so reconciliation can also
+    // change without replacing the venue connection or confirmation.
+    recovery_epoch: AtomicU64,
+    pending_halts: AtomicUsize,
+    emergency_latched: AtomicBool,
+    shutting_down: AtomicBool,
     // Per-fixture scheduling barriers across the velod/core crate boundary.
     #[cfg(debug_assertions)]
     persistence_hook: std::sync::OnceLock<PersistenceHook>,
@@ -293,15 +329,16 @@ impl VeloRiskGuard {
             .expect("default risk config must be valid")
     }
     pub fn in_memory_with_config(config: PersistedRiskConfig) -> Result<Self, String> {
+        let inner = GateInner::from_config(config)?;
         let gate = Self {
-            inner: Arc::new(Mutex::new(GateInner::from_config(config)?)),
+            signals: inner.signals.clone(),
+            inner: Arc::new(Mutex::new(inner)),
             persist_lock: Arc::new(Mutex::new(())),
-            signals: Arc::default(),
             store: None,
             writer: None,
             audit: None,
         };
-        gate.refresh_strategy_limits(&mut gate.inner.lock().unwrap(), None);
+        gate.refresh_strategy_limits(&mut gate.inner.lock().unwrap(), None, None);
         Ok(gate)
     }
     pub fn with_store(
@@ -321,8 +358,8 @@ impl VeloRiskGuard {
         let config = controls::load_operator_config(&store, on_repair)?;
         let mut inner = GateInner::from_config(config).map_err(anyhow::Error::msg)?;
         inner.restore_checkpoint(&store)?;
+        let signals = inner.signals.clone();
         let inner = Arc::new(Mutex::new(inner));
-        let signals = Arc::new(GateSignals::default());
         let writer = checkpoint::RiskWriter::start(
             store.clone(),
             inner.clone(),
@@ -337,7 +374,7 @@ impl VeloRiskGuard {
             writer: Some(Arc::new(writer)),
             audit,
         };
-        gate.refresh_strategy_limits(&mut gate.inner.lock().unwrap(), None);
+        gate.refresh_strategy_limits(&mut gate.inner.lock().unwrap(), None, None);
         Ok(gate)
     }
     #[must_use]
@@ -406,11 +443,11 @@ impl VeloRiskGuard {
         + 'static,
     ) {
         let mut inner = self.inner.lock().unwrap();
-        inner.account_snapshot = Some(AccountSnapshot {
+        inner.account_snapshot = Some(Arc::new(AccountSnapshot {
             read: Box::new(read),
             retire: Box::new(retire),
-        });
-        inner.recovery_epoch += 1;
+        }));
+        inner.signals.recovery_epoch.fetch_add(1, Ordering::Release);
     }
 
     /// IPC, node shutdown and the final checkpoint share one service budget.
@@ -432,13 +469,13 @@ impl VeloRiskGuard {
             gate.open();
         }
         inner.opening_gates.push(gate);
-        inner.recovery_epoch += 1;
+        inner.signals.recovery_epoch.fetch_add(1, Ordering::Release);
         inner.refresh_liquidation_buffer();
     }
     pub fn set_reconcile_blocking(&self, blocking: bool) {
         let mut i = self.inner.lock().unwrap();
         if blocking {
-            i.recovery_epoch += 1;
+            i.signals.recovery_epoch.fetch_add(1, Ordering::Release);
         }
         i.reconcile_blocking = blocking;
         self.publish_change();
@@ -511,11 +548,12 @@ impl VeloRiskGuard {
         inner.strategy_state.clear();
         inner.liquidation = Default::default();
         inner.pending_decisions.clear();
-        self.refresh_strategy_limits(&mut inner, None);
+        self.refresh_strategy_limits(&mut inner, None, None);
         inner.awaiting_equity = false;
         inner.shutting_down = false;
+        self.signals.shutting_down.store(false, Ordering::Release);
         inner.session_paused = false;
-        inner.emergency_latched = false;
+        inner.set_emergency(false);
         inner.breach = None;
         inner.invalidate_openings();
         self.signals.refresh_positions(&inner.ledger);

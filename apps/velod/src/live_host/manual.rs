@@ -549,22 +549,27 @@ impl LiveNodeContext {
                         "Specify at least one risk limit or --strategy-paused",
                     ));
                 }
-                let commit = gate.prepare_configuration(update, *strategy_paused)?;
-                tokio::task::spawn_blocking(commit).await.map_err(|e| {
+                let commit = gate.clone().prepare_configuration(update, *strategy_paused);
+                tokio::task::spawn_blocking(move || {
+                    let commit = commit.map_err(|e| gate.checkpoint_on_recovery_error(e))?;
+                    commit()
+                })
+                .await
+                .map_err(|e| {
                     CommandError::new("risk_unavailable", format!("risk update task failed: {e}"))
                 })??
             }
             RiskCmd::Clear { strategy } => {
                 let sid = strategy.clone();
-                let epoch = gate.resume_epoch()?;
-                tokio::task::spawn_blocking(move || gate.clear_at(sid.as_deref(), epoch))
-                    .await
-                    .map_err(|e| {
-                        CommandError::new(
-                            "risk_unavailable",
-                            format!("risk clear task failed: {e}"),
-                        )
-                    })??
+                let epoch = gate.resume_epoch_for(sid.as_deref());
+                tokio::task::spawn_blocking(move || {
+                    let epoch = epoch.map_err(|e| gate.checkpoint_on_recovery_error(e))?;
+                    gate.clear_at(sid.as_deref(), epoch)
+                })
+                .await
+                .map_err(|e| {
+                    CommandError::new("risk_unavailable", format!("risk clear task failed: {e}"))
+                })??
             }
             RiskCmd::ResetDrawdown => {
                 tokio::task::spawn_blocking(move || gate.reset_drawdown_watermarks())
