@@ -135,6 +135,8 @@ struct PositionCheck {
     positions: Vec<(ustr::Ustr, Decimal, Decimal, Decimal)>,
 }
 
+const MAX_PENDING_VALUATIONS: usize = 64;
+
 #[derive(Debug, Default)]
 struct PendingPositionChecks {
     discrepancy: Option<Arc<PositionCheck>>,
@@ -143,7 +145,13 @@ struct PendingPositionChecks {
     // The account callback may arrive after another WS report. Bind each
     // amount to its own position image even when the event loop falls behind.
     valuations: VecDeque<(UnixNanos, Decimal, Arc<PositionCheck>)>,
+    valuation_overflow: bool,
+    overflow_alert: bool,
 }
+
+/// The account stream lost a valuation and needs a new verified snapshot.
+#[derive(Debug)]
+pub struct ValuationOverflow;
 
 impl PositionCheck {
     fn from_state(
@@ -208,6 +216,162 @@ mod valuation_tests {
     use super::*;
     use crate::http::models::ClearinghouseState;
 
+    fn spot_report(gates: &HyperliquidExecutionGates, ns: u64) {
+        let state = serde_json::from_value(serde_json::json!({"time": 8})).unwrap();
+        gates
+            .note_account_report(&state, ns.into(), Some(100.into()), false)
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn overflow_requires_a_new_current_read_and_wakes_even_on_spot_only_activity() {
+        let gates = HyperliquidExecutionGates::new();
+        gates.opening.bind_account_connection(&gates.connection);
+        gates.mark_connected();
+        gates.mark_recovery_ready();
+        let old = gates.connection.state().generation;
+        gates.confirm_account_snapshot(old);
+        for i in 0..64 {
+            spot_report(&gates, i);
+        }
+        gates.mark_disconnected();
+        gates.mark_connected();
+        gates.mark_recovery_ready();
+        let generation = gates.connection.state().generation;
+        gates.confirm_account_snapshot(generation);
+        let before = gates.private_revision();
+        for i in 64..128 {
+            spot_report(&gates, i);
+            assert!(!gates.valuation_overflow());
+            assert_eq!(gates.position_check.read().valuations.len() as u64, i - 63);
+        }
+        let opening = gates.acquire_order_guard(true).unwrap();
+        let reduction = gates.acquire_order_guard(false).unwrap();
+        spot_report(&gates, 128);
+        assert!(opening.check().is_err());
+        reduction.check().unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            gates.account_activity.notified(),
+        )
+        .await
+        .unwrap();
+        let fresh = gates.private_revision();
+        assert_ne!(before, fresh);
+        assert!(!gates.confirm_account_snapshot_if_current(generation, before));
+        assert!(!gates.confirm_account_snapshot_if_current(old, fresh));
+        gates.confirm_account_snapshot(generation);
+        assert!(!gates.opening.account_snapshot_current());
+        assert!(gates.take_valuation_overflow_alert());
+        for i in 129..400 {
+            spot_report(&gates, i);
+        }
+        assert!(!gates.take_valuation_overflow_alert());
+        assert_eq!(gates.private_revision(), fresh);
+        assert!(gates.confirm_account_snapshot_if_current(generation, fresh));
+        assert!(!gates.valuation_overflow());
+        assert!(
+            gates
+                .take_account_valuation(
+                    399.into(),
+                    &Cache::default(),
+                    AccountId::from("HYPERLIQUID-001"),
+                    Venue::from("HYPERLIQUID")
+                )
+                .unwrap()
+                .is_none()
+        );
+        for i in 400..465 {
+            spot_report(&gates, i);
+        }
+        assert!(gates.take_valuation_overflow_alert());
+        gates.mark_disconnected();
+        let next = gates.connection.state().generation;
+        assert!(!gates.confirm_account_snapshot_if_current(next, gates.private_revision()));
+        gates.mark_connected();
+        spot_report(&gates, 465);
+        assert!(!gates.confirm_account_snapshot_if_current(generation, gates.private_revision()));
+        assert!(gates.valuation_overflow());
+        assert!(!gates.opening.account_snapshot_current());
+        assert!(gates.confirm_account_snapshot_if_current(next, gates.private_revision()));
+        assert!(!gates.valuation_overflow());
+    }
+
+    #[test]
+    fn racing_commit_cannot_restore_a_revoked_account_snapshot() {
+        let gates = HyperliquidExecutionGates::new();
+        gates.opening.bind_account_connection(&gates.connection);
+        gates.mark_connected();
+        let generation = gates.connection.state().generation;
+        for _ in 0..16 {
+            let revision = gates.private_revision();
+            assert!(gates.confirm_account_snapshot_if_current(generation, revision));
+            for i in 0..64 {
+                spot_report(&gates, i);
+            }
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    gates.confirm_account_snapshot_if_current(generation, revision);
+                });
+                start.wait();
+                spot_report(&gates, 64);
+            });
+            assert!(gates.valuation_overflow());
+            assert!(!gates.opening.account_snapshot_current());
+        }
+    }
+
+    #[test]
+    fn audit_account_burst() {
+        for n in [63u64, 64, 65, 250] {
+            let gates = HyperliquidExecutionGates::new();
+            gates.opening.bind_account_connection(&gates.connection);
+            gates.mark_connected();
+            gates.confirm_account_snapshot(gates.connection.state().generation);
+            let cache = Cache::default();
+            for i in 0..n {
+                let state: ClearinghouseState =
+                    serde_json::from_value(serde_json::json!({"time": 8+i})).unwrap();
+                let amount = if i == 0 { 70i64 } else { 100i64 };
+                gates
+                    .note_account_report(
+                        &state,
+                        ((10 + i) * 1_000_000).into(),
+                        Some(amount.into()),
+                        true,
+                    )
+                    .unwrap();
+                assert!(gates.position_check.read().valuations.len() <= 64);
+            }
+            let mut amounts = Vec::new();
+            for i in 0..n {
+                let result = gates.take_account_valuation(
+                    ((10 + i) * 1_000_000).into(),
+                    &cache,
+                    AccountId::from("HYPERLIQUID-001"),
+                    Venue::from("HYPERLIQUID"),
+                );
+                if n <= 64 {
+                    amounts.push(result.unwrap().unwrap().0);
+                } else {
+                    assert!(result.is_err());
+                }
+            }
+            let low = amounts.iter().min().copied();
+            let valid = gates.opening.account_snapshot_current();
+            println!(
+                "AUDIT reports={n} retrieved={} min={low:?} confirmed={valid}",
+                amounts.len()
+            );
+            assert_eq!(valid, n <= 64);
+            assert_eq!(low, valid.then_some(70.into()));
+            assert_eq!(gates.valuation_overflow(), !valid);
+            assert!(gates.position_check.read().valuations.is_empty());
+        }
+    }
+
     #[test]
     fn valuations_match_emission_not_exchange_millisecond_or_latest_amount() {
         let gates = HyperliquidExecutionGates::new();
@@ -215,12 +379,14 @@ mod valuation_tests {
         gates.mark_connected();
         let cache = Cache::default();
         let take = |ns: u64| {
-            gates.take_account_valuation(
-                ns.into(),
-                &cache,
-                AccountId::from("HYPERLIQUID-001"),
-                Venue::from("HYPERLIQUID"),
-            )
+            gates
+                .take_account_valuation(
+                    ns.into(),
+                    &cache,
+                    AccountId::from("HYPERLIQUID-001"),
+                    Venue::from("HYPERLIQUID"),
+                )
+                .unwrap()
         };
         let report = |ns: u64, ms: Option<u64>, equity: i64| {
             let state: ClearinghouseState =
@@ -384,12 +550,16 @@ impl HyperliquidExecutionGates {
         // can change before the corresponding fill or balance update arrives.
         let connection = self.connection.state();
         if connection.ready && self.opening.requires_account_snapshot() {
-            let check = Arc::new(PositionCheck::from_state(
-                state,
-                connection.generation,
-                self.private_revision(),
-            ));
+            let mut check =
+                PositionCheck::from_state(state, connection.generation, self.private_revision());
             let mut pending = self.position_check.write();
+            // A callback waiting for this lock may belong to an old socket.
+            // Never let it evict the new generation's queue or reset its clock.
+            let current = self.connection.state();
+            anyhow::ensure!(
+                current.ready && current.generation == connection.generation,
+                "Stale account connection"
+            );
             if let Some(time) = state.time {
                 anyhow::ensure!(
                     pending.last_time.is_none_or(|(generation, previous)| {
@@ -401,50 +571,106 @@ impl HyperliquidExecutionGates {
                     pending.last_time = Some((connection.generation, time));
                 }
             }
-            if let Some(equity) = equity {
-                if pending.valuations.len() == 64 {
-                    pending.valuations.pop_front();
+            let mut notify = new_positions;
+            if equity.is_some() && !pending.valuation_overflow {
+                if pending
+                    .valuations
+                    .front()
+                    .is_some_and(|v| v.2.generation != current.generation)
+                {
+                    // All enqueues under this lock belong to one generation.
+                    pending.valuations.clear();
                 }
-                pending.valuations.push_back((emitted, equity, Arc::clone(&check)));
+                if pending.valuations.len() >= MAX_PENDING_VALUATIONS {
+                    // Invalidate reads already in flight exactly once per gap.
+                    // Quarantine the incomplete stream until commit, so a busy
+                    // socket cannot starve the replacement snapshot or replay
+                    // queued callbacks against its new risk baseline.
+                    pending.valuation_overflow = true;
+                    pending.overflow_alert = true;
+                    pending.valuations.clear();
+                    self.opening.confirm_account_snapshot(u64::MAX);
+                    self.note_execution();
+                    // Account only for our own increment, never a concurrent fill.
+                    check.revision = check.revision.wrapping_add(1);
+                    notify = true;
+                }
+            }
+            let check = Arc::new(check);
+            if let Some(equity) = equity {
+                if !pending.valuation_overflow {
+                    pending.valuations.push_back((emitted, equity, Arc::clone(&check)));
+                }
+                self.set_latest_equity_usdc(equity);
             }
             // Spot collateral can change without refreshing the perp book.
             // Never refresh liquidation prices from an old cached perp state.
             if new_positions {
                 pending.discrepancy = Some(Arc::clone(&check));
                 pending.liquidations = Some(check);
-                drop(pending);
+            }
+            drop(pending);
+            if notify {
                 self.account_activity.notify_one();
             }
-        }
-        if let Some(equity) = equity {
+        } else if let Some(equity) = equity {
             self.set_latest_equity_usdc(equity);
         }
         Ok(())
     }
 
+    pub fn valuation_overflow(&self) -> bool {
+        self.position_check.read().valuation_overflow
+    }
+
+    /// One audit alert per incident, independent of snapshot recovery.
+    pub fn take_valuation_overflow_alert(&self) -> bool {
+        std::mem::take(&mut self.position_check.write().overflow_alert)
+    }
+
     /// Return only the exact account event and valuation basis. Discard a
     /// report from a prior socket or one still missing its corresponding fill.
+    ///
+    /// # Errors
+    /// Returns an overflow even for an absent emission until a fresh snapshot commits.
     pub fn take_account_valuation(
         &self,
         emitted: UnixNanos,
         cache: &Cache,
         account: AccountId,
         venue: Venue,
-    ) -> Option<(Decimal, LiquidationSnapshot)> {
+    ) -> Result<Option<(Decimal, LiquidationSnapshot)>, ValuationOverflow> {
         let (_, equity, check) = {
             let mut pending = self.position_check.write();
-            let index = pending.valuations.iter().position(|v| v.0 == emitted)?;
-            pending.valuations.remove(index)?
+            if pending.valuation_overflow {
+                return Err(ValuationOverflow);
+            }
+            let Some(entry) = pending
+                .valuations
+                .iter()
+                .position(|v| v.0 == emitted)
+                .and_then(|index| pending.valuations.remove(index))
+            else {
+                return Ok(None);
+            };
+            entry
         };
         let mut snapshot = LiquidationSnapshot {
-            ts_ns: if check.ts_ns == 0 { emitted.as_u64() } else { check.ts_ns },
+            ts_ns: if check.ts_ns == 0 {
+                emitted.as_u64()
+            } else {
+                check.ts_ns
+            },
             ..Default::default()
         };
         if !check.matches_cache(cache, account, venue, Some(&mut snapshot)) {
-            return None;
+            return Ok(None);
         }
         let connection = self.connection.state();
-        (connection.ready && connection.generation == check.generation).then_some((equity, snapshot))
+        Ok(
+            (connection.ready && connection.generation == check.generation)
+                .then_some((equity, snapshot)),
+        )
     }
 
     pub fn take_position_discrepancy(
@@ -497,7 +723,11 @@ impl HyperliquidExecutionGates {
 
     /// Release startup reports only once the engine and risk gate have applied them.
     pub fn confirm_account_snapshot(&self, generation: u64) {
-        self.confirm_account_snapshot_if_current(generation, self.private_revision());
+        // A generation alone cannot certify a read started after a gap.
+        let revision = self.private_revision();
+        if !self.valuation_overflow() {
+            self.confirm_account_snapshot_if_current(generation, revision);
+        }
     }
 
     /// Commit the checked snapshot under the same lock that revokes it on
@@ -505,14 +735,22 @@ impl HyperliquidExecutionGates {
     /// never release the opening fence, even for a single writer poll.
     pub fn confirm_account_snapshot_if_current(&self, generation: u64, revision: u64) -> bool {
         let mut state = self.corrections.lock();
-        if self.private_revision() != revision
-            || self.connection.state().generation != generation
+        // Serialize the revision check and publication with overflow revocation.
+        let mut pending = self.position_check.write();
+        let connection = self.connection.state();
+        if !connection.ready
+            || connection.generation != generation
+            || self.private_revision() != revision
             || (!state.overfills.is_empty() && state.overfills_checked != Some(revision))
         {
             return false;
         }
-        *self.startup.write() = None;
         self.opening.confirm_account_snapshot(generation);
+        if !self.opening.account_snapshot_current() {
+            return false;
+        }
+        pending.valuation_overflow = false;
+        *self.startup.write() = None;
         if state.verify {
             state.overfills.clear();
             state.overfills_checked = None;

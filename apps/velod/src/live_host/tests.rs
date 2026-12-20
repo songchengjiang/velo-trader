@@ -28,6 +28,433 @@ mod fault_cleanup;
 pub(super) mod resume_races;
 pub(super) mod startup_risk;
 
+mod account_burst {
+    use super::*;
+    use futures_util::{SinkExt, StreamExt};
+    use nautilus_model::enums::TradingState;
+    use serde_json::{Value, json};
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+        net::TcpListener,
+        sync::broadcast,
+    };
+    use tokio_tungstenite::{accept_async, tungstenite::Message};
+    use velo_engine_core::risk_guard::RiskLimitUpdate;
+
+    const WAIT: Duration = Duration::from_secs(8);
+
+    fn clearinghouse(equity: u32) -> Value {
+        let margin = json!({"accountValue":equity.to_string(),"totalMarginUsed":"10",
+            "totalNtlPos":"50","totalRawUsd":equity.to_string()});
+        json!({
+            "time":get_atomic_clock_realtime().get_time_ms(),
+            "assetPositions":[{"type":"oneWay","position":{
+                "coin":"BTC","szi":"0.001","entryPx":"50000","positionValue":"50",
+                "unrealizedPnl":"0","returnOnEquity":"0","marginUsed":"10",
+                "leverage":{"type":"cross","value":5},
+                "cumFunding":{"allTime":"0","sinceOpen":"0","sinceChange":"0"}
+            }}],
+            "withdrawable":(equity-10).to_string(), "crossMaintenanceMarginUsed":"0",
+            "marginSummary":margin, "crossMarginSummary":margin
+        })
+    }
+
+    async fn serve_snapshot(stream: tokio::net::TcpStream) -> anyhow::Result<()> {
+        let mut io = BufReader::new(stream);
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            if io.read_line(&mut line).await? == 0 {
+                return Ok(());
+            }
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = value.trim().parse()?;
+            }
+        }
+        let mut buf = vec![0; length];
+        io.read_exact(&mut buf).await?;
+        let request: Value = serde_json::from_slice(&buf)?;
+        let meta = json!({"universe":[{"name":"BTC","szDecimals":5,
+            "maxLeverage":50,"onlyIsolated":false}]});
+        let reply = match request["type"].as_str().unwrap_or_default() {
+            "meta" => meta,
+            "allPerpMetas" => json!([meta]),
+            "metaAndAssetCtxs" => json!([meta,[{"funding":"0","openInterest":"1",
+                "prevDayPx":"50000","dayNtlVlm":"1000000","premium":"0",
+                "oraclePx":"50000","markPx":"50000","midPx":"50000"}]]),
+            "perpDexs" => json!([null]),
+            "spotMeta" => json!({"tokens":[],"universe":[]}),
+            "spotMetaAndAssetCtxs" => json!([{"tokens":[],"universe":[]},[]]),
+            "spotClearinghouseState" => json!({"balances":[]}),
+            "clearinghouseState" => clearinghouse(100),
+            "userAbstraction" => json!("disabled"),
+            "userRateLimit" => json!({"nRequestsCap":10000,"nRequestsUsed":0}),
+            _ => json!([]),
+        }
+        .to_string();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+            reply.len()
+        );
+        io.get_mut().write_all(response.as_bytes()).await?;
+        Ok(())
+    }
+
+    async fn serve_feed(
+        stream: tokio::net::TcpStream,
+        mut bursts: broadcast::Receiver<(usize, u32)>,
+    ) -> anyhow::Result<()> {
+        let mut ws = accept_async(stream).await?;
+        let mut user = None;
+        loop {
+            tokio::select! {
+                message = ws.next() => {
+                    let Some(Ok(Message::Text(text))) = message else { return Ok(()) };
+                    let request: Value = serde_json::from_str(&text)?;
+                    let sub = &request["subscription"];
+                    if sub["type"] == "clearinghouseState" {
+                        user = Some(sub["user"].clone());
+                    }
+                    let mut accepted = None;
+                    let response = match request["method"].as_str() {
+                        Some("ping") => json!({"channel":"pong"}),
+                        Some("post") => {
+                            let action = &request["request"]["payload"]["action"];
+                            let result = if action["type"] == "order" {
+                                let order = &action["orders"][0];
+                                // Only acknowledge a reduce-only sell on the wire.
+                                if order["r"] == true && order["b"] == false {
+                                    let now = get_atomic_clock_realtime().get_time_ms();
+                                    accepted = Some(json!({"channel":"orderUpdates","data":[{
+                                        "order":{"coin":"BTC","side":"A","limitPx":order["p"],
+                                            "sz":order["s"],"origSz":order["s"],"oid":701,
+                                            "cloid":order["c"],"timestamp":now},
+                                        "status":"open","statusTimestamp":now}]}));
+                                    json!({"type":"order","data":{"statuses":[{"resting":{
+                                        "oid":701,"cloid":order["c"]}}]}})
+                                } else {
+                                    json!({"type":"order","data":{"statuses":[{"error":"not a reduction"}]}})
+                                }
+                            } else {
+                                json!({"type":"default"})
+                            };
+                            json!({"channel":"post","data":{"id":request["id"],
+                                "response":{"type":"action","payload":{"status":"ok","response":result}}}})
+                        }
+                        _ => json!({"channel":"subscriptionResponse","data":request}),
+                    };
+                    ws.send(Message::Text(response.to_string().into())).await?;
+                    if let Some(update) = accepted {
+                        ws.send(Message::Text(update.to_string().into())).await?;
+                    }
+                }
+                batch = bursts.recv() => {
+                    let (count, last) = batch?;
+                    let Some(ref user) = user else { continue };
+                    for i in 0..count {
+                        let equity = if i == 0 { 70 } else if i+1 == count { last } else { 100 };
+                        let msg = json!({"channel":"clearinghouseState","data":{
+                            "user":user,"dex":"","clearinghouseState":clearinghouse(equity)}});
+                        ws.feed(Message::Text(msg.to_string().into())).await?;
+                    }
+                    ws.flush().await?;
+                }
+            }
+        }
+    }
+
+    async fn fixture(audit: AuditLog) -> (LiveNodeHost, broadcast::Sender<(usize, u32)>) {
+        let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = http.local_addr().unwrap();
+        let ws_addr = ws.local_addr().unwrap();
+        let (feed, _) = broadcast::channel(8);
+        let subscriptions = feed.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    Ok((stream, _)) = http.accept() => { tokio::spawn(serve_snapshot(stream)); }
+                    Ok((stream, _)) = ws.accept() => { tokio::spawn(serve_feed(stream, subscriptions.subscribe())); }
+                }
+            }
+        });
+        let account_id = AccountId::from("HYPERLIQUID-001");
+        let host = LiveNodeHost::build(LiveNodeHostConfig {
+            trader_id: TraderId::from("TRADER-BURST"),
+            venue: HyperliquidAdapter::venue_id(),
+            venue_env: VenueEnvironment::Testnet,
+            account_id,
+            live_options: HyperliquidLiveOptions {
+                account_id: Some(account_id),
+                base_url_http: Some(format!("http://{http_addr}/info")),
+                base_url_exchange: Some(format!("http://{http_addr}/exchange")),
+                base_url_ws: Some(format!("ws://{ws_addr}/ws")),
+                normalize_prices: true,
+                ..Default::default()
+            },
+            credentials: Some(VenueCredentials {
+                api_secret: "01".repeat(32),
+                api_key: None,
+                account_address: None,
+                vault_address: None,
+            }),
+            risk_config_store: None,
+            audit_log: Some(audit),
+            max_order_notional: None,
+            max_market_exposure: None,
+            max_account_exposure: None,
+            max_adverse_price_bps: None,
+            max_spread_bps: None,
+            clear_risk_limits: false,
+            max_order_submit_rate: None,
+            max_order_modify_rate: None,
+        })
+        .unwrap();
+        (host, feed)
+    }
+
+    async fn until(mut condition: impl FnMut() -> bool) {
+        timeout(WAIT, async {
+            while !condition() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    fn order(reduce_only: bool) -> ProposedRiskOrder {
+        ProposedRiskOrder {
+            client_order_id: ClientOrderId::from("BURST-001"),
+            instrument_id: InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+            strategy_id: None,
+            side: if reduce_only {
+                OrderSide::Sell
+            } else {
+                OrderSide::Buy
+            },
+            price: Price::from("50000"),
+            quantity: Decimal::new(1, 3),
+            reduce_only,
+            notional: None,
+            is_resting_limit: true,
+        }
+    }
+
+    fn run(count: usize) {
+        let _lock = LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rt = Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        LocalSet::new().block_on(&rt, async {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("audit.jsonl");
+            let (host, feed) = fixture(AuditLog::open(&path).unwrap()).await;
+            host.run_hosted(move |ctx| async move {
+                ctx.wait_until_running(WAIT).await?;
+                let handle = ctx
+                    .venue
+                    .adapter
+                    .as_ref()
+                    .unwrap()
+                    .execution_handle()
+                    .unwrap();
+                let gates = &handle.gates;
+                let risk = ctx.risk_gate();
+                until(|| ctx.require_current_account().is_ok()).await;
+                assert_eq!(risk.status().current_equity, Some(100.into()));
+                assert!(risk.has_positions());
+                assert!(gates.acquire_order_guard(true).is_ok());
+                risk.configure(
+                    RiskLimitUpdate {
+                        max_daily_loss: (count == 63).then_some(20.into()),
+                        max_drawdown_pct: (count != 63).then_some(20.into()),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .unwrap();
+                // The actual socket reader runs on a separate runtime. Hold this
+                // LocalSet until the final distinct equity proves all reports
+                // arrived, so no spawn_local risk callback can drain the queue.
+                let burst = |n, last: u32| {
+                    feed.send((n, last)).unwrap();
+                    let start = Instant::now();
+                    while gates.latest_equity_usdc() != Some(last.into()) {
+                        assert!(start.elapsed() < WAIT, "private stream stalled");
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                };
+                if count <= 64 {
+                    burst(count, 101);
+                    assert!(gates.opening.account_snapshot_current());
+                    assert!(!gates.valuation_overflow());
+                    until(|| risk.status().current_equity == Some(101.into())).await;
+                    let rule = if count == 63 {
+                        "max_daily_loss"
+                    } else {
+                        "max_drawdown_pct"
+                    };
+                    assert!(risk.status().halt_reason.unwrap().contains(rule));
+                    assert!(!risk.reconcile_blocking());
+                    assert_eq!(
+                        risk.admit(&[order(false)]).unwrap_err().code,
+                        "risk_breach_halted"
+                    );
+                    assert_eq!(
+                        ctx.node.risk_engine.borrow().trading_state(),
+                        TradingState::Reducing
+                    );
+                    return Ok(());
+                }
+                if count == 250 {
+                    let _permit = ctx.execution.reconcile_lock.lock().await;
+                    let delayed = ctx
+                        .node
+                        .cache
+                        .borrow()
+                        .account(&ctx.account_id)
+                        .unwrap()
+                        .last_event()
+                        .unwrap();
+                    burst(count, 101);
+                    // Force the delayed consumer to run before the watcher.
+                    ctx.update_risk_equity(Some(&delayed), delayed.ts_event.as_millis());
+                    assert!(risk.reconcile_blocking());
+                    assert_eq!(
+                        ctx.node.risk_engine.borrow().trading_state(),
+                        TradingState::Reducing
+                    );
+                    let sell = Command::parse_repl("limit sell 0.001 52000 --reduce-only").unwrap();
+                    let ack = ctx
+                        .execute_manual_command(&sell, Some("BTC"))
+                        .await
+                        .unwrap();
+                    assert!(matches!(ack.exchange, Some(ExchangeResult::Order(_))));
+                    assert!(gates.valuation_overflow());
+                    return Ok(());
+                }
+                for (n, last) in [(65, 101), (250, 102)] {
+                    let mut old_read = Box::pin(ctx.reconcile_account_recovery());
+                    let permit = if n == 65 {
+                        Some(ctx.execution.reconcile_lock.lock().await)
+                    } else {
+                        // Stop the real recovery after it sampled this connection
+                        // and revision, before the first HTTP response.
+                        assert!(futures::poll!(old_read.as_mut()).is_pending());
+                        assert!(risk.reconcile_blocking());
+                        None
+                    };
+                    let revision = gates.private_revision();
+                    let generation = gates.connection.state().generation;
+                    let reduction = gates.acquire_order_guard(false).unwrap();
+                    burst(n, last);
+                    assert!(gates.valuation_overflow());
+                    assert!(!gates.opening.account_snapshot_current());
+                    assert!(gates.acquire_order_guard(true).is_err());
+                    reduction.check().unwrap();
+                    assert!(!gates.confirm_account_snapshot_if_current(generation, revision));
+                    until(|| ctx.execution.last_reconcile_error.borrow().is_some()).await;
+                    assert!(risk.reconcile_blocking());
+                    assert!(
+                        ctx.recovery_status()
+                            .last_error
+                            .unwrap()
+                            .contains("overflow")
+                    );
+                    assert_eq!(
+                        ctx.node.risk_engine.borrow().trading_state(),
+                        TradingState::Reducing
+                    );
+                    assert_eq!(
+                        risk.admit(&[order(false)]).unwrap_err().code,
+                        "recovery_in_progress"
+                    );
+                    risk.admit(&[order(true)]).unwrap();
+                    risk.release(&order(true).client_order_id);
+                    assert!(gates.acquire_order_guard(false).is_ok());
+                    assert!(gates.valuation_overflow());
+                    assert!(!gates.opening.account_snapshot_current());
+                    let delayed = ctx
+                        .node
+                        .cache
+                        .borrow()
+                        .account(&ctx.account_id)
+                        .unwrap()
+                        .last_event()
+                        .unwrap();
+                    if n == 250 {
+                        risk.set_paused_in_memory(true, Some(&ctx.node.risk_engine));
+                        let failure = old_read.await.unwrap_err();
+                        assert!(failure.contains("Execution changed"), "{failure}");
+                        assert!(risk.reconcile_blocking());
+                        assert!(gates.valuation_overflow());
+                    }
+                    drop(permit);
+                    until(|| ctx.require_current_account().is_ok()).await;
+                    ctx.update_risk_equity(Some(&delayed), delayed.ts_event.as_millis());
+                    assert!(!gates.valuation_overflow());
+                    assert!(!risk.reconcile_blocking());
+                    assert!(ctx.recovery_status().last_error.is_none());
+                    assert_eq!(risk.status().current_equity, Some(100.into()));
+                    assert_eq!(gates.acquire_order_guard(true).is_ok(), n == 65);
+                    assert_eq!(risk.is_paused(), n == 250);
+                    assert_eq!(
+                        ctx.node.risk_engine.borrow().trading_state(),
+                        if n == 65 {
+                            TradingState::Active
+                        } else {
+                            TradingState::Reducing
+                        },
+                    );
+                    if n == 65 {
+                        risk.admit(&[order(false)]).unwrap();
+                        risk.release(&order(false).client_order_id);
+                    }
+                }
+                until(|| {
+                    std::fs::read_to_string(&path)
+                        .unwrap_or_default()
+                        .matches("valuation_overflow")
+                        .count()
+                        == 2
+                })
+                .await;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn daily_loss_survives_63_queued_reports() {
+        run(63);
+    }
+
+    #[test]
+    fn drawdown_survives_64_queued_reports() {
+        run(64);
+    }
+
+    #[test]
+    fn overflow_blocks_openings_until_full_recovery_and_rearms() {
+        run(65);
+    }
+
+    #[test]
+    fn overflow_allows_a_reduce_only_sell_through_the_live_order_path() {
+        run(250);
+    }
+}
+
 #[test]
 fn live_position_queries_use_nautilus_cache_and_reject_stale_snapshots() {
     use nautilus_model::{

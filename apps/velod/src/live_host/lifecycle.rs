@@ -501,6 +501,7 @@ fn spawn_ready_watcher(
                 while ready_ctx.execution.risk_gate.reconcile_blocking()
                     && !is_stopping(ready_ctx.node.node_handle.state())
                 {
+                    ready_ctx.observe_valuation_overflow();
                     tokio::time::sleep(backoff).await;
                     if is_stopping(ready_ctx.node.node_handle.state())
                         || ready_ctx
@@ -556,6 +557,9 @@ async fn monitor_live_account(
     let mut freshness = tokio::time::interval(Duration::from_secs(1));
     freshness.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     while ctx.is_running() {
+        // Also cover a pending retry and a wakeup ahead of account callbacks.
+        // A failed reconciliation may have just refreshed the engine state.
+        ctx.observe_valuation_overflow();
         tokio::select! {
             biased;
             changed = changes.changed() => {
