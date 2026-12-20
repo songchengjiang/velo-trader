@@ -3,6 +3,7 @@ use crate::local::{LiveBackendSlot, PARAM_LEASE, ParamLease, SharedLiveState};
 use nautilus_model::identifiers::{InstrumentId, StrategyId};
 use serde_json::Value;
 use std::{
+    cell::{Cell, RefCell},
     collections::{BTreeMap, VecDeque},
     io,
     path::PathBuf,
@@ -26,9 +27,8 @@ use velo_command::{
         StrategyState, StrategyStatus,
     },
 };
-use velo_engine_core::strategy_status::bounded_message;
 use velo_storage::run_history::{MAX_FINISHED_RUNS, RunHistory};
-use velod::bridge::BridgeTelemetry;
+use velod::{bridge::BridgeTelemetry, live_host::LiveNodeContext};
 
 /// Backend binding a [`VeloStrategySupervisor`] to the active trading engine.
 #[derive(Clone)]
@@ -91,9 +91,26 @@ pub(super) struct RunInterrupt {
     pub(super) gate: Arc<AtomicU64>,
     pub(super) stop: Arc<AtomicBool>,
     pub(super) wake: Notify,
+    emergency: Cell<bool>,
 }
 
 impl RunInterrupt {
+    fn interrupt(&self) -> bool {
+        let revoked = self
+            .gate
+            .compare_exchange(
+                self.generation,
+                self.generation.wrapping_add(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok();
+        self.stop.store(true, Ordering::Release);
+        // Preserve a permit across the transition from callbacks to on_stop.
+        self.wake.notify_one();
+        revoked
+    }
+
     pub(super) fn strategy_id(&self) -> StrategyId {
         StrategyId::from(format!("VELO-STRAT-{}", self.id).as_str())
     }
@@ -147,6 +164,7 @@ impl RunRegistry {
             gate: Arc::new(AtomicU64::new(self.generation)),
             stop: Arc::default(),
             wake: Notify::new(),
+            emergency: Cell::new(false),
         });
         self.interrupts.retain(|weak| weak.strong_count() > 0);
         self.interrupts.push(Rc::downgrade(&run));
@@ -158,12 +176,9 @@ impl RunRegistry {
             .drain(..)
             .filter_map(|weak| {
                 let run = weak.upgrade()?;
-                // Fence even an already-completed callback before waking either
-                // side. No data/control queue capacity or worker response needed.
-                run.gate
-                    .store(run.generation.wrapping_add(1), Ordering::Release);
-                run.stop.store(true, Ordering::Release);
-                run.wake.notify_one();
+                // A scoped emergency owns cancellation only if it revoked
+                // this generation first. Preserve a prior mailbox/host fault.
+                run.emergency.set(run.interrupt());
                 Some(run.id.clone())
             })
             .collect()
@@ -235,7 +250,78 @@ pub(super) struct RunCounters {
     pub(super) bars_processed: AtomicU64,
 }
 
+/// Owned by the local task. Shutdown can still fence it and finish a pending
+/// stop synchronously if the task misses its deadline.
+pub(super) struct RunTask {
+    pub(super) run: Rc<RunInterrupt>,
+    pub(super) status: watch::Sender<StrategyStatus>,
+    pub(super) commands: RefCell<mpsc::Receiver<Control>>,
+    pub(super) stop_replies: RefCell<Vec<ControlReply>>,
+    pub(super) live: RefCell<Option<LiveNodeContext>>,
+}
+
+impl RunTask {
+    // Never hold a borrow over a suspension. An outer drain deadline can
+    // require synchronous access while this receive future is still pending.
+    pub(super) async fn next_control(&self) -> Option<Control> {
+        std::future::poll_fn(|cx| self.commands.borrow_mut().poll_recv(cx)).await
+    }
+
+    pub(super) fn close_controls(&self) {
+        let mut commands = self.commands.borrow_mut();
+        commands.close();
+        while let Ok(command) = commands.try_recv() {
+            if let Control::Lifecycle {
+                action: ControlAction::Stop,
+                reply,
+            } = command
+            {
+                self.stop_replies.borrow_mut().push(reply);
+            }
+        }
+    }
+
+    // Only an explicit interrupt may delegate cancellation to the scoped
+    // account sweep. Errors returned by the worker always use finalize_fault.
+    pub(super) fn finish_interruption(&self, failure: io::Error) -> io::Result<()> {
+        if self.run.emergency.get() {
+            self.detach_live();
+            Ok(())
+        } else {
+            Err(self.finalize_fault(failure))
+        }
+    }
+
+    pub(super) fn detach_live(&self) {
+        if let Some(ctx) = self.live.take() {
+            let _ = ctx.remove_strategy(&self.run.strategy_id());
+        }
+    }
+
+    pub(super) fn finalize_fault(&self, failure: io::Error) -> io::Error {
+        self.run.interrupt();
+        let id = self.run.strategy_id();
+        let epoch = self.run.generation;
+        // Use only this run's original attachment. An already revoked gate
+        // still needs a sweep, but a detached run must never sweep again.
+        let pending = self
+            .live
+            .borrow()
+            .as_ref()
+            .map_or(0, |ctx| ctx.cancel_strategy_orders_on_fault(id, epoch));
+        self.detach_live();
+        if pending == 0 {
+            failure
+        } else {
+            io::Error::other(format!(
+                "Strategy {id} generation {epoch}: {pending} order(s) awaiting terminal confirmation at fault; {failure}"
+            ))
+        }
+    }
+}
+
 pub(super) struct ManagedRun {
+    pub(super) task: Weak<RunTask>,
     pub(super) started: u128,
     pub(super) bars: RunBars,
     pub(super) workdir: Option<PathBuf>,
@@ -407,11 +493,16 @@ pub(super) async fn send_control_request(
             }
         }
     };
-    commands.try_send(msg).map_err(|_| {
-        error(
-            "strategy_control_unavailable",
-            "The strategy is stopped or processing too many controls. Run 'strat status'.",
-        )
+    commands.try_send(msg).map_err(|e| {
+        let message = match e {
+            mpsc::error::TrySendError::Closed(_) => {
+                "The strategy is stopping or stopped. The control was not queued."
+            }
+            mpsc::error::TrySendError::Full(_) => {
+                "The strategy control queue is full. The control was not queued."
+            }
+        };
+        error("strategy_control_unavailable", message)
     })?;
     let reason = |fallback| match &submitted {
         Some(flag) if flag.get() => {
@@ -470,21 +561,6 @@ pub(super) fn summarize_runs(mut runs: Vec<StrategyStatus>) -> Vec<StrategyStatu
         }
     }
     runs
-}
-pub(super) fn stop_outcome(
-    reply: Option<ControlReply>,
-    result: io::Result<()>,
-) -> io::Result<Option<ControlReply>> {
-    if let Err(failure) = result {
-        if let Some(reply) = reply {
-            let _ = reply.send(Err(error(
-                "strategy_stop_failed",
-                bounded_message(&failure.to_string()),
-            )));
-        }
-        return Err(failure);
-    }
-    Ok(reply)
 }
 pub(super) fn callback_timed_out(_: tokio::time::error::Elapsed) -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "Strategy callback timed out")

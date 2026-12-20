@@ -3,9 +3,8 @@ use super::{
     async_host::AsyncHost,
     driver::{ReadyStrategy, spawn_strategy_for_run},
     registry::{
-        Control, ControlAction, ControlReply, ParamReply, RunCounters, RunInterrupt,
+        Control, ControlAction, ControlReply, ParamReply, RunCounters, RunInterrupt, RunTask,
         SupervisorBackend, apply_bridge_drops, apply_run_counters, check_run_epoch, error,
-        stop_outcome,
     },
 };
 use nautilus_core::time::get_atomic_clock_realtime;
@@ -22,7 +21,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{mpsc, oneshot, watch},
+    sync::{oneshot, watch},
     time::Instant,
 };
 use velo_command::{
@@ -70,18 +69,16 @@ pub(super) async fn supervise_async(
     bar_type: Option<BarType>,
     bar_source: BarSource,
     backend: SupervisorBackend,
-    run: &RunInterrupt,
+    task: &RunTask,
     telemetry: BridgeTelemetry,
     counters: Arc<RunCounters>,
     pre_handshake: Option<ReadyStrategy>,
-    status: &watch::Sender<StrategyStatus>,
-    mut commands: mpsc::Receiver<Control>,
     mut stopping: oneshot::Receiver<()>,
-) -> io::Result<Option<ControlReply>> {
+) -> io::Result<()> {
+    let (run, status) = (&task.run, &task.status);
     let (run_id, run_epoch, epoch_gate) = (&run.id, run.generation, run.gate.clone());
     let primary_id = instruments[0].id();
     let strategy_id = run.strategy_id();
-    let mut attached = false;
     let startup = {
         let start = async {
             let handshake = match pre_handshake {
@@ -265,7 +262,7 @@ pub(super) async fn supervise_async(
                         slot.ctx
                             .attach_strategy(bridge)
                             .map_err(|e| io::Error::other(e.message))?;
-                        attached = true;
+                        task.live.replace(Some(slot.ctx));
                         MarketFeedStream::Mailbox { mailbox }
                     }
                     SupervisorBackend::OfflinePaperFixture => {
@@ -323,7 +320,7 @@ pub(super) async fn supervise_async(
                 biased;
                 _ = run.wake.notified() => break StartupOutcome::Stop(None),
                 _ = &mut stopping => break StartupOutcome::Stop(None),
-                control = commands.recv() => match control {
+                control = task.next_control() => match control {
                     None => break StartupOutcome::Stop(None),
                     Some(Control::Lifecycle { action: ControlAction::Stop, reply }) if !reply.is_closed() => break StartupOutcome::Stop(Some(reply)),
                     Some(Control::Lifecycle { action: ControlAction::Stop, .. }) => {}
@@ -339,8 +336,9 @@ pub(super) async fn supervise_async(
     let (host, feed, startup_trades, startup_logs, subscribed) = match startup {
         StartupOutcome::Ready(h, f, t, l, subs) => (*h, f, t, l, subs),
         StartupOutcome::Stop(reply) => {
-            detach_live(&backend, attached, strategy_id);
-            return stop_outcome(reply, Ok(()));
+            task.stop_replies.borrow_mut().extend(reply);
+            task.detach_live();
+            return Ok(());
         }
     };
     let mut lp = LiveLoop {
@@ -356,9 +354,10 @@ pub(super) async fn supervise_async(
         changes: VecDeque::new(),
     };
     if check_run_epoch(run_epoch, &epoch_gate).is_err() {
-        detach_live(&backend, attached, strategy_id);
+        let failure =
+            task.finalize_fault(io::Error::other("Strategy generation revoked at startup"));
         let _ = lp.host.terminate().await;
-        return stop_outcome(None, Ok(()));
+        return Err(failure);
     }
 
     publish_strategy_status(lp.status, &mut lp.logs, startup_logs, |c| {
@@ -391,111 +390,94 @@ pub(super) async fn supervise_async(
         }
         std::future::pending::<()>().await
     };
-    let callbacks = async {
-        loop {
-            let running = lp.status.borrow().state == StrategyState::Running;
-            check_run_epoch(run_epoch, &epoch_gate).map_err(|_| {
-                io::Error::other("Strategy input overflow, stale frame or revoked generation")
-            })?;
-            let has_denials =
-                running && lp.host.execution_callbacks && !lp.pending_denials.is_empty();
-            tokio::select! {
-                biased;
-                _ = &mut stopping => return Ok(None),
-                control = commands.recv() => {
-                    let Some(control) = control else { return Ok(None) };
-                    if let Some(reply) = lp.handle_control(control, run) {
-                        return Ok(Some(reply));
-                    }
-                }
-                exit = &mut lp.host.driver.exit => {
-                    return Err(io::Error::other(format!("Strategy thread exited unexpectedly ({exit:?})")));
-                }
-                _ = std::future::ready(()), if lp.change_ready() => {
-                    lp.apply_change(run).await?;
-                }
-                _ = std::future::ready(()), if has_denials => {
-                    lp.flush_batch(StepBatch::default(), false).await?;
-                }
-                _ = tick_timer(&mut timer), if running && timer.is_some() => {
-                    let now_ms = get_atomic_clock_realtime().get_time_ns().as_u64() / 1_000_000;
-                    lp.flush_batch(StepBatch {
-                        timer_now_ms: Some(now_ms),
-                        ..StepBatch::default()
-                    }, false).await?;
-                }
-                ready = lp.feed.wait_and_drain(), if running => {
-                    let Some(batch) = ready else { return Ok(None) };
-                    check_run_epoch(run_epoch, &epoch_gate)
-                        .map_err(|_| io::Error::other("Strategy mailbox expired"))?;
-                    if !batch.is_empty() {
-                        lp.flush_batch(batch, true).await?;
-                    }
-                }
-            }
-        }
-    };
     let overload = async {
         match &ingress {
             Some(mailbox) => mailbox.wait_for_overload().await,
             None => std::future::pending::<()>().await,
         }
     };
-    let loop_result: io::Result<Option<ControlReply>> = tokio::select! {
+    let graceful = async {
+        let callbacks = async {
+            loop {
+                let running = lp.status.borrow().state == StrategyState::Running;
+                check_run_epoch(run_epoch, &epoch_gate).map_err(|_| {
+                    io::Error::other("Strategy input overflow, stale frame or revoked generation")
+                })?;
+                let has_denials =
+                    running && lp.host.execution_callbacks && !lp.pending_denials.is_empty();
+                tokio::select! {
+                    biased;
+                    _ = &mut stopping => return Ok(None),
+                    control = task.next_control() => {
+                        let Some(control) = control else { return Ok(None) };
+                        if let Some(reply) = lp.handle_control(control, run) {
+                            return Ok(Some(reply));
+                        }
+                    }
+                    exit = &mut lp.host.driver.exit => {
+                        return Err(io::Error::other(format!("Strategy thread exited unexpectedly ({exit:?})")));
+                    }
+                    _ = std::future::ready(()), if lp.change_ready() => {
+                        lp.apply_change(run).await?;
+                    }
+                    _ = std::future::ready(()), if has_denials => {
+                        lp.flush_batch(StepBatch::default(), false).await?;
+                    }
+                    _ = tick_timer(&mut timer), if running && timer.is_some() => {
+                        let now_ms = get_atomic_clock_realtime().get_time_ns().as_u64() / 1_000_000;
+                        lp.flush_batch(StepBatch {
+                            timer_now_ms: Some(now_ms),
+                            ..StepBatch::default()
+                        }, false).await?;
+                    }
+                    ready = lp.feed.wait_and_drain(), if running => {
+                        let Some(batch) = ready else { return Ok(None) };
+                        check_run_epoch(run_epoch, &epoch_gate)
+                            .map_err(|_| io::Error::other("Strategy mailbox expired"))?;
+                        if !batch.is_empty() {
+                            lp.flush_batch(batch, true).await?;
+                        }
+                    }
+                }
+            }
+        };
+        let reply = tokio::select! {
+            biased;
+            _ = publish_timers => return Err(io::Error::other("Strategy timer delivery failed")),
+            outcome = callbacks => outcome?,
+        };
+        task.stop_replies.borrow_mut().extend(reply);
+        task.close_controls();
+        lp.changes.clear();
+        let current =
+            || check_run_epoch(run_epoch, &epoch_gate).map_err(|e| io::Error::other(e.message));
+        current()?;
+        let (logs, result) = lp.host.stop().await;
+        publish_strategy_status(lp.status, &mut lp.logs, logs, |c| {
+            apply_bridge_drops(c, &lp.telemetry);
+            apply_run_counters(c, &lp.counters);
+        });
+        result?;
+        current()
+    };
+    // One waiter spans the loop and the entire Stop/FinishStop exchange.
+    // A scoped emergency must never turn into a strategy-wide fault sweep.
+    let stopped = tokio::select! {
         biased;
-        // The account sweep owns cancellation. Drop the in-flight callback
-        // (and its query reply channel) without issuing a second fault sweep.
         _ = run.wake.notified() => {
-            detach_live(&backend, attached, strategy_id);
-            return Ok(None);
-        }
-        _ = overload => Err(io::Error::other("Strategy mailbox overflow or expired frame")),
-        _ = publish_timers => Err(io::Error::other("Strategy timer delivery failed")),
-        outcome = callbacks => outcome,
-    };
-
-    // Wake callers before the possibly slow graceful stop. On abort/drop
-    // the registry also maps a closed oneshot to control_unavailable.
-    commands.close();
-    lp.changes.clear();
-    drop(commands);
-    let reply = match loop_result {
-        Ok(r) => r,
-        Err(e) => {
-            let _ = epoch_gate.compare_exchange(
-                run_epoch,
-                run_epoch.wrapping_add(1),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
-            let pending = if attached && let Ok(slot) = backend.live_slot() {
-                slot.ctx
-                    .cancel_strategy_orders_on_fault(strategy_id, run_epoch)
-            } else {
-                0
-            };
-            detach_live(&backend, attached, strategy_id);
             let _ = lp.host.terminate().await;
-            return if pending == 0 {
-                Err(e)
-            } else {
-                Err(io::Error::other(format!(
-                    "Strategy {strategy_id} generation {run_epoch}: {pending} order(s) awaiting terminal confirmation at fault; {e}"
-                )))
-            };
+            return task.finish_interruption(io::Error::other("Strategy generation already revoked before emergency stop"));
         }
+        _ = overload => Err(io::Error::other("Strategy mailbox revoked after overflow or expired frame")),
+        result = graceful => result,
     };
-    let (stop_logs, stopped) = tokio::select! {
-        biased;
-        _ = run.wake.notified() => (Vec::new(), Ok(())),
-        result = lp.host.stop() => result,
-    };
-    detach_live(&backend, attached, strategy_id);
-    publish_strategy_status(lp.status, &mut lp.logs, stop_logs, |c| {
-        apply_bridge_drops(c, &lp.telemetry);
-        apply_run_counters(c, &lp.counters);
-    });
-    stop_outcome(reply, stopped)
+    if let Err(e) = stopped {
+        let failure = task.finalize_fault(e);
+        let _ = lp.host.terminate().await;
+        return Err(failure);
+    }
+    task.detach_live();
+    Ok(())
 }
 
 fn filter_single_feed(
@@ -838,12 +820,6 @@ impl LiveLoop<'_> {
 async fn tick_timer(timer: &mut Option<tokio::time::Interval>) {
     timer.as_mut().unwrap().tick().await;
 }
-fn detach_live(backend: &SupervisorBackend, attached: bool, strategy_id: StrategyId) {
-    if attached && let Ok(slot) = backend.live_slot() {
-        let _ = slot.ctx.remove_strategy(&strategy_id);
-    }
-}
-
 enum StartupOutcome {
     Ready(
         Box<AsyncHost>,
