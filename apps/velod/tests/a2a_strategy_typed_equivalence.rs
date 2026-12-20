@@ -531,7 +531,8 @@ async fn spawn_minimal_mock_http(
                         }]),
                         "userFills" if btc_position.is_some() => json!([{
                             "coin":"BTC","side":"A","px":"50000","sz":"0.001","oid":42,"tid":123,
-                            "time":1700000001000u64,"startPosition":"0.001","dir":"Close Long",
+                            "time":state.native_twap.lock().unwrap().rest_fill_time_ms.unwrap_or(1700000001000u64),
+                            "startPosition":state.native_twap.lock().unwrap().rest_fill_start_position.unwrap_or("0.001"),"dir":"Close Long",
                             "closedPnl":"0","hash":"0xabc","crossed":true,"fee":"0.01","feeToken":"USDC"
                         }]),
                         "orderStatus" => {
@@ -775,15 +776,24 @@ async fn spawn_minimal_mock_ws(
                             let mut ws_pushes = Vec::new();
                             let response_payload = match action_type {
                                 "twapOrder" => {
-                                    let mut plans = state.native_twap.lock().unwrap();
-                                    let now = nautilus_core::time::get_atomic_clock_realtime()
-                                        .get_time_ms();
-                                    plans.start = Some(now);
-                                    let twap_id = 42 + plans.submits as u64;
-                                    plans.starts.insert(twap_id, now);
-                                    plans.submits += 1;
-                                    if !plans.ack {
-                                        continue;
+                                    let (twap_id, pause) = {
+                                        let mut plans = state.native_twap.lock().unwrap();
+                                        let now = nautilus_core::time::get_atomic_clock_realtime()
+                                            .get_time_ms();
+                                        plans.start = Some(now);
+                                        let twap_id = 42 + plans.submits as u64;
+                                        plans.starts.insert(twap_id, now);
+                                        plans.submits += 1;
+                                        if !plans.ack {
+                                            continue;
+                                        }
+                                        (twap_id, plans.ack_pause.take())
+                                    };
+                                    if let Some((entered, resume)) = pause
+                                        && entered.send(()).is_ok()
+                                    {
+                                        // A cancelled test drops its sender and releases the ACK.
+                                        let _ = resume.await;
                                     }
                                     json!({"type":"twapOrder","data":{"status":{"running":{"twapId":twap_id}}}})
                                 }
