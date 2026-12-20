@@ -254,48 +254,19 @@ impl VeloStrategyBridge {
         }
         // Drop all driver and cache borrows before entering native order APIs.
         // Synchronous rejections and fills must be visible to this same step.
-        // Only scheduled bindings return a batch. A synchronous callback
-        // may fault that binding while the tail is outside its queues.
-        let mut faulted = !ready.is_empty() && self.telemetry.fault.lock().unwrap().is_some();
         for command in ready {
-            if !faulted {
-                self.dispatch_command(command);
-                faulted = self.telemetry.fault.lock().unwrap().is_some();
-                continue;
-            }
-            use crate::execution::BufferedStrategyCommand as Command;
-            // Revalidation already withdraws blocked or expired entries.
-            // Release the remaining permits in their original FIFO order.
-            let Ok(Some(command)) =
-                command.into_dispatch(&self.risk_gate, self.plan.strategy.instrument_id)
-            else {
-                continue;
-            };
-            match command {
-                Command::SubmitOrder { order, .. } => {
-                    self.risk_gate.release(&order.client_order_id())
-                }
-                Command::SubmitOrderList { orders, .. } => {
-                    for order in orders {
-                        self.risk_gate.release(&order.client_order_id());
-                    }
-                }
-                Command::ModifyOrder {
-                    client_order_id, ..
-                } => self.risk_gate.withdraw_queued_amend(&client_order_id),
-                Command::BatchModify { updates, .. } => {
-                    for (cid, ..) in updates {
-                        self.risk_gate.withdraw_queued_amend(&cid);
-                    }
-                }
-                Command::CancelOrder { .. }
-                | Command::CancelAllOrders { .. }
-                | Command::CancelAllOwnedOrders => {}
-                Command::Leased { .. } => unreachable!("dispatch unwraps the lease"),
-            }
+            self.dispatch_command(command);
         }
-        if faulted {
-            return Ok(());
+        // Replay retains all unsent permits across synchronous callbacks.
+        // End the schedule borrow before dispatch can re-enter the driver.
+        while let Some(schedule) = self.binding.schedule.as_mut() {
+            use std::ops::ControlFlow::{Break, Continue};
+            let next = schedule.next_dispatch();
+            match next {
+                Break(()) => return Ok(()),
+                Continue(None) => break,
+                Continue(Some(command)) => self.dispatch_command(command),
+            }
         }
         let (binding, ctx) = self.parts();
         binding.events.on_market(&ctx, event)

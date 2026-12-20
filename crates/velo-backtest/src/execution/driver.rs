@@ -25,7 +25,7 @@ use std::{
 };
 use velo_command::strategy::{MarkFundingEvent, StrategyExecutionEvent};
 use velo_engine_core::{
-    bridge::{BridgeTelemetry, capture_book_snapshot},
+    bridge::capture_book_snapshot,
     execution::{
         BufferedStrategyCommand, CommandRejection, DEFAULT_BOOK_SNAPSHOT_DEPTH, DriverContext,
         ExecutionNotice, MarketEvent, MarketPreparation, OrderSchedule, ReadyCommand,
@@ -72,6 +72,8 @@ pub(crate) struct CommandOrigin {
 // actual decisions in FIFO order, never client IDs or time-based guesses.
 #[derive(Default)]
 pub struct ReceiptContext {
+    #[cfg(test)]
+    release_trace: Option<schedule::ReleaseTrace>,
     #[cfg(feature = "ts")]
     pub(crate) status_tx:
         Option<tokio::sync::watch::Sender<velo_command::strategy::StrategyStatus>>,
@@ -148,6 +150,9 @@ pub struct ReplayDriver {
     delays: DispatchDelays,
     next_timer_ns: Option<u64>,
     pending_by_instrument: HashMap<InstrumentId, VecDeque<ScheduledCommand>>,
+    // Already removed from pending counts. Keep the original sort keys and
+    // visibility clock until each command crosses the dispatch boundary.
+    dispatching: std::vec::IntoIter<(ScheduledCommand, u64)>,
     pending_total: usize,
     owned_submits: HashMap<InstrumentId, usize>,
     schedule_sequence: u64,
@@ -157,7 +162,7 @@ pub struct ReplayDriver {
     pending_command_rejections: Vec<CommandRejection>,
     pub(crate) paired_mark: Rc<Cell<bool>>,
     // Shared by this host's bindings, in engine callback order.
-    pub(super) first_overflow: Rc<OnceCell<BridgeTelemetry>>,
+    pub(super) first_error: Rc<OnceCell<String>>,
     warming_up: bool,
     faulted: bool,
 }
@@ -181,6 +186,7 @@ impl ReplayDriver {
             startup_receipts: Vec::new(),
             next_timer_ns: None,
             pending_by_instrument: HashMap::new(),
+            dispatching: Default::default(),
             pending_total: 0,
             owned_submits: HashMap::new(),
             schedule_sequence: 0,
@@ -189,7 +195,7 @@ impl ReplayDriver {
             pending_exec_events: Vec::new(),
             pending_command_rejections: Vec::new(),
             paired_mark: Rc::default(),
-            first_overflow: Rc::default(),
+            first_error: Rc::default(),
             warming_up: false,
             faulted: false,
         }
@@ -458,7 +464,8 @@ impl ReplayDriver {
             }
             _ => Vec::new(),
         };
-        Ok(Deliver(due))
+        self.dispatching = due.into_iter();
+        Ok(Deliver(Vec::new()))
     }
 
     fn on_market(&mut self, ctx: &DriverContext<'_>, event: MarketEvent<'_>) -> anyhow::Result<()> {
@@ -638,6 +645,14 @@ impl OrderSchedule for ReplayPort {
         event: MarketEvent<'_>,
     ) -> anyhow::Result<MarketPreparation> {
         self.0.borrow_mut().prepare_market(ctx, event)
+    }
+    fn next_dispatch(&mut self) -> std::ops::ControlFlow<(), Option<ReadyCommand>> {
+        use std::ops::ControlFlow::{Break, Continue};
+        let mut session = self.0.borrow_mut();
+        if session.faulted {
+            return Break(());
+        }
+        Continue(session.dispatching.next().map(|(cmd, now)| cmd.ready(now)))
     }
     fn stop(&mut self, ctx: &DriverContext<'_>) -> Vec<BufferedStrategyCommand> {
         self.0.borrow_mut().on_stop(ctx)

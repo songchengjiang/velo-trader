@@ -8,7 +8,7 @@ use arrow_schema::{DataType, Field};
 use nautilus_model::{
     data::{Data, QuoteTick},
     identifiers::{InstrumentId, StrategyId, TraderId},
-    instruments::Instrument,
+    instruments::{Instrument, InstrumentAny},
     types::{Currency, Money, Price, Quantity},
 };
 use parquet::arrow::ArrowWriter;
@@ -27,7 +27,10 @@ use velo_backtest::{
         BacktestHostHandle, BacktestRunConfig, MountedBacktestStrategy, MountedHandler,
     },
     in_process_ts::SyncDirectDriverFactory,
-    replay::{DataBatch, HistoricalInputs, InMemoryDataSource, hyperliquid_simulated_venue_spec},
+    replay::{
+        BacktestDataSource, BacktestDataStream, DataBatch, HistoricalInputs, InMemoryDataSource,
+        MarketStreams, hyperliquid_simulated_venue_spec,
+    },
 };
 use velo_command::{
     protocol::BacktestState,
@@ -37,7 +40,7 @@ use velo_engine_core::{
     bridge::BridgeTelemetry, risk_guard::VeloRiskGuard, strategy_staging::stage_strategy_file,
 };
 
-fn l2(path: &Path) {
+fn l2(path: &Path, invalid: Option<usize>) {
     let mut levels = ListBuilder::new(ListBuilder::new(StructBuilder::from_fields(
         vec![
             Field::new("px", DataType::Utf8, false),
@@ -46,9 +49,10 @@ fn l2(path: &Path) {
         ],
         1030,
     )));
-    let times = (60000i64..60515).collect::<Vec<_>>();
-    for _ in &times {
-        for px in ["100.0", "100.5"] {
+    let times = (60000i64..60000 + invalid.unwrap_or(515) as i64).collect::<Vec<_>>();
+    for row in 1..=times.len() {
+        let bid = if invalid == Some(row) { "zzz" } else { "100.0" };
+        for px in [bid, "100.5"] {
             let side = levels.values();
             let level = side.values();
             level
@@ -83,7 +87,7 @@ fn l2(path: &Path) {
 fn cli_reports_overflow_and_excludes_failed_trials() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    l2(&root.join("bt.parquet"));
+    l2(&root.join("bt.parquet"), None);
     fs::write(
         root.join("bt.ts"),
         r#"
@@ -119,29 +123,40 @@ fn cli_reports_overflow_and_excludes_failed_trials() {
         );
         cmd
     };
-    let invoke = |mode: &str, param: &str| {
-        let out = command()
-            .args([
-                "bt",
-                mode,
-                "--parquet",
-                "bt.parquet",
-                "--strategy",
-                "bt.ts",
-                "--from",
-                "60000",
-                "--to",
-                "60515",
-                "--chunk-frames",
-                "64",
-                "--submit-latency-ms",
-                "1000",
-                "--param",
-                param,
-                "--json",
-            ])
-            .output()
-            .unwrap();
+    let invoke = |mode: &str, param: &str, chunk: &str, row: Option<usize>, jobs: &str| {
+        let mut cmd = command();
+        let parquet = row.map_or_else(
+            || "bt.parquet".to_owned(),
+            |r| {
+                let name = format!("bad-{r}.parquet");
+                l2(&root.join(&name), Some(r));
+                name
+            },
+        );
+        let to = (60000 + row.unwrap_or(515)).to_string();
+        cmd.args([
+            "bt",
+            mode,
+            "--parquet",
+            &parquet,
+            "--strategy",
+            "bt.ts",
+            "--from",
+            "60000",
+            "--to",
+            &to,
+            "--chunk-frames",
+            chunk,
+            "--submit-latency-ms",
+            "1000",
+            "--param",
+            param,
+            "--json",
+        ]);
+        if mode == "opt" {
+            cmd.args(["--jobs", jobs]);
+        }
+        let out = cmd.output().unwrap();
         let report: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| {
             let _ = command()
                 .args(["stop", "--environment", "backtest"])
@@ -149,7 +164,7 @@ fn cli_reports_overflow_and_excludes_failed_trials() {
             panic!("{out:?}")
         });
         eprintln!(
-            "{mode} {param} exit={} status={} frames={} pending={} state={} error={} completed={} failed={}",
+            "{mode} {param} jobs={jobs} exit={} status={} frames={} pending={} state={} error={} completed={} failed={}",
             out.status,
             report["status"],
             report["strategies"][0]["quotes_processed"],
@@ -159,12 +174,23 @@ fn cli_reports_overflow_and_excludes_failed_trials() {
             report["completed_trials"],
             report["failed_trials"]
         );
-        (out.status.success(), report)
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        if row.is_some() {
+            eprintln!("chunk={chunk} bad_row={row:?} stderr={stderr}");
+        }
+        (out.status.success(), report, stderr)
     };
-    let (ok, control) = invoke("run", "extra=0");
-    let (bad, overflow) = invoke("run", "extra=1");
-    let (all, failures) = invoke("opt", "extra=1,2,3");
-    let (mixed, trials) = invoke("opt", "extra=0,1,2");
+    let (ok, control, _) = invoke("run", "extra=0", "64", None, "");
+    let (bad, overflow, _) = invoke("run", "extra=1", "64", None, "");
+    let optimizations = ["1", "2"].map(|jobs| {
+        (
+            invoke("opt", "extra=1,2,3", "64", None, jobs),
+            invoke("opt", "extra=0,1,2", "64", None, jobs),
+        )
+    });
+    let late = [("1", 514), ("64", 577)]
+        .map(|(chunk, row)| invoke("run", "extra=1", chunk, Some(row), ""));
+    let (early_ok, early, early_error) = invoke("run", "extra=1", "1", Some(513), "");
     let _ = command()
         .args(["stop", "--environment", "backtest"])
         .output()
@@ -183,24 +209,42 @@ fn cli_reports_overflow_and_excludes_failed_trials() {
             .unwrap()
             .contains("4096")
     );
-    assert!(!all);
-    assert_eq!(failures["failed_trials"], 3);
-    assert!(failures["top_trials"].as_array().unwrap().is_empty());
-    assert!(mixed);
-    assert_eq!(trials["completed_trials"], 1);
-    assert_eq!(trials["failed_trials"], 2);
-    assert_eq!(trials["top_trials"].as_array().unwrap().len(), 1);
-    assert_eq!(trials["top_trials"][0]["params"]["extra"], "0");
-    for report in [&failures, &trials] {
-        for t in report["trials"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|t| t["status"] == "failed")
-        {
-            assert!(t["error"].as_str().unwrap().contains("4096"));
-            assert!(t["train"].is_null());
+    assert!(
+        !early_ok && early_error.contains("invalid replay row"),
+        "{early_error}"
+    );
+    assert_eq!(early["strategies"][0]["quotes_processed"], 512);
+    assert!(early["strategies"][0]["last_error"].is_null());
+    for ((all, failures, _), (mixed, trials, _)) in optimizations {
+        assert!(!all);
+        assert_eq!(failures["failed_trials"], 3);
+        assert!(failures["top_trials"].as_array().unwrap().is_empty());
+        assert!(mixed);
+        assert_eq!(trials["completed_trials"], 1);
+        assert_eq!(trials["failed_trials"], 2);
+        assert_eq!(trials["top_trials"].as_array().unwrap().len(), 1);
+        assert_eq!(trials["top_trials"][0]["params"]["extra"], "0");
+        for report in [&failures, &trials] {
+            for t in report["trials"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|t| t["status"] == "failed")
+            {
+                assert!(t["error"].as_str().unwrap().contains("4096"));
+                assert!(t["train"].is_null());
+            }
         }
+    }
+    for (ok, report, err) in late {
+        assert!(!ok);
+        assert_eq!(report["status"], "failed");
+        assert_eq!(report["summary"]["pending_unsubmitted_commands"], 0);
+        let strategy = &report["strategies"][0];
+        assert_eq!(strategy["quotes_processed"], 513);
+        assert_eq!(strategy["state"], "faulted");
+        let error = strategy["last_error"].as_str().unwrap();
+        assert!(error.contains("4096") && err.contains(error), "{err}");
     }
 }
 
@@ -227,6 +271,266 @@ fn initial(id: InstrumentId, version: String) -> StrategyStatus {
         param_schema: BTreeMap::new(),
         run_epoch: 1,
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tail {
+    EarlyError,
+    LateError,
+    TakeFault,
+    Eof,
+}
+
+struct Quotes {
+    btc: InstrumentAny,
+    batch: Option<DataBatch>,
+    tail: Tail,
+    telemetry: BridgeTelemetry,
+    watch: watch::Receiver<StrategyStatus>,
+}
+
+impl BacktestDataSource for Quotes {
+    fn instrument(&self) -> &InstrumentAny {
+        &self.btc
+    }
+    fn market_streams(&self) -> anyhow::Result<Option<MarketStreams>> {
+        Ok(Some(
+            [(
+                self.btc.id(),
+                HistoricalInputs {
+                    quotes: true,
+                    ..Default::default()
+                },
+            )]
+            .into(),
+        ))
+    }
+    fn funding(&self) -> anyhow::Result<Option<velo_venues_core::funding::FundingPlan>> {
+        Ok(None)
+    }
+    fn open_stream(
+        self: Box<Self>,
+        _: &Path,
+        _: u64,
+        _: u64,
+        _: usize,
+    ) -> anyhow::Result<Box<dyn BacktestDataStream>> {
+        Ok(self)
+    }
+}
+
+impl BacktestDataStream for Quotes {
+    fn next_batch(&mut self) -> anyhow::Result<Option<DataBatch>> {
+        if let Some(batch) = self.batch.take() {
+            return Ok(Some(batch));
+        }
+        let state = self.watch.borrow();
+        match self.tail {
+            Tail::EarlyError => {
+                assert_eq!(state.quotes_processed, 512);
+                assert!(state.last_error.is_none());
+                anyhow::bail!("earlier stream error");
+            }
+            Tail::LateError | Tail::TakeFault => {
+                assert_eq!(state.quotes_processed, 513);
+                assert_eq!(state.state, StrategyState::Faulted);
+                assert!(state.last_error.as_deref().unwrap().contains("4096"));
+                if self.tail == Tail::LateError {
+                    anyhow::bail!("later stream error");
+                }
+                assert_eq!(
+                    self.telemetry.fault.lock().unwrap().take(),
+                    state.last_error
+                );
+            }
+            Tail::Eof => {}
+        }
+        Ok(None)
+    }
+}
+
+fn direct(
+    telemetry: BridgeTelemetry,
+    overflow: bool,
+    tail: Tail,
+    peer_first: Option<bool>,
+) -> (u64, usize) {
+    let btc = HyperliquidL2ParquetDecoder::default_btc_perp()
+        .unwrap()
+        .instrument()
+        .clone();
+    let dir = tempfile::tempdir().unwrap();
+    let mount = |bad: bool, telemetry: BridgeTelemetry| {
+        let strategy_id = StrategyId::from(if bad { "BAD-001" } else { "GOOD-002" });
+        let path = dir.path().join(format!("{strategy_id}.ts"));
+        let script = if bad {
+            r#"let n=0; export default {on_quote(c){
+                const count = ++n <= 512 ? 8 : 1;
+                for(let i=0;i<count;i++) c.trade.limit({side:"BUY",amount:"0.01",price:"100"});
+            }}"#
+        } else {
+            r#"let n=0; export default {on_quote(c){
+                if (++n === 1) c.trade.limit({side:"BUY",amount:"0.01",price:"101"});
+            }}"#
+        };
+        fs::write(&path, script).unwrap();
+        let (staged, hash) = stage_strategy_file(&path, None).unwrap();
+        let (tx, rx) = watch::channel(initial(btc.id(), hash));
+        let factory = SyncDirectDriverFactory::new(
+            staged,
+            strategy_id,
+            btc.clone(),
+            None,
+            BTreeMap::new(),
+            Default::default(),
+            tx,
+        );
+        (
+            MountedBacktestStrategy {
+                strategy_id,
+                handler: MountedHandler::Factory(Box::new(factory)),
+                telemetry,
+            },
+            rx,
+        )
+    };
+    let (primary, rx) = mount(overflow, telemetry.clone());
+    let mut strategies = vec![primary];
+    let peer = peer_first.map(|first| {
+        let (peer, rx) = mount(
+            false,
+            BridgeTelemetry {
+                fault: telemetry.fault.clone(),
+                ..Default::default()
+            },
+        );
+        strategies.insert(usize::from(!first), peer);
+        rx
+    });
+    let last = if tail == Tail::EarlyError {
+        60511
+    } else if tail == Tail::Eof {
+        61000
+    } else {
+        60512
+    };
+    let data: Vec<_> = (60000u64..=last)
+        .filter(|&ms| ms < 60515 || ms == 61000)
+        .map(|ms| {
+            let ts = (ms * 1_000_000).into();
+            Data::Quote(QuoteTick::new(
+                btc.id(),
+                Price::from("100.0"),
+                Price::from("100.5"),
+                Quantity::from("2.00000"),
+                Quantity::from("2.00000"),
+                ts,
+                ts,
+            ))
+        })
+        .collect();
+    let source = Quotes {
+        btc,
+        batch: Some(DataBatch {
+            frames: data.len() as u64,
+            first_time_ms: 60000,
+            last_time_ms: last,
+            data,
+            ..Default::default()
+        }),
+        tail,
+        telemetry: telemetry.clone(),
+        watch: rx.clone(),
+    };
+    let initial_balance = Money::new(10000.0, Currency::USDC());
+    let mut venue = hyperliquid_simulated_venue_spec(initial_balance).unwrap();
+    venue.latency_insert_ms = 1000;
+    let cfg = BacktestRunConfig {
+        job_id: 1,
+        trader_id: TraderId::from("TRADER-BT"),
+        venue: venue.venue,
+        parquet_path: Default::default(),
+        from_ms: 60000,
+        to_ms: 61001,
+        initial_balance,
+        latency_ms: 0,
+        chunk_frames: 64,
+        risk_gate: VeloRiskGuard::in_memory(),
+        strategies,
+    };
+    let host = BacktestHostHandle::spawn(venue, source, cfg).unwrap();
+    let subscriber = host.subscribe_status();
+    let (status, snapshot) = host.finish();
+    let state = rx.borrow();
+    let callbacks = peer.as_ref().unwrap_or(&rx).borrow().quotes_processed;
+    eprintln!(
+        "tail={tail:?} overflow={overflow} peer_first={peer_first:?} host={:?} subscriber={:?} error={:?} primary={:?} last={:?} callbacks={callbacks} fills={}",
+        status.state,
+        subscriber.borrow().state,
+        status.error,
+        state.state,
+        state.last_error,
+        snapshot.fills.len()
+    );
+    assert_eq!(subscriber.borrow().state, status.state);
+    assert_eq!(subscriber.borrow().error, status.error);
+    if tail == Tail::EarlyError {
+        assert_eq!(status.state, BacktestState::Failed);
+        assert_eq!(status.error.as_deref(), Some("earlier stream error"));
+        assert_eq!(state.state, StrategyState::Stopped);
+        assert!(state.last_error.is_none());
+    } else if overflow {
+        assert_eq!(state.state, StrategyState::Faulted);
+        assert_eq!(state.quotes_processed, 513);
+        assert!(state.last_error.as_deref().unwrap().contains("4096"));
+        assert_eq!(status.state, BacktestState::Failed);
+        assert_eq!(status.error, state.last_error);
+    } else {
+        assert_eq!(status.state, BacktestState::Completed);
+        assert_eq!(state.state, StrategyState::Stopped);
+    }
+    if let Some(peer) = peer {
+        assert_eq!(peer.borrow().state, StrategyState::Stopped);
+        assert!(peer.borrow().last_error.is_none());
+    }
+    (callbacks, snapshot.fills.len())
+}
+
+#[test]
+fn earlier_stream_error_is_preserved() {
+    direct(Default::default(), true, Tail::EarlyError, None);
+}
+#[test]
+fn overflow_survives_later_stream_error() {
+    direct(Default::default(), true, Tail::LateError, None);
+}
+#[test]
+fn the_public_fault_is_not_the_source_of_the_strategy_error() {
+    let telemetry = BridgeTelemetry::default();
+    *telemetry.fault.lock().unwrap() = Some("another binding".into());
+    direct(telemetry, true, Tail::LateError, None);
+}
+#[test]
+fn overflow_survives_consuming_public_telemetry_at_eof() {
+    direct(Default::default(), true, Tail::TakeFault, None);
+}
+#[test]
+fn next_ts_run_ignores_a_previous_overflow() {
+    let telemetry = BridgeTelemetry::default();
+    let control = direct(Default::default(), false, Tail::Eof, None);
+    assert_eq!(control, (516, 1));
+    direct(telemetry.clone(), true, Tail::Eof, None);
+    let original = telemetry.fault.lock().unwrap().clone();
+    assert!(original.is_some());
+    let reused = direct(telemetry.clone(), false, Tail::Eof, None);
+    assert_eq!(telemetry.fault.lock().unwrap().clone(), original);
+    assert_eq!(reused, control);
+}
+#[test]
+fn healthy_ts_peer_sharing_fault_is_independent_of_mount_order() {
+    let outcomes =
+        [false, true].map(|first| direct(Default::default(), true, Tail::Eof, Some(first)));
+    assert_eq!(outcomes, [(516, 1); 2]);
 }
 
 fn reentrant(extra: usize, second_price: u64) {

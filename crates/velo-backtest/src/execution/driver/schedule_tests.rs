@@ -1,6 +1,6 @@
 use super::*;
 use crate::execution::{
-    host::{BacktestRunStatus, BacktestSnapshot},
+    host::{BacktestRunStatus, BacktestSnapshot, MountedBacktestStrategy, MountedHandler},
     strategy::plan_backtest_trade,
 };
 use nautilus_core::UUID4;
@@ -16,6 +16,9 @@ use velo_engine_core::bridge::{
     BridgeSubscriptions, BridgeTelemetry, MarketInputs, VeloStrategyBridge,
 };
 use velo_engine_core::test_support::test_perp_instrument;
+
+#[path = "dispatch_tests.rs"]
+mod dispatch_tests;
 
 const BTC: &str = "BTC-USD-PERP.HYPERLIQUID";
 const ETH: &str = "ETH-USD-PERP.HYPERLIQUID";
@@ -381,32 +384,73 @@ fn native_host(
     ticks: Vec<(InstrumentId, u64)>,
     latency_ms: u64,
 ) -> (BacktestRunStatus, BacktestSnapshot, VeloRiskGuard) {
-    use crate::{
-        execution::host::{
-            BacktestHostHandle, BacktestRunConfig, MountedBacktestStrategy, MountedHandler,
+    native_host_chunked(
+        vec![native_binding(OWNER, handler, telemetry)],
+        ticks,
+        latency_ms,
+        64,
+    )
+}
+
+fn native_binding(
+    id: &str,
+    handler: impl BacktestStepHandler + Send,
+    telemetry: BridgeTelemetry,
+) -> MountedBacktestStrategy {
+    let mut subscriptions =
+        BridgeSubscriptions::single(InstrumentId::from(BTC), true, false, false, vec![]);
+    subscriptions
+        .extra_instruments
+        .push(InstrumentId::from(ETH));
+    MountedBacktestStrategy {
+        strategy_id: StrategyId::from(id),
+        telemetry,
+        handler: MountedHandler::Ready {
+            subscriptions,
+            handler: Box::new(handler),
         },
+    }
+}
+
+fn native_host_chunked(
+    strategies: Vec<MountedBacktestStrategy>,
+    ticks: Vec<(InstrumentId, u64)>,
+    latency_ms: u64,
+    chunk_frames: usize,
+) -> (BacktestRunStatus, BacktestSnapshot, VeloRiskGuard) {
+    use crate::{
+        execution::host::{BacktestHostHandle, BacktestRunConfig},
         replay::{DataBatch, InMemoryDataSource, hyperliquid_simulated_venue_spec},
     };
     use nautilus_model::types::Money;
     let (btc, eth) = (InstrumentId::from(BTC), InstrumentId::from(ETH));
-    let mut subscriptions = BridgeSubscriptions::single(btc, true, false, false, vec![]);
-    subscriptions.extra_instruments.push(eth);
     let first_time_ms = ticks.first().unwrap().1;
     let last_time_ms = ticks.last().unwrap().1;
-    let frames = ticks.len() as u64;
-    let data = ticks
-        .into_iter()
-        .map(|(id, ms)| {
-            let ts = (ms * 1_000_000).into();
-            Data::Quote(QuoteTick::new(
-                id,
-                Price::from("100.00"),
-                Price::from("100.50"),
-                Quantity::from("2.0000"),
-                Quantity::from("2.0000"),
-                ts,
-                ts,
-            ))
+    let batches = ticks
+        .chunks(chunk_frames)
+        .map(|chunk| {
+            let data = chunk
+                .iter()
+                .map(|&(id, ms)| {
+                    let ts = (ms * 1_000_000).into();
+                    Data::Quote(QuoteTick::new(
+                        id,
+                        Price::from("100.00"),
+                        Price::from("100.50"),
+                        Quantity::from("2.0000"),
+                        Quantity::from("2.0000"),
+                        ts,
+                        ts,
+                    ))
+                })
+                .collect();
+            DataBatch {
+                frames: chunk.len() as u64,
+                first_time_ms: chunk[0].1,
+                last_time_ms: chunk.last().unwrap().1,
+                data,
+                ..Default::default()
+            }
         })
         .collect();
     let source = InMemoryDataSource {
@@ -428,13 +472,7 @@ fn native_host(
             .map(|s| test_perp_instrument(s, Currency::USDC()))
             .into(),
         warmup_batches: Arc::default(),
-        batches: Arc::new(vec![DataBatch {
-            frames,
-            first_time_ms,
-            last_time_ms,
-            data,
-            ..Default::default()
-        }]),
+        batches: Arc::new(batches),
         funding: None,
         binding_ids: vec![],
         record_ledger: true,
@@ -452,16 +490,9 @@ fn native_host(
         to_ms: last_time_ms + 1,
         initial_balance,
         latency_ms,
-        chunk_frames: 64,
+        chunk_frames,
         risk_gate: risk.clone(),
-        strategies: vec![MountedBacktestStrategy {
-            strategy_id: StrategyId::from(OWNER),
-            telemetry,
-            handler: MountedHandler::Ready {
-                subscriptions,
-                handler: Box::new(handler),
-            },
-        }],
+        strategies,
     };
     let (status, snapshot) = BacktestHostHandle::spawn(venue, source, cfg)
         .unwrap()

@@ -9,6 +9,9 @@ use velo_engine_core::{execution::AdmittedCommand, risk_guard::OrderBookFreshnes
 #[path = "schedule_tests.rs"]
 mod tests;
 
+#[cfg(test)]
+pub(super) type ReleaseTrace = Arc<std::sync::Mutex<Vec<(u64, u64, rust_decimal::Decimal)>>>;
+
 // Carry the decision position with the cold command. Only actual denials
 // need global ordering before the next strategy delivery.
 type Position = (u64, usize);
@@ -38,6 +41,12 @@ pub(super) struct ScheduledCommand {
     owned_submit: bool,
     cancel_run: Option<CancelRun>,
     admission: AdmittedCommand,
+}
+
+impl ScheduledCommand {
+    pub(super) fn ready(self, visible_ns: u64) -> ReadyCommand {
+        self.admission.ready(visible_ns)
+    }
 }
 
 // Reconstruct the old flat queue's stable time order only on global release.
@@ -223,7 +232,7 @@ impl ReplayDriver {
         current_ts_ns: u64,
         execution_ts_ns: u64,
         deltas: Option<&OrderBookDeltas>,
-    ) -> Vec<ReadyCommand> {
+    ) -> Vec<(ScheduledCommand, u64)> {
         self.drain_startup(ctx);
         if self.faulted || self.handler.is_paused() {
             return Vec::new();
@@ -254,7 +263,7 @@ impl ReplayDriver {
                 continue;
             }
             last_cancel = pending.cancel_run;
-            due.push(pending.admission.ready(current_ts_ns));
+            due.push((pending, current_ts_ns));
         }
         if queue.is_empty() {
             self.pending_by_instrument.remove(&id);
@@ -592,31 +601,23 @@ impl ReplayDriver {
     }
 
     fn overflow(&mut self, ctx: &DriverContext<'_>, current: Option<ScheduledCommand>) {
-        self.fail(
-            ctx,
-            format!("Pending scheduled command limit exceeded ({MAX_PENDING_SCHEDULED_COMMANDS} including startup orders)"),
-            current,
+        let error = format!(
+            "Pending scheduled command limit exceeded ({MAX_PENDING_SCHEDULED_COMMANDS} including startup orders)"
         );
+        self.first_error.get_or_init(|| error.clone());
+        self.fail(ctx, error.clone(), current);
         // A strategy reports its own callback faults. A scheduler overflow
         // happens after it returns, so notify both the host and the strategy.
-        self.first_overflow.get_or_init(|| ctx.telemetry.clone());
         #[cfg(feature = "ts")]
         if let Some(tx) = &self.receipts.borrow().status_tx {
             use velo_command::strategy::StrategyState;
-            let reason = ctx
-                .telemetry
-                .fault
-                .lock()
-                .unwrap()
-                .as_deref()
-                .map(velo_engine_core::strategy_status::bounded_message);
             tx.send_if_modified(|s| {
                 if matches!(s.state, StrategyState::Faulted | StrategyState::Stopped) {
                     return false;
                 }
                 s.state = StrategyState::Faulted;
                 if s.last_error.is_none() {
-                    s.last_error = reason;
+                    s.last_error = Some(velo_engine_core::strategy_status::bounded_message(&error));
                 }
                 true
             });
@@ -645,7 +646,10 @@ impl ReplayDriver {
         self.cancel_run = None;
         // Overflow can follow a successful admission. Include that reservation
         // in the same stable release order without committing an extra slot.
-        let mut pending = Vec::with_capacity(self.pending_total + usize::from(current.is_some()));
+        let mut pending = Vec::with_capacity(
+            self.pending_total + self.dispatching.len() + usize::from(current.is_some()),
+        );
+        pending.extend(std::mem::take(&mut self.dispatching).map(|(command, _)| command));
         for (_, queue) in self.pending_by_instrument.drain() {
             pending.extend(queue);
         }
@@ -653,6 +657,14 @@ impl ReplayDriver {
         self.pending_total = 0;
         for command in in_release_order(pending) {
             command.admission.withdraw(risk);
+            #[cfg(test)]
+            if let Some(trace) = &self.receipts.borrow().release_trace {
+                trace.lock().unwrap().push((
+                    command.eligible_ts_ns / 1_000_000,
+                    command.sequence,
+                    risk.status().total_open_notional,
+                ));
+            }
         }
     }
 }
