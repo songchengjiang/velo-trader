@@ -414,7 +414,13 @@ impl LiveNodeContext {
             ts_init: get_atomic_clock_realtime().get_time_ns(),
         };
 
-        match OrderPlanner::plan_command(&canonical, &plan_ctx)? {
+        let submission = OrderPlanner::plan_command(&canonical, &plan_ctx)?;
+        self.execution.risk_gate.sync_triggered_limits(
+            &self.node.cache.borrow(),
+            inst.id(),
+            &self.account_id,
+        );
+        match submission {
             PlannedSubmission::Single {
                 order,
                 mut params,
@@ -1063,6 +1069,22 @@ impl LiveNodeContext {
             })
             .transpose()?;
         let plan = OrderPlanner::resolve_amendment(&order, new_price, remaining)?;
+        // ModifyOrder.price changes a limit, never a trigger. A native
+        // protection price is not an editable limit on a market order.
+        let amend_price = if matches!(
+            &order,
+            OrderAny::StopMarket(_) | OrderAny::MarketIfTouched(_)
+        ) {
+            if price.is_some() {
+                return Err(CommandError::new(
+                    "invalid_input",
+                    "Trigger market orders do not support --price. Use --amount to change quantity.",
+                ));
+            }
+            None
+        } else {
+            plan.price
+        };
         let amend_cid = order.client_order_id();
         self.check_manual_opening(order.is_reduce_only())?;
         let mut params = None;
@@ -1070,9 +1092,14 @@ impl LiveNodeContext {
             self.bind_opening_quote(&mut params, quote)?;
         }
         let book = self.order_book_freshness(instrument.id(), quote);
+        self.execution.risk_gate.sync_triggered_limits(
+            &self.node.cache.borrow(),
+            instrument.id(),
+            &self.account_id,
+        );
         self.execution.risk_gate.admit_amend(
             &amend_cid,
-            plan.price,
+            amend_price,
             Some(plan.remaining.as_decimal()),
             Some(&book),
         )?;
@@ -1116,7 +1143,7 @@ impl LiveNodeContext {
                 amend_cid,
                 order.venue_order_id(),
                 Some(plan.total),
-                plan.price,
+                amend_price,
                 None,
                 command_id,
                 now,

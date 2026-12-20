@@ -99,7 +99,7 @@ impl VeloRiskGuard {
         }
         let mut prices = HashMap::new();
         for (idx, order) in proposed.iter().enumerate() {
-            if order.reduce_only {
+            if order.reduce_only && !order.is_resting_limit {
                 continue;
             }
             let stp_px = if !order.is_resting_limit {
@@ -210,6 +210,8 @@ impl VeloRiskGuard {
             {
                 inner.pending_decisions.insert(o.client_order_id, sid);
             }
+            let notional = effective_notional(o);
+            let qty = o.quantity.abs();
             inner.ledger.reserve.insert_open_order(
                 o.client_order_id,
                 OpenOrderEntry {
@@ -218,7 +220,13 @@ impl VeloRiskGuard {
                     side: o.side,
                     price: o.price,
                     remaining_qty: o.quantity,
-                    notional: effective_notional(o),
+                    notional,
+                    unit_budget: (!o.reduce_only
+                        && !o.is_resting_limit
+                        && !qty.is_zero()
+                        && notional > qty * o.price.as_decimal())
+                    .then(|| notional / qty),
+                    native_market: None,
                     reduce_only: o.reduce_only,
                     is_resting_limit: o.is_resting_limit,
                 },

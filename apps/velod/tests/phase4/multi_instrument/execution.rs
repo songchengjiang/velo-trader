@@ -219,6 +219,1122 @@ fn delayed_signal_bar_reaches_the_strategy_without_repricing_the_portfolio() {
 }
 
 #[test]
+fn market_notional_denies_both_sides_before_execution_but_allows_a_real_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let quotes = write_stream(root, "quotes", &[60000, 61000, 62000, 63000], &[]);
+    let run = |side: &str, slippage: &str, limit: &str| {
+        let program = r#"
+            let n = 0;
+            export default {
+                on_quote(ctx) {
+                    if (++n === 1) ctx.trade.market({side:"SIDE", amount:"0.01" SLIPPAGE});
+                    if (n === 3 && CLOSE) ctx.trade.market({side:"BUY", amount:"0.01", reduce_only:true});
+                },
+                on_order_event(ctx, e) {
+                    if (e.type === "OrderDenied") ctx.log(e.reason.split(":")[0]);
+                    if (e.type === "OrderFilled") ctx.log(e.order_side + " " + Number(e.last_px));
+                }
+            };
+        "#
+        .replace("SIDE", side)
+        .replace("SLIPPAGE", slippage)
+        .replace("CLOSE", if limit == "500" { "true" } else { "false" });
+        setup(root, std::slice::from_ref(&quotes), &program);
+        run_headless_backtest_json(&[
+            "--data-dir",
+            root.to_str().unwrap(),
+            "--strategy",
+            root.join("alpha.ts").to_str().unwrap(),
+            "--symbols",
+            "BTC",
+            "--from",
+            "59000",
+            "--to",
+            "64000",
+            "--max-order-notional",
+            limit,
+        ])
+    };
+    for side in ["BUY", "SELL"] {
+        for slippage in [", slippage_bps:0", ""] {
+            let result = run(side, slippage, "499");
+            assert_eq!(
+                result["summary"]["fill_count"], 0,
+                "{side} {slippage} {result}"
+            );
+            assert_eq!(
+                result["strategies"][0]["recent_logs"],
+                json!(["risk_order_limit"]),
+                "{side} {slippage} {result}"
+            );
+        }
+    }
+    // The sale reserves exactly 500, fills for 500.10 on the next quote, and
+    // the buy to close exceeds the opening limit even at its reference price.
+    let result = run("SELL", "", "500");
+    assert_eq!(result["summary"]["fill_count"], 2, "{result}");
+    assert_eq!(
+        result["strategies"][0]["recent_logs"],
+        json!(["SELL 50010", "BUY 50032"]),
+        "{result}"
+    );
+}
+
+fn quote_shard(root: &Path, rows: &[(&str, &str)]) -> Value {
+    let times = Int64Array::from_iter_values((0..rows.len() as i64).map(|i| 60000 + i * 1000));
+    let cols: [(&str, arrow_array::ArrayRef); 5] = [
+        ("time", Arc::new(times)),
+        (
+            "bid_px",
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.0))),
+        ),
+        (
+            "ask_px",
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.1))),
+        ),
+        ("bid_sz", Arc::new(StringArray::from(vec!["1"; rows.len()]))),
+        ("ask_sz", Arc::new(StringArray::from(vec!["1"; rows.len()]))),
+    ];
+    let path = root.join("quotes.parquet");
+    let batch = RecordBatch::try_from_iter(cols).unwrap();
+    let mut writer =
+        ArrowWriter::try_new(fs::File::create(&path).unwrap(), batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    json!({
+        "source":"quotes", "time_unit":"ms", "from":1, "to":360000, "path":"quotes.parquet",
+        "sha256":format!("{:x}", Sha256::digest(fs::read(&path).unwrap()))
+    })
+}
+
+#[test]
+fn rounded_sell_budget_rejects_every_slippage_even_if_the_next_quote_can_fill() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let shard = quote_shard(
+        root,
+        &[
+            ("100006", "100008"),
+            ("100016", "100018"),
+            ("100016", "100018"),
+        ],
+    );
+    for bps in [0, 1, 50] {
+        let program = r#"
+            let sent = false;
+            export default {
+                on_quote(ctx) {
+                    if (sent) return;
+                    sent = true;
+                    ctx.trade.market({side:"SELL", amount:"0.01", slippage_bps:BPS});
+                },
+                on_order_event(ctx, e) {
+                    if (e.type === "OrderDenied") ctx.log(e.reason.split(":")[0]);
+                    if (e.type === "OrderFilled") ctx.log(String(Number(e.last_px)));
+                }
+            };
+        "#
+        .replace("BPS", &bps.to_string());
+        setup(root, std::slice::from_ref(&shard), &program);
+        for (limit, fills, log) in [("1000.08", 0, "risk_order_limit"), ("1000.10", 1, "100016")] {
+            let result = run_headless_backtest_json(&[
+                "--data-dir",
+                root.to_str().unwrap(),
+                "--strategy",
+                root.join("alpha.ts").to_str().unwrap(),
+                "--symbols",
+                "BTC",
+                "--from",
+                "59000",
+                "--to",
+                "63000",
+                "--max-order-notional",
+                limit,
+            ]);
+            assert_eq!(
+                result["summary"]["fill_count"], fills,
+                "{bps} {limit} {result}"
+            );
+            assert_eq!(
+                result["strategies"][0]["recent_logs"],
+                json!([log]),
+                "{bps} {limit} {result}"
+            );
+        }
+    }
+}
+
+#[test]
+fn triggered_exit_uses_the_resting_limit_for_self_trade_prevention() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for (entry, exit, trigger, limit, gap, book, safe) in [
+        (
+            "BUY",
+            "SELL",
+            "49995",
+            "49994",
+            ("49990", "49991"),
+            ("49990", "50010"),
+            "49992",
+        ),
+        (
+            "SELL",
+            "BUY",
+            "50025",
+            "50026",
+            ("50029", "50030"),
+            ("50010", "50030"),
+            "50028",
+        ),
+    ] {
+        let start = ("50000", "50020");
+        let shard = quote_shard(root, &[start, start, start, start, gap, book, book, book]);
+        for price in [limit, trigger, safe] {
+            let program = r#"
+                let n = 0;
+                export default {
+                    on_quote(ctx) {
+                        if (++n === 1) ctx.trade.market({side:"ENTRY", amount:"0.02"});
+                        if (n === 3) ctx.trade.stop({side:"EXIT", trigger:"TRIG", limit_price:"LIMIT_PX",
+                            amount:"0.01", reduce_only:true});
+                        if (n === 6) {
+                            const stop = ctx.query.orders().find(o => o.order_type === "STOP_LIMIT");
+                            ctx.log(stop.order_status + " " + Number(stop.price));
+                            ctx.trade.limit({side:"ENTRY", price:"NEXT", amount:"0.01", tif:"gtc"});
+                        }
+                    },
+                    on_order_event(ctx,e) {
+                        if (e.type === "OrderAccepted") ctx.log("accepted");
+                        if (e.type === "OrderDenied") ctx.log(e.reason.split(":")[0]);
+                    }
+                };
+            "#.replace("ENTRY", entry).replace("EXIT", exit).replace("TRIG", trigger)
+              .replace("LIMIT_PX", limit).replace("NEXT", price);
+            setup(root, std::slice::from_ref(&shard), &program);
+            let result = run_headless_backtest_json(&[
+                "--manifest",
+                root.join("run.json").to_str().unwrap(),
+            ]);
+            let decision = if price == safe {
+                "accepted"
+            } else {
+                "self_trade_prevented"
+            };
+            assert_eq!(
+                result["summary"]["fill_count"], 1,
+                "{entry} {price} {result}"
+            );
+            assert_eq!(
+                result["strategies"][0]["recent_logs"],
+                json!([
+                    "accepted",
+                    "accepted",
+                    format!("TRIGGERED {limit}"),
+                    decision
+                ]),
+                "{entry} {price} {result}"
+            );
+        }
+    }
+}
+
+#[test]
+fn replay_trigger_blocks_a_later_amend_at_the_limit_but_allows_a_safe_price() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let start = ("50000", "50020");
+    let gap = ("49990", "49991");
+    let book = ("49990", "50010");
+    let shard = quote_shard(
+        root,
+        &[start, start, start, start, gap, book, book, book, book],
+    );
+    for (price, expected) in [
+        ("49994", "self_trade_prevented"),
+        ("49992", "updated 49992"),
+    ] {
+        let program = r#"
+            let n = 0, bid;
+            export default {
+                on_quote(ctx) {
+                    if (++n === 1) ctx.trade.market({side:"BUY",amount:"0.02"});
+                    if (n === 3) {
+                        ctx.trade.stop({side:"SELL",trigger:"49995",limit_price:"49994",amount:"0.01",reduce_only:true});
+                        bid = ctx.trade.limit({side:"BUY",amount:"0.01",price:"49989",tif:"gtc"});
+                    }
+                    if (n === 6) {
+                        const stop = ctx.query.orders().find(o => o.order_type === "STOP_LIMIT");
+                        ctx.log(stop.order_status + " " + Number(stop.price));
+                        ctx.trade.amend({order_id:bid,price:"NEXT"});
+                    }
+                },
+                on_order_event(ctx,e) {
+                    if (e.type === "OrderDenied") ctx.log(e.reason.split(":")[0]);
+                    if (e.type === "OrderUpdated" && e.client_order_id === bid) ctx.log("updated " + Number(e.price));
+                }
+            };
+        "#.replace("NEXT",price);
+        setup(root, std::slice::from_ref(&shard), &program);
+        let result =
+            run_headless_backtest_json(&["--manifest", root.join("run.json").to_str().unwrap()]);
+        assert_eq!(result["summary"]["fill_count"], 1, "{price} {result}");
+        assert_eq!(
+            result["strategies"][0]["recent_logs"],
+            json!(["TRIGGERED 49994", expected]),
+            "{price} {result}"
+        );
+    }
+}
+
+#[test]
+fn paper_manual_trigger_reaches_the_account_order_subscription() {
+    use nautilus_common::msgbus;
+    use nautilus_core::{UUID4, time::get_atomic_clock_realtime};
+    use nautilus_model::{
+        enums::OrderSide,
+        events::{OrderEventAny, OrderTriggered},
+        identifiers::{AccountId, InstrumentId, TraderId},
+        orders::Order,
+        types::Money,
+    };
+    use velo_command::command::Command as TradeCommand;
+    use velod::live_host::{LIVE_NODE_TEST_LOCK, LiveNodeHost};
+
+    let _lock = LIVE_NODE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(tokio::task::LocalSet::new().run_until(async {
+        let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let host = LiveNodeHost::build_paper(
+            TraderId::from("TRADER-STP"),
+            id.venue,
+            Money::from("50000 USDC"),
+            true,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        host.run_hosted(|ctx| async move {
+            ctx.wait_until_running(Duration::from_secs(5)).await?;
+            let gate = &ctx.execution.risk_gate;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !gate.has_global_event_sync() || ctx.node.cache.borrow().quote(&id).is_none()
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await?;
+            let command = |text| TradeCommand::parse_repl(text).unwrap();
+            ctx.execute_manual_command(&command("buy 0.02"), Some("BTC"))
+                .await
+                .unwrap();
+            let stop = command("stop sell 49000 -a 0.01 --limit 48999 --reduce-only");
+            let result = ctx
+                .execute_manual_command(&stop, Some("BTC"))
+                .await
+                .unwrap();
+            let Some(ExchangeResult::Order(report)) = result.exchange else {
+                panic!("expected stop limit acknowledgement")
+            };
+            let cid = report.client_order_id.unwrap();
+            let sid = ctx.node.cache.borrow().order(&cid).unwrap().strategy_id();
+            let ts = get_atomic_clock_realtime().get_time_ns();
+            let event = OrderTriggered::new(
+                ctx.trader_id,
+                sid,
+                id,
+                cid,
+                UUID4::new(),
+                ts,
+                ts,
+                false,
+                Some(report.venue_order_id),
+                Some(ctx.account_id),
+            );
+            // Inject just the venue transition. The manual desk has no strategy bridge.
+            let triggered = OrderEventAny::Triggered(event);
+            ctx.node.cache.borrow_mut().update_order(&triggered)?;
+            let topic = msgbus::switchboard::get_event_order_topic(sid);
+            let resting = || gate.close_reservations(id, OrderSide::Sell)[0].is_resting_limit;
+            msgbus::publish_order_event(
+                topic,
+                &OrderEventAny::Triggered(OrderTriggered {
+                    account_id: Some(AccountId::from("HYPERLIQUID-OTHER")),
+                    ..event
+                }),
+            );
+            assert!(!resting());
+            msgbus::publish_order_event(topic, &triggered);
+            assert!(resting());
+            let buy = command("limit buy 0.01 48999");
+            let err = ctx
+                .execute_manual_command(&buy, Some("BTC"))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, "self_trade_prevented");
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }));
+}
+
+mod paper_stp {
+    use super::*;
+    use nautilus_common::msgbus::{self, TypedHandler};
+    use nautilus_core::{UUID4, time::get_atomic_clock_realtime};
+    use nautilus_model::{
+        data::{Data, QuoteTick},
+        enums::{LiquiditySide, OrderSide, OrderType},
+        events::{OrderEventAny, OrderFilled, OrderTriggered},
+        identifiers::{ClientOrderId, InstrumentId, StrategyId, TradeId, TraderId},
+        orders::Order,
+        types::{Currency, Money},
+    };
+    use velo_command::{
+        command::Command as TradeCommand,
+        strategy::{
+            StrategyBatchModifyLeg, StrategyBatchOrder, StrategyTimeInForce, StrategyTrade,
+        },
+    };
+    use velod::{
+        bridge::{
+            BridgeSubscriptions, BridgeTelemetry, MailboxDriver, MarketMailbox, VeloStrategyBridge,
+        },
+        live_host::{LIVE_NODE_TEST_LOCK, LiveNodeContext, LiveNodeHost},
+    };
+
+    fn run<F: std::future::Future<Output = ()>>(
+        case: impl FnOnce(LiveNodeContext, InstrumentId) -> F + Send,
+    ) {
+        // Nautilus uses a thread-local bus. Each case must exercise the first
+        // admission after triggering on its own account and empty bus.
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                let _lock = LIVE_NODE_TEST_LOCK
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(tokio::task::LocalSet::new().run_until(async {
+                    let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+                    let host = LiveNodeHost::build_paper(
+                        TraderId::from("TRADER-STP"),
+                        id.venue,
+                        Money::from("50000 USDC"),
+                        true,
+                        None,
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                    host.run_hosted(|ctx| async move {
+                        ctx.wait_until_running(Duration::from_secs(5)).await?;
+                        tokio::time::timeout(Duration::from_secs(5), async {
+                            while !ctx.execution.risk_gate.has_global_event_sync()
+                                || ctx.node.cache.borrow().quote(&id).is_none()
+                            {
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
+                        })
+                        .await?;
+                        case(ctx, id).await;
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+                }));
+            })
+            .join()
+            .unwrap()
+        });
+    }
+
+    async fn submit(ctx: &LiveNodeContext, line: &str) -> OrderStatusReport {
+        let result = ctx
+            .execute_manual_command(&TradeCommand::parse_repl(line).unwrap(), Some("BTC"))
+            .await
+            .unwrap();
+        let Some(ExchangeResult::Order(report)) = result.exchange else {
+            panic!("expected order for {line}")
+        };
+        report
+    }
+
+    async fn denied(ctx: &LiveNodeContext, line: &str) {
+        rejected(ctx, line, "self_trade_prevented").await;
+    }
+
+    async fn rejected(ctx: &LiveNodeContext, line: &str, code: &str) {
+        let err = ctx
+            .execute_manual_command(&TradeCommand::parse_repl(line).unwrap(), Some("BTC"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, code, "{line}: {err:?}");
+    }
+
+    fn account_limit(ctx: &LiveNodeContext, limit: i64) {
+        ctx.execution
+            .risk_gate
+            .configure(
+                velo_engine_core::risk_guard::RiskLimitUpdate {
+                    max_account_exposure: Some(limit.into()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+    }
+
+    async fn amended(ctx: &LiveNodeContext, cid: ClientOrderId, args: &str) {
+        let cmd = TradeCommand::parse_repl(&format!("amend {cid} {args}")).unwrap();
+        let result = ctx.execute_manual_command(&cmd, Some("BTC")).await.unwrap();
+        assert!(matches!(result.exchange, Some(ExchangeResult::Amend(_))));
+    }
+
+    async fn reject_trigger_price(ctx: &LiveNodeContext, cid: ClientOrderId, args: &str) {
+        let gate = &ctx.execution.risk_gate;
+        let snapshot = || {
+            let cache = ctx.node.cache.borrow();
+            let order = cache.order(&cid).unwrap();
+            (
+                order.init_id(),
+                order.venue_order_id(),
+                order.order_type(),
+                order.trigger_price(),
+                order.price(),
+                order.leaves_qty(),
+                order.status(),
+                order.event_count(),
+                gate.status().total_open_notional,
+                gate.state_version()
+                    .load(std::sync::atomic::Ordering::Acquire),
+            )
+        };
+        let before = snapshot();
+        let cmd = TradeCommand::parse_repl(&format!("amend {cid} {args}")).unwrap();
+        let result = ctx.execute_manual_command(&cmd, Some("BTC")).await;
+        assert_eq!(snapshot(), before, "{args} returned {result:?}");
+        let err = result.unwrap_err();
+        assert_eq!(err.code, "invalid_input");
+        assert!(err.message.contains("--price"));
+    }
+
+    #[test]
+    fn paper_trigger_market_rejects_price_before_reserving_or_sending() {
+        use rust_decimal::Decimal;
+
+        for sync_first in [false, true] {
+            run(move |ctx, id| async move {
+                account_limit(&ctx, 504);
+                let report = submit(&ctx, "stop buy 50100 -a 0.01").await;
+                let cid = report.client_order_id.unwrap();
+                let gate = &ctx.execution.risk_gate;
+                let sync = || {
+                    gate.sync_account_from_cache(
+                        &ctx.node.cache.borrow(),
+                        &id.venue,
+                        &ctx.account_id,
+                    )
+                    .unwrap();
+                };
+                if sync_first {
+                    sync();
+                }
+                assert_eq!(gate.status().total_open_notional, Decimal::new(50350, 2));
+                for args in [
+                    "--amount 0.0101 --price 49500",
+                    "--price 49500",
+                    "--price 51000",
+                    "--price 50100",
+                    "--price 50100 --amount 0.0101",
+                ] {
+                    reject_trigger_price(&ctx, cid, args).await;
+                }
+                rejected(
+                    &ctx,
+                    &format!("amend {cid} --amount 0.0101"),
+                    "risk_limit_exceeded",
+                )
+                .await;
+                assert_eq!(gate.status().total_open_notional, Decimal::new(50350, 2));
+                account_limit(&ctx, 509);
+                amended(&ctx, cid, "--amount 0.0101").await;
+                let check = || {
+                    let cache = ctx.node.cache.borrow();
+                    let order = cache.order(&cid).unwrap();
+                    assert_eq!(order.venue_order_id(), Some(report.venue_order_id));
+                    assert_eq!(order.trigger_price(), Some(Price::from("50100")));
+                    assert_eq!(order.price(), None);
+                    assert_eq!(order.leaves_qty(), Quantity::from("0.0101"));
+                    assert_eq!(gate.status().total_open_notional, Decimal::new(508535, 3));
+                };
+                check();
+                sync();
+                check();
+                reject_trigger_price(&ctx, cid, "--price 50100").await;
+                amended(&ctx, cid, "--amount 0.01").await;
+                assert_eq!(gate.status().total_open_notional, Decimal::new(50350, 2));
+            });
+        }
+    }
+
+    #[test]
+    fn paper_trigger_market_preserves_following_order_limit_across_sync() {
+        use rust_decimal::Decimal;
+
+        run(|ctx, id| async move {
+            account_limit(&ctx, 1001);
+            let cid = submit(&ctx, "stop buy 50100 -a 0.01")
+                .await
+                .client_order_id
+                .unwrap();
+            let next = "limit buy 0.01 49900";
+            let gate = &ctx.execution.risk_gate;
+            rejected(&ctx, next, "risk_limit_exceeded").await;
+            reject_trigger_price(&ctx, cid, "--price 49500").await;
+            rejected(&ctx, next, "risk_limit_exceeded").await;
+            for step in 0..3 {
+                {
+                    let cache = ctx.node.cache.borrow();
+                    if step == 0 {
+                        gate.sync_account_from_cache(&cache, &id.venue, &ctx.account_id)
+                            .unwrap();
+                    } else {
+                        gate.sync_verified_account(
+                            &cache,
+                            &id.venue,
+                            &ctx.account_id,
+                            get_atomic_clock_realtime().get_time_ns().as_millis(),
+                            50000.into(),
+                            &[],
+                        )
+                        .unwrap();
+                    }
+                }
+                assert_eq!(gate.status().total_open_notional, Decimal::new(50350, 2));
+                rejected(&ctx, next, "risk_limit_exceeded").await;
+            }
+            account_limit(&ctx, 1004);
+            reject_trigger_price(&ctx, cid, "--price 51000").await;
+            assert_eq!(submit(&ctx, next).await.order_status, OrderStatus::Accepted);
+            assert_eq!(gate.status().total_open_notional, Decimal::new(100250, 2));
+        });
+    }
+
+    #[test]
+    fn paper_trigger_market_and_limit_amendment_types_are_distinct() {
+        run(|ctx, id| async move {
+            quote(&ctx, id, "99990.0", "99991.0");
+            let cid = submit(&ctx, "stop buy 100006 -a 0.01")
+                .await
+                .client_order_id
+                .unwrap();
+            let gate = &ctx.execution.risk_gate;
+            for bound in [false, true] {
+                if bound {
+                    gate.sync_account_from_cache(
+                        &ctx.node.cache.borrow(),
+                        &id.venue,
+                        &ctx.account_id,
+                    )
+                    .unwrap();
+                }
+                reject_trigger_price(&ctx, cid, "--price 100000").await;
+                assert_eq!(
+                    gate.status().total_open_notional,
+                    rust_decimal::Decimal::new(100510, 2)
+                );
+            }
+        });
+        run(|ctx, _| async move {
+            let cid = submit(&ctx, "take buy 49900 -a 0.01")
+                .await
+                .client_order_id
+                .unwrap();
+            assert_eq!(
+                ctx.node.cache.borrow().order(&cid).unwrap().order_type(),
+                OrderType::MarketIfTouched
+            );
+            reject_trigger_price(&ctx, cid, "--price 49900").await;
+            reject_trigger_price(&ctx, cid, "--price 49500 --amount 0.009").await;
+            amended(&ctx, cid, "--amount 0.009").await;
+            assert_eq!(
+                ctx.node.cache.borrow().order(&cid).unwrap().leaves_qty(),
+                Quantity::from("0.009")
+            );
+            for (command, new_price, trigger) in [
+                ("limit buy 0.01 49500", "49510", None),
+                (
+                    "stop buy 50100 -a 0.01 --limit 50110",
+                    "50120",
+                    Some(Price::from("50100")),
+                ),
+            ] {
+                let cid = submit(&ctx, command).await.client_order_id.unwrap();
+                amended(&ctx, cid, &format!("--price {new_price}")).await;
+                let cache = ctx.node.cache.borrow();
+                let order = cache.order(&cid).unwrap();
+                assert_eq!(order.price(), Some(Price::from(new_price)));
+                assert_eq!(order.trigger_price(), trigger);
+            }
+        });
+    }
+
+    fn quote(ctx: &LiveNodeContext, id: InstrumentId, bid: &str, ask: &str) {
+        let last = *ctx.node.cache.borrow().quote(&id).unwrap();
+        let ts = get_atomic_clock_realtime().get_time_ns();
+        let quote = QuoteTick {
+            bid_price: Price::from(bid),
+            ask_price: Price::from(ask),
+            ts_init: ts,
+            ts_event: ts,
+            ..last
+        };
+        ctx.node
+            .data_engine
+            .borrow_mut()
+            .process_data(Data::Quote(quote));
+    }
+
+    async fn wait_status(ctx: &LiveNodeContext, cid: ClientOrderId, status: OrderStatus) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !ctx
+            .node
+            .cache
+            .borrow()
+            .order(&cid)
+            .is_some_and(|o| o.status() == status)
+        {
+            assert!(Instant::now() < deadline, "{cid} did not reach {status}");
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn attach(ctx: &LiveNodeContext, sid: StrategyId, id: InstrumentId) {
+        ctx.attach_strategy(VeloStrategyBridge::new(
+            sid,
+            BridgeSubscriptions {
+                instrument_id: id,
+                extra_instruments: vec![],
+                quotes: false,
+                trades: false,
+                book_deltas: false,
+                bar_types: vec![],
+                mark_funding: false,
+                timer_ms: None,
+                role_gate: None,
+            }
+            .with_quote_depth(),
+            MailboxDriver::new(MarketMailbox::new(vec![id])),
+            ctx.risk_gate(),
+            BridgeTelemetry::default(),
+        ))
+        .unwrap();
+    }
+
+    #[test]
+    fn paper_trigger_market_cannot_be_replaced_before_the_first_account_sync() {
+        run(|ctx, id| async move {
+            let sid = StrategyId::from("VELO-PAPER-OWNER");
+            attach(&ctx, sid, id);
+            let cid = ClientOrderId::from("PENDING-STOP");
+            let btc = ctx.resolve_instrument("BTC").unwrap();
+            let send = |trade| ctx.dispatch_strategy_trade_fire_and_forget(sid, &trade, &btc);
+            let stop = StrategyTrade::Stop {
+                instrument_id: id,
+                side: OrderSide::Buy,
+                amount: Some("0.01".into()),
+                trigger: "50100".into(),
+                limit_price: None,
+                reduce_only: false,
+                ttl_ms: None,
+                client_order_id: Some(cid.to_string()),
+            };
+            let take = StrategyTrade::Take {
+                instrument_id: id,
+                side: OrderSide::Buy,
+                amount: "0.01".into(),
+                trigger: "50100".into(),
+                limit_price: None,
+                reduce_only: false,
+                ttl_ms: None,
+                client_order_id: Some(cid.to_string()),
+            };
+            send(stop.clone()).unwrap();
+            let init = ctx.node.cache.borrow().order(&cid).unwrap().init_id();
+            let gate = &ctx.execution.risk_gate;
+            let unchanged = || {
+                let cache = ctx.node.cache.borrow();
+                let order = cache.order(&cid).unwrap();
+                assert_eq!(order.order_type(), OrderType::StopMarket);
+                assert_eq!(order.init_id(), init);
+                assert_eq!(order.trigger_price(), Some(Price::from("50100")));
+                assert_eq!(order.price(), None);
+                assert_eq!(
+                    gate.status().total_open_notional,
+                    rust_decimal::Decimal::new(50350, 2)
+                );
+            };
+            // No yield between initial dispatch and the first replacement attempt.
+            for after_ack in [false, true] {
+                if after_ack {
+                    wait_status(&ctx, cid, OrderStatus::Accepted).await;
+                }
+                for replacement in [stop.clone(), take.clone()] {
+                    assert_eq!(send(replacement).unwrap_err().code, "duplicate_order");
+                    unchanged();
+                }
+            }
+            for trade in [
+                StrategyTrade::Amend {
+                    instrument_id: id,
+                    order_id: cid.to_string(),
+                    price: Some("49500".into()),
+                    amount: None,
+                    ttl_ms: None,
+                },
+                StrategyTrade::BatchModify {
+                    instrument_id: id,
+                    modifies: vec![StrategyBatchModifyLeg {
+                        order_id: cid.to_string(),
+                        price: Some("49500".into()),
+                        amount: Some("0.0101".into()),
+                    }],
+                    ttl_ms: None,
+                },
+            ] {
+                assert_eq!(send(trade).unwrap_err().code, "modify_failed");
+                unchanged();
+            }
+            gate.sync_account_from_cache(&ctx.node.cache.borrow(), &id.venue, &ctx.account_id)
+                .unwrap();
+            unchanged();
+        });
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Route {
+        Manual,
+        ManualAmend,
+        Batch,
+        BatchAmend,
+    }
+
+    #[test]
+    fn data_engine_triggers_without_notification_protect_every_entry_point() {
+        for long in [true, false] {
+            for route in [
+                Route::Manual,
+                Route::ManualAmend,
+                Route::Batch,
+                Route::BatchAmend,
+            ] {
+                run(move |ctx, id| async move {
+                    let (entry, exit, side, trigger, limit, safe, far, gap, book) = if long {
+                        (
+                            "buy",
+                            "sell",
+                            OrderSide::Buy,
+                            "49995",
+                            "49994",
+                            "49992",
+                            "49989",
+                            ("49990.0", "49991.0"),
+                            ("49990.0", "50010.0"),
+                        )
+                    } else {
+                        (
+                            "sell",
+                            "buy",
+                            OrderSide::Sell,
+                            "50025",
+                            "50026",
+                            "50028",
+                            "50031",
+                            ("50029.0", "50030.0"),
+                            ("50010.0", "50030.0"),
+                        )
+                    };
+                    let entry_report = submit(&ctx, &format!("{entry} 0.02")).await;
+                    wait_status(
+                        &ctx,
+                        entry_report.client_order_id.unwrap(),
+                        OrderStatus::Filled,
+                    )
+                    .await;
+                    let exit_report = submit(
+                        &ctx,
+                        &format!("stop {exit} {trigger} -a 0.01 --limit {limit} --reduce-only"),
+                    )
+                    .await;
+                    let cid = exit_report.client_order_id.unwrap();
+                    let gate = &ctx.execution.risk_gate;
+                    let exit_side = if long {
+                        OrderSide::Sell
+                    } else {
+                        OrderSide::Buy
+                    };
+                    let resting = || {
+                        gate.close_reservations(id, exit_side)
+                            .into_iter()
+                            .find(|o| o.client_order_id == cid)
+                            .unwrap()
+                            .is_resting_limit
+                    };
+                    let sid = StrategyId::from("VELO-PAPER-OTHER");
+                    let btc = ctx.resolve_instrument("BTC").unwrap();
+                    let batch = |price: &str| StrategyTrade::Batch {
+                        instrument_id: id,
+                        orders: [far, price]
+                            .map(|p| StrategyBatchOrder::Limit {
+                                side,
+                                amount: "0.01".into(),
+                                price: p.into(),
+                                tif: Some(StrategyTimeInForce::Gtc),
+                                reduce_only: false,
+                            })
+                            .to_vec(),
+                        ttl_ms: None,
+                        client_order_id: None,
+                    };
+                    let send =
+                        |trade| ctx.dispatch_strategy_trade_fire_and_forget(sid, &trade, &btc);
+                    let mut original = Vec::new();
+                    if matches!(route, Route::Batch | Route::BatchAmend) {
+                        attach(&ctx, sid, id);
+                        send(batch(if long { "49988" } else { "50032" })).unwrap();
+                        original = gate
+                            .close_reservations(id, side)
+                            .into_iter()
+                            .filter(|o| o.strategy_id == Some(sid))
+                            .map(|o| o.client_order_id)
+                            .collect();
+                        assert_eq!(original.len(), 2);
+                        for &leg in &original {
+                            wait_status(&ctx, leg, OrderStatus::Accepted).await;
+                        }
+                    }
+                    let earlier = submit(&ctx, &format!("limit {entry} 0.01 {far}")).await;
+                    let count = std::rc::Rc::new(std::cell::Cell::new(0));
+                    let seen = count.clone();
+                    let handler = TypedHandler::from(move |e: &OrderEventAny| {
+                        if matches!(e, OrderEventAny::Triggered(t) if t.client_order_id == cid) {
+                            seen.set(seen.get() + 1);
+                        }
+                    });
+                    msgbus::subscribe_order_events("events.order.*".into(), handler.clone(), None);
+                    // Suppress the automatic fixture ticks, leaving just these two
+                    // DataEngine quotes to drive the native matching engine.
+                    tokio::time::pause();
+                    let (release, hold) = std::sync::mpsc::channel();
+                    let clock_hold = tokio::task::spawn_blocking(move || {
+                        hold.recv_timeout(Duration::from_secs(5))
+                    });
+                    quote(&ctx, id, gap.0, gap.1);
+                    wait_status(&ctx, cid, OrderStatus::Triggered).await;
+                    quote(&ctx, id, book.0, book.1);
+                    tokio::task::yield_now().await;
+                    assert_eq!(
+                        ctx.node.cache.borrow().order(&cid).unwrap().leaves_qty(),
+                        Quantity::from("0.01")
+                    );
+                    assert_eq!(count.get(), 0);
+                    assert!(!resting());
+                    match route {
+                        Route::Manual => denied(&ctx, &format!("limit {entry} 0.01 {limit}")).await,
+                        Route::ManualAmend => {
+                            denied(
+                                &ctx,
+                                &format!("amend {} --price {limit}", earlier.venue_order_id),
+                            )
+                            .await
+                        }
+                        Route::Batch => {
+                            assert_eq!(send(batch(limit)).unwrap_err().code, "self_trade_prevented")
+                        }
+                        Route::BatchAmend => {
+                            let modifies = original
+                                .iter()
+                                .zip([safe, limit])
+                                .map(|(leg, price)| StrategyBatchModifyLeg {
+                                    order_id: leg.to_string(),
+                                    price: Some(price.into()),
+                                    amount: None,
+                                })
+                                .collect();
+                            assert_eq!(
+                                send(StrategyTrade::BatchModify {
+                                    instrument_id: id,
+                                    modifies,
+                                    ttl_ms: None
+                                })
+                                .unwrap_err()
+                                .code,
+                                "self_trade_prevented"
+                            );
+                        }
+                    }
+                    assert!(resting(), "{long} {route:?}");
+                    denied(&ctx, &format!("limit {entry} 0.01 {trigger}")).await;
+                    let allowed = submit(&ctx, &format!("limit {entry} 0.01 {safe}")).await;
+                    assert_eq!(allowed.order_status, OrderStatus::Accepted);
+                    denied(
+                        &ctx,
+                        &format!("amend {} --price {limit}", allowed.venue_order_id),
+                    )
+                    .await;
+                    assert_eq!(count.get(), 0);
+                    msgbus::unsubscribe_order_events("events.order.*".into(), &handler);
+                    release.send(()).unwrap();
+                    clock_hold.await.unwrap().unwrap();
+                    tokio::time::resume();
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn native_partial_fill_protects_the_remaining_limit_in_either_event_order() {
+        for fill_first in [true, false] {
+            run(move |ctx, id| async move {
+                let entry = submit(&ctx, "buy 0.02").await;
+                wait_status(&ctx, entry.client_order_id.unwrap(), OrderStatus::Filled).await;
+                let stop =
+                    submit(&ctx, "stop sell 49000 -a 0.01 --limit 48999 --reduce-only").await;
+                let cid = stop.client_order_id.unwrap();
+                let sid = ctx.node.cache.borrow().order(&cid).unwrap().strategy_id();
+                let ts = get_atomic_clock_realtime().get_time_ns();
+                let trigger = OrderEventAny::Triggered(OrderTriggered::new(
+                    ctx.trader_id,
+                    sid,
+                    id,
+                    cid,
+                    UUID4::new(),
+                    ts,
+                    ts,
+                    false,
+                    Some(stop.venue_order_id),
+                    Some(ctx.account_id),
+                ));
+                let fill = OrderEventAny::Filled(OrderFilled::new(
+                    ctx.trader_id,
+                    sid,
+                    id,
+                    cid,
+                    stop.venue_order_id,
+                    ctx.account_id,
+                    TradeId::from("TEST-PART"),
+                    OrderSide::Sell,
+                    OrderType::StopLimit,
+                    Quantity::from("0.00500"),
+                    Price::from("48999.0"),
+                    Currency::USDC(),
+                    LiquiditySide::Maker,
+                    UUID4::new(),
+                    ts,
+                    ts,
+                    false,
+                    None,
+                    None,
+                    None,
+                ));
+                let process = |e| ctx.node.exec_engine.borrow_mut().process(e);
+                if !fill_first {
+                    process(&trigger);
+                }
+                process(&fill);
+                let held = ctx
+                    .execution
+                    .risk_gate
+                    .close_reservations(id, OrderSide::Sell);
+                assert_eq!(held.len(), 1);
+                assert!(held[0].is_resting_limit);
+                assert_eq!(held[0].remaining_qty, Quantity::from("0.005").as_decimal());
+                if fill_first {
+                    process(&trigger);
+                }
+                {
+                    let cache = ctx.node.cache.borrow();
+                    let order = cache.order(&cid).unwrap();
+                    assert_eq!(order.leaves_qty(), Quantity::from("0.005"));
+                    assert_eq!(order.is_triggered(), Some(!fill_first));
+                }
+                denied(&ctx, "limit buy 0.01 48999").await;
+                let allowed = submit(&ctx, "limit buy 0.01 48997").await;
+                denied(
+                    &ctx,
+                    &format!("amend {} --price 48999", allowed.venue_order_id),
+                )
+                .await;
+            });
+        }
+    }
+}
+
+#[test]
+fn resting_exit_stp_is_symmetric_after_a_long_or_short_fill() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    // Keep both limits inside the spread so only the initial market order fills.
+    let shard = quote_shard(root, &[("50000", "50002"); 7]);
+    for entry in ["BUY", "SELL"] {
+        for first in ["BUY", "SELL"] {
+            for (ask, crosses) in [("50001", true), ("50000.5", true), ("50001.5", false)] {
+                let program = r#"
+                    let n = 0;
+                    const entry = "ENTRY", first = "FIRST";
+                    export default {
+                        on_quote(ctx) {
+                            if (++n === 1) ctx.trade.market({side:entry, amount:"0.02"});
+                            if (n !== 3 && n !== 5) return;
+                            const side = n === 3 ? first : (first === "BUY" ? "SELL" : "BUY");
+                            ctx.trade.limit({side, price:side === "BUY" ? "50001" : "ASK",
+                                amount:"0.01", tif:"gtc", reduce_only:side !== entry});
+                        },
+                        on_order_event(ctx, e) {
+                            if (e.type === "OrderAccepted") ctx.log("accepted");
+                            if (e.type === "OrderDenied") ctx.log(e.reason.split(":")[0]);
+                        }
+                    };
+                "#
+                .replace("ENTRY", entry)
+                .replace("FIRST", first)
+                .replace("ASK", ask);
+                setup(root, std::slice::from_ref(&shard), &program);
+                let result = run_headless_backtest_json(&[
+                    "--manifest",
+                    root.join("run.json").to_str().unwrap(),
+                ]);
+                let expected = if crosses {
+                    "self_trade_prevented"
+                } else {
+                    "accepted"
+                };
+                assert_eq!(
+                    result["summary"]["fill_count"], 1,
+                    "{entry} {first} {ask} {result}"
+                );
+                assert_eq!(
+                    result["strategies"][0]["recent_logs"],
+                    json!(["accepted", "accepted", expected]),
+                    "{entry} {first} {ask} {result}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn market_batch_enforces_each_ioc_price_before_matching_the_next_bar() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

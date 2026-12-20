@@ -1,6 +1,7 @@
 //! Full snapshots from native reconciliation and simulation startup.
 use super::*;
-use nautilus_model::{data::MarkPriceUpdate, enums::TimeInForce, identifiers::Venue};
+use crate::params::derive_market_order_limit_price;
+use nautilus_model::{data::MarkPriceUpdate, events::OrderEventAny, identifiers::Venue};
 
 #[derive(Clone, Debug)]
 pub struct OpenOrderSnapshot {
@@ -14,8 +15,136 @@ pub struct OpenOrderSnapshot {
     pub is_resting_limit: bool,
 }
 
+impl NativeMarketIdentity {
+    fn trigger_for(order: &OrderAny) -> Option<Price> {
+        match order {
+            OrderAny::StopMarket(_)
+            | OrderAny::MarketIfTouched(_)
+            | OrderAny::TrailingStopMarket(_) => order.trigger_price(),
+            _ => None,
+        }
+    }
+
+    fn from_order(order: &OrderAny) -> Option<Self> {
+        if order.is_reduce_only() || order.is_closed() || order.leaves_qty().is_zero() {
+            return None;
+        }
+        Some(Self {
+            account: order.account_id()?,
+            init_id: order.init_id(),
+            venue_order_id: order.venue_order_id(),
+            kind: order.order_type(),
+            trigger: Self::trigger_for(order)?,
+            protection: order.price(),
+        })
+    }
+
+    fn same_order(&self, other: &Self) -> bool {
+        self.account == other.account
+            && self.init_id == other.init_id
+            && self.venue_order_id == other.venue_order_id
+            && self.kind == other.kind
+    }
+
+    // A local admission precedes the native ACK. Its first binding requires
+    // an unchanged local initialization. Thereafter a CID alone is never proof.
+    fn matches(&self, prior: &OpenOrderEntry, order: &OrderAny) -> bool {
+        if prior.instrument_id != order.instrument_id()
+            || prior.side != order.order_side()
+            || prior.reduce_only
+            || prior.is_resting_limit
+            || prior.remaining_qty <= Decimal::ZERO
+            || prior.price != self.trigger && Some(prior.price) != self.protection
+        {
+            return false;
+        }
+        if let Some(bound) = prior.native_market.as_deref() {
+            return bound == self;
+        }
+        let initial = order.init_event();
+        !initial.reconciliation
+            && prior.strategy_id == Some(order.strategy_id())
+            && initial.instrument_id == prior.instrument_id
+            && initial.order_side == prior.side
+            && initial.client_order_id == order.client_order_id()
+            && initial.order_type == self.kind
+            && initial.trigger_price == Some(self.trigger)
+            && prior.price == self.trigger
+    }
+}
+
+impl AmendChain {
+    fn reconcile_market_fill(&mut self, native: &OrderAny, entry: &OpenOrderEntry) {
+        let Some(identity) = entry.native_market.as_deref() else {
+            return;
+        };
+        let delta = self.confirmed.remaining_qty - entry.remaining_qty;
+        if delta <= Decimal::ZERO
+            || native.filled_qty().is_zero()
+            || !identity.matches(&self.confirmed, native)
+        {
+            return;
+        }
+        // A smaller total after an update is not a fill. Only consider
+        // fills since that update, and only the decrease not already
+        // reflected by a callback. This runs on a missed transition only.
+        let recent: Decimal = native
+            .events()
+            .into_iter()
+            .rev()
+            .take_while(|e| !matches!(e, OrderEventAny::Updated(_)))
+            .filter_map(|e| match e {
+                OrderEventAny::Filled(f) => Some(f.last_qty.as_decimal()),
+                _ => None,
+            })
+            .sum();
+        self.consume_fill(delta.min(native.filled_qty().as_decimal()).min(recent));
+    }
+}
+
 impl OpenOrderSnapshot {
-    fn from_order(o: &OrderAny) -> Option<Self> {
+    // The signed cap lives in submit parameters, which are not retained by
+    // Cache. A native protection price, when present, is still observable.
+    fn cached_entry(
+        &self,
+        order: &OrderAny,
+        instrument: Option<&InstrumentAny>,
+        previous: Option<&OpenOrderEntry>,
+    ) -> OpenOrderEntry {
+        let mut entry = self.entry();
+        if self.reduce_only {
+            return entry;
+        }
+        let Some(reference) = NativeMarketIdentity::trigger_for(order) else {
+            return entry;
+        };
+        let zero_cap = derive_market_order_limit_price(
+            reference.as_decimal(),
+            self.side == OrderSide::Buy,
+            instrument.map_or(reference.precision, Instrument::price_precision),
+            0,
+        );
+        let floor = reference
+            .as_decimal()
+            .max(self.price.as_decimal())
+            .max(zero_cap)
+            .max(instrument.map_or(Decimal::ZERO, |i| i.price_increment().as_decimal()));
+        entry.native_market = NativeMarketIdentity::from_order(order).map(Box::new);
+        let unit = previous
+            .filter(|p| {
+                entry
+                    .native_market
+                    .as_ref()
+                    .is_some_and(|native| native.matches(p, order))
+            })
+            .and_then(|p| p.unit_budget)
+            .map_or(floor, |old| old.max(floor));
+        entry.unit_budget = Some(unit);
+        entry.notional = unit * entry.remaining_qty;
+        entry
+    }
+
+    pub(in crate::risk_guard) fn from_order(o: &OrderAny) -> Option<Self> {
         let remaining_qty = o.leaves_qty().as_decimal().abs();
         if remaining_qty.is_zero() || o.is_closed() {
             return None;
@@ -32,8 +161,7 @@ impl OpenOrderSnapshot {
                 .unwrap_or_else(|| Price::from("0")),
             remaining_qty,
             reduce_only: o.is_reduce_only(),
-            is_resting_limit: o.price().is_some()
-                && !matches!(o.time_in_force(), TimeInForce::Ioc | TimeInForce::Fok),
+            is_resting_limit: Self::resting_price(o).is_some(),
         })
     }
 
@@ -46,6 +174,8 @@ impl OpenOrderSnapshot {
             price: self.price,
             remaining_qty,
             notional: remaining_qty * self.price.as_decimal(),
+            unit_budget: None,
+            native_market: None,
             reduce_only: self.reduce_only,
             is_resting_limit: self.is_resting_limit,
         }
@@ -122,7 +252,10 @@ impl VeloRiskGuard {
                 if !inner.ledger.reserve.open_order_notional.contains_key(&cid)
                     && let Some(row) = OpenOrderSnapshot::from_order(&o)
                 {
-                    pending.push((cid, row.entry()));
+                    pending.push((
+                        cid,
+                        row.cached_entry(&o, cache.instrument(&row.instrument_id), None),
+                    ));
                 }
             }
         } else {
@@ -168,6 +301,39 @@ impl VeloRiskGuard {
             inner.ledger.reserve.insert_open_order(cid, entry);
         }
         for order in open_orders {
+            let cid = order.client_order_id;
+            if let Some(cache) = cache
+                && let Some(native) = cache.order(&cid)
+                && native.instrument_id() == order.instrument_id
+                && native.order_side() == order.side
+                && account.is_none_or(|a| native.account_id() == Some(*a))
+                && venue.is_none_or(|v| native.instrument_id().venue == *v)
+                && !native.is_closed()
+            {
+                let prior = inner
+                    .amendments
+                    .get(&cid)
+                    .map(|c| &c.confirmed)
+                    .or_else(|| inner.ledger.reserve.open_order_notional.get(&cid));
+                let entry =
+                    order.cached_entry(&native, cache.instrument(&order.instrument_id), prior);
+                // No pending command from a prior native order belongs to
+                // its replacement, even when the client ID was reused.
+                if let Some(old) = prior.and_then(|p| p.native_market.as_ref())
+                    && entry
+                        .native_market
+                        .as_ref()
+                        .is_none_or(|new| !old.same_order(new))
+                {
+                    inner.amendments.remove(&cid);
+                } else if let Some(chain) = inner.amendments.get_mut(&cid) {
+                    // Restoring the new confirmed leaves first would erase
+                    // the delta for every still-pending command.
+                    chain.reconcile_market_fill(&native, &entry);
+                }
+                inner.restore_entry(cid, entry);
+                continue;
+            }
             inner.restore_open_order(order);
         }
         if let Some((ms, equity)) = sample {
@@ -189,6 +355,8 @@ impl VeloRiskGuard {
                 price: order.price,
                 remaining_qty: order.quantity,
                 notional: effective_notional(order),
+                unit_budget: None,
+                native_market: None,
                 reduce_only: order.reduce_only,
                 is_resting_limit: false,
             },
@@ -200,12 +368,19 @@ impl VeloRiskGuard {
     /// Never overwrite an existing (possibly amended) reservation on an ACK.
     pub fn observe_accepted_order(&self, order: &OrderAny) -> Result<(), String> {
         let mut inner = self.inner.lock().unwrap();
-        if inner
-            .ledger
-            .reserve
-            .open_order_notional
-            .contains_key(&order.client_order_id())
-        {
+        let cid = order.client_order_id();
+        let existing = if let Some(chain) = inner.amendments.get_mut(&cid) {
+            Some(&mut chain.confirmed)
+        } else {
+            inner.ledger.reserve.open_order_notional.get_mut(&cid)
+        };
+        if let Some(entry) = existing {
+            if entry.native_market.is_none()
+                && let Some(native) = NativeMarketIdentity::from_order(order)
+                && native.matches(entry, order)
+            {
+                entry.native_market = Some(Box::new(native));
+            }
             return Ok(());
         }
         if let Some(mut row) = OpenOrderSnapshot::from_order(order) {
@@ -219,7 +394,7 @@ impl VeloRiskGuard {
             inner
                 .ledger
                 .reserve
-                .insert_open_order(row.client_order_id, row.entry());
+                .insert_open_order(row.client_order_id, row.cached_entry(order, None, None));
             self.publish_change();
         }
         Ok(())

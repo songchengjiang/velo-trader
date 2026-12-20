@@ -444,6 +444,10 @@ nautilus_strategy!(VeloStrategyBridge, {
         self.push_execution_event(StrategyExecutionEvent::OrderAccepted(e));
     }
     fn on_order_triggered(&mut self, e: OrderTriggered) {
+        if !self.risk_gate.has_global_event_sync() {
+            self.risk_gate
+                .on_order_triggered(&DataActorNative::cache_rc(self).borrow(), &e, None);
+        }
         self.push_execution_event(StrategyExecutionEvent::OrderTriggered(e));
     }
     fn on_order_filled(&mut self, e: &OrderFilled) {

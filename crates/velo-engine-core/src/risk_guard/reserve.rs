@@ -1,8 +1,127 @@
 use super::*;
+use nautilus_model::{enums::TimeInForce, events::OrderTriggered, identifiers::Venue};
+
+impl OpenOrderSnapshot {
+    pub(super) fn resting_price(order: &OrderAny) -> Option<Price> {
+        if matches!(order.time_in_force(), TimeInForce::Ioc | TimeInForce::Fok) {
+            return None;
+        }
+        match order {
+            OrderAny::Limit(_) | OrderAny::MarketToLimit(_) => order.price(),
+            OrderAny::StopLimit(_)
+            | OrderAny::LimitIfTouched(_)
+            | OrderAny::TrailingStopLimit(_)
+                if order.is_triggered() == Some(true) || !order.filled_qty().is_zero() =>
+            {
+                order.price()
+            }
+            // A protection price on a triggered market order is not a resting limit.
+            _ => None,
+        }
+    }
+
+    pub(super) fn triggered_limit(order: &OrderAny) -> Option<Self> {
+        // Some venues deliver the first fill before (or instead of) the
+        // trigger. Use exactly the same evidence as a cold cache rebuild.
+        if !order.is_open() || order.is_triggered().is_none() {
+            return None;
+        }
+        Self::from_order(order).filter(|o| o.is_resting_limit)
+    }
+}
+
+impl VeloRiskGuard {
+    /// The venue has already triggered this order. Index its actual limit even
+    /// if an opposite order now crosses it. Neither reservation may be dropped.
+    pub fn on_order_triggered(
+        &self,
+        cache: &Cache,
+        event: &OrderTriggered,
+        scope: Option<(Venue, AccountId)>,
+    ) {
+        let cid = event.client_order_id;
+        let Some(order) = cache.order(&cid) else {
+            return;
+        };
+        // The global subscription sees other accounts, too. A missing event
+        // account is safe only when the cached order proves ownership.
+        if order.instrument_id() != event.instrument_id
+            || event
+                .account_id
+                .is_some_and(|id| order.account_id() != Some(id))
+            || scope.is_some_and(|(venue, account)| {
+                event.instrument_id.venue != venue || order.account_id() != Some(account)
+            })
+        {
+            return;
+        }
+        if let Some(snapshot) = OpenOrderSnapshot::triggered_limit(&order) {
+            self.promote_triggered(&mut self.inner.lock().unwrap(), snapshot);
+        }
+    }
+
+    pub(super) fn promote_triggered(&self, inner: &mut GateInner, mut snapshot: OpenOrderSnapshot) {
+        let cid = snapshot.client_order_id;
+        let previous = inner.ledger.reserve.open_order_notional.get(&cid);
+        if previous.is_some_and(|entry| {
+            entry.is_resting_limit
+                || entry.instrument_id != snapshot.instrument_id
+                || entry.side != snapshot.side
+                || entry.reduce_only != snapshot.reduce_only
+        }) {
+            return;
+        }
+        // An unsolicited event cannot establish strategy ownership.
+        snapshot.strategy_id = previous.and_then(|entry| entry.strategy_id);
+        inner.restore_open_order(&snapshot);
+        self.publish_change();
+    }
+
+    /// Native matching may commit a trigger before the execution engine
+    /// receives it, so even a global subscriber can miss that transition.
+    pub fn sync_triggered_limits(&self, cache: &Cache, id: InstrumentId, account: &AccountId) {
+        self.sync_triggered_for_admission(
+            &mut self.inner.lock().unwrap(),
+            cache,
+            id,
+            Some(account),
+        );
+    }
+
+    fn sync_triggered_for_admission(
+        &self,
+        inner: &mut GateInner,
+        cache: &Cache,
+        id: InstrumentId,
+        account: Option<&AccountId>,
+    ) {
+        let Some(candidates) = inner.ledger.reserve.non_resting.get(&id) else {
+            return;
+        };
+        let triggered = candidates
+            .iter()
+            .filter_map(|cid| {
+                let order = cache.order(cid)?;
+                if order.instrument_id() != id
+                    || account.is_some_and(|a| order.account_id() != Some(*a))
+                {
+                    return None;
+                }
+                OpenOrderSnapshot::triggered_limit(&order)
+            })
+            .collect::<Vec<_>>();
+        for order in triggered {
+            self.promote_triggered(inner, order);
+        }
+    }
+}
+
 /// Account-local, independent of the native position views.
 #[derive(Clone, Debug, Default)]
 pub(super) struct OpenOrderReserve {
     pub(super) open_order_notional: HashMap<ClientOrderId, OpenOrderEntry>,
+    // All strategies on the account share one book per instrument.
+    non_resting: HashMap<InstrumentId, HashSet<ClientOrderId>>,
     pub(super) market_open_notional: HashMap<InstrumentId, Decimal>,
     pub(super) strategy_open_notional: HashMap<StrategyId, Decimal>,
     pub(super) strategy_open_orders: HashMap<StrategyId, usize>,
@@ -16,6 +135,12 @@ pub(super) struct OpenOrderReserve {
 impl OpenOrderReserve {
     pub(super) fn insert_open_order(&mut self, cid: ClientOrderId, entry: OpenOrderEntry) {
         self.remove_open_order(&cid);
+        if !entry.is_resting_limit {
+            self.non_resting
+                .entry(entry.instrument_id)
+                .or_default()
+                .insert(cid);
+        }
         if let Some(sid) = entry.strategy_id {
             self.strategy_orders
                 .entry((sid, entry.instrument_id, entry.reduce_only))
@@ -57,6 +182,14 @@ impl OpenOrderReserve {
 
     pub(super) fn remove_open_order(&mut self, cid: &ClientOrderId) -> Option<OpenOrderEntry> {
         let entry = self.open_order_notional.remove(cid)?;
+        if !entry.is_resting_limit
+            && let Some(ids) = self.non_resting.get_mut(&entry.instrument_id)
+        {
+            ids.remove(cid);
+            if ids.is_empty() {
+                self.non_resting.remove(&entry.instrument_id);
+            }
+        }
         if let Some(sid) = entry.strategy_id {
             let key = (sid, entry.instrument_id, entry.reduce_only);
             if let Some(ids) = self.strategy_orders.get_mut(&key) {
@@ -189,7 +322,8 @@ impl VeloRiskGuard {
         account: Option<&AccountId>,
         legs: impl Iterator<Item = PositionLeg> + Clone,
     ) -> Result<Option<PositionId>, CommandError> {
-        let inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap();
+        self.sync_triggered_for_admission(&mut inner, cache, id, account);
         let reserve = &inner.ledger.reserve;
         let pending = |reduce_only| {
             reserve
