@@ -106,6 +106,9 @@ impl Drop for HistoryRead<'_> {
 
 struct PlanProgress {
     highest: VenueTwap,
+    // Only raw parent events establish these bounds. In particular, a late
+    // slice advances highest but cannot move a previously observed end.
+    parents: ParentBounds,
     // Only advanced by a successfully verified account image.
     covered: Decimal,
     // Children are append-only. A newly proved execution can expose a
@@ -116,7 +119,45 @@ struct PlanProgress {
     archived_digest: [u8; 32],
 }
 
+// Independent extrema are sufficient for all active/terminal pairs in
+// either arrival order. The terminal status itself stays in highest.
+#[derive(Clone, Copy, Default)]
+struct ParentBounds {
+    last_active: (u64, bool),
+    max_active_quantity: Decimal,
+    terminal: Option<(u64, Decimal)>,
+}
+
+impl ParentBounds {
+    fn including(mut self, row: &VenueTwap) -> Self {
+        let time = row.updated_at_ms;
+        let qty = row.executed_quantity;
+        if row.is_active() {
+            // Only activation may tie a terminal timestamp.
+            self.last_active = self.last_active.max((time, row.status != "activated"));
+            self.max_active_quantity = self.max_active_quantity.max(qty);
+        } else {
+            let (first, least) = self.terminal.get_or_insert((time, qty));
+            *first = (*first).min(time);
+            *least = (*least).min(qty);
+        }
+        self
+    }
+
+    fn contradictory(self) -> bool {
+        self.terminal.is_some_and(|(first, least)| {
+            self.last_active > (first, false) || self.max_active_quantity > least
+        })
+    }
+}
+
 impl PlanProgress {
+    fn contradicts(&self, row: &VenueTwap) -> bool {
+        same_plan(&self.highest, row)
+            && (contradicts_terminal(&self.highest, row)
+                || self.parents.including(row).contradictory())
+    }
+
     fn last_evidence_ms(&self) -> u64 {
         let row = &self.highest;
         row.slices
@@ -320,6 +361,7 @@ impl TwapBook {
                     row.twap_id,
                     PlanProgress {
                         highest: row.clone(),
+                        parents: ParentBounds::default().including(row),
                         covered: Decimal::ZERO,
                         verified_children: 0,
                         archived: false,
@@ -330,14 +372,21 @@ impl TwapBook {
                 self.observation += 1;
                 continue;
             };
+            if !same_plan(&progress.highest, row) {
+                // Invalidate an in-flight read without mixing two identities.
+                self.conflicts.insert(row.twap_id);
+                self.observation += 1;
+                continue;
+            }
             // A later matching identity cannot resolve contradictory terminal
             // evidence. Invalidate any verification already reading positions.
-            if contradicts_terminal(&progress.highest, row) {
+            if progress.contradicts(row) {
                 self.conflicts.insert(row.twap_id);
                 self.invalid_window.get_or_insert(row.twap_id);
                 self.observation += 1;
                 continue;
             }
+            progress.parents = progress.parents.including(row);
             if progress.archived {
                 if !progress.matches_archive(row) {
                     self.conflicts.insert(row.twap_id);
@@ -346,12 +395,6 @@ impl TwapBook {
                 continue;
             }
             let prev = &mut progress.highest;
-            if !same_plan(prev, row) {
-                // Invalidate an in-flight read without mixing two identities.
-                self.conflicts.insert(row.twap_id);
-                self.observation += 1;
-                continue;
-            }
             if self.invalid_window != Some(row.twap_id) && self.conflicts.remove(&row.twap_id) {
                 self.observation += 1;
             }
@@ -446,8 +489,8 @@ impl TwapBook {
             || self.recovery_binding(history).is_some()
             || history.iter().any(|row| {
                 if self.terminal.contains(&row.twap_id) {
-                    let prev = &self.progress[&row.twap_id].highest;
-                    return !same_plan(prev, row) || contradicts_terminal(prev, row);
+                    let plan = &self.progress[&row.twap_id];
+                    return !same_plan(&plan.highest, row) || plan.contradicts(row);
                 }
                 self.live.get(&row.twap_id).map_or_else(
                     || row.is_active(),

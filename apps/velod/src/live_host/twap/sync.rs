@@ -188,17 +188,18 @@ impl LiveNodeContext {
 
     // A superseded row may refute an earlier terminal, but cannot advance
     // progress, bind a submission or clear an existing identity conflict.
-    pub(super) fn check_terminal_evidence(&self, row: &VenueTwap) {
+    pub(super) fn check_terminal_evidence(&self, row: &VenueTwap) -> bool {
         let conflict = self
             .execution
             .twaps
             .borrow()
             .progress
             .get(&row.twap_id)
-            .is_some_and(|p| contradicts_terminal(&p.highest, row));
+            .is_some_and(|p| p.contradicts(row));
         if conflict {
             self.record_window_conflict(row.twap_id);
         }
+        conflict
     }
 
     pub(crate) async fn read_native_history(
@@ -206,9 +207,27 @@ impl LiveNodeContext {
         adapter: &HyperliquidAdapter,
     ) -> Result<Vec<VenueTwap>, VenueError> {
         let read = EvidenceRead::begin(self);
+        // A plan may first appear with multiple events. Keep one summary
+        // until the adapter identifies the winner, never a list of events.
+        let mut new_plans = HashMap::<u64, ParentBounds>::new();
         let history = adapter
             .query_twap_history_with_evidence(
-                |row| self.check_terminal_evidence(row),
+                |row| {
+                    if self.check_terminal_evidence(row) {
+                        return;
+                    }
+                    let mut book = self.execution.twaps.borrow_mut();
+                    if book.possibly_evicted(row.twap_id) {
+                        // The winner will trigger the bounded replay guard.
+                        return;
+                    }
+                    let bounds = match book.progress.get_mut(&row.twap_id) {
+                        Some(plan) if same_plan(&plan.highest, row) => &mut plan.parents,
+                        Some(_) => return,
+                        None => new_plans.entry(row.twap_id).or_default(),
+                    };
+                    *bounds = bounds.including(row);
+                },
                 |rows, conflict| {
                     // Valid sibling rows may add evidence, never settle a hold.
                     self.record_twap_evidence(rows);
@@ -217,12 +236,29 @@ impl LiveNodeContext {
                     }
                 },
             )
-            .await?;
-        read.finish().inspect_err(|_| {
-            // An overlapping failure also discards the selected rows.
-            for row in &history {
-                self.check_terminal_evidence(row);
+            .await;
+        if !new_plans.is_empty() {
+            // Invalid responses have already recorded their valid winners
+            // above. On success only a winner may create a progress entry.
+            if let Ok(rows) = &history {
+                for row in rows {
+                    if new_plans.contains_key(&row.twap_id) {
+                        self.record_twap_evidence(std::slice::from_ref(row));
+                    }
+                }
             }
+            let mut book = self.execution.twaps.borrow_mut();
+            for (id, bounds) in new_plans {
+                if let Some(plan) = book.progress.get_mut(&id) {
+                    plan.parents = bounds.including(&plan.highest);
+                }
+            }
+        }
+        let history = history?;
+        read.finish().inspect_err(|_| {
+            // As with a malformed sibling, preserve the validated facts,
+            // but do not let this read settle a hold or certify the account.
+            self.record_twap_evidence(&history);
         })?;
         Ok(history)
     }

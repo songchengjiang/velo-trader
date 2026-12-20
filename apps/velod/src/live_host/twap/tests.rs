@@ -134,6 +134,7 @@ fn active(id: u64) -> VenueTwap {
 fn opposing_summaries_need_a_new_unambiguous_boundary_in_either_delivery_order() {
     let one = Decimal::new(1, 3);
     let parent = |id, side| PlanProgress {
+        parents: ParentBounds::default(),
         highest: VenueTwap {
             side,
             executed_quantity: one * Decimal::TWO,
@@ -191,6 +192,7 @@ fn opposing_summaries_need_a_new_unambiguous_boundary_in_either_delivery_order()
 fn summary_amounts_are_eligible_once_and_only_after_venue_creation() {
     let unit = Decimal::new(1, 3);
     let parent = |id, side, start, covered| PlanProgress {
+        parents: ParentBounds::default(),
         highest: VenueTwap {
             side,
             started_at_ms: start,
@@ -2886,9 +2888,10 @@ fn review_twap_later_unknown_should_prevent_verification() {
 
 #[test]
 fn review_twap_controls() {
-    with_book(async |ctx, id| {
-        let net = HashMap::from([(id, Decimal::ZERO)]);
-        for (row, expected) in [(active(42), false), (terminal_at_2000(), true)] {
+    // Independent controls: activation at 2300 would refute an end at 2000.
+    for (row, expected) in [(active(42), false), (terminal_at_2000(), true)] {
+        with_book(async move |ctx, id| {
+            let net = HashMap::from([(id, Decimal::ZERO)]);
             let later = VenueTwap {
                 updated_at_ms: 2300,
                 ..row.clone()
@@ -2901,8 +2904,8 @@ fn review_twap_controls() {
                     .is_ok(),
                 expected
             );
-        }
-    });
+        });
+    }
 }
 
 #[test]
@@ -2946,12 +2949,8 @@ fn terminal_contradictions_latch_without_overwriting_progress() {
 
 #[test]
 fn terminal_replays_preserve_progress_and_allow_same_status_updates() {
-    let mut book = TwapBook::default();
     let mut end = terminal_at_2000();
-    book.observe(std::slice::from_ref(&end));
     end.executed_quantity = Decimal::new(1, 3);
-    book.observe(std::slice::from_ref(&end));
-    let before = book.observation;
     for (status, time) in [
         ("activated", 1999),
         ("unknown", 1999),
@@ -2959,6 +2958,15 @@ fn terminal_replays_preserve_progress_and_allow_same_status_updates() {
         ("terminated", 1999),
     ] {
         for executed in [Decimal::ZERO, end.executed_quantity] {
+            // A replay must be covered by every terminal, including the
+            // first one. Do not mix independent histories in this control.
+            let mut book = TwapBook::default();
+            book.observe(&[VenueTwap {
+                executed_quantity: executed,
+                ..terminal_at_2000()
+            }]);
+            book.observe(std::slice::from_ref(&end));
+            let before = book.observation;
             book.observe(&[VenueTwap {
                 updated_at_ms: time,
                 status: status.into(),
@@ -2969,6 +2977,47 @@ fn terminal_replays_preserve_progress_and_allow_same_status_updates() {
             assert_eq!(book.progress[&42].highest, end);
             assert!(book.conflicts.is_empty() && book.invalid_window.is_none());
         }
+    }
+}
+
+#[test]
+fn separate_control_histories_would_conflict_on_one_plan() {
+    let unit = Decimal::new(1, 3);
+    let first = terminal_at_2000();
+    let later = VenueTwap {
+        updated_at_ms: 2300,
+        ..active(42)
+    };
+    let filled = VenueTwap {
+        executed_quantity: unit,
+        ..first.clone()
+    };
+    let mut book = TwapBook::default();
+    book.observe(&[active(42), later.clone()]);
+    book.observe(&[
+        first.clone(),
+        VenueTwap {
+            status: "terminated".into(),
+            ..later
+        },
+    ]);
+    assert_eq!(book.invalid_window, Some(42));
+    assert!(book.conflicts.contains(&42));
+    for (status, time) in [("activated", 1999), ("unknown", 1999), ("activated", 2000)] {
+        let mut book = TwapBook::default();
+        book.observe(&[first.clone(), filled.clone()]);
+        assert_eq!(book.progress[&42].highest, filled);
+        assert!(book.conflicts.is_empty() && book.invalid_window.is_none());
+        let before = book.observation;
+        book.observe(&[VenueTwap {
+            status: status.into(),
+            updated_at_ms: time,
+            ..filled.clone()
+        }]);
+        assert_eq!(book.observation, before + 1);
+        assert_eq!(book.progress[&42].highest, filled);
+        assert!(book.conflicts.contains(&42));
+        assert_eq!(book.invalid_window, Some(42));
     }
 }
 
@@ -3105,5 +3154,164 @@ fn discarded_history_only_checks_the_same_known_terminal() {
         let book = ctx.execution.twaps.borrow();
         assert_eq!(book.invalid_window, Some(42));
         assert_eq!(book.progress[&42].highest, end);
+    });
+}
+
+// Keep a verified snapshot between a later terminal update and an older active event.
+fn r3_observation(discarded: bool, larger: bool, replay: bool) {
+    with_book(async |ctx, id| {
+        let mut latest = if larger {
+            completed(1)
+        } else {
+            terminal_at_2000()
+        };
+        latest.updated_at_ms = 2010;
+        latest.status = "terminated".into();
+        let mut original = latest.clone_without_slices();
+        original.updated_at_ms = 2000;
+        original.executed_quantity = Decimal::ZERO;
+        original.executed_notional = Decimal::ZERO;
+        ctx.record_twap_evidence(std::slice::from_ref(&original));
+        let at_end = ctx.twap_observation();
+        let mut snapshot = stage_history(ctx, vec![latest.clone()]).await.unwrap();
+        let before = ctx.twap_observation();
+        let net = HashMap::from([(id, latest.executed_quantity)]);
+        ctx.verify_nuke_twaps(&net, Some(id), before).unwrap();
+        let mut row = original.clone();
+        row.status = "activated".into();
+        row.updated_at_ms = if larger {
+            1999
+        } else if replay {
+            2000
+        } else {
+            2005
+        };
+        if larger && !replay {
+            row.executed_quantity = Decimal::new(1, 3);
+        }
+        if discarded {
+            ctx.check_terminal_evidence(&row);
+        } else {
+            ctx.record_twap_evidence(&[row]);
+        }
+        let after = ctx.twap_observation();
+        let current = ctx.twap_snapshot_current(&snapshot);
+        let old = ctx.verify_nuke_twaps(&net, Some(id), before);
+        ctx.record_twap_evidence(&[latest]);
+        let now = ctx.twap_observation();
+        let retry = ctx.verify_nuke_twaps(&net, None, now);
+        let ordinary =
+            ctx.verify_twap_positions(&mut snapshot, &image(ctx, id, if larger { 2 } else { 0 }));
+        let book = ctx.execution.twaps.borrow();
+        assert!(before > at_end);
+        assert_eq!(book.conflicts.contains(&original.twap_id), !replay);
+        assert_eq!(book.invalid_window, (!replay).then_some(original.twap_id));
+        assert_eq!(now, after);
+        assert_eq!(current, replay);
+        assert_eq!(old.is_ok(), replay);
+        assert_eq!(retry.is_ok(), replay);
+        assert_eq!(ordinary.is_ok(), replay);
+        assert_eq!(book.invalid_window.is_none(), replay);
+        assert_eq!(before == after, replay);
+    });
+}
+
+#[test]
+fn r3_selected_time() {
+    r3_observation(false, false, false);
+}
+#[test]
+fn r3_discarded_time() {
+    r3_observation(true, false, false);
+}
+#[test]
+fn r3_selected_quantity() {
+    r3_observation(false, true, false);
+}
+#[test]
+fn r3_discarded_quantity() {
+    r3_observation(true, true, false);
+}
+#[test]
+fn r3_observation_controls() {
+    for discarded in [true, false] {
+        for larger in [true, false] {
+            r3_observation(discarded, larger, true);
+        }
+    }
+}
+
+#[test]
+fn parent_facts_are_order_independent_across_reads() {
+    let unit = Decimal::new(1, 3);
+    let row = |status: &str, updated_at_ms, executed_quantity| VenueTwap {
+        status: status.into(),
+        updated_at_ms,
+        executed_quantity,
+        ..terminal_at_2000()
+    };
+    // The first end and the least filled end are different events. The
+    // greatest active quantity need not be the most recent active event.
+    for (status, time, qty, conflict) in [
+        ("unknown", 2000, Decimal::ZERO, true),
+        ("activated", 2005, Decimal::ZERO, true),
+        ("activated", 1999, unit, true),
+        ("activated", 2000, unit, true),
+        ("activated", 2000, Decimal::ZERO, false),
+        ("unknown", 1999, Decimal::ZERO, false),
+        ("terminated", 1998, unit, false),
+        ("stopped", 2011, Decimal::ZERO, true),
+    ] {
+        let facts = [
+            row("terminated", 2000, unit),
+            row("terminated", 2010, Decimal::ZERO),
+            row("activated", 1998, Decimal::ZERO),
+            row(status, time, qty),
+        ];
+        for i in 0..4 {
+            for j in (0..4).filter(|&j| j != i) {
+                for k in (0..4).filter(|&k| k != i && k != j) {
+                    let order = [i, j, k, 6 - i - j - k];
+                    let mut book = TwapBook::default();
+                    for index in order {
+                        book.observe(std::slice::from_ref(&facts[index]));
+                    }
+                    assert_eq!(
+                        book.invalid_window == Some(42),
+                        conflict,
+                        "{facts:?} {order:?}"
+                    );
+                    assert_eq!(book.conflicts.contains(&42), conflict);
+                    if !conflict {
+                        assert_eq!(book.progress[&42].highest.executed_quantity, unit);
+                        assert_eq!(book.progress[&42].highest.updated_at_ms, 2010);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn earlier_parent_end_survives_archival() {
+    with_book(async |ctx, id| {
+        let end = completed(1);
+        let mut first = end.clone_without_slices();
+        first.updated_at_ms -= 10;
+        ctx.record_twap_evidence(&[first.clone()]);
+        ctx.apply_twap_snapshot(certify(ctx, id, vec![end], 2).await);
+        ctx.apply_twap_snapshot(outside_snapshot(ctx, id, 2).await);
+        let before = ctx.twap_observation();
+        first.status = "unknown".into();
+        {
+            let book = ctx.execution.twaps.borrow();
+            assert!(book.progress[&1].archived);
+            assert!(book.changed(std::slice::from_ref(&first)));
+        }
+        ctx.check_terminal_evidence(&first);
+        let book = ctx.execution.twaps.borrow();
+        assert!(book.observation > before);
+        assert_eq!(book.invalid_window, Some(1));
+        assert!(book.conflicts.contains(&1));
     });
 }

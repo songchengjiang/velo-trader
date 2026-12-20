@@ -1751,3 +1751,581 @@ fn sweep_keeps_hidden_conflict_even_when_slices_fail() {
         ws.abort();
     });
 }
+
+// Initial scan and preflight observe the same terminal status. Moving its
+// latest timestamp must not erase the first proven end of this plan.
+fn r3_terminal_window(preflight: u64, last: &'static str, at: u64, conflict: bool) {
+    run_isolated_local_test(move || async move {
+        let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
+        host.run_hosted(move |ctx| async move {
+            ready(&ctx).await;
+            external(&state);
+            let (scan, scanned) = tokio::sync::oneshot::channel();
+            let (next, go) = tokio::sync::oneshot::channel();
+            let (positions, read) = tokio::sync::oneshot::channel();
+            let (finish, wait) = tokio::sync::oneshot::channel();
+            *state.twap_reads.lock().unwrap() = Some(vec![]);
+            let start = {
+                let mut p = state.native_twap.lock().unwrap();
+                p.rows = Some(vec![(42, "terminated")]);
+                p.history_offset_ms = Some(2000);
+                p.slice_pause = Some((scan, go));
+                p.pause = Some((positions, wait));
+                p.start.unwrap()
+            };
+            let manager = ctx.nuke_manager();
+            let (first, ()) = tokio::join!(manager.execute_nuke(true, true, None), async {
+                timeout(Duration::from_secs(5), scanned)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                state.native_twap.lock().unwrap().history_offset_ms = Some(preflight);
+                next.send(()).unwrap();
+                timeout(Duration::from_secs(5), read)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                {
+                    let mut p = state.native_twap.lock().unwrap();
+                    p.history_offset_ms = Some(at);
+                    p.rows = Some(vec![(42, last)]);
+                }
+                finish.send(()).unwrap();
+            });
+            let first = first.unwrap();
+            let reads = state.twap_reads.lock().unwrap().take().unwrap();
+            let trace: Vec<_> = reads
+                .iter()
+                .filter(|r| r[0] == "twapHistory")
+                .map(|r| {
+                    let e = &r[1][0];
+                    assert_eq!(e["twapId"], 42);
+                    assert_eq!(e["state"]["timestamp"], start);
+                    assert_eq!(e["state"]["executedSz"], "0");
+                    (
+                        e["status"]["status"].as_str().unwrap(),
+                        e["time"].as_u64().unwrap() - start,
+                    )
+                })
+                .collect();
+            assert_eq!(
+                trace,
+                [("terminated", 2000), ("terminated", preflight), (last, at)]
+            );
+            {
+                let mut p = state.native_twap.lock().unwrap();
+                p.history_offset_ms = Some(preflight);
+                p.rows = Some(vec![(42, "terminated")]);
+            }
+            let retry = manager.execute_nuke(true, true, None).await.unwrap();
+            let recovery = ctx.reconcile_account_recovery().await;
+            assert!(
+                first.latched
+                    && first.close_attempts.is_empty()
+                    && first.canceled_orders.is_empty()
+            );
+            assert_eq!(ctx.risk_gate().reconcile_blocking(), recovery.is_err());
+            if conflict {
+                assert_eq!(first.state, HaltedForManualReview);
+                assert!(first.verified_at_ms.is_none() && !first.failure_reasons.is_empty());
+                assert_conflict_retry(&retry, recovery);
+            } else {
+                for r in [first, retry] {
+                    assert_eq!(r.state, CompletedLatched);
+                    assert!(
+                        r.latched && r.verified_at_ms.is_some() && r.failure_reasons.is_empty()
+                    );
+                }
+                recovery.unwrap();
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        http.abort();
+        ws.abort();
+    });
+}
+
+#[test]
+fn r3_terminal_later_activation() {
+    r3_terminal_window(2010, "activated", 2005, true);
+}
+#[test]
+fn r3_terminal_unknown_at_first_end() {
+    r3_terminal_window(2010, "unknown", 2000, true);
+}
+#[test]
+fn r3_terminal_unchanged_end_control() {
+    r3_terminal_window(2000, "activated", 2005, true);
+}
+#[test]
+fn r3_terminal_legal_replay_control() {
+    r3_terminal_window(2010, "activated", 2000, false);
+}
+#[test]
+fn r3_terminal_later_end_control() {
+    r3_terminal_window(2010, "terminated", 2010, false);
+}
+
+// Compare the selected and discarded evidence, failing only the final slice response.
+fn r3_rows(
+    tag: &'static str,
+    left: (&'static str, u64),
+    right: (&'static str, u64),
+    bad_slice: bool,
+    sticky: bool,
+) {
+    run_isolated_local_test(move || async move {
+        let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
+        host.run_hosted(move |ctx| async move {
+            ready(&ctx).await;
+            external(&state);
+            end_parent(&state, "0");
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let (resume, wait) = tokio::sync::oneshot::channel();
+            {
+                let mut p = state.native_twap.lock().unwrap();
+                p.history_offset_ms = Some(2000);
+                p.pause = Some((tx, wait));
+            }
+            *state.twap_reads.lock().unwrap() = Some(vec![]);
+            let manager = ctx.nuke_manager();
+            let (first, ()) = tokio::join!(manager.execute_nuke(true, true, None), async {
+                timeout(Duration::from_secs(5), rx).await.unwrap().unwrap();
+                let mut p = state.native_twap.lock().unwrap();
+                p.rows = Some(vec![(42, left.0), (42, right.0)]);
+                p.history_offset_ms = Some(left.1);
+                p.history_row = Some((1, right.1, "0"));
+                if bad_slice {
+                    p.slices = vec![Value::Null];
+                }
+                resume.send(()).unwrap();
+            });
+            let first = first.unwrap();
+            let reads = state.twap_reads.lock().unwrap().take().unwrap();
+            assert_eq!(reads.len(), 6);
+            assert_eq!(reads[4][0], "twapHistory");
+            assert_eq!(reads[4][1][0]["status"]["status"], left.0);
+            assert_eq!(reads[4][1][1]["status"]["status"], right.0);
+            assert_eq!(
+                reads[5][1],
+                if bad_slice { json!([null]) } else { json!([]) }
+            );
+            {
+                let mut p = state.native_twap.lock().unwrap();
+                p.slices.clear();
+                p.rows = Some(vec![(42, "terminated")]);
+                p.history_row = None;
+                p.history_offset_ms = Some(2000);
+            }
+            let retry = manager.execute_nuke(true, true, None).await.unwrap();
+            let recovery = ctx.reconcile_account_recovery().await;
+            let gate = ctx.risk_gate().reconcile_blocking();
+            assert!(
+                first.latched
+                    && retry.latched
+                    && first.close_attempts.is_empty()
+                    && first.canceled_orders.is_empty()
+            );
+            assert_eq!(
+                gate, sticky,
+                "{tag} {left:?} {right:?} malformed={bad_slice}"
+            );
+            if bad_slice || sticky {
+                assert_eq!(first.state, HaltedForManualReview);
+                assert!(first.verified_at_ms.is_none());
+                let expected = if bad_slice {
+                    "TWAP progress unavailable"
+                } else {
+                    "Contradictory TWAP evidence for 42"
+                };
+                assert!(first.failure_reasons.iter().any(|s| s.contains(expected)));
+            } else {
+                assert_eq!(first.state, CompletedLatched);
+                assert!(first.verified_at_ms.is_some() && first.failure_reasons.is_empty());
+            }
+            if sticky {
+                assert_conflict_retry(&retry, recovery);
+            } else {
+                assert_eq!(retry.state, CompletedLatched);
+                assert!(retry.verified_at_ms.is_some() && retry.failure_reasons.is_empty());
+                recovery.unwrap();
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        http.abort();
+        ws.abort();
+    });
+}
+#[test]
+fn r3_winner_unknown() {
+    for b in [true, false] {
+        r3_rows("win", ("unknown", 2000), ("activated", 1999), b, true);
+        r3_rows("win", ("activated", 1999), ("unknown", 2000), b, true);
+    }
+}
+#[test]
+fn r3_winner_other_terminal() {
+    for b in [true, false] {
+        r3_rows("different", ("activated", 2000), ("stopped", 2000), b, true);
+    }
+}
+#[test]
+fn r3_loser_unknown() {
+    for b in [true, false] {
+        r3_rows("discard", ("unknown", 2000), ("terminated", 2010), b, true);
+        r3_rows("discard", ("terminated", 2010), ("unknown", 2000), b, true);
+    }
+}
+#[test]
+fn r3_legal_loser() {
+    for b in [true, false] {
+        r3_rows("legal", ("activated", 2000), ("terminated", 2010), b, false);
+        r3_rows("legal", ("terminated", 2000), ("activated", 1999), b, false);
+    }
+}
+
+#[test]
+fn r3_no_known_terminal_control() {
+    run_isolated_local_test(|| async {
+        let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
+        host.run_hosted(move |ctx| async move {
+            ready(&ctx).await;
+            place(&ctx, &state, BUY).await;
+            {
+                let mut p = state.native_twap.lock().unwrap();
+                p.rows = Some(vec![(42, "activated"), (42, "unknown")]);
+                p.history_offset_ms = Some(2000);
+                p.history_row = Some((1, 1999, "0"));
+                p.rows_after_cancel = Some(vec![(42, "terminated")]);
+            }
+            let manager = ctx.nuke_manager();
+            let first = manager.execute_nuke(true, true, None).await.unwrap();
+            let retry = manager.execute_nuke(true, true, None).await.unwrap();
+            let recovery = ctx.reconcile_account_recovery().await;
+            assert_eq!(first.canceled_orders.len(), 1);
+            assert_eq!(first.canceled_orders[0].status, "canceled");
+            for report in [first, retry] {
+                assert_eq!(report.state, CompletedLatched);
+                assert!(
+                    report.latched
+                        && report.verified_at_ms.is_some()
+                        && report.failure_reasons.is_empty()
+                );
+            }
+            recovery.unwrap();
+            assert!(!ctx.risk_gate().reconcile_blocking());
+            Ok(())
+        })
+        .await
+        .unwrap();
+        http.abort();
+        ws.abort();
+    });
+}
+
+// Exact same three facts together vs split over the end of a force check.
+fn r3_partition(together: bool, retry_at: u64, reverse: bool) {
+    run_isolated_local_test(move || async move {
+        let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
+        host.run_hosted(move |ctx| async move {
+            ready(&ctx).await;
+            external(&state);
+            let manager = ctx.nuke_manager();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let (resume, wait) = tokio::sync::oneshot::channel();
+            *state.twap_reads.lock().unwrap() = Some(vec![]);
+            {
+                let mut p = state.native_twap.lock().unwrap();
+                p.history_offset_ms = Some(2000);
+                p.history_row = Some((usize::from(!reverse), 2010, "0"));
+                let mut batch = vec![(42, "terminated"), (42, "terminated")];
+                if together {
+                    batch.push((42, "unknown"));
+                } else {
+                    p.pause = Some((tx, wait));
+                }
+                p.rows = Some(batch);
+            }
+            let first = if together {
+                manager.execute_nuke(true, true, None).await.unwrap()
+            } else {
+                let (report, ()) = tokio::join!(manager.execute_nuke(true, true, None), async {
+                    timeout(Duration::from_secs(5), rx).await.unwrap().unwrap();
+                    {
+                        let mut p = state.native_twap.lock().unwrap();
+                        p.history_offset_ms = Some(2000);
+                        p.history_row = None;
+                        p.rows = Some(vec![(42, "unknown")]);
+                    }
+                    resume.send(()).unwrap();
+                });
+                report.unwrap()
+            };
+            let reads = state.twap_reads.lock().unwrap().take().unwrap();
+            let trace = reads
+                .iter()
+                .filter(|e| e[0] == "twapHistory")
+                .map(|e| {
+                    e[1].as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|row| {
+                            assert_eq!(row["twapId"], 42);
+                            assert_eq!(row["state"]["executedSz"], "0");
+                            (
+                                row["status"]["status"].as_str().unwrap(),
+                                row["time"].as_u64().unwrap()
+                                    - row["state"]["timestamp"].as_u64().unwrap(),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            {
+                let mut p = state.native_twap.lock().unwrap();
+                p.rows = Some(vec![(42, "terminated")]);
+                p.history_offset_ms = Some(retry_at);
+                p.history_row = None;
+            }
+            let retry = manager.execute_nuke(true, true, None).await.unwrap();
+            let recovery = ctx.reconcile_account_recovery().await;
+            assert_eq!(trace.len(), if together { 1 } else { 3 });
+            let mut ends = vec![("terminated", 2000), ("terminated", 2010)];
+            if reverse {
+                ends.reverse();
+            }
+            if together {
+                ends.push(("unknown", 2000));
+                assert_eq!(trace[0], ends);
+            } else {
+                assert_eq!(trace[0], ends);
+                assert_eq!(trace[1], ends);
+                assert_eq!(trace[2], [("unknown", 2000)]);
+            }
+            assert_eq!(first.state, HaltedForManualReview);
+            assert!(
+                first.latched
+                    && first.verified_at_ms.is_none()
+                    && !first.failure_reasons.is_empty()
+            );
+            assert_conflict_retry(&retry, recovery);
+            assert!(ctx.risk_gate().reconcile_blocking());
+            Ok(())
+        })
+        .await
+        .unwrap();
+        http.abort();
+        ws.abort();
+    });
+}
+#[test]
+fn r3_together_control() {
+    r3_partition(true, 2010, false);
+    r3_partition(true, 2010, true);
+}
+#[test]
+fn r3_split_later_unknown() {
+    for reverse in [false, true] {
+        for retry_at in [2000, 2010] {
+            r3_partition(false, retry_at, reverse);
+        }
+    }
+}
+
+// Opposing fills balance to zero. Child fill time must not move the parent end.
+fn r3_slice_window(last: &'static str, offset: u64, conflicted: bool) {
+    let fill = |id: u64, time: u64, sell: bool| {
+        let (side, position, direction) = if sell {
+            ("A", "0.002", "Close Long")
+        } else {
+            ("B", "0", "Open Long")
+        };
+        json!({"twapId": id, "fill": {
+            "coin": "BTC", "side": side, "px": "50000", "sz": "0.002",
+            "oid": id+701, "tid": id+801, "time": time, "startPosition": position,
+            "dir": direction, "closedPnl": "0", "hash": "0xabc",
+            "crossed": true, "fee": "0.01", "feeToken": "USDC"
+        }})
+    };
+    run_isolated_local_test(move || async move {
+        let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
+        host.run_hosted(move |ctx| async move {
+            ready(&ctx).await;
+            external(&state);
+            let manager = ctx.nuke_manager();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let (resume, wait) = tokio::sync::oneshot::channel();
+            {
+                let mut p = state.native_twap.lock().unwrap();
+                let start = p.start.unwrap();
+                p.history_offset_ms = Some(2000);
+                p.sides.insert(43, "A");
+                p.rows = Some(vec![(42, "terminated"), (43, "terminated")]);
+                p.slices = vec![fill(42, start + 2010, false), fill(43, start + 2011, true)];
+                p.pause = Some((tx, wait));
+            }
+            *state.twap_reads.lock().unwrap() = Some(vec![]);
+            let (first, ()) = tokio::join!(manager.execute_nuke(true, true, None), async {
+                timeout(Duration::from_secs(5), rx).await.unwrap().unwrap();
+                let mut p = state.native_twap.lock().unwrap();
+                p.rows = Some(vec![(42, last), (43, "terminated")]);
+                p.history_row = Some((0, offset, "0"));
+                resume.send(()).unwrap();
+            });
+            let first = first.unwrap();
+            let reads = state.twap_reads.lock().unwrap().take().unwrap();
+            assert_eq!(reads.len(), 6);
+            assert_eq!(reads[0][1][0]["status"]["status"], "terminated");
+            assert_eq!(reads[4][1][0]["status"]["status"], last);
+            {
+                let mut p = state.native_twap.lock().unwrap();
+                p.rows = Some(vec![(42, "terminated"), (43, "terminated")]);
+                p.history_row = None;
+            }
+            let retry = manager.execute_nuke(true, true, None).await.unwrap();
+            let recovery = ctx.reconcile_account_recovery().await;
+            assert_eq!(ctx.risk_gate().reconcile_blocking(), conflicted);
+            assert!(
+                first.latched
+                    && first.close_attempts.is_empty()
+                    && first.canceled_orders.is_empty()
+            );
+            if conflicted {
+                assert_eq!(first.state, HaltedForManualReview);
+                assert!(first.verified_at_ms.is_none() && !first.failure_reasons.is_empty());
+                assert_conflict_retry(&retry, recovery);
+            } else {
+                for report in [first, retry] {
+                    assert_eq!(report.state, CompletedLatched);
+                    assert!(
+                        report.latched
+                            && report.verified_at_ms.is_some()
+                            && report.failure_reasons.is_empty()
+                    );
+                }
+                recovery.unwrap();
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        http.abort();
+        ws.abort();
+    });
+}
+#[test]
+fn r3_slice_later_activation() {
+    r3_slice_window("activated", 2005, true);
+}
+#[test]
+fn r3_slice_unknown_at_end() {
+    r3_slice_window("unknown", 2000, true);
+}
+#[test]
+fn r3_slice_after_fill_control() {
+    r3_slice_window("activated", 2012, true);
+}
+#[test]
+fn r3_slice_same_end_control() {
+    r3_slice_window("terminated", 2000, false);
+}
+#[test]
+fn r3_slice_legal_replay_control() {
+    r3_slice_window("activated", 2000, false);
+}
+
+// An active-only window is not itself contradictory. Its losing row can
+// nevertheless refute a later cancellation, even after a bad sibling.
+fn active_before_cancel(
+    status: &'static str,
+    time: u64,
+    qty: &'static str,
+    malformed: bool,
+    conflict: bool,
+) {
+    run_isolated_local_test(move || async move {
+        let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
+        host.run_hosted(move |ctx| async move {
+            ready(&ctx).await;
+            // Bind the plan first. An external active plan on a failed read
+            // would independently require account reconciliation.
+            place(&ctx, &state, BUY).await;
+            let manager = ctx.nuke_manager();
+            {
+                let mut p = state.native_twap.lock().unwrap();
+                let mut rows = vec![(42, "activated"), (42, status)];
+                if malformed {
+                    rows.push((0, "terminated"));
+                }
+                p.rows = Some(rows);
+                p.history_offset_ms = Some(2000);
+                p.history_row = Some((1, time, qty));
+                p.rows_after_cancel = Some(vec![(42, "terminated")]);
+            }
+            if malformed {
+                let failed = manager.execute_nuke(true, true, None).await.unwrap();
+                assert_eq!(failed.state, HaltedForManualReview);
+                assert!(failed.latched && failed.verified_at_ms.is_none());
+                assert!(
+                    failed
+                        .failure_reasons
+                        .iter()
+                        .any(|s| s.contains("Missing or invalid TWAP ID"))
+                );
+                end_parent(&state, "0");
+            }
+            let first = manager.execute_nuke(true, true, None).await.unwrap();
+            assert_eq!(first.canceled_orders.len(), usize::from(!malformed));
+            assert!(first.latched && first.close_attempts.is_empty());
+            end_parent(&state, "0");
+            let retry = manager.execute_nuke(true, true, None).await.unwrap();
+            let recovery = ctx.reconcile_account_recovery().await;
+            assert_eq!(ctx.risk_gate().reconcile_blocking(), conflict);
+            if conflict {
+                assert_eq!(first.state, HaltedForManualReview, "{first:?}");
+                assert!(first.verified_at_ms.is_none() && !first.failure_reasons.is_empty());
+                assert_conflict_retry(&retry, recovery);
+            } else {
+                for report in [first, retry] {
+                    assert_eq!(report.state, CompletedLatched, "{report:?}");
+                    assert!(
+                        report.latched
+                            && report.verified_at_ms.is_some()
+                            && report.failure_reasons.is_empty()
+                    );
+                }
+                recovery.unwrap();
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        http.abort();
+        ws.abort();
+    });
+}
+
+#[test]
+fn active_before_cancel_keeps_discarded_unknown() {
+    for malformed in [false, true] {
+        active_before_cancel("unknown", 2000, "0", malformed, true);
+    }
+}
+
+#[test]
+fn active_before_cancel_keeps_discarded_quantity() {
+    for malformed in [false, true] {
+        active_before_cancel("activated", 1999, "0.001", malformed, true);
+    }
+}
+
+#[test]
+fn active_before_cancel_legal_replays_recover() {
+    for malformed in [false, true] {
+        active_before_cancel("unknown", 1999, "0", malformed, false);
+    }
+}
