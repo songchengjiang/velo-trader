@@ -2250,6 +2250,166 @@ mod tests {
     }
 
     #[test]
+    fn cache_quantity_change_after_a_fill_does_not_consume_that_fill_again() {
+        use nautilus_model::events::OrderUpdated;
+
+        let inst = btc_inst();
+        let ctx = market_context(&inst);
+        let cid = ClientOrderId::from("RESIZED-PARTIAL");
+        let px = Price::from("100006");
+        let order = make_trigger_order(
+            &ctx,
+            cid,
+            OrderSide::Buy,
+            Quantity::from("0.01"),
+            (px, None, true),
+            false,
+            None,
+        );
+        let gate = VeloRiskGuard::in_memory();
+        gate.admit(&[risk_for(&order, px, Decimal::new(100510, 2), false)])
+            .unwrap();
+        let (mut cache, event) = accepted_conditional_order(order);
+        let fill = partial_fill(&event, OrderType::StopMarket, OrderSide::Buy, px);
+        cache
+            .update_order(&OrderEventAny::Filled(fill.clone()))
+            .unwrap();
+        gate.sync_from_cache(&cache);
+        assert_eq!(gate.status().total_open_notional, Decimal::new(50255, 2));
+        // Two outstanding quantity changes. The first reaches the cache
+        // before its callback. Its smaller total is not another fill.
+        for millis in [4, 7] {
+            gate.admit_amend(&cid, None, Some(Decimal::new(millis, 3)), None)
+                .unwrap();
+        }
+        let updated = OrderUpdated::new(
+            event.trader_id,
+            event.strategy_id,
+            event.instrument_id,
+            cid,
+            Quantity::from("0.009"),
+            UUID4::new(),
+            event.ts_event,
+            event.ts_init,
+            false,
+            event.venue_order_id,
+            event.account_id,
+            None,
+            None,
+            None,
+            false,
+        );
+        cache
+            .update_order(&OrderEventAny::Updated(updated))
+            .unwrap();
+        for _ in 0..2 {
+            gate.sync_from_cache(&cache);
+            assert_eq!(gate.status().total_open_notional, Decimal::new(70357, 2));
+        }
+    }
+
+    #[test]
+    fn pending_market_quantity_converges_when_account_snapshot_precedes_fill() {
+        use nautilus_model::{
+            data::MarkPriceUpdate, enums::OmsType, identifiers::PositionId, position::Position,
+        };
+        let inst = btc_inst();
+        let ctx = market_context(&inst);
+        let cid = ClientOrderId::from("PENDING-FILL");
+        let px = Price::from("100006");
+        let side = OrderSide::Buy;
+        let order = make_trigger_order(
+            &ctx,
+            cid,
+            side,
+            Quantity::from("0.01"),
+            (px, None, true),
+            false,
+            None,
+        );
+        let proposal = risk_for(&order, px, Decimal::new(100510, 2), false);
+        for (millis, peak, after_ack) in [(12, 70357, 70357), (8, 50255, 30153)] {
+            for cache_first in [false, true] {
+                for accept in [false, true] {
+                    let gate = VeloRiskGuard::in_memory_with_config(PersistedRiskConfig {
+                        max_account_exposure: Some(Decimal::new(200008, 2)),
+                        ..Default::default()
+                    })
+                    .unwrap();
+                    gate.admit(std::slice::from_ref(&proposal)).unwrap();
+                    let (mut cache, event) = accepted_conditional_order(order.clone());
+                    let account = event.account_id.unwrap();
+                    cache.add_instrument(inst.clone()).unwrap();
+                    gate.observe_accepted_order(&cache.order(&cid).unwrap())
+                        .unwrap();
+                    gate.admit_amend(&cid, None, Some(Decimal::new(millis, 3)), None)
+                        .unwrap();
+                    let command = UUID4::new();
+                    gate.bind_amend(&cid, command);
+                    let mut fill = partial_fill(&event, OrderType::StopMarket, side, px);
+                    fill.position_id = Some(PositionId::from("PARTIAL"));
+                    cache
+                        .update_order(&OrderEventAny::Filled(fill.clone()))
+                        .unwrap();
+                    cache
+                        .add_position(&Position::new(&inst, fill.clone()), OmsType::Netting)
+                        .unwrap();
+                    let mark = MarkPriceUpdate::new(inst.id(), px, fill.ts_event, fill.ts_init);
+                    let check = || {
+                        assert_eq!(
+                            gate.status().total_open_notional,
+                            Decimal::new(peak, 2),
+                            "amount={millis} cache_first={cache_first}"
+                        );
+                    };
+                    if cache_first {
+                        gate.sync_account_from_cache(&cache, &inst.id().venue, &account)
+                            .unwrap();
+                    } else {
+                        gate.on_cached_fill(&cache, &fill);
+                    }
+                    check();
+                    for ms in 1000..=1001 {
+                        gate.sync_verified_account(
+                            &cache,
+                            &inst.id().venue,
+                            &account,
+                            ms,
+                            10000.into(),
+                            &[mark],
+                        )
+                        .unwrap();
+                        gate.on_cached_fill(&cache, &fill);
+                        check();
+                    }
+                    // Position 500.03 and the peak of both outcomes count exactly once.
+                    let mut follow = proposal.clone();
+                    follow.client_order_id = ClientOrderId::from("FOLLOW");
+                    let room = Decimal::new(200008 - 50003 - peak, 2);
+                    follow.price = Price::from("50000");
+                    follow.notional = Some(room + Decimal::new(1, 2));
+                    let err = gate.admit(std::slice::from_ref(&follow)).unwrap_err();
+                    assert!(err.message.starts_with("Account exposure"));
+                    for ntl in [750.into(), room] {
+                        follow.notional = Some(ntl);
+                        gate.admit(std::slice::from_ref(&follow)).unwrap();
+                        gate.release(&follow.client_order_id);
+                    }
+                    if accept {
+                        gate.on_order_updated(&cid, Some(command), None, None);
+                    } else {
+                        gate.reject_amend(&cid, Some(command));
+                    }
+                    assert_eq!(
+                        gate.status().total_open_notional,
+                        Decimal::new(if accept { after_ack } else { 50255 }, 2)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn pending_quantity_uses_the_bound_unit_budget_until_a_price_change() {
         let inst = btc_inst();
         let ctx = market_context(&inst);

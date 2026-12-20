@@ -1069,6 +1069,22 @@ impl LiveNodeContext {
             })
             .transpose()?;
         let plan = OrderPlanner::resolve_amendment(&order, new_price, remaining)?;
+        // ModifyOrder.price changes a limit, never a trigger. A native
+        // protection price is not an editable limit on a market order.
+        let amend_price = if matches!(
+            &order,
+            OrderAny::StopMarket(_) | OrderAny::MarketIfTouched(_)
+        ) {
+            if price.is_some() {
+                return Err(CommandError::new(
+                    "invalid_input",
+                    "Trigger market orders do not support --price. Use --amount to change quantity.",
+                ));
+            }
+            None
+        } else {
+            plan.price
+        };
         let amend_cid = order.client_order_id();
         self.check_manual_opening(order.is_reduce_only())?;
         let mut params = None;
@@ -1083,7 +1099,7 @@ impl LiveNodeContext {
         );
         self.execution.risk_gate.admit_amend(
             &amend_cid,
-            plan.price,
+            amend_price,
             Some(plan.remaining.as_decimal()),
             Some(&book),
         )?;
@@ -1127,7 +1143,7 @@ impl LiveNodeContext {
                 amend_cid,
                 order.venue_order_id(),
                 Some(plan.total),
-                plan.price,
+                amend_price,
                 None,
                 command_id,
                 now,

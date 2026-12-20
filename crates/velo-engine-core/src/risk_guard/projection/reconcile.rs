@@ -1,7 +1,7 @@
 //! Full snapshots from native reconciliation and simulation startup.
 use super::*;
 use crate::params::derive_market_order_limit_price;
-use nautilus_model::{data::MarkPriceUpdate, identifiers::Venue};
+use nautilus_model::{data::MarkPriceUpdate, events::OrderEventAny, identifiers::Venue};
 
 #[derive(Clone, Debug)]
 pub struct OpenOrderSnapshot {
@@ -70,6 +70,35 @@ impl NativeMarketIdentity {
             && initial.order_type == self.kind
             && initial.trigger_price == Some(self.trigger)
             && prior.price == self.trigger
+    }
+}
+
+impl AmendChain {
+    fn reconcile_market_fill(&mut self, native: &OrderAny, entry: &OpenOrderEntry) {
+        let Some(identity) = entry.native_market.as_deref() else {
+            return;
+        };
+        let delta = self.confirmed.remaining_qty - entry.remaining_qty;
+        if delta <= Decimal::ZERO
+            || native.filled_qty().is_zero()
+            || !identity.matches(&self.confirmed, native)
+        {
+            return;
+        }
+        // A smaller total after an update is not a fill. Only consider
+        // fills since that update, and only the decrease not already
+        // reflected by a callback. This runs on a missed transition only.
+        let recent: Decimal = native
+            .events()
+            .into_iter()
+            .rev()
+            .take_while(|e| !matches!(e, OrderEventAny::Updated(_)))
+            .filter_map(|e| match e {
+                OrderEventAny::Filled(f) => Some(f.last_qty.as_decimal()),
+                _ => None,
+            })
+            .sum();
+        self.consume_fill(delta.min(native.filled_qty().as_decimal()).min(recent));
     }
 }
 
@@ -297,6 +326,10 @@ impl VeloRiskGuard {
                         .is_none_or(|new| !old.same_order(new))
                 {
                     inner.amendments.remove(&cid);
+                } else if let Some(chain) = inner.amendments.get_mut(&cid) {
+                    // Restoring the new confirmed leaves first would erase
+                    // the delta for every still-pending command.
+                    chain.reconcile_market_fill(&native, &entry);
                 }
                 inner.restore_entry(cid, entry);
                 continue;

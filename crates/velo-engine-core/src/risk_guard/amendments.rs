@@ -37,6 +37,16 @@ impl OpenOrderEntry {
 }
 
 impl AmendChain {
+    // All in-flight commands specify totals. A confirmed fill consumes
+    // the same quantity in every outcome, regardless of ACK ordering.
+    pub(super) fn consume_fill(&mut self, qty: Decimal) {
+        for version in &mut self.possible {
+            version.leaves = (version.leaves - qty).max(Decimal::ZERO);
+        }
+        let ex = &mut self.confirmed;
+        ex.resize(ex.price, ex.remaining_qty - qty);
+    }
+
     pub(super) fn max_remaining(&self) -> Decimal {
         self.possible
             .iter()
@@ -376,11 +386,7 @@ impl VeloRiskGuard {
             inner.amendments.remove(cid);
             inner.ledger.reserve.remove_open_order(cid);
         } else if let Some(chain) = inner.amendments.get_mut(cid) {
-            for v in &mut chain.possible {
-                v.leaves = (v.leaves - fill_qty.abs()).max(Decimal::ZERO);
-            }
-            let ex = &mut chain.confirmed;
-            ex.resize(ex.price, ex.remaining_qty - fill_qty.abs());
+            chain.consume_fill(fill_qty.abs());
             inner.publish_amend(cid);
         } else if let Some(mut e) = inner.ledger.reserve.remove_open_order(cid) {
             e.resize(e.price, e.remaining_qty - fill_qty.abs());

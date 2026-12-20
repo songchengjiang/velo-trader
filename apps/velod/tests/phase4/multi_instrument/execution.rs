@@ -671,11 +671,223 @@ mod paper_stp {
     }
 
     async fn denied(ctx: &LiveNodeContext, line: &str) {
+        rejected(ctx, line, "self_trade_prevented").await;
+    }
+
+    async fn rejected(ctx: &LiveNodeContext, line: &str, code: &str) {
         let err = ctx
             .execute_manual_command(&TradeCommand::parse_repl(line).unwrap(), Some("BTC"))
             .await
             .unwrap_err();
-        assert_eq!(err.code, "self_trade_prevented", "{line}: {err:?}");
+        assert_eq!(err.code, code, "{line}: {err:?}");
+    }
+
+    fn account_limit(ctx: &LiveNodeContext, limit: i64) {
+        ctx.execution
+            .risk_gate
+            .configure(
+                velo_engine_core::risk_guard::RiskLimitUpdate {
+                    max_account_exposure: Some(limit.into()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+    }
+
+    async fn amended(ctx: &LiveNodeContext, cid: ClientOrderId, args: &str) {
+        let cmd = TradeCommand::parse_repl(&format!("amend {cid} {args}")).unwrap();
+        let result = ctx.execute_manual_command(&cmd, Some("BTC")).await.unwrap();
+        assert!(matches!(result.exchange, Some(ExchangeResult::Amend(_))));
+    }
+
+    async fn reject_trigger_price(ctx: &LiveNodeContext, cid: ClientOrderId, args: &str) {
+        let gate = &ctx.execution.risk_gate;
+        let snapshot = || {
+            let cache = ctx.node.cache.borrow();
+            let order = cache.order(&cid).unwrap();
+            (
+                order.init_id(),
+                order.venue_order_id(),
+                order.order_type(),
+                order.trigger_price(),
+                order.price(),
+                order.leaves_qty(),
+                order.status(),
+                order.event_count(),
+                gate.status().total_open_notional,
+                gate.state_version()
+                    .load(std::sync::atomic::Ordering::Acquire),
+            )
+        };
+        let before = snapshot();
+        let cmd = TradeCommand::parse_repl(&format!("amend {cid} {args}")).unwrap();
+        let result = ctx.execute_manual_command(&cmd, Some("BTC")).await;
+        assert_eq!(snapshot(), before, "{args} returned {result:?}");
+        let err = result.unwrap_err();
+        assert_eq!(err.code, "invalid_input");
+        assert!(err.message.contains("--price"));
+    }
+
+    #[test]
+    fn paper_trigger_market_rejects_price_before_reserving_or_sending() {
+        use rust_decimal::Decimal;
+
+        for sync_first in [false, true] {
+            run(move |ctx, id| async move {
+                account_limit(&ctx, 504);
+                let report = submit(&ctx, "stop buy 50100 -a 0.01").await;
+                let cid = report.client_order_id.unwrap();
+                let gate = &ctx.execution.risk_gate;
+                let sync = || {
+                    gate.sync_account_from_cache(
+                        &ctx.node.cache.borrow(),
+                        &id.venue,
+                        &ctx.account_id,
+                    )
+                    .unwrap();
+                };
+                if sync_first {
+                    sync();
+                }
+                assert_eq!(gate.status().total_open_notional, Decimal::new(50350, 2));
+                for args in [
+                    "--amount 0.0101 --price 49500",
+                    "--price 49500",
+                    "--price 51000",
+                    "--price 50100",
+                    "--price 50100 --amount 0.0101",
+                ] {
+                    reject_trigger_price(&ctx, cid, args).await;
+                }
+                rejected(
+                    &ctx,
+                    &format!("amend {cid} --amount 0.0101"),
+                    "risk_limit_exceeded",
+                )
+                .await;
+                assert_eq!(gate.status().total_open_notional, Decimal::new(50350, 2));
+                account_limit(&ctx, 509);
+                amended(&ctx, cid, "--amount 0.0101").await;
+                let check = || {
+                    let cache = ctx.node.cache.borrow();
+                    let order = cache.order(&cid).unwrap();
+                    assert_eq!(order.venue_order_id(), Some(report.venue_order_id));
+                    assert_eq!(order.trigger_price(), Some(Price::from("50100")));
+                    assert_eq!(order.price(), None);
+                    assert_eq!(order.leaves_qty(), Quantity::from("0.0101"));
+                    assert_eq!(gate.status().total_open_notional, Decimal::new(508535, 3));
+                };
+                check();
+                sync();
+                check();
+                reject_trigger_price(&ctx, cid, "--price 50100").await;
+                amended(&ctx, cid, "--amount 0.01").await;
+                assert_eq!(gate.status().total_open_notional, Decimal::new(50350, 2));
+            });
+        }
+    }
+
+    #[test]
+    fn paper_trigger_market_preserves_following_order_limit_across_sync() {
+        use rust_decimal::Decimal;
+
+        run(|ctx, id| async move {
+            account_limit(&ctx, 1001);
+            let cid = submit(&ctx, "stop buy 50100 -a 0.01")
+                .await
+                .client_order_id
+                .unwrap();
+            let next = "limit buy 0.01 49900";
+            let gate = &ctx.execution.risk_gate;
+            rejected(&ctx, next, "risk_limit_exceeded").await;
+            reject_trigger_price(&ctx, cid, "--price 49500").await;
+            rejected(&ctx, next, "risk_limit_exceeded").await;
+            for step in 0..3 {
+                {
+                    let cache = ctx.node.cache.borrow();
+                    if step == 0 {
+                        gate.sync_account_from_cache(&cache, &id.venue, &ctx.account_id)
+                            .unwrap();
+                    } else {
+                        gate.sync_verified_account(
+                            &cache,
+                            &id.venue,
+                            &ctx.account_id,
+                            get_atomic_clock_realtime().get_time_ns().as_millis(),
+                            50000.into(),
+                            &[],
+                        )
+                        .unwrap();
+                    }
+                }
+                assert_eq!(gate.status().total_open_notional, Decimal::new(50350, 2));
+                rejected(&ctx, next, "risk_limit_exceeded").await;
+            }
+            account_limit(&ctx, 1004);
+            reject_trigger_price(&ctx, cid, "--price 51000").await;
+            assert_eq!(submit(&ctx, next).await.order_status, OrderStatus::Accepted);
+            assert_eq!(gate.status().total_open_notional, Decimal::new(100250, 2));
+        });
+    }
+
+    #[test]
+    fn paper_trigger_market_and_limit_amendment_types_are_distinct() {
+        run(|ctx, id| async move {
+            quote(&ctx, id, "99990.0", "99991.0");
+            let cid = submit(&ctx, "stop buy 100006 -a 0.01")
+                .await
+                .client_order_id
+                .unwrap();
+            let gate = &ctx.execution.risk_gate;
+            for bound in [false, true] {
+                if bound {
+                    gate.sync_account_from_cache(
+                        &ctx.node.cache.borrow(),
+                        &id.venue,
+                        &ctx.account_id,
+                    )
+                    .unwrap();
+                }
+                reject_trigger_price(&ctx, cid, "--price 100000").await;
+                assert_eq!(
+                    gate.status().total_open_notional,
+                    rust_decimal::Decimal::new(100510, 2)
+                );
+            }
+        });
+        run(|ctx, _| async move {
+            let cid = submit(&ctx, "take buy 49900 -a 0.01")
+                .await
+                .client_order_id
+                .unwrap();
+            assert_eq!(
+                ctx.node.cache.borrow().order(&cid).unwrap().order_type(),
+                OrderType::MarketIfTouched
+            );
+            reject_trigger_price(&ctx, cid, "--price 49900").await;
+            reject_trigger_price(&ctx, cid, "--price 49500 --amount 0.009").await;
+            amended(&ctx, cid, "--amount 0.009").await;
+            assert_eq!(
+                ctx.node.cache.borrow().order(&cid).unwrap().leaves_qty(),
+                Quantity::from("0.009")
+            );
+            for (command, new_price, trigger) in [
+                ("limit buy 0.01 49500", "49510", None),
+                (
+                    "stop buy 50100 -a 0.01 --limit 50110",
+                    "50120",
+                    Some(Price::from("50100")),
+                ),
+            ] {
+                let cid = submit(&ctx, command).await.client_order_id.unwrap();
+                amended(&ctx, cid, &format!("--price {new_price}")).await;
+                let cache = ctx.node.cache.borrow();
+                let order = cache.order(&cid).unwrap();
+                assert_eq!(order.price(), Some(Price::from(new_price)));
+                assert_eq!(order.trigger_price(), trigger);
+            }
+        });
     }
 
     fn quote(ctx: &LiveNodeContext, id: InstrumentId, bid: &str, ask: &str) {
@@ -706,6 +918,108 @@ mod paper_stp {
             assert!(Instant::now() < deadline, "{cid} did not reach {status}");
             tokio::task::yield_now().await;
         }
+    }
+
+    fn attach(ctx: &LiveNodeContext, sid: StrategyId, id: InstrumentId) {
+        ctx.attach_strategy(VeloStrategyBridge::new(
+            sid,
+            BridgeSubscriptions {
+                instrument_id: id,
+                extra_instruments: vec![],
+                quotes: false,
+                trades: false,
+                book_deltas: false,
+                bar_types: vec![],
+                mark_funding: false,
+                timer_ms: None,
+                role_gate: None,
+            }
+            .with_quote_depth(),
+            MailboxDriver::new(MarketMailbox::new(vec![id])),
+            ctx.risk_gate(),
+            BridgeTelemetry::default(),
+        ))
+        .unwrap();
+    }
+
+    #[test]
+    fn paper_trigger_market_cannot_be_replaced_before_the_first_account_sync() {
+        run(|ctx, id| async move {
+            let sid = StrategyId::from("VELO-PAPER-OWNER");
+            attach(&ctx, sid, id);
+            let cid = ClientOrderId::from("PENDING-STOP");
+            let btc = ctx.resolve_instrument("BTC").unwrap();
+            let send = |trade| ctx.dispatch_strategy_trade_fire_and_forget(sid, &trade, &btc);
+            let stop = StrategyTrade::Stop {
+                instrument_id: id,
+                side: OrderSide::Buy,
+                amount: Some("0.01".into()),
+                trigger: "50100".into(),
+                limit_price: None,
+                reduce_only: false,
+                ttl_ms: None,
+                client_order_id: Some(cid.to_string()),
+            };
+            let take = StrategyTrade::Take {
+                instrument_id: id,
+                side: OrderSide::Buy,
+                amount: "0.01".into(),
+                trigger: "50100".into(),
+                limit_price: None,
+                reduce_only: false,
+                ttl_ms: None,
+                client_order_id: Some(cid.to_string()),
+            };
+            send(stop.clone()).unwrap();
+            let init = ctx.node.cache.borrow().order(&cid).unwrap().init_id();
+            let gate = &ctx.execution.risk_gate;
+            let unchanged = || {
+                let cache = ctx.node.cache.borrow();
+                let order = cache.order(&cid).unwrap();
+                assert_eq!(order.order_type(), OrderType::StopMarket);
+                assert_eq!(order.init_id(), init);
+                assert_eq!(order.trigger_price(), Some(Price::from("50100")));
+                assert_eq!(order.price(), None);
+                assert_eq!(
+                    gate.status().total_open_notional,
+                    rust_decimal::Decimal::new(50350, 2)
+                );
+            };
+            // No yield between initial dispatch and the first replacement attempt.
+            for after_ack in [false, true] {
+                if after_ack {
+                    wait_status(&ctx, cid, OrderStatus::Accepted).await;
+                }
+                for replacement in [stop.clone(), take.clone()] {
+                    assert_eq!(send(replacement).unwrap_err().code, "duplicate_order");
+                    unchanged();
+                }
+            }
+            for trade in [
+                StrategyTrade::Amend {
+                    instrument_id: id,
+                    order_id: cid.to_string(),
+                    price: Some("49500".into()),
+                    amount: None,
+                    ttl_ms: None,
+                },
+                StrategyTrade::BatchModify {
+                    instrument_id: id,
+                    modifies: vec![StrategyBatchModifyLeg {
+                        order_id: cid.to_string(),
+                        price: Some("49500".into()),
+                        amount: Some("0.0101".into()),
+                    }],
+                    ttl_ms: None,
+                },
+            ] {
+                assert_eq!(send(trade).unwrap_err().code, "modify_failed");
+                unchanged();
+            }
+            gate.sync_account_from_cache(&ctx.node.cache.borrow(), &id.venue, &ctx.account_id)
+                .unwrap();
+            unchanged();
+        });
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -797,25 +1111,7 @@ mod paper_stp {
                         |trade| ctx.dispatch_strategy_trade_fire_and_forget(sid, &trade, &btc);
                     let mut original = Vec::new();
                     if matches!(route, Route::Batch | Route::BatchAmend) {
-                        ctx.attach_strategy(VeloStrategyBridge::new(
-                            sid,
-                            BridgeSubscriptions {
-                                instrument_id: id,
-                                extra_instruments: vec![],
-                                quotes: false,
-                                trades: false,
-                                book_deltas: false,
-                                bar_types: vec![],
-                                mark_funding: false,
-                                timer_ms: None,
-                                role_gate: None,
-                            }
-                            .with_quote_depth(),
-                            MailboxDriver::new(MarketMailbox::new(vec![id])),
-                            ctx.risk_gate(),
-                            BridgeTelemetry::default(),
-                        ))
-                        .unwrap();
+                        attach(&ctx, sid, id);
                         send(batch(if long { "49988" } else { "50032" })).unwrap();
                         original = gate
                             .close_reservations(id, side)
