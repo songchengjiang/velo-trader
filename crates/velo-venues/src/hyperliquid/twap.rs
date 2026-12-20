@@ -229,9 +229,20 @@ impl HyperliquidAdapter {
         &self,
         on_invalid: impl FnOnce(&[VenueTwap], Option<u64>),
     ) -> VenueResult<Vec<VenueTwap>> {
+        self.query_twap_history_with_evidence(|_| {}, on_invalid)
+            .await
+    }
+
+    /// Check rows displaced by deduplication against earlier account evidence.
+    /// Only the selected rows are returned for binding, cancellation and fills.
+    pub async fn query_twap_history_with_evidence(
+        &self,
+        on_discarded: impl FnMut(&VenueTwap),
+        on_invalid: impl FnOnce(&[VenueTwap], Option<u64>),
+    ) -> VenueResult<Vec<VenueTwap>> {
         let handle = self.require_exec_handle()?;
         let response = query_account(&handle, HyperliquidInfoRequestType::TwapHistory).await?;
-        latest_twaps_observing(response, &handle.account_address, on_invalid)
+        latest_twaps_with_evidence(response, &handle.account_address, on_discarded, on_invalid)
     }
 
     /// A slice can fill even after the terminal history event. Both sources
@@ -386,6 +397,15 @@ fn latest_twaps_observing(
     user: &str,
     on_invalid: impl FnOnce(&[VenueTwap], Option<u64>),
 ) -> VenueResult<Vec<VenueTwap>> {
+    latest_twaps_with_evidence(response, user, |_| {}, on_invalid)
+}
+
+fn latest_twaps_with_evidence(
+    response: Value,
+    user: &str,
+    mut on_discarded: impl FnMut(&VenueTwap),
+    on_invalid: impl FnOnce(&[VenueTwap], Option<u64>),
+) -> VenueResult<Vec<VenueTwap>> {
     let Value::Array(rows) = response else {
         return Err(invalid_snapshot("Malformed Hyperliquid TWAP history"));
     };
@@ -460,7 +480,10 @@ fn latest_twaps_observing(
             // An immediate cancellation can land in the same second as activation.
             let key = |t: &VenueTwap| (t.updated_at_ms, !t.is_active(), t.executed_quantity);
             if key(&next) > key(prev) {
+                on_discarded(prev);
                 *prev = next;
+            } else {
+                on_discarded(&next);
             }
         } else {
             let mut bounds = HistoryBounds::default();
@@ -840,6 +863,41 @@ mod tests {
         row["time"] = json!(1_700_000_000_000 + ms);
         row["state"]["executedSz"] = json!(executed);
         row
+    }
+
+    #[test]
+    fn discarded_history_preserves_all_candidates_without_changing_the_latest_row() {
+        let older = history_event("activated", 1999, "0.001");
+        let active = history_event("activated", 2000, "0");
+        let unknown = history_event("unknown", 2000, "0");
+        for [a, b, c] in [
+            [&older, &active, &unknown],
+            [&active, &unknown, &older],
+            [&unknown, &older, &active],
+        ] {
+            for rows in [[a, b, c], [c, b, a]] {
+                let mut discarded = Vec::new();
+                let latest = latest_twaps_with_evidence(
+                    json!(rows),
+                    "0xabc",
+                    |r| discarded.push(r.clone()),
+                    |_, _| panic!("no terminal in this history"),
+                )
+                .unwrap();
+                assert_eq!(latest.len(), 1);
+                assert_eq!(latest[0].executed_quantity, Decimal::ZERO);
+                let first_tie = rows.iter().find(|r| **r != &older).unwrap();
+                assert_eq!(latest[0].status, first_tie["status"]["status"]);
+                assert_eq!(discarded.len(), 2);
+                discarded.extend(latest);
+                assert!(discarded.iter().any(|r| r.status == "unknown"));
+                assert!(
+                    discarded
+                        .iter()
+                        .any(|r| r.executed_quantity == Decimal::new(1, 3))
+                );
+            }
+        }
     }
 
     #[test]

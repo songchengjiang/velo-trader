@@ -568,7 +568,7 @@ async fn cancel_twaps(
     let discovery_deadline = Instant::now() + VENUE_QUERY_TIMEOUT;
     let in_scope = |row: &VenueTwap| scoped_coin.is_none_or(|coin| coin.as_str() == row.coin);
     let history = async || {
-        timeout_at(deadline, adapter.query_twap_history())
+        timeout_at(deadline, ctx.read_native_history(adapter))
             .await
             .map_err(|_| "TWAP history timed out".to_owned())?
             .map_err(|e| format!("TWAP history unavailable: {e}"))

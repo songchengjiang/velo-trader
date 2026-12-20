@@ -1385,3 +1385,369 @@ fn force_terminal_contradiction_on_scoped_market() {
 fn force_terminal_contradiction_outside_scoped_market() {
     force_final_history(true, "ETH", "unknown", 2005, HaltedForManualReview);
 }
+
+fn assert_conflict_retry(retry: &velo_command::protocol::NukeReport, recovery: Result<(), String>) {
+    assert_eq!(retry.state, HaltedForManualReview, "{retry:?}");
+    assert!(retry.latched && retry.verified_at_ms.is_none());
+    assert!(retry.close_attempts.is_empty() && retry.canceled_orders.is_empty());
+    assert!(
+        retry.failure_reasons.iter().any(|s| {
+            s.contains("awaiting reconciliation")
+                || s.contains("Contradictory TWAP evidence for 42")
+        }),
+        "{retry:?}"
+    );
+    assert!(
+        recovery
+            .unwrap_err()
+            .contains("Contradictory TWAP evidence for 42")
+    );
+}
+
+// Check the original report, a clean retry and recovery on the same account.
+mod k2b {
+    use super::*;
+    use velo_command::protocol::NukeReport;
+
+    fn reads(state: &MockLiveState) -> Vec<String> {
+        let events = state.twap_reads.lock().unwrap().replace(vec![]).unwrap();
+        let mut history = Vec::new();
+        for read in &events {
+            if read[0] == "twapHistory" {
+                let mut batch = Vec::new();
+                for event in read[1].as_array().unwrap() {
+                    assert_eq!(event["twapId"], 42);
+                    assert_eq!(event["state"]["coin"], "BTC");
+                    let offset = event["time"].as_u64().unwrap()
+                        - event["state"]["timestamp"].as_u64().unwrap();
+                    batch.push(format!(
+                        "{}@{offset}/{}",
+                        event["status"]["status"].as_str().unwrap(),
+                        event["state"]["executedSz"].as_str().unwrap()
+                    ));
+                }
+                history.push(batch.join(","));
+            } else {
+                assert_eq!(read[0], "userTwapSliceFills");
+                assert_eq!(read[1], json!([]));
+            }
+        }
+        println!(
+            "K2B history={} slices={} batches={history:?}",
+            history.len(),
+            events.len() - history.len()
+        );
+        history
+    }
+
+    fn report_ok(stage: &str, report: &NukeReport, blocked: bool) -> bool {
+        println!(
+            "K2B {stage} state={:?} latched={} verified_at_ms={:?} failures={:?} closes={} cancels={}",
+            report.state,
+            report.latched,
+            report.verified_at_ms,
+            report.failure_reasons,
+            report.close_attempts.len(),
+            report.canceled_orders.len()
+        );
+        report.latched
+            && report.close_attempts.is_empty()
+            && report.canceled_orders.is_empty()
+            && report.state
+                == if blocked {
+                    HaltedForManualReview
+                } else {
+                    CompletedLatched
+                }
+            && report.verified_at_ms.is_none() == blocked
+            && report.failure_reasons.is_empty() != blocked
+    }
+
+    fn check(discovery: bool, statuses: &'static [&'static str], blocked: bool) {
+        run(discovery, statuses, blocked, None);
+    }
+
+    fn run(
+        discovery: bool,
+        statuses: &'static [&'static str],
+        blocked: bool,
+        early: Option<(usize, &'static str)>,
+    ) {
+        run_isolated_local_test(move || async move {
+            let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
+            host.run_hosted(move |ctx| async move {
+                ready(&ctx).await;
+                place(&ctx, &state, BUY).await;
+                let terminal = "terminated@2000/0";
+                let batch = statuses
+                    .iter()
+                    .enumerate()
+                    .map(|(index, s)| match early {
+                        Some((i, qty)) if index == i => format!("{s}@1999/{qty}"),
+                        _ => format!("{s}@2000/0"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                println!("K2B discovery={discovery} input={batch} expect_block={blocked}");
+                let set_rows = |input: &[&'static str]| {
+                    let mut p = state.native_twap.lock().unwrap();
+                    p.history_offset_ms = Some(2000);
+                    p.history_row = None;
+                    p.rows = Some(input.iter().map(|&s| (42, s)).collect());
+                };
+                *state.twap_reads.lock().unwrap() = Some(vec![]);
+                let manager = ctx.nuke_manager();
+                let first = if discovery {
+                    set_rows(statuses);
+                    manager.execute_nuke(true, true, None).await.unwrap()
+                } else {
+                    set_rows(&["terminated"]);
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    let (resume, wait) = tokio::sync::oneshot::channel();
+                    state.native_twap.lock().unwrap().pause = Some((tx, wait));
+                    let (first, ()) = tokio::join!(manager.execute_nuke(true, true, None), async {
+                        timeout(Duration::from_secs(5), rx).await.unwrap().unwrap();
+                        set_rows(statuses);
+                        state.native_twap.lock().unwrap().history_row =
+                            early.map(|(i, qty)| (i, 1999, qty));
+                        resume.send(()).unwrap();
+                    });
+                    first.unwrap()
+                };
+                let first_ok = report_ok("first", &first, blocked);
+                let initial = reads(&state);
+                set_rows(&["terminated"]);
+                let retry = manager.execute_nuke(true, true, None).await.unwrap();
+                let retry_ok = report_ok("retry", &retry, blocked);
+                let repeated = reads(&state);
+                let recovery = ctx.reconcile_account_recovery().await;
+                let gate = ctx.risk_gate().reconcile_blocking();
+                println!("K2B recovery={recovery:?} reconcile_blocking={gate}");
+                let ordinary = reads(&state);
+                assert!(state.native_twap.lock().unwrap().exits.is_empty());
+                if discovery && blocked {
+                    assert_eq!(initial, [batch]);
+                } else {
+                    assert_eq!(initial, [terminal, terminal, batch.as_str()]);
+                }
+                assert!(!repeated.is_empty() && !ordinary.is_empty());
+                assert!(repeated.iter().chain(&ordinary).all(|s| s == terminal));
+                assert!(
+                    first_ok && retry_ok && recovery.is_err() == blocked && gate == blocked,
+                    "first_ok={first_ok} retry_ok={retry_ok} recovery={recovery:?} gate={gate}"
+                );
+                if blocked {
+                    let reason = if discovery {
+                        "Contradictory TWAP terminal history"
+                    } else {
+                        "Contradictory TWAP evidence for 42"
+                    };
+                    assert!(
+                        first.failure_reasons.iter().any(|s| s.contains(reason)),
+                        "{first:?}"
+                    );
+                    assert_conflict_retry(&retry, recovery);
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+            http.abort();
+            ws.abort();
+        });
+    }
+
+    #[test]
+    fn early_high_first() {
+        run(false, &["activated", "activated"], true, Some((0, "0.001")));
+    }
+    #[test]
+    fn early_high_last() {
+        run(false, &["activated", "activated"], true, Some((1, "0.001")));
+    }
+    #[test]
+    fn early_high_only() {
+        run(false, &["activated"], true, Some((0, "0.001")));
+    }
+    #[test]
+    fn early_zero_then_tie() {
+        run(false, &["activated", "activated"], false, Some((0, "0")));
+    }
+
+    #[test]
+    fn activation_then_unknown() {
+        check(false, &["activated", "unknown"], true);
+    }
+    #[test]
+    fn unknown_then_activation() {
+        check(false, &["unknown", "activated"], true);
+    }
+    #[test]
+    fn activation_only() {
+        check(false, &["activated"], false);
+    }
+    #[test]
+    fn unknown_only() {
+        check(false, &["unknown"], true);
+    }
+    #[test]
+    fn discovery_then_retry() {
+        check(true, &["terminated", "unknown"], true);
+    }
+    #[test]
+    fn stable_terminal() {
+        check(true, &["terminated"], false);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FailedRead {
+    Contradiction,
+    MissingId,
+    SliceTimeout,
+}
+
+fn failed_sweep_read(confirmation: bool, failure: FailedRead) {
+    run_isolated_local_test(move || async move {
+        let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
+        host.run_hosted(move |ctx| async move {
+            ready(&ctx).await;
+            place(&ctx, &state, BUY).await;
+            let (entered, mut rx) = tokio::sync::oneshot::channel();
+            let (resume, wait) = tokio::sync::oneshot::channel();
+            {
+                let mut p = state.native_twap.lock().unwrap();
+                p.history_offset_ms = Some(2000);
+                let rows = match failure {
+                    FailedRead::Contradiction => vec![(42, "terminated"), (42, "unknown")],
+                    FailedRead::MissingId => vec![(0, "terminated")],
+                    FailedRead::SliceTimeout => {
+                        p.slice_pause = Some((entered, wait));
+                        vec![(42, "terminated")]
+                    }
+                };
+                if confirmation {
+                    p.rows_after_cancel = Some(rows);
+                } else {
+                    p.rows = Some(rows);
+                }
+            }
+            *state.twap_reads.lock().unwrap() = Some(vec![]);
+            let manager = ctx.nuke_manager();
+            let first = manager.execute_nuke(true, true, None).await.unwrap();
+            let reads = state.twap_reads.lock().unwrap().take().unwrap();
+            assert_eq!(reads.len(), 1 + usize::from(confirmation));
+            assert!(reads.iter().all(|r| r[0] == "twapHistory"));
+            assert_eq!(first.canceled_orders.len(), usize::from(confirmation));
+            if confirmation {
+                assert_eq!(reads[0][1][0]["status"]["status"], "activated");
+                assert_eq!(first.canceled_orders[0].status, "unconfirmed");
+            }
+            let reason = match failure {
+                FailedRead::Contradiction => "Contradictory TWAP terminal history",
+                FailedRead::MissingId => "Missing or invalid TWAP ID",
+                FailedRead::SliceTimeout => {
+                    rx.try_recv().unwrap();
+                    resume.send(()).unwrap();
+                    "TWAP slices timed out"
+                }
+            };
+            assert_eq!(first.state, HaltedForManualReview, "{first:?}");
+            assert!(
+                first.latched && first.verified_at_ms.is_none() && first.close_attempts.is_empty()
+            );
+            assert!(
+                first.failure_reasons.iter().any(|s| s.contains(reason)),
+                "{first:?}"
+            );
+            end_parent(&state, "0");
+            let retry = manager.execute_nuke(true, true, None).await.unwrap();
+            let recovery = ctx.reconcile_account_recovery().await;
+            let blocked = matches!(failure, FailedRead::Contradiction);
+            if blocked {
+                assert_conflict_retry(&retry, recovery);
+            } else {
+                assert_eq!(retry.state, CompletedLatched, "{retry:?}");
+                assert!(
+                    retry.latched
+                        && retry.close_attempts.is_empty()
+                        && retry.canceled_orders.is_empty()
+                );
+                assert!(retry.verified_at_ms.is_some() && retry.failure_reasons.is_empty());
+                recovery.unwrap();
+            }
+            assert_eq!(ctx.risk_gate().reconcile_blocking(), blocked);
+            assert!(state.native_twap.lock().unwrap().exits.is_empty());
+            Ok(())
+        })
+        .await
+        .unwrap();
+        http.abort();
+        ws.abort();
+    });
+}
+
+#[test]
+fn sweep_confirmation_conflict_survives_retry() {
+    failed_sweep_read(true, FailedRead::Contradiction);
+}
+
+#[test]
+fn sweep_incomplete_history_can_recover_at_both_reads() {
+    for confirmation in [false, true] {
+        failed_sweep_read(confirmation, FailedRead::MissingId);
+    }
+}
+
+#[test]
+fn sweep_slice_timeout_can_recover_at_both_reads() {
+    for confirmation in [false, true] {
+        failed_sweep_read(confirmation, FailedRead::SliceTimeout);
+    }
+}
+
+#[test]
+fn sweep_keeps_hidden_conflict_even_when_slices_fail() {
+    run_isolated_local_test(|| async {
+        let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
+        host.run_hosted(move |ctx| async move {
+            ready(&ctx).await;
+            place(&ctx, &state, BUY).await;
+            let manager = ctx.nuke_manager();
+            end_parent(&state, "0");
+            state.native_twap.lock().unwrap().history_offset_ms = Some(2000);
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let (resume, wait) = tokio::sync::oneshot::channel();
+            state.native_twap.lock().unwrap().pause = Some((tx, wait));
+            let (first, ()) = tokio::join!(manager.execute_nuke(true, true, None), async {
+                timeout(Duration::from_secs(5), rx).await.unwrap().unwrap();
+                let mut p = state.native_twap.lock().unwrap();
+                p.rows = Some(vec![(42, "activated"), (42, "unknown")]);
+                p.slices = vec![Value::Null];
+                resume.send(()).unwrap();
+            });
+            let first = first.unwrap();
+            assert!(
+                first
+                    .failure_reasons
+                    .iter()
+                    .any(|s| s.contains("TWAP progress unavailable")),
+                "{first:?}"
+            );
+            state.native_twap.lock().unwrap().slices.clear();
+            end_parent(&state, "0");
+            let retry = manager.execute_nuke(true, true, None).await.unwrap();
+            let recovery = ctx.reconcile_account_recovery().await;
+            assert_eq!(first.state, HaltedForManualReview, "{first:?}");
+            assert!(first.latched && first.verified_at_ms.is_none());
+            assert!(first.close_attempts.is_empty() && first.canceled_orders.is_empty());
+            assert_conflict_retry(&retry, recovery);
+            assert!(ctx.risk_gate().reconcile_blocking());
+            Ok(())
+        })
+        .await
+        .unwrap();
+        http.abort();
+        ws.abort();
+    });
+}

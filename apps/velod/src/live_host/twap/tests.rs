@@ -3028,3 +3028,82 @@ fn terminal_verification_rejects_either_account_conflict_flag() {
         });
     }
 }
+
+#[test]
+fn discarded_history_invalidates_old_observations_before_and_after_archival() {
+    for archive in [false, true] {
+        with_book(async |ctx, id| {
+            let end = completed(1);
+            ctx.apply_twap_snapshot(certify(ctx, id, vec![end.clone()], 2).await);
+            if archive {
+                ctx.apply_twap_snapshot(outside_snapshot(ctx, id, 2).await);
+            }
+            let mut snapshot = certify(ctx, id, vec![], 2).await;
+            let before = ctx.twap_observation();
+            let net = HashMap::from([(id, end.quantity)]);
+            ctx.verify_nuke_twaps(&net, None, before).unwrap();
+            assert_eq!(ctx.execution.twaps.borrow().progress[&1].archived, archive);
+
+            let mut row = end.clone_without_slices();
+            row.status = "activated".into();
+            ctx.check_terminal_evidence(&row);
+            row.status = "unknown".into();
+            row.updated_at_ms -= 1;
+            ctx.check_terminal_evidence(&row);
+            assert_eq!(ctx.twap_observation(), before);
+
+            row.updated_at_ms += 1;
+            ctx.check_terminal_evidence(&row);
+            assert!(!ctx.twap_snapshot_current(&snapshot));
+            assert!(
+                ctx.verify_nuke_twaps(&net, None, before)
+                    .unwrap_err()
+                    .contains("progress changed")
+            );
+            ctx.record_twap_evidence(&[end]);
+            let after = ctx.twap_observation();
+            assert!(ctx.verify_nuke_twaps(&net, Some(id), after).is_err());
+            assert!(
+                ctx.verify_twap_positions(&mut snapshot, &image(ctx, id, 2))
+                    .is_err()
+            );
+            let book = ctx.execution.twaps.borrow();
+            assert_eq!(book.invalid_window, Some(1));
+            assert!(book.conflicts.contains(&1));
+            assert_eq!(book.progress[&1].highest.status, "finished");
+        });
+    }
+}
+
+#[test]
+fn discarded_history_only_checks_the_same_known_terminal() {
+    let mut row = active(42);
+    row.status = "unknown".into();
+    row.updated_at_ms = 2000;
+    row.executed_quantity = row.quantity;
+    with_book(async |ctx, _| {
+        ctx.check_terminal_evidence(&row);
+        assert!(ctx.execution.twaps.borrow().progress.is_empty());
+        ctx.record_twap_evidence(&[active(42)]);
+        let before = ctx.twap_observation();
+        ctx.check_terminal_evidence(&row);
+        assert_eq!(ctx.twap_observation(), before);
+        assert_eq!(
+            ctx.execution.twaps.borrow().progress[&42].highest,
+            active(42)
+        );
+
+        let end = terminal_at_2000();
+        ctx.record_twap_evidence(std::slice::from_ref(&end));
+        row.started_at_ms += 1;
+        ctx.check_terminal_evidence(&row);
+        assert!(ctx.execution.twaps.borrow().invalid_window.is_none());
+        row.started_at_ms = end.started_at_ms;
+        row.status = "activated".into();
+        row.updated_at_ms -= 1;
+        ctx.check_terminal_evidence(&row);
+        let book = ctx.execution.twaps.borrow();
+        assert_eq!(book.invalid_window, Some(42));
+        assert_eq!(book.progress[&42].highest, end);
+    });
+}

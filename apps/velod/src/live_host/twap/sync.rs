@@ -186,21 +186,44 @@ impl LiveNodeContext {
         self.block_twap_conflict();
     }
 
-    pub(super) async fn read_native_history(
+    // A superseded row may refute an earlier terminal, but cannot advance
+    // progress, bind a submission or clear an existing identity conflict.
+    pub(super) fn check_terminal_evidence(&self, row: &VenueTwap) {
+        let conflict = self
+            .execution
+            .twaps
+            .borrow()
+            .progress
+            .get(&row.twap_id)
+            .is_some_and(|p| contradicts_terminal(&p.highest, row));
+        if conflict {
+            self.record_window_conflict(row.twap_id);
+        }
+    }
+
+    pub(crate) async fn read_native_history(
         &self,
         adapter: &HyperliquidAdapter,
     ) -> Result<Vec<VenueTwap>, VenueError> {
         let read = EvidenceRead::begin(self);
         let history = adapter
-            .query_twap_history_observing(|rows, conflict| {
-                // Valid sibling rows may add evidence, never settle a hold.
-                self.record_twap_evidence(rows);
-                if let Some(id) = conflict {
-                    self.record_window_conflict(id);
-                }
-            })
+            .query_twap_history_with_evidence(
+                |row| self.check_terminal_evidence(row),
+                |rows, conflict| {
+                    // Valid sibling rows may add evidence, never settle a hold.
+                    self.record_twap_evidence(rows);
+                    if let Some(id) = conflict {
+                        self.record_window_conflict(id);
+                    }
+                },
+            )
             .await?;
-        read.finish()?;
+        read.finish().inspect_err(|_| {
+            // An overlapping failure also discards the selected rows.
+            for row in &history {
+                self.check_terminal_evidence(row);
+            }
+        })?;
         Ok(history)
     }
 
