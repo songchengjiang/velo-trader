@@ -875,6 +875,7 @@ fn open_position(gate: &VeloRiskGuard, account: AccountId) {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Window {
+    Immediate,
     Queued,
     Written,
     Before,
@@ -887,35 +888,14 @@ enum Risk {
     Unverified,
 }
 
-async fn overlapping_risk(cmd: &str, window: Window, risk: Risk) -> bool {
-    let dir = tempfile::tempdir().unwrap();
-    let store = scoped(&dir.path().join("risk.json"), "first");
-    let gate = VeloRiskGuard::with_store(store.clone(), None).unwrap();
-    let mut node = host(None, false).unwrap();
-    node.ctx.execution.risk_gate = gate.clone();
-    let account = AccountId::from("HYPERLIQUID-001");
-    let id = order("entry").instrument_id;
-    gate.on_equity_at(100.into(), 1);
-    gate.configure(
-        RiskLimitUpdate {
-            strategy: Some("S-001".into()),
-            max_daily_loss: Some(5.into()),
-            ..Default::default()
-        },
-        None,
-    )
-    .unwrap();
-    open_position(&gate, account);
-    admit_pending(&gate);
-    gate.on_order_rejected(&ClientOrderId::from("pending"));
-    assert_rejected(&gate);
-    let old = gate.config();
-    let connection = OrderGate::new(OrderDenial::Disconnected);
-    connection.open(0);
-    let opening = OrderGate::new(OrderDenial::RiskPaused);
-    opening.bind_account_connection(&connection);
-    opening.confirm_account_snapshot(0);
-    gate.register_opening_gate(VenueOpeningGate::into_arc(opening.clone()));
+fn strategy_barrier(
+    gate: &VeloRiskGuard,
+    opening: OrderGate,
+    window: Window,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+) {
     let (entered, reached) = tokio::sync::oneshot::channel();
     let (release, released) = std::sync::mpsc::channel();
     let barrier = Mutex::new(Some(move || {
@@ -949,6 +929,39 @@ async fn overlapping_risk(cmd: &str, window: Window, risk: Risk) -> bool {
             }
         });
     }
+    (reached, release)
+}
+
+async fn overlapping_risk(cmd: &str, window: Window, risk: Risk) -> bool {
+    let dir = tempfile::tempdir().unwrap();
+    let store = scoped(&dir.path().join("risk.json"), "first");
+    let gate = VeloRiskGuard::with_store(store.clone(), None).unwrap();
+    let mut node = host(None, false).unwrap();
+    node.ctx.execution.risk_gate = gate.clone();
+    let account = AccountId::from("HYPERLIQUID-001");
+    let id = order("entry").instrument_id;
+    gate.on_equity_at(100.into(), 1);
+    gate.configure(
+        RiskLimitUpdate {
+            strategy: Some("S-001".into()),
+            max_daily_loss: Some(5.into()),
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    open_position(&gate, account);
+    admit_pending(&gate);
+    gate.on_order_rejected(&ClientOrderId::from("pending"));
+    assert_rejected(&gate);
+    let old = gate.config();
+    let connection = OrderGate::new(OrderDenial::Disconnected);
+    connection.open(0);
+    let opening = OrderGate::new(OrderDenial::RiskPaused);
+    opening.bind_account_connection(&connection);
+    opening.confirm_account_snapshot(0);
+    gate.register_opening_gate(VenueOpeningGate::into_arc(opening.clone()));
+    let (reached, release) = strategy_barrier(&gate, opening, window);
     let command = Command::parse_repl(cmd).unwrap();
     let mut request = Box::pin(node.ctx.execute_manual_command(&command, None));
     let wait = tokio::time::timeout(Duration::from_secs(5), reached);
@@ -1109,17 +1122,12 @@ fn registering_and_reopening_cannot_bypass_account_confirmation() {
 
 const LOWER_LOSS: &str = "risk set --strategy S-001 --max-daily-loss 4";
 
-async fn queued_across_limit_change(
-    cmd: &str,
-    rejected: bool,
-    rebound: bool,
-    other_pool: Option<&tokio::runtime::Handle>,
-) -> bool {
-    let dir = tempfile::tempdir().unwrap();
-    let store = scoped(&dir.path().join("risk.json"), "first");
-    let gate = VeloRiskGuard::with_store(store.clone(), None).unwrap();
-    let mut node = host(None, false).unwrap();
-    node.ctx.execution.risk_gate = gate.clone();
+fn execution_gates(
+    node: &LiveNodeHost,
+) -> (
+    OrderGate,
+    impl Fn(&str) -> Result<velo_venues::OrderGuard, OrderDenial> + use<>,
+) {
     // The offline fixture has no execution client. Use the same default
     // execution gates and OrderGuard as the adapter, without a transport.
     let gates = node
@@ -1134,21 +1142,36 @@ async fn queued_across_limit_change(
     gates.mark_recovery_ready();
     gates.opening.bind_account_connection(&gates.connection);
     gates.opening.confirm_account_snapshot(0);
-    let read = gates.opening.clone();
+    (gates.opening.clone(), move |sid| {
+        gates.acquire_strategy_order_guard([(
+            StrategyId::from(sid),
+            nautilus_core::time::get_atomic_clock_realtime().get_time_ns(),
+        )])
+    })
+}
+
+async fn queued_across_limit_change(
+    cmd: &str,
+    rejected: bool,
+    rebound: bool,
+    other_pool: Option<&tokio::runtime::Handle>,
+) -> bool {
+    let dir = tempfile::tempdir().unwrap();
+    let store = scoped(&dir.path().join("risk.json"), "first");
+    let gate = VeloRiskGuard::with_store(store.clone(), None).unwrap();
+    let mut node = host(None, false).unwrap();
+    node.ctx.execution.risk_gate = gate.clone();
+    let (opening, acquire_for) = execution_gates(&node);
+    let read = opening.clone();
     let commit = read.clone();
     gate.bind_account_snapshot(
         move || read.account_snapshot_epoch(),
         move |epoch, unlink| commit.with_current_account_snapshot(epoch, unlink),
     );
     gate.on_equity_at(100.into(), 1);
-    gate.register_opening_gate(VenueOpeningGate::into_arc(gates.opening.clone()));
+    gate.register_opening_gate(VenueOpeningGate::into_arc(opening));
     let sid = "S-001";
-    let acquire = || {
-        gates.acquire_strategy_order_guard([(
-            StrategyId::from(sid),
-            nautilus_core::time::get_atomic_clock_realtime().get_time_ns(),
-        )])
-    };
+    let acquire = || acquire_for(sid);
     gate.configure(
         RiskLimitUpdate {
             strategy: Some(sid.into()),
@@ -1482,4 +1505,290 @@ fn loss_limit_edits_count_only_new_crossings() {
     gate.clear_at(Some("S-002"), original.2).unwrap();
     gate.clear_at(sid, epochs().0).unwrap();
     gate.admit(&[order("after-explicit-clear")]).unwrap();
+}
+
+const MIXED_LOSS: &str = "risk set --strategy S-001 --max-daily-loss 4 --strategy-paused false";
+const MIXED_REJECTIONS: &str =
+    "risk set --strategy S-001 --max-consecutive-rejections 1 --strategy-paused false";
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum MixedRisk {
+    LossAfterRejection,
+    CandidateLoss,
+    CandidateRejections,
+    OldLoss,
+    OldRejections,
+    RejectionDuringLossEdit,
+}
+
+async fn mixed_at(window: Window, risk: MixedRisk) -> bool {
+    use MixedRisk::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = scoped(&dir.path().join("risk.json"), "first");
+    let gate = VeloRiskGuard::with_store(store.clone(), None).unwrap();
+    let mut node = host(None, false).unwrap();
+    node.ctx.execution.risk_gate = gate.clone();
+    let (opening, acquire) = execution_gates(&node);
+    gate.on_equity_at(100.into(), 1);
+    gate.register_opening_gate(VenueOpeningGate::into_arc(opening.clone()));
+    let (reached, release) = strategy_barrier(&gate, opening, window);
+    let early = matches!(window, Window::Immediate | Window::Queued);
+    let written = Arc::new(AtomicBool::new(false));
+    if early {
+        let flag = written.clone();
+        gate.on_persistence_for_test(move |p| {
+            if p == "strategy-before" {
+                flag.store(true, Ordering::Release);
+            }
+        });
+    }
+
+    let sid = "S-001";
+    let proposed = match risk {
+        CandidateRejections | OldRejections | OldLoss => MIXED_REJECTIONS,
+        _ => MIXED_LOSS,
+    };
+    let command = Command::parse_repl(proposed).unwrap();
+    let threshold = if matches!(risk, LossAfterRejection | RejectionDuringLossEdit) {
+        1
+    } else {
+        2
+    };
+    let limits = RiskLimitUpdate {
+        strategy: Some(sid.into()),
+        max_daily_loss: Some(5.into()),
+        max_consecutive_rejections: Some(threshold),
+        ..Default::default()
+    };
+    gate.configure(limits.clone(), None).unwrap();
+    open_position(&gate, AccountId::from("HYPERLIQUID-001"));
+    gate.admit(&[order("one"), order("two")]).unwrap();
+    let sibling = acquire("S-002").unwrap();
+    let old = gate.config();
+    let reject = |id: &str| gate.on_order_rejected(&ClientOrderId::from(id));
+    let mark = |px: i32| gate.on_mark(order("entry").instrument_id, px.into(), 2_000_000_000);
+    let epochs = || {
+        (
+            gate.resume_epoch_for(Some(sid)).unwrap(),
+            gate.resume_epoch().unwrap(),
+        )
+    };
+    // Start a real coalescing interval at zero. No wait or flush is allowed
+    // between the decision and taking the crash image.
+    gate.configure(limits, None).unwrap();
+    if risk == LossAfterRejection {
+        reject("one");
+    }
+    let before = epochs();
+    let mut request = Box::pin(node.ctx.execute_manual_command(&command, None));
+    if window == Window::Queued {
+        reached.await.unwrap();
+        assert!(futures::poll!(&mut request).is_pending());
+    } else if !early {
+        tokio::select! {
+            result = &mut request => panic!("missing {window:?} barrier: {result:?}"),
+            entered = tokio::time::timeout(Duration::from_secs(5), reached) => entered.unwrap().unwrap(),
+        }
+        assert_eq!(
+            store.path().with_extension("strategy-pending").exists(),
+            window != Window::After
+        );
+    }
+    match risk {
+        LossAfterRejection | CandidateLoss => {
+            mark(96);
+        }
+        CandidateRejections | RejectionDuringLossEdit => reject("one"),
+        OldRejections => {
+            reject("one");
+            reject("two");
+        }
+        OldLoss => {
+            mark(95);
+        }
+    }
+    if window != Window::Immediate {
+        release.send(()).unwrap();
+    }
+    let code = request.await.err().map(|e| e.code);
+    let image = tempfile::tempdir().unwrap();
+    let copy = scoped(&image.path().join("risk.json"), "first");
+    std::fs::copy(store.checkpoint_path(), copy.checkpoint_path()).unwrap();
+    std::fs::copy(store.path(), copy.path()).unwrap();
+    let checkpoint = copy.load_checkpoint().unwrap().unwrap();
+    let state = &checkpoint.per_strategy[sid];
+    let restart = VeloRiskGuard::with_store(copy, None).unwrap();
+    restart.on_equity_at(100.into(), 4000);
+    assert!(restart.is_paused());
+    restart.set_paused(false, None).unwrap();
+
+    let real_halt = matches!(risk, OldLoss | OldRejections | RejectionDuringLossEdit);
+    let blocked = real_halt || risk == LossAfterRejection;
+    let streak = match risk {
+        CandidateLoss | OldLoss => 0,
+        OldRejections => 2,
+        _ => 1,
+    };
+    let pnl = match risk {
+        CandidateLoss | LossAfterRejection => -4,
+        OldLoss => -5,
+        _ => 0,
+    };
+    let admission = |g: &VeloRiskGuard| g.admit(&[order("probe")]).err().map(|e| e.code);
+    let live = admission(&gate);
+    let venue = acquire(sid).err();
+    let boot = admission(&restart);
+    println!(
+        "mixed-risk {risk:?} {window:?} code={code:?} cp={}/{} live={live:?} venue={venue:?} boot={boot:?}",
+        state.daily_pnl, state.consecutive_rejections
+    );
+    let denial = blocked.then_some("strategy_halted");
+    let error = if real_halt {
+        "resume_superseded"
+    } else {
+        "strategy_halted"
+    };
+    if code.as_deref() != Some(error)
+        || live.as_deref() != denial
+        || boot.as_deref() != denial
+        || venue != blocked.then_some(OrderDenial::StrategyInvalidated)
+        || state.consecutive_rejections != streak
+        || state.daily_pnl != pnl.into()
+    {
+        return false;
+    }
+    assert_eq!(state.breach.is_some(), blocked);
+    assert!(!checkpoint.clean_shutdown);
+    assert_eq!(store.load().unwrap(), old);
+    assert!(!store.path().with_extension("strategy-pending").exists());
+    assert!(!written.load(Ordering::Acquire));
+    let after = epochs();
+    assert_eq!(before.0 != after.0, real_halt);
+    assert_eq!(before.1 != after.1, real_halt);
+    sibling.check().unwrap();
+    for g in [&gate, &restart] {
+        assert_eq!(g.config(), old);
+        let s = &g.status().per_strategy[sid];
+        assert_eq!(s.paused, blocked);
+        assert_eq!(s.consecutive_rejections, streak);
+        assert_eq!(s.daily_pnl, pnl.into());
+        assert_eq!(s.halt_reason, state.breach);
+    }
+    if risk == CandidateRejections {
+        // A separate, explicit acknowledgement remains legal under limit 2.
+        node.ctx.execution.risk_gate = restart.clone();
+        let resume = Command::parse_repl(SET).unwrap();
+        node.ctx
+            .execute_manual_command(&resume, None)
+            .await
+            .unwrap();
+        assert_eq!(restart.status().per_strategy[sid].consecutive_rejections, 0);
+        assert_eq!(restart.config(), old);
+        restart.admit(&[order("after-explicit-resume")]).unwrap();
+    }
+    true
+}
+
+#[test]
+fn mixed_set_validates_live_limits_and_checkpoints_each_failure() {
+    use MixedRisk::*;
+    let _lock = LIVE_NODE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let rt = Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    LocalSet::new().block_on(&rt, async {
+        let mut failures = Vec::new();
+        for window in [
+            Window::Immediate,
+            Window::Queued,
+            Window::Written,
+            Window::Before,
+            Window::After,
+        ] {
+            for risk in [
+                LossAfterRejection,
+                CandidateLoss,
+                CandidateRejections,
+                OldLoss,
+                OldRejections,
+                RejectionDuringLossEdit,
+            ] {
+                if window == Window::Immediate
+                    && matches!(risk, OldLoss | OldRejections | RejectionDuringLossEdit)
+                {
+                    continue;
+                }
+                if !mixed_at(window, risk).await {
+                    failures.push((window, risk));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "mixed Set failures: {failures:?}");
+    });
+}
+
+#[test]
+fn failed_checkpoint_takes_priority_over_a_mixed_set_veto() {
+    let _lock = LIVE_NODE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let rt = Builder::new_current_thread().enable_all().build().unwrap();
+    LocalSet::new().block_on(&rt, async {
+        let mut failed = Vec::new();
+        for cmd in [MIXED_LOSS, MIXED_REJECTIONS] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = scoped(&dir.path().join("risk.json"), "first");
+            let gate = VeloRiskGuard::with_store(store.clone(), None).unwrap();
+            let mut node = host(None, false).unwrap();
+            node.ctx.execution.risk_gate = gate.clone();
+            gate.on_equity_at(100.into(), 1);
+            let limits = RiskLimitUpdate {
+                strategy: Some("S-001".into()),
+                max_daily_loss: Some(5.into()),
+                max_consecutive_rejections: Some(if cmd == MIXED_LOSS { 1 } else { 2 }),
+                ..Default::default()
+            };
+            gate.configure(limits.clone(), None).unwrap();
+            open_position(&gate, AccountId::from("HYPERLIQUID-001"));
+            gate.admit(&[order("one")]).unwrap();
+            gate.on_order_rejected(&ClientOrderId::from("one"));
+            if cmd == MIXED_LOSS {
+                gate.on_mark(order("entry").instrument_id, 96.into(), 2_000_000_000);
+            }
+            // Drain background writes so only the command's flush can fail.
+            gate.configure(limits, None).unwrap();
+            let old = gate.config();
+            std::fs::rename(store.checkpoint_path(), dir.path().join("held")).unwrap();
+            std::fs::create_dir(store.checkpoint_path()).unwrap();
+            let command = Command::parse_repl(cmd).unwrap();
+            let error = node
+                .ctx
+                .execute_manual_command(&command, None)
+                .await
+                .unwrap_err();
+            println!(
+                "mixed-checkpoint {cmd} {} paused={}",
+                error.code,
+                gate.is_paused()
+            );
+            if error.code != "risk_persist_failed" {
+                failed.push(cmd);
+                continue;
+            }
+            assert_eq!(gate.config(), old);
+            assert_eq!(store.load().unwrap(), old);
+            assert_eq!(
+                gate.status().per_strategy["S-001"].consecutive_rejections,
+                1
+            );
+            assert!(gate.is_paused() && gate.admit(&[order("blocked")]).is_err());
+        }
+        assert!(failed.is_empty(), "checkpoint priority: {failed:?}");
+    });
 }

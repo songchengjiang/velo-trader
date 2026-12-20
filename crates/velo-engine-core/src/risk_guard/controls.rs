@@ -445,18 +445,17 @@ impl VeloRiskGuard {
         self.resume_epoch_for(None)
     }
 
-    /// Blocking command worker only. A halt can race the initial account
-    /// sample before there is a configuration transaction to flush it.
-    /// Keep the original failure, never resample or execute the decision.
+    /// Blocking command worker only, outside inner. Even an event that
+    /// predates the initial sample may still be waiting on the coalescing
+    /// writer. Keep any more specific persistence failure from the transaction.
     pub fn checkpoint_on_recovery_error(&self, error: CommandError) -> CommandError {
-        if matches!(
-            error.code.as_str(),
-            "resume_superseded" | "recovery_in_progress" | "halt_pending"
-        ) && let Err(failed) = self.sync_checkpoint()
-        {
-            return failed;
+        if error.code == "risk_committed_checkpoint_failed" {
+            return error;
         }
-        error
+        match self.sync_checkpoint() {
+            Err(failed) if error.code != "risk_persist_failed" => failed,
+            _ => error,
+        }
     }
 
     /// Bind a strategy recovery to its own halts, or a clear-all to every
@@ -734,24 +733,26 @@ impl VeloRiskGuard {
         f: impl FnOnce(&mut PersistedRiskConfig) -> Result<(), CommandError>,
     ) -> Result<RiskStatus, CommandError> {
         let _persist_guard = self.persist_lock.lock().unwrap();
-        let result = self.mutate_config_locked(risk_engine, refresh_limiters, change, f);
-        if let Err(error) = &result
-            && let Some((scope, epoch)) = change.recovery()
-        {
-            // A queued command can fail before staging, e.g. during a
-            // reconciliation. A racing halt must still be durable on return.
-            let superseded_by_halt = !self.inner.lock().unwrap().strategy_current(scope, epoch);
-            if superseded_by_halt {
-                let checkpoint = self.sync_checkpoint();
-                if error.code != "risk_persist_failed"
-                    && error.code != "risk_committed_checkpoint_failed"
+        self.mutate_config_locked(risk_engine, refresh_limiters, change, f)
+            .map_err(|error| {
+                let Some((scope, epoch)) = change.recovery() else {
+                    return error;
+                };
+                // Epochs decide which command won. They say nothing about
+                // durability, including preflight errors and events during repair.
+                let current = self.inner.lock().unwrap().strategy_current(scope, epoch);
+                let error = self.checkpoint_on_recovery_error(error);
+                if !current
+                    && !matches!(
+                        error.code.as_str(),
+                        "risk_persist_failed" | "risk_committed_checkpoint_failed"
+                    )
                 {
-                    checkpoint?;
-                    return Err(superseded());
+                    superseded()
+                } else {
+                    error
                 }
-            }
-        }
-        result
+            })
     }
 
     fn mutate_config_locked(

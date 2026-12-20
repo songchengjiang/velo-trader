@@ -52,18 +52,34 @@ impl GateInner {
         sid: &str,
         candidate: &PersistedRiskConfig,
     ) -> Result<(), CommandError> {
-        // Mixed Set must pass both the current and proposed limits. PnL,
-        // unlike the acknowledged rejection streak, survives a resume.
-        if let Some(state) = self.strategy_state.get(sid)
-            && [&self.config, candidate].iter().any(|cfg| {
-                cfg.per_strategy
-                    .get(sid)
-                    .is_some_and(|limit| breached_loss(state.daily_pnl, limit).is_some())
-            })
-        {
+        let Some(state) = self.strategy_state.get(sid) else {
+            return Ok(());
+        };
+        let current = self.config.per_strategy.get(sid);
+        let proposed = candidate.per_strategy.get(sid);
+        // PnL survives resume, so it must satisfy both policies.
+        let loss = |limit: &StrategyRiskLimit| breached_loss(state.daily_pnl, limit).is_some();
+        if current.is_some_and(loss) {
             return Err(rerr(
                 "strategy_halted",
                 format!("Strategy {sid} still exceeds its daily loss limit"),
+            ));
+        }
+        if proposed.is_some_and(loss) {
+            return Err(rerr(
+                "strategy_halted",
+                format!("Strategy {sid} already meets the proposed daily loss limit"),
+            ));
+        }
+        // An operator may acknowledge an existing streak, but a mixed Set
+        // cannot erase the evidence that would first trip its new threshold.
+        let reached = |limit: &StrategyRiskLimit| {
+            breached_rejections(state.consecutive_rejections, limit).is_some()
+        };
+        if proposed.is_some_and(reached) && !current.is_some_and(reached) {
+            return Err(rerr(
+                "strategy_halted",
+                format!("Strategy {sid} already meets the proposed consecutive rejection limit"),
             ));
         }
         Ok(())

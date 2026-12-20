@@ -849,3 +849,116 @@ fn tightening_rejection_limit_after_another_breach_expires_only_affected_decisio
     configure(1);
     gate.clear_at(Some(S), fresh).unwrap();
 }
+
+fn rejection_limit(n: u32) -> RiskLimitUpdate {
+    RiskLimitUpdate {
+        max_consecutive_rejections: Some(n),
+        ..intent()
+    }
+}
+
+#[test]
+fn mixed_rejection_limit_only_vetoes_a_new_crossing() {
+    let gate = VeloRiskGuard::in_memory();
+    gate.on_equity_at(100.into(), 1);
+    let resume = |update| {
+        let apply = gate
+            .clone()
+            .prepare_configuration(update, Some(false))
+            .unwrap();
+        apply()
+    };
+    // A first limit without a streak is a valid mixed edit.
+    resume(rejection_limit(2)).unwrap();
+    gate.admit(&[order("one"), order("two")]).unwrap();
+    gate.on_order_rejected(&ClientOrderId::from("one"));
+    let before = gate.resume_epoch_for(Some(S)).unwrap();
+    let unchanged = gate.config();
+    let sibling = RiskLimitUpdate {
+        strategy: Some("OTHER-2".into()),
+        ..rejection_limit(1)
+    };
+    resume(sibling).unwrap();
+    assert_eq!(gate.status().per_strategy[S].consecutive_rejections, 1);
+    let combined = RiskLimitUpdate {
+        max_daily_loss: Some(7.into()),
+        max_open_orders: Some(11),
+        ..rejection_limit(1)
+    };
+    assert_eq!(resume(combined).unwrap_err().code, "strategy_halted");
+    assert_eq!(gate.config().per_strategy[S], unchanged.per_strategy[S]);
+    assert!(before == gate.resume_epoch_for(Some(S)).unwrap());
+    assert!(!gate.status().per_strategy[S].paused);
+    // A standalone edit uses the live streak, while an explicit resume
+    // can acknowledge a threshold already reached under the active policy.
+    gate.configure(rejection_limit(1), None).unwrap();
+    assert!(before != gate.resume_epoch_for(Some(S)).unwrap());
+    assert!(gate.status().per_strategy[S].paused);
+    assert_eq!(gate.status().per_strategy[S].consecutive_rejections, 1);
+    resume(rejection_limit(1)).unwrap();
+    assert_eq!(gate.status().per_strategy[S].consecutive_rejections, 0);
+    gate.on_order_rejected(&ClientOrderId::from("two"));
+    assert!(gate.status().per_strategy[S].paused);
+    resume(intent()).unwrap();
+    assert_eq!(gate.status().per_strategy[S].consecutive_rejections, 0);
+    gate.admit(&[order("open")]).unwrap();
+}
+
+#[test]
+fn a_first_rejection_limit_respects_a_restored_streak() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(RiskConfigStore::new(dir.path().join("risk.json")));
+    let gate = VeloRiskGuard::with_store(store.clone(), None).unwrap();
+    gate.on_equity_at(100.into(), 1);
+    gate.configure(
+        RiskLimitUpdate {
+            max_daily_loss: Some(5.into()),
+            ..rejection_limit(2)
+        },
+        None,
+    )
+    .unwrap();
+    gate.admit(&[order("one")]).unwrap();
+    gate.on_order_rejected(&ClientOrderId::from("one"));
+    gate.flush_risk_state().unwrap();
+    // The environment policy can differ from this wallet's last run.
+    let mut cfg = store.load().unwrap();
+    cfg.per_strategy
+        .get_mut(S)
+        .unwrap()
+        .max_consecutive_rejections = None;
+    store.save(&cfg).unwrap();
+    let restarted = VeloRiskGuard::with_store(store.clone(), None).unwrap();
+    restarted.on_equity_at(100.into(), 2);
+    let mixed = restarted
+        .clone()
+        .prepare_configuration(rejection_limit(1), Some(false))
+        .unwrap();
+    assert_eq!(mixed().unwrap_err().code, "strategy_halted");
+    assert_eq!(store.load().unwrap(), cfg);
+    assert_eq!(restarted.status().per_strategy[S].consecutive_rejections, 1);
+    assert!(!restarted.status().per_strategy[S].paused);
+    restarted.set_strategy_paused(S, false).unwrap();
+    assert_eq!(restarted.status().per_strategy[S].consecutive_rejections, 0);
+}
+
+#[test]
+fn pending_global_resume_does_not_hide_a_dirty_circuit_on_clear_failure() {
+    for target in [Some(S), None] {
+        let (dir, gate) = fixture();
+        let pending = gate.prepare_resume(gate.resume_epoch().unwrap()).unwrap();
+        gate.on_order_rejected(&ClientOrderId::from("before"));
+        let epoch = gate.resume_epoch_for(target).unwrap();
+        assert_eq!(
+            gate.clear_at(target, epoch).unwrap_err().code,
+            "resume_pending"
+        );
+        let cp = RiskConfigStore::new(dir.path().join("risk.json"))
+            .load_checkpoint()
+            .unwrap()
+            .unwrap();
+        assert_eq!(cp.per_strategy[S].consecutive_rejections, 1);
+        assert!(cp.per_strategy[S].breach.is_some());
+        drop(pending);
+    }
+}
