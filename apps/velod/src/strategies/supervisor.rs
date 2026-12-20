@@ -22,11 +22,12 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io,
     path::{Path, PathBuf},
-    rc::Rc,
+    rc::{Rc, Weak},
     sync::Arc,
 };
 use tokio::{
     sync::{mpsc, oneshot, watch},
+    task::JoinHandle,
     time::timeout,
 };
 use velo_command::{
@@ -48,6 +49,33 @@ use velod::{bridge::BridgeTelemetry, paper_sim::parse_candle_bar_type_with_sourc
 pub struct VeloStrategySupervisor {
     pub(super) backend: SupervisorBackend,
     pub(super) runs: Rc<RefCell<RunRegistry>>,
+}
+
+// IPC and the node share a deadline which can expire before our own timeout.
+// Dropping a bare JoinHandle would leave an unsupervised callback running.
+struct ShutdownGuard<'a> {
+    runs: &'a Rc<RefCell<RunRegistry>>,
+    tasks: Vec<(JoinHandle<()>, Weak<RunTask>)>,
+}
+
+impl Drop for ShutdownGuard<'_> {
+    fn drop(&mut self) {
+        for (handle, task) in &self.tasks {
+            if handle.is_finished() {
+                continue;
+            }
+            // abort() only schedules a drop. Complete the fence, cancellation
+            // and all accepted Stop replies synchronously on this LocalSet.
+            if let Some(task) = task.upgrade() {
+                let result = task.finish_interruption(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Strategy shutdown timed out or was cancelled",
+                ));
+                finish_run(Rc::downgrade(self.runs), &task, result);
+            }
+            handle.abort();
+        }
+    }
 }
 
 impl VeloStrategySupervisor {
@@ -76,37 +104,24 @@ impl VeloStrategySupervisor {
             runs.closing = true;
             std::mem::take(&mut runs.entries)
         };
-        let mut supervisors = Vec::new();
+        let mut guard = ShutdownGuard {
+            runs: &self.runs,
+            tasks: Vec::new(),
+        };
         for mut run in entries {
             if let Some(tx) = run.shutdown.take() {
                 let _ = tx.send(());
             }
             if let Some(h) = run.supervisor.take() {
-                supervisors.push((h, run.task));
+                guard.tasks.push((h, run.task));
             }
         }
-        if timeout(
+        let _ = timeout(
             wait,
-            join_all(supervisors.iter_mut().map(|(handle, _)| handle)),
+            join_all(guard.tasks.iter_mut().map(|(handle, _)| handle)),
         )
-        .await
-        .is_err()
-        {
-            for (handle, task) in supervisors {
-                if !handle.is_finished() {
-                    // abort() schedules a drop. Fence and sweep on this poll,
-                    // before the account and history can shut down.
-                    if let Some(task) = task.upgrade() {
-                        let failure = task.finalize_fault(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "Strategy shutdown timed out",
-                        ));
-                        finish_run(Rc::downgrade(&self.runs), &task, Err(failure));
-                    }
-                    handle.abort();
-                }
-            }
-        }
+        .await;
+        drop(guard);
         let history = self.runs.borrow_mut().history.take();
         if let Some(history) = history {
             history.close().await;
@@ -534,6 +549,7 @@ impl VeloStrategySupervisor {
                 let task = Rc::new(RunTask {
                     run,
                     status: status_tx,
+                    commands: RefCell::new(cmd_rx),
                     stop_replies: Default::default(),
                     live: Default::default(),
                 });
@@ -551,7 +567,6 @@ impl VeloStrategySupervisor {
                         sup_telemetry.clone(),
                         Arc::clone(&sup_counters),
                         pre_handshake,
-                        cmd_rx,
                         shutdown_rx,
                     )
                     .await;
@@ -646,7 +661,9 @@ impl VeloStrategySupervisor {
     }
 }
 
-fn finish_run(runs: std::rc::Weak<RefCell<RunRegistry>>, task: &RunTask, outcome: io::Result<()>) {
+fn finish_run(runs: Weak<RefCell<RunRegistry>>, task: &RunTask, outcome: io::Result<()>) {
+    // Also covers early startup returns, emergency wake and forced abort.
+    task.close_controls();
     let (run, status) = (&task.run, &task.status);
     let started = run.started;
     let response = match outcome {

@@ -521,7 +521,10 @@ impl AsyncHost {
         let (stop_trades, stop_logs) = self.callback(StepRequest::Stop).await?;
         logs.extend(stop_logs);
         let denials = self.dispatch_trades(&stop_trades);
-        let (_, finish_logs) = self.callback(StepRequest::FinishStop).await?;
+        let (_, finish_logs) = self
+            .callback(StepRequest::FinishStop)
+            .await
+            .map_err(|e| io::Error::new(e.kind(), format!("Strategy FinishStop failed: {e}")))?;
         logs.extend(finish_logs);
         timeout(CALLBACK_TIMEOUT, &mut self.driver.exit)
             .await

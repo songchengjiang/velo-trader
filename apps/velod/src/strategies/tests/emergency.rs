@@ -70,33 +70,48 @@ async fn emergency_freeze_fences_starts_before_the_registry_has_a_status() {
 
 #[tokio::test]
 async fn emergency_cancel_interrupts_an_active_isolate_before_its_watchdog_timeout() {
+    check_driver_interruption(false).await;
+}
+
+#[tokio::test]
+async fn emergency_during_on_stop_interrupts_v8_and_observes_worker_exit() {
+    check_driver_interruption(true).await;
+}
+
+fn driver_start() -> StepRequest {
+    StepRequest::Start {
+        session: Session::all("BTC-USD-PERP.HYPERLIQUID".into()),
+        market: Box::default(),
+        bar_type: None,
+        indicator_bars: BTreeMap::new(),
+        bar_type_table: vec![],
+        initial_params: BTreeMap::new(),
+    }
+}
+
+async fn check_driver_interruption(stopping: bool) {
     let supervisor = VeloStrategySupervisor::new(SupervisorBackend::OfflinePaperFixture);
     let run = supervisor.runs.borrow_mut().register().unwrap();
     let file = tempfile::Builder::new().suffix(".ts").tempfile().unwrap();
     std::fs::write(
         file.path(),
-        "export default { on_start(ctx) { ctx.query.risk(); while(true) {} } };",
+        "export default { HOOK(ctx) { ctx.query.risk(); while(true) {} } };"
+            .replace("HOOK", if stopping { "on_stop" } else { "on_start" }),
     )
     .unwrap();
     let mut driver = spawn_strategy_for_run(file.path(), None, 8, &run.id, run.stop.clone())
         .await
         .unwrap()
         .driver;
-    driver
-        .send(
-            StepRequest::Start {
-                session: Session::all("BTC-USD-PERP.HYPERLIQUID".into()),
-                market: Box::default(),
-                bar_type: None,
-                indicator_bars: BTreeMap::new(),
-                bar_type_table: vec![],
-                initial_params: BTreeMap::new(),
-            },
-            run.generation,
-            1,
-        )
-        .unwrap();
-    // The query is a barrier proving that on_start has entered V8.
+    driver.send(driver_start(), run.generation, 1).unwrap();
+    if stopping {
+        assert!(matches!(
+            driver.receive().await.unwrap(),
+            StepReply::StepDone { .. }
+        ));
+        driver.send(StepRequest::Stop, run.generation, 1).unwrap();
+    }
+    // The query is a barrier proving that the selected callback has entered V8.
     let StepReply::Query { id, .. } = driver.receive().await.unwrap() else {
         panic!("expected risk query")
     };
@@ -128,7 +143,48 @@ async fn emergency_cancel_interrupts_an_active_isolate_before_its_watchdog_timeo
         matches!(&reply, StepReply::Failed { message } if message.contains("cancelled")),
         "{reply:?}"
     );
-    driver.exit.await.unwrap().unwrap();
+    timeout(Duration::from_secs(3), driver.exit)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn worker_exit_error_after_finish_stop_reaches_the_host_caller() {
+    use crate::strategies::async_host::AsyncHost;
+    use nautilus_model::instruments::InstrumentAny;
+    let supervisor = VeloStrategySupervisor::new(SupervisorBackend::OfflinePaperFixture);
+    let run = supervisor.runs.borrow_mut().register().unwrap();
+    let file = tempfile::Builder::new().suffix(".ts").tempfile().unwrap();
+    std::fs::write(
+        file.path(),
+        "export default { on_stop(ctx) {ctx.log('completed')} };",
+    )
+    .unwrap();
+    let ready = spawn_strategy_for_run(file.path(), None, 8, &run.id, run.stop.clone())
+        .await
+        .unwrap();
+    let mut host = AsyncHost::from_handshake(
+        ready,
+        run.strategy_id(),
+        vec![InstrumentAny::CryptoPerpetual(
+            crate::command::instrument().unwrap(),
+        )],
+        supervisor.backend.clone(),
+        run.generation,
+        run.gate.clone(),
+        Default::default(),
+    );
+    host.callback(driver_start()).await.unwrap();
+    // Keep the real callback protocol. Replace only the final thread result.
+    let (tx, exit) = tokio::sync::oneshot::channel();
+    let real_exit = std::mem::replace(&mut host.driver.exit, exit);
+    tx.send(Err("injected abnormal exit".to_owned())).unwrap();
+    let (logs, result) = host.stop().await;
+    assert_eq!(logs, ["completed"]);
+    assert_eq!(result.unwrap_err().to_string(), "injected abnormal exit");
+    timeout(WAIT, real_exit).await.unwrap().unwrap().unwrap();
 }
 
 // Real WebSocket framing with a deliberately small in-memory transport. The
@@ -328,24 +384,28 @@ impl StopFixture {
         );
     }
 
-    // Only on_stop calls ctx.query.risk(). This proves the callback has actually
+    // A risk query proves that the intentionally wedged callback has actually
     // entered V8 before the competing operation is allowed to run.
-    async fn during_stop(&self, interrupt: impl AsyncFnOnce()) -> CommandError {
+    async fn wait_for_query(&self) {
         let telemetry = self.supervisor.runs.borrow().entries[0]
             .telemetry
             .clone()
             .unwrap();
+        while telemetry.metrics.snapshot().latency["cold_query"].count == 0 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    async fn during_stop(&self, interrupt: impl AsyncFnOnce()) -> CommandError {
         let (reply, ()) = tokio::join!(self.stop(), async {
-            while telemetry.metrics.snapshot().latency["cold_query"].count == 0 {
-                tokio::task::yield_now().await;
-            }
+            self.wait_for_query().await;
             interrupt().await;
         });
         reply.unwrap_err()
     }
 }
 
-fn with_stop_orders(on_stop: &str, exercise: impl AsyncFnOnce(StopFixture)) {
+fn with_paper_node(exercise: impl AsyncFnOnce(LiveNodeContext, QuoteTick) -> anyhow::Result<()>) {
     let _lock = LIVE_NODE_TEST_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -354,6 +414,38 @@ fn with_stop_orders(on_stop: &str, exercise: impl AsyncFnOnce(StopFixture)) {
         .build()
         .unwrap();
     tokio::task::LocalSet::new().block_on(&rt, async {
+        let host = LiveNodeHost::build_paper(
+            TraderId::from("TRADER-EMERGENCY"),
+            Venue::from("HYPERLIQUID"),
+            Money::from("100000 USDC"),
+            true,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        host.run_hosted(|ctx| async move {
+            ctx.wait_until_running(WAIT).await?;
+            let btc = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+            let quote = timeout(WAIT, async {
+                loop {
+                    if let Some(q) = ctx.node.cache.borrow().quote(&btc).copied() {
+                        break q;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await?;
+            timeout(WAIT, exercise(ctx, quote)).await??;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    });
+}
+
+fn with_stop_orders(on_stop: &str, exercise: impl AsyncFnOnce(StopFixture)) {
+    with_paper_node(async |ctx, quote| {
         let dir = tempfile::tempdir().unwrap();
         let scripts = dir.path().join("strategies");
         std::fs::create_dir(&scripts).unwrap();
@@ -378,83 +470,59 @@ fn with_stop_orders(on_stop: &str, exercise: impl AsyncFnOnce(StopFixture)) {
             source
                 .replace(
                     "ON_QUOTE",
-                    "if (Number(q.bid_price) === 49998) throw Error('cross quote');",
+                    "if (Number(q.bid_price) === 49998) throw Error('cross quote');
+                     if (Number(q.bid_price) === 49997) { ctx.query.risk(); while (true) {} }",
                 )
                 .replace("ON_STOP", on_stop),
         )
         .unwrap();
-        let host = LiveNodeHost::build_paper(
-            TraderId::from("TRADER-EMERGENCY"),
-            Venue::from("HYPERLIQUID"),
-            Money::from("100000 USDC"),
-            true,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
-        host.run_hosted(|ctx| async move {
-            ctx.wait_until_running(WAIT).await?;
-            let btc = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
-            let quote = timeout(WAIT, async {
-                loop {
-                    if let Some(q) = ctx.node.cache.borrow().quote(&btc).copied() {
-                        break q;
-                    }
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await?;
-            let supervisor = Rc::new(VeloStrategySupervisor::new(SupervisorBackend::Live {
-                environment: Environment::Paper,
-                state: new_shared_live_state(ctx.clone(), true, None),
-            }));
-            ctx.register_emergency_participant(
-                Rc::downgrade(&supervisor) as std::rc::Weak<dyn EmergencyStopParticipant>
-            );
-            let launch = async |name: &str| {
-                supervisor
-                    .handle(&start(name), None, Some(dir.path()))
-                    .await
-                    .unwrap();
-                let mut state = supervisor.runs.borrow().entries[0].status.clone();
-                let ready = state
-                    .wait_for(|s| s.state != StrategyState::Starting)
-                    .await
-                    .unwrap();
-                assert_eq!(ready.state, StrategyState::Running, "{ready:?}");
-                let id = StrategyId::from(format!("VELO-STRAT-{}", ready.run_id).as_str());
-                drop(ready);
-                (id, state)
-            };
-            let (peer, peer_state) = timeout(WAIT, launch("peer")).await?;
-            let (target, state) = timeout(WAIT, launch("crossstop")).await?;
-            quote_burst(quote, 1).await;
-            let manual = Command::parse_repl("limit buy 0.01 48000").unwrap();
-            ctx.execute_manual_command(&manual, Some("BTC"))
+        let supervisor = Rc::new(VeloStrategySupervisor::new(SupervisorBackend::Live {
+            environment: Environment::Paper,
+            state: new_shared_live_state(ctx.clone(), true, None),
+        }));
+        ctx.register_emergency_participant(
+            Rc::downgrade(&supervisor) as std::rc::Weak<dyn EmergencyStopParticipant>
+        );
+        let launch = async |name: &str| {
+            supervisor
+                .handle(&start(name), None, Some(dir.path()))
                 .await
                 .unwrap();
-            let fixture = StopFixture {
-                ctx,
-                supervisor: supervisor.clone(),
-                quote,
-                target,
-                peer,
-                state,
-                peer_state,
-            };
-            timeout(WAIT, async {
-                while fixture.owners() != fixture.expected(true) {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await?;
-            timeout(WAIT, exercise(fixture)).await?;
-            supervisor.shutdown().await;
-            Ok(())
+            let mut state = supervisor.runs.borrow().entries[0].status.clone();
+            let ready = state
+                .wait_for(|s| s.state != StrategyState::Starting)
+                .await
+                .unwrap();
+            assert_eq!(ready.state, StrategyState::Running, "{ready:?}");
+            let id = StrategyId::from(format!("VELO-STRAT-{}", ready.run_id).as_str());
+            drop(ready);
+            (id, state)
+        };
+        let (peer, peer_state) = timeout(WAIT, launch("peer")).await?;
+        let (target, state) = timeout(WAIT, launch("crossstop")).await?;
+        quote_burst(quote, 1).await;
+        let manual = Command::parse_repl("limit buy 0.01 48000").unwrap();
+        ctx.execute_manual_command(&manual, Some("BTC"))
+            .await
+            .unwrap();
+        let fixture = StopFixture {
+            ctx,
+            supervisor: supervisor.clone(),
+            quote,
+            target,
+            peer,
+            state,
+            peer_state,
+        };
+        timeout(WAIT, async {
+            while fixture.owners() != fixture.expected(true) {
+                tokio::task::yield_now().await;
+            }
         })
-        .await
-        .unwrap();
+        .await?;
+        timeout(WAIT, exercise(fixture)).await?;
+        supervisor.shutdown().await;
+        Ok(())
     });
 }
 
@@ -488,6 +556,51 @@ fn cross_stop_timeout() {
         );
         f.assert_cleaned().await;
     });
+}
+
+#[test]
+fn finish_stop_delivery_failure_sweeps_after_a_successful_on_stop() {
+    use nautilus_common::{
+        messages::execution::TradingCommand,
+        msgbus::{self, MessagingSwitchboard, TypedIntoHandler},
+        runner::{TradingCommandMessage, get_trading_cmd_sender},
+    };
+    with_stop_orders(
+        "ctx.trade.cancelAll(); ctx.log('on_stop completed');",
+        async |f| {
+            let task = f.supervisor.runs.borrow().entries[0]
+                .task
+                .upgrade()
+                .unwrap();
+            let stop = task.run.stop.clone();
+            let owner = f.target;
+            // on_stop has returned when its cancel is dispatched. Lose that
+            // request and close the driver just before the FinishStop send.
+            msgbus::register_trading_command_endpoint(
+                MessagingSwitchboard::exec_engine_queue_execute(),
+                TypedIntoHandler::from(move |cmd: TradingCommand| {
+                    assert_eq!(cmd.strategy_id(), Some(owner));
+                    if matches!(cmd, TradingCommand::CancelOrders(_)) {
+                        stop.store(true, Ordering::Release);
+                        return;
+                    }
+                    assert!(matches!(cmd, TradingCommand::CancelOrder(_)));
+                    get_trading_cmd_sender().execute(TradingCommandMessage::new(
+                        MessagingSwitchboard::exec_engine_execute(),
+                        cmd,
+                    ));
+                }),
+            );
+            let err = f.stop().await.unwrap_err();
+            assert_eq!(f.state.borrow().recent_logs, ["on_stop completed"]);
+            let cause = f.assert_fault(Some(err));
+            assert!(
+                cause.contains("FinishStop failed: Strategy thread exited"),
+                "{cause}"
+            );
+            f.assert_cleaned().await;
+        },
+    );
 }
 
 #[test]
@@ -533,7 +646,9 @@ fn shutdown_deadline_fences_sweeps_and_replies_before_abort() {
             .unwrap();
         let err = f
             .during_stop(async || {
-                f.supervisor.shutdown_with_timeout(Duration::ZERO).await;
+                f.supervisor
+                    .shutdown_with_timeout(Duration::from_millis(40))
+                    .await;
                 assert!(task.run.stop.load(Ordering::Acquire));
                 assert_eq!(
                     task.run.gate.load(Ordering::Acquire),
@@ -593,16 +708,38 @@ fn queued_stop_receives_the_fault_if_the_mailbox_wins_the_race() {
 #[test]
 fn nuke_preempts_an_in_progress_stop() {
     with_stop_orders(STOP_HANG, async |f| {
+        let task = f.supervisor.runs.borrow().entries[0]
+            .task
+            .upgrade()
+            .unwrap();
+        let (reply, report) = tokio::join!(f.stop(), async {
+            f.wait_for_query().await;
+            execute_kill_switch(&f.ctx, None, true).await.unwrap()
+        });
+        assert_eq!(report.state, NukeTaskState::CompletedLatched, "{report:?}");
+        assert_eq!(report.frozen_participants[0].frozen_count, 2);
+        assert_eq!(reply.unwrap()[0].state, StrategyState::Stopped);
+        assert!(task.run.stop.load(Ordering::Acquire));
+        assert!(f.owners().is_empty());
+        assert_eq!(f.ctx.recovery_status().unverified_fault_orders, 0);
+    });
+}
+
+#[test]
+fn emergency_wake_does_not_mask_a_prior_independent_revocation() {
+    with_stop_orders(STOP_HANG, async |f| {
+        let task = f.supervisor.runs.borrow().entries[0]
+            .task
+            .upgrade()
+            .unwrap();
         let err = f
             .during_stop(async || {
-                let report = execute_kill_switch(&f.ctx, None, true).await.unwrap();
-                assert_eq!(report.state, NukeTaskState::CompletedLatched, "{report:?}");
-                assert_eq!(report.frozen_participants[0].frozen_count, 2);
+                task.run.gate.fetch_add(1, Ordering::AcqRel);
+                f.supervisor.freeze_and_cancel_pending().await;
             })
             .await;
-        assert_eq!(err.code, "strategy_stop_failed");
-        assert!(err.message.contains("stop interrupted"), "{err:?}");
-        assert!(f.owners().is_empty());
+        f.assert_fault(Some(err));
+        f.assert_cleaned().await;
     });
 }
 
@@ -711,5 +848,305 @@ fn stop_rejection_retries_and_reconciliation_rescans_before_id_reuse() {
         let _ = task.finalize_fault(std::io::Error::other("late fault"));
         f.ctx.remove_strategy(&f.target).unwrap();
         assert!(cancels.try_recv().is_err());
+    });
+}
+
+#[test]
+fn eth_nuke_on_a_second_connection_does_not_cancel_btc_during_stop() {
+    use crate::{
+        local::{self, LocalBackend},
+        reporting::Reporter,
+    };
+    use nautilus_common::{
+        messages::execution::TradingCommand,
+        msgbus::{self, MessagingSwitchboard, TypedIntoHandler},
+        runner::{TradingCommandMessage, get_trading_cmd_sender},
+    };
+    use velo_command::{
+        ipc::{Endpoint, LocalClient, LocalListener, connect, read_frame, write_frame},
+        protocol::{DaemonInfo, ExchangeResult, IpcRequest, Reply, Request},
+    };
+
+    fn request(text: &str) -> IpcRequest {
+        IpcRequest::Command(Request {
+            command: Command::parse_repl(text).unwrap(),
+            instrument: None,
+            workdir: None,
+        })
+    }
+    async fn exchange(client: &mut LocalClient, req: &IpcRequest) -> ExchangeResult {
+        write_frame(client, req).await.unwrap();
+        match read_frame::<_, Reply>(client).await.unwrap().unwrap() {
+            Reply::CommandResult { result, .. } => result.exchange.unwrap(),
+            other => panic!("{other:?}"),
+        }
+    }
+    async fn status(client: &mut LocalClient) -> StrategyStatus {
+        let ExchangeResult::StrategyRuns(mut runs) =
+            exchange(client, &request("strat status scoped")).await
+        else {
+            panic!("expected status")
+        };
+        runs.remove(0)
+    }
+
+    with_paper_node(async |ctx, quote| {
+        let dir = tempfile::tempdir()?;
+        std::fs::create_dir(dir.path().join("strategies"))?;
+        std::fs::write(
+            dir.path().join("strategies/scoped.ts"),
+            r#"
+            let placed = false;
+            export default {
+                on_quote(ctx) {
+                    if (placed) return;
+                    placed = true;
+                    ctx.trade.limit({side:'BUY', price:'49000', amount:'0.01', tif:'gtc'});
+                },
+                on_stop(ctx) { ctx.query.risk(); while(true) {} }
+            };
+        "#,
+        )?;
+        let environment = Environment::Paper;
+        let endpoint =
+            Endpoint::with_namespace(environment, &format!("scoped-stop-{}", std::process::id()))?;
+        let mut listener = LocalListener::bind(&endpoint)?;
+        let reporter = Reporter::start()?;
+        let info: DaemonInfo = serde_json::from_value(serde_json::json!({
+            "pid": std::process::id(), "environment": environment, "execute_enabled": true,
+            "offline": false, "book_feed": "l2Book"
+        }))?;
+        let (done, shutdown) = tokio::sync::oneshot::channel();
+        let server = local::run(
+            &mut listener,
+            environment,
+            async {
+                shutdown.await.unwrap();
+                Ok(())
+            },
+            LocalBackend::Live {
+                state: new_shared_live_state(ctx.clone(), true, None),
+            },
+            reporter.sender(),
+            info,
+        );
+        let clients = async {
+            let mut a = connect(&endpoint).await.unwrap();
+            let mut b = connect(&endpoint).await.unwrap();
+            let IpcRequest::Command(mut launch) = request("strat start scoped -s BTC") else {
+                unreachable!()
+            };
+            launch.workdir = Some(dir.path().to_owned());
+            exchange(&mut a, &IpcRequest::Command(launch)).await;
+            while status(&mut b).await.state == StrategyState::Starting {}
+            publish_quote(get_quotes_topic(quote.instrument_id), &quote);
+            let eth = InstrumentId::from("ETH-USD-PERP.HYPERLIQUID");
+            while ctx.node.cache.borrow().quote(&eth).is_none() {
+                tokio::task::yield_now().await;
+            }
+            exchange(&mut b, &request("limit buy 0.01 2800 -s ETH")).await;
+            let open = |id| {
+                ctx.node
+                    .cache
+                    .borrow()
+                    .orders_open(None, Some(&id), None, None, None)
+                    .into_iter()
+                    .map(|o| o.client_order_id())
+                    .collect::<Vec<_>>()
+            };
+            let btc = quote.instrument_id;
+            while open(btc).len() != 1 || open(eth).len() != 1 {
+                tokio::task::yield_now().await;
+            }
+            let original = open(btc);
+            // Record the actual cancel commands at the queue boundary, then
+            // forward them to the real Paper node with its usual deferred sender.
+            let commands = Rc::new(std::cell::RefCell::new(Vec::new()));
+            let sent = commands.clone();
+            msgbus::register_trading_command_endpoint(
+                MessagingSwitchboard::exec_engine_queue_execute(),
+                TypedIntoHandler::from(move |cmd: TradingCommand| {
+                    if matches!(
+                        &cmd,
+                        TradingCommand::CancelOrder(_)
+                            | TradingCommand::CancelOrders(_)
+                            | TradingCommand::CancelAllOrders(_)
+                    ) {
+                        sent.borrow_mut().push(cmd.instrument_id());
+                    }
+                    get_trading_cmd_sender().execute(TradingCommandMessage::new(
+                        MessagingSwitchboard::exec_engine_execute(),
+                        cmd,
+                    ));
+                }),
+            );
+            write_frame(&mut a, &request("strat stop scoped"))
+                .await
+                .unwrap();
+            // No callback other than on_stop queries. The Stop request on A is
+            // still outstanding when B observes the query and starts the nuke.
+            while status(&mut b).await.metrics.unwrap().latency["cold_query"].count == 0 {}
+            let ExchangeResult::Nuke(report) = exchange(&mut b, &request("nuke -s ETH")).await
+            else {
+                panic!("expected nuke report")
+            };
+            let stop = read_frame::<_, Reply>(&mut a).await.unwrap().unwrap();
+            assert_eq!(report.state, NukeTaskState::CompletedLatched, "{report:?}");
+            assert_eq!(report.instrument_scope, Some(eth.to_string()));
+            assert_eq!(report.canceled_orders.len(), 1);
+            assert!(open(eth).is_empty());
+            assert_eq!(
+                *commands.borrow(),
+                [eth],
+                "BTC orders {:?} -> {:?}, stop {stop:?}",
+                original,
+                open(btc)
+            );
+            assert_eq!(open(btc), original);
+            assert_eq!(ctx.recovery_status().unverified_fault_orders, 0);
+            let Reply::CommandResult { result, .. } = stop else {
+                panic!("{stop:?}")
+            };
+            assert!(
+                matches!(result.exchange, Some(ExchangeResult::StrategyRuns(runs)) if runs[0].state == StrategyState::Stopped)
+            );
+            done.send(()).unwrap();
+        };
+        let (result, ()) = tokio::join!(server, clients);
+        result?;
+        reporter.finish(true)?;
+        Ok(())
+    });
+}
+
+async fn two_queued_stops(
+    supervisor: &VeloStrategySupervisor,
+    target: String,
+    interrupt: impl AsyncFnOnce(),
+) -> Result<StrategyStatus, CommandError> {
+    let cmd = StratCmd::Stop { target };
+    let mut first = std::pin::pin!(supervisor.handle(&cmd, None, None));
+    let mut second = std::pin::pin!(supervisor.handle(&cmd, None, None));
+    assert!(futures_util::poll!(&mut first).is_pending());
+    assert!(futures_util::poll!(&mut second).is_pending());
+    assert_eq!(supervisor.runs.borrow().entries[0].commands.capacity(), 6);
+    interrupt().await;
+    let (a, b) = tokio::join!(first, second);
+    assert_eq!(a, b);
+    a.map(|mut statuses| statuses.remove(0))
+}
+
+#[tokio::test]
+async fn both_stops_queued_before_startup_get_the_same_terminal_status() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir(dir.path().join("strategies")).unwrap();
+            std::fs::write(dir.path().join("strategies/early.ts"), "while (true) {}").unwrap();
+            let supervisor = VeloStrategySupervisor::new(SupervisorBackend::OfflinePaperFixture);
+            let initial = supervisor
+                .handle(&start("early"), None, Some(dir.path()))
+                .await
+                .unwrap()
+                .remove(0);
+            assert_eq!(initial.state, StrategyState::Starting);
+            let status = two_queued_stops(&supervisor, initial.run_id, async || {})
+                .await
+                .unwrap();
+            assert_eq!(status.state, StrategyState::Stopped);
+            assert!(supervisor.runs.borrow().entries.is_empty());
+        })
+        .await;
+}
+
+#[test]
+fn both_stops_queued_before_emergency_wake_get_stopped() {
+    with_stop_orders("", async |f| {
+        let target = f.state.borrow().run_id.clone();
+        let status = two_queued_stops(&f.supervisor, target, async || {
+            f.supervisor.freeze_and_cancel_pending().await;
+        })
+        .await
+        .unwrap();
+        assert_eq!(status.state, StrategyState::Stopped);
+        assert_eq!(f.owners(), f.expected(true));
+        assert_eq!(f.ctx.recovery_status().unverified_fault_orders, 0);
+    });
+}
+
+#[test]
+fn both_stops_waiting_behind_a_callback_get_the_shutdown_failure() {
+    with_stop_orders("", async |f| {
+        let target = f.state.borrow().run_id.clone();
+        let tick = QuoteTick {
+            bid_price: Price::from("49997.0"),
+            ..f.quote
+        };
+        publish_quote(get_quotes_topic(tick.instrument_id), &tick);
+        f.wait_for_query().await;
+        let err = two_queued_stops(&f.supervisor, target, async || {
+            f.supervisor
+                .shutdown_with_timeout(Duration::from_millis(50))
+                .await;
+        })
+        .await
+        .unwrap_err();
+        assert!(f.assert_fault(Some(err)).contains("shutdown timed out"));
+        f.assert_cleaned().await;
+    });
+}
+
+#[test]
+fn cancelled_outer_drain_finalizes_an_in_flight_stop_before_returning() {
+    with_stop_orders(STOP_HANG, async |f| {
+        let task = f.supervisor.runs.borrow().entries[0]
+            .task
+            .upgrade()
+            .unwrap();
+        let err = f
+            .during_stop(async || {
+                let gate = f.ctx.risk_gate();
+                gate.begin_live_drain();
+                // Model a nearly spent shared IPC budget while shutdown itself
+                // is still waiting inside its original 31 s timeout.
+                let deadline = gate
+                    .live_drain_deadline()
+                    .min(tokio::time::Instant::now() + Duration::from_millis(50));
+                let drain = tokio::time::timeout_at(deadline, f.supervisor.shutdown()).await;
+                assert!(drain.is_err());
+                assert_eq!(f.state.borrow().state, StrategyState::Faulted);
+                assert_eq!(
+                    task.run.gate.load(Ordering::Acquire),
+                    task.run.generation + 1
+                );
+                assert!(task.run.stop.load(Ordering::Acquire));
+                assert!(task.live.borrow().is_none());
+                assert!(f.supervisor.runs.borrow().entries.is_empty());
+            })
+            .await;
+        let cause = f.assert_fault(Some(err));
+        assert!(cause.contains("shutdown"), "{cause}");
+        f.supervisor.shutdown().await;
+        assert_eq!(f.state.borrow().last_error.as_ref(), Some(&cause));
+        f.assert_cleaned().await;
+        assert_eq!(f.peer_state.borrow().state, StrategyState::Stopped);
+        while std::sync::Arc::strong_count(&task.run.stop) > 1 {
+            tokio::task::yield_now().await;
+        }
+    });
+}
+
+#[test]
+fn late_stop_is_explicitly_rejected_after_the_queue_closes() {
+    with_stop_orders(STOP_HANG, async |f| {
+        let first = f
+            .during_stop(async || {
+                let late = f.stop().await.unwrap_err();
+                assert_eq!(late.code, "strategy_control_unavailable");
+                assert!(late.message.contains("not queued"), "{late:?}");
+            })
+            .await;
+        f.assert_fault(Some(first));
+        f.assert_cleaned().await;
     });
 }
