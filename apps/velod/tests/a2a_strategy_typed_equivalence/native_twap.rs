@@ -11,6 +11,8 @@ use velod::live_host::LiveNodeContext;
 
 #[derive(Default)]
 pub(super) struct MockPlans {
+    pub history_field: Option<(&'static str, Value)>,
+    history_updates: std::collections::HashMap<u64, (&'static str, u64)>,
     pub history_row: Option<(usize, u64, &'static str)>,
     pub history_offset_ms: Option<u64>,
     pub start: Option<u64>,
@@ -44,7 +46,7 @@ pub(super) struct MockPlans {
 }
 
 pub(super) fn history(state: &MockLiveState, user: &Value) -> Value {
-    let plans = state.native_twap.lock().unwrap();
+    let plans = &mut *state.native_twap.lock().unwrap();
     let Some(start) = plans.start else {
         return json!([]);
     };
@@ -67,9 +69,22 @@ pub(super) fn history(state: &MockLiveState, user: &Value) -> Value {
                     .copied()
                     .or(plans.executed)
                     .unwrap_or("0");
-                let time = plans
-                    .history_offset_ms
-                    .map_or(start / 1000, |ms| start + ms);
+                // Default snapshots model successive updates. Reuse the time
+                // on replay, but give a changed cumulative its own event.
+                // Explicit offsets below can force ties or out-of-order reads.
+                let time = if let Some(ms) = plans.history_offset_ms {
+                    start + ms
+                } else {
+                    let (last, time) = plans
+                        .history_updates
+                        .entry(id)
+                        .or_insert((executed, start / 1000 * 1000));
+                    if *last != executed {
+                        *last = executed;
+                        *time += 1;
+                    }
+                    *time
+                };
                 let mut event = json!({
                     "twapId":id,"time":time,"status":{"status":status},
                     "state":{"user":user,"coin":"BTC","side":side,"sz":size,
@@ -81,6 +96,9 @@ pub(super) fn history(state: &MockLiveState, user: &Value) -> Value {
                 {
                     event["time"] = json!(start + ms);
                     event["state"]["executedSz"] = json!(qty);
+                }
+                if let Some((field, value)) = &plans.history_field {
+                    event["state"][*field] = value.clone();
                 }
                 if let Some(coin) = plans.coins.get(&id) {
                     event["state"]["coin"] = json!(coin);

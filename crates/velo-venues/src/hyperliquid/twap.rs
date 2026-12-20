@@ -2,7 +2,8 @@
 
 use std::{
     cmp::Reverse,
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
+    ops::Bound::{Excluded, Unbounded},
 };
 
 use nautilus_core::time::get_atomic_clock_realtime;
@@ -425,14 +426,13 @@ fn latest_twaps(response: Value, user: &str) -> VenueResult<Vec<VenueTwap>> {
     latest_twaps_observing(response, user, |_, _| {})
 }
 
-// Check every active/terminal pair in one pass. The latest timestamp and
-// highest cumulative fill can come from different rows, as can the earliest
-// terminal timestamp and lowest terminal fill.
+// Activation may precede termination at the same timestamp. Tied active
+// rows can have different fills, so keep both ends of each time bucket.
 #[derive(Default)]
 struct HistoryBounds {
     last_active: (u64, bool),
-    max_active_quantity: Decimal,
-    terminal: Option<(HyperliquidTwapStatus, u64, Decimal)>,
+    terminal: Option<(HyperliquidTwapStatus, u64)>,
+    fills: BTreeMap<(u64, bool), (Decimal, Decimal)>,
 }
 
 impl HistoryBounds {
@@ -445,18 +445,33 @@ impl HistoryBounds {
             self.last_active = self
                 .last_active
                 .max((time, status != HyperliquidTwapStatus::Activated));
-            self.max_active_quantity = self.max_active_quantity.max(qty);
         } else {
-            let (prior, first, least) = self.terminal.get_or_insert((status, time, qty));
+            let (prior, first) = self.terminal.get_or_insert((status, time));
             if *prior != status {
                 return true;
             }
             *first = (*first).min(time);
-            *least = (*least).min(qty);
         }
-        self.terminal.is_some_and(|(_, first, least)| {
-            self.last_active > (first, false) || self.max_active_quantity > least
-        })
+        // Until the first contradiction, adjacent buckets are ordered.
+        // Check both neighbours even when the incoming row will be discarded.
+        let key = (time, !row.is_active());
+        let (low, high) = self.fills.entry(key).or_insert((qty, qty));
+        *low = (*low).min(qty);
+        *high = (*high).max(qty);
+        (key.1 && low != high)
+            || self
+                .terminal
+                .is_some_and(|(_, first)| self.last_active > (first, false))
+            || self
+                .fills
+                .range(..key)
+                .next_back()
+                .is_some_and(|(_, &(_, max))| max > qty)
+            || self
+                .fills
+                .range((Excluded(key), Unbounded))
+                .next()
+                .is_some_and(|(_, &(min, _))| min < qty)
     }
 }
 
@@ -548,7 +563,11 @@ fn latest_twaps_with_evidence(
             }
             if bounds.observe(&next, event.status) {
                 conflicts.insert(id);
-                failure.get_or_insert("Contradictory TWAP terminal history for the same ID");
+                failure.get_or_insert(if bounds.terminal.is_some() {
+                    "Contradictory TWAP terminal history for the same ID"
+                } else {
+                    "Contradictory TWAP cumulative history for the same ID"
+                });
             }
             // An immediate cancellation can land in the same second as activation.
             let key = |t: &VenueTwap| (t.updated_at_ms, !t.is_active(), t.executed_quantity);
@@ -1134,7 +1153,7 @@ mod tests {
     }
 
     #[test]
-    fn discarded_history_preserves_all_candidates_without_changing_the_latest_row() {
+    fn discarded_history_keeps_all_candidates_and_reports_the_regression() {
         let older = history_event("activated", 1999, "0.001");
         let active = history_event("activated", 2000, "0");
         let unknown = history_event("unknown", 2000, "0");
@@ -1145,13 +1164,17 @@ mod tests {
         ] {
             for rows in [[a, b, c], [c, b, a]] {
                 let mut discarded = Vec::new();
-                let latest = latest_twaps_with_evidence(
+                let mut latest = Vec::new();
+                let result = latest_twaps_with_evidence(
                     json!(rows),
                     "0xabc",
                     |r| discarded.push(r.clone()),
-                    |_, _| panic!("no terminal in this history"),
-                )
-                .unwrap();
+                    |valid, conflicts| {
+                        assert_eq!(conflicts, &BTreeSet::from([42]));
+                        latest.extend_from_slice(valid);
+                    },
+                );
+                assert!(result.is_err());
                 assert_eq!(latest.len(), 1);
                 assert_eq!(latest[0].executed_quantity, Decimal::ZERO);
                 let first_tie = rows.iter().find(|r| **r != &older).unwrap();
@@ -1169,6 +1192,38 @@ mod tests {
     }
 
     #[test]
+    fn history_checks_interior_fills_in_every_response_order() {
+        for status in ["terminated", "finished", "activated", "unknown"] {
+            for (at, qty, valid) in [
+                (2010, "0", false),
+                (2000, "0", matches!(status, "activated" | "unknown")),
+                (2000, "0.001", true),
+                (1999, "0", true),
+                (2010, "0.002", true),
+            ] {
+                let a = history_event(status, 2000, "0.001");
+                let b = history_event(status, at, qty);
+                let c = history_event(status, 2020, "0.003");
+                for [x, y, z] in [[&a, &b, &c], [&b, &c, &a], [&c, &a, &b]] {
+                    for rows in [[x, y, z], [z, y, x]] {
+                        let mut ids = BTreeSet::new();
+                        let mut discarded = 0;
+                        let result = latest_twaps_with_evidence(
+                            json!(rows),
+                            "0xabc",
+                            |_| discarded += 1,
+                            |_, conflicts| ids.clone_from(conflicts),
+                        );
+                        assert_eq!(discarded, 2);
+                        assert_eq!(result.is_ok(), valid, "{rows:?}");
+                        assert_eq!(ids.contains(&42), !valid);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn terminal_history_rejects_contradictions_before_deduplication() {
         let end = history_event("terminated", 2000, "0.001");
         for (status, ms, executed) in [
@@ -1177,6 +1232,10 @@ mod tests {
             ("unknown", 2000, "0"),
             ("activated", 2000, "0.002"),
             ("activated", 1999, "0.002"),
+            ("terminated", 1999, "0.002"),
+            ("terminated", 2000, "0"),
+            ("terminated", 2000, "0.002"),
+            ("terminated", 2001, "0"),
             ("finished", 1999, "0.001"),
             ("error", 2000, "0.001"),
             ("stopped", 2001, "0.001"),
@@ -1223,7 +1282,7 @@ mod tests {
         let end = history_event("terminated", 2000, "0.001");
         for status in ["activated", "unknown"] {
             let old = history_event(status, 1999, "0.001");
-            let start = history_event("activated", 2000, "0");
+            let start = history_event("activated", 2000, "0.001");
             for rows in [[&old, &start, &end], [&end, &start, &old]] {
                 let result = latest_twaps(json!(rows), "0xabc").unwrap();
                 assert_eq!(result.len(), 1);

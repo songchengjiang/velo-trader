@@ -2954,6 +2954,7 @@ fn terminal_contradictions_latch_without_overwriting_progress() {
 #[test]
 fn terminal_replays_preserve_progress_and_allow_same_status_updates() {
     let mut end = terminal_at_2000();
+    end.updated_at_ms += 1;
     end.executed_quantity = Decimal::new(1, 3);
     for (status, time) in [
         ("activated", 1999),
@@ -2993,6 +2994,7 @@ fn separate_control_histories_would_conflict_on_one_plan() {
         ..active(42)
     };
     let filled = VenueTwap {
+        updated_at_ms: 2001,
         executed_quantity: unit,
         ..first.clone()
     };
@@ -3254,8 +3256,8 @@ fn parent_facts_are_order_independent_across_reads() {
         executed_quantity,
         ..terminal_at_2000()
     };
-    // The first end and the least filled end are different events. The
-    // greatest active quantity need not be the most recent active event.
+    // The first terminal constrains every replay, even if the latest
+    // terminal would cover it. Also check interior and equal-time drops.
     for (status, time, qty, conflict) in [
         ("unknown", 2000, Decimal::ZERO, true),
         ("activated", 2005, Decimal::ZERO, true),
@@ -3263,12 +3265,18 @@ fn parent_facts_are_order_independent_across_reads() {
         ("activated", 2000, unit, true),
         ("activated", 2000, Decimal::ZERO, false),
         ("unknown", 1999, Decimal::ZERO, false),
-        ("terminated", 1998, unit, false),
+        ("terminated", 1998, Decimal::ZERO, false),
+        ("terminated", 1998, unit, true),
+        ("terminated", 2000, unit, true),
+        ("terminated", 2005, unit * Decimal::TWO, true),
+        ("terminated", 2010, Decimal::ZERO, true),
+        ("terminated", 2011, Decimal::ZERO, true),
+        ("terminated", 2005, unit, false),
         ("stopped", 2011, Decimal::ZERO, true),
     ] {
         let facts = [
-            row("terminated", 2000, unit),
-            row("terminated", 2010, Decimal::ZERO),
+            row("terminated", 2000, Decimal::ZERO),
+            row("terminated", 2010, unit),
             row("activated", 1998, Decimal::ZERO),
             row(status, time, qty),
         ];
@@ -3294,6 +3302,82 @@ fn parent_facts_are_order_independent_across_reads() {
             }
         }
     }
+}
+
+#[test]
+fn parent_cumulatives_check_both_neighbours_across_reads() {
+    let unit = Decimal::new(1, 3);
+    for status in ["activated", "unknown", "terminated", "finished"] {
+        let event = |time, qty| VenueTwap {
+            status: status.into(),
+            updated_at_ms: time,
+            executed_quantity: qty,
+            ..active(42)
+        };
+        let latest = event(2030, unit * Decimal::TWO);
+        for (at, qty, conflict) in [
+            (2010, Decimal::ZERO, true),
+            (2000, Decimal::ZERO, !latest.is_active()),
+            (2000, unit, false),
+            (1999, Decimal::ZERO, false),
+        ] {
+            let facts = [event(2000, unit), event(at, qty), latest.clone()];
+            for [i, j, k] in [[0, 1, 2], [1, 2, 0], [2, 0, 1]] {
+                for order in [[i, j, k], [k, j, i]] {
+                    let mut book = TwapBook::default();
+                    for index in order {
+                        book.observe(std::slice::from_ref(&facts[index]));
+                    }
+                    book.observe(std::slice::from_ref(&latest));
+                    assert_eq!(
+                        book.invalid_window,
+                        conflict.then_some(42),
+                        "{facts:?} {order:?}"
+                    );
+                    assert_eq!(book.conflicts.contains(&42), conflict);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn acknowledged_hold_checks_identity_before_insertion_and_after_an_inflight_read() {
+    with_book(async |ctx, id| {
+        let mut wrong = terminal_at_2000();
+        wrong.coin = "ETH".into();
+        // A matching ID can be observed while the local ACK is in flight.
+        ctx.record_twap_evidence(std::slice::from_ref(&wrong));
+        ctx.execution
+            .twaps
+            .borrow_mut()
+            .live
+            .insert(42, pending(id).hold);
+        let obs = ctx.twap_observation();
+        for scope in [None, Some(id)] {
+            assert!(
+                ctx.verify_nuke_twaps(&HashMap::new(), scope, obs)
+                    .unwrap_err()
+                    .contains("Conflicting TWAP identity 42")
+            );
+        }
+
+        let mut book = TwapBook::default();
+        for key in [42, 43] {
+            book.live.insert(key, pending(id).hold);
+            wrong.twap_id = key;
+            book.observe(std::slice::from_ref(&wrong));
+            assert!(!book.progress.contains_key(&key));
+            for _ in 0..2 {
+                book.observe(&[VenueTwap {
+                    twap_id: key,
+                    ..terminal_at_2000()
+                }]);
+                assert!(book.conflicts.contains(&key));
+                assert!(book.progress[&key].contradictory);
+            }
+        }
+    });
 }
 
 #[test]
@@ -3353,6 +3437,7 @@ fn r4_pre_split_quantity() {
     let mut book = TwapBook::default();
     let mut end = terminal_at_2000();
     book.observe(std::slice::from_ref(&end));
+    end.updated_at_ms += 1;
     end.executed_quantity = Decimal::new(1, 3);
     book.observe(std::slice::from_ref(&end));
     let before = book.observation;
@@ -3385,6 +3470,7 @@ fn r4_shared_legal_variants() {
     for q in [Decimal::ZERO, Decimal::new(1, 3)] {
         let mut book = TwapBook::default();
         let end = VenueTwap {
+            updated_at_ms: 2001,
             executed_quantity: Decimal::new(1, 3),
             ..terminal_at_2000()
         };
@@ -3443,7 +3529,7 @@ fn r4_identity_and_ties() {
         book.observe(&[a.clone(), t.clone()]);
         let before = book.observation;
         for (key, i) in [(42, 0), (43, 1)] {
-            let saved = book.progress[&key].parents;
+            let saved = &book.progress[&key].parents;
             assert_eq!(saved.last_active, (2000, i == 1));
         }
         book.observe(&[VenueTwap {

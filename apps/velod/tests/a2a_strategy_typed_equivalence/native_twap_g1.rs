@@ -1539,6 +1539,8 @@ mod k2b {
                 if blocked {
                     let reason = if discovery {
                         "Contradictory TWAP terminal history"
+                    } else if statuses.len() > 1 && early.is_some_and(|(_, qty)| qty != "0") {
+                        "Contradictory TWAP cumulative history"
                     } else {
                         "Contradictory TWAP evidence for 42"
                     };
@@ -2238,8 +2240,8 @@ fn r3_slice_legal_replay_control() {
     r3_slice_window("activated", 2000, false);
 }
 
-// An active-only window is not itself contradictory. Its losing row can
-// nevertheless refute a later cancellation, even after a bad sibling.
+// An active-only drop fails at discovery. An otherwise valid losing
+// row can still refute a later cancellation, even after a bad sibling.
 fn active_before_cancel(
     status: &'static str,
     time: u64,
@@ -2259,11 +2261,11 @@ fn active_before_cancel(
                 let mut p = state.native_twap.lock().unwrap();
                 let mut rows = vec![(42, "activated"), (42, status)];
                 if malformed {
-                    rows.push((0, "terminated"));
+                    rows.insert(0, (0, "terminated"));
                 }
                 p.rows = Some(rows);
                 p.history_offset_ms = Some(2000);
-                p.history_row = Some((1, time, qty));
+                p.history_row = Some((1 + usize::from(malformed), time, qty));
                 p.rows_after_cancel = Some(vec![(42, "terminated")]);
             }
             if malformed {
@@ -2279,8 +2281,19 @@ fn active_before_cancel(
                 end_parent(&state, "0");
             }
             let first = manager.execute_nuke(true, true, None).await.unwrap();
-            assert_eq!(first.canceled_orders.len(), usize::from(!malformed));
-            if conflict && !malformed {
+            let drop = time < 2000 && qty != "0";
+            assert_eq!(
+                first.canceled_orders.len(),
+                usize::from(!malformed && !drop)
+            );
+            if drop && !malformed {
+                assert!(
+                    first
+                        .failure_reasons
+                        .iter()
+                        .any(|s| s.contains("Contradictory TWAP cumulative history"))
+                );
+            } else if conflict && !malformed {
                 assert_disputed_cancel(&first, 42);
             }
             assert!(first.latched && first.close_attempts.is_empty());
@@ -3470,4 +3483,264 @@ fn r6_identity_joint_bad() {
 #[test]
 fn r6_identity_plain_bad() {
     r6_isolate(false, false);
+}
+
+// R4: use the real zero-target sweep and account recovery for both scopes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Evidence {
+    Zero,
+    Side,
+    Amount,
+    Reduce,
+    Minutes,
+    Random,
+    DifferentShape,
+    OtherCoin,
+    DifferentStart,
+    KnownStart,
+    Drop,
+    Reversed,
+    SameTime,
+    Increase,
+    Known,
+    Duplicate,
+    Replay,
+    OlderHigher,
+    DiscardedHigher,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ReadAt {
+    Discovery,
+    Preflight,
+    Final,
+}
+
+fn set_evidence(p: &mut MockPlans, case: Evidence) {
+    use Evidence::*;
+    let start = p.start.unwrap();
+    p.rows = Some(vec![(42, "terminated")]);
+    p.history_offset_ms = Some(20);
+    p.history_field = None;
+    p.history_row = None;
+    p.executed = None;
+    p.reduction = false;
+    p.starts.insert(42, start);
+    match case {
+        Zero => {}
+        Side => p.history_field = Some(("side", json!("A"))),
+        Amount => p.history_field = Some(("sz", json!("0.003"))),
+        Reduce => p.history_field = Some(("reduceOnly", json!(true))),
+        Minutes => p.history_field = Some(("minutes", json!(10))),
+        Random => p.history_field = Some(("randomize", json!(true))),
+        DifferentShape => p.reduction = true,
+        OtherCoin => p.history_field = Some(("coin", json!("ETH"))),
+        DifferentStart | KnownStart => {
+            p.starts.insert(42, start + 1);
+        }
+        Known => p.executed = Some("0.001"),
+        Replay | OlderHigher => {
+            p.history_offset_ms = Some(10);
+            if case == OlderHigher {
+                p.executed = Some("0.001");
+            }
+        }
+        Drop | Reversed | SameTime | Increase | Duplicate | DiscardedHigher => {
+            p.rows = Some(vec![(42, "terminated"); 2]);
+            match case {
+                Drop | Reversed => {
+                    p.history_row = Some((usize::from(case == Reversed), 10, "0.001"))
+                }
+                SameTime => p.history_row = Some((1, 20, "0.001")),
+                Increase => {
+                    p.history_row = Some((1, 10, "0"));
+                    p.executed = Some("0.001");
+                }
+                DiscardedHigher => {
+                    // Both rows agree, but the losing row refutes the prior zero at +20.
+                    p.history_row = Some((1, 10, "0.001"));
+                    p.history_offset_ms = Some(30);
+                    p.executed = Some("0.001");
+                }
+                Duplicate => {}
+                _ => unreachable!(),
+            }
+        }
+    }
+}
+
+fn check_evidence(scoped: bool, at: ReadAt, case: Evidence) {
+    use Evidence::*;
+    run_isolated_local_test(move || async move {
+        let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
+        host.run_hosted(move |ctx| async move {
+            ready(&ctx).await;
+            let id = ctx.resolve_instrument("BTC").unwrap().id();
+            place(&ctx, &state, BUY).await;
+            if case == KnownStart {
+                ctx.reconcile_account_recovery().await.unwrap();
+            }
+            let manager = ctx.nuke_manager();
+            let sweep = manager.execute_nuke(!scoped, true, scoped.then_some(id));
+            *state.twap_reads.lock().unwrap() = Some(vec![]);
+            let report = if matches!(at, ReadAt::Discovery) {
+                set_evidence(&mut state.native_twap.lock().unwrap(), case);
+                sweep.await
+            } else {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let (resume, wait) = tokio::sync::oneshot::channel();
+                {
+                    let mut p = state.native_twap.lock().unwrap();
+                    set_evidence(&mut p, Zero);
+                    if matches!(at, ReadAt::Preflight) {
+                        p.slice_pause = Some((tx, wait));
+                    } else {
+                        p.pause = Some((tx, wait));
+                    }
+                }
+                tokio::join!(sweep, async {
+                    timeout(Duration::from_secs(5), rx).await.unwrap().unwrap();
+                    let prior = state
+                        .twap_reads
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .unwrap()
+                        .iter()
+                        .filter(|r| r[0] == "twapHistory")
+                        .count();
+                    assert_eq!(
+                        prior,
+                        if matches!(at, ReadAt::Preflight) {
+                            1
+                        } else {
+                            2
+                        }
+                    );
+                    set_evidence(&mut state.native_twap.lock().unwrap(), case);
+                    resume.send(()).unwrap();
+                })
+                .0
+            }
+            .unwrap();
+            let valid = matches!(case, Zero | DifferentStart | Duplicate | Replay);
+            assert_eq!(
+                report.state,
+                if valid {
+                    CompletedLatched
+                } else {
+                    HaltedForManualReview
+                },
+                "{case:?} {at:?} scoped={scoped} {report:?}"
+            );
+            assert!(report.latched);
+            assert_eq!(report.verified_at_ms.is_some(), valid);
+            assert_eq!(report.failure_reasons.is_empty(), valid);
+            assert!(report.canceled_orders.is_empty() && report.close_attempts.is_empty());
+            assert!(state.native_twap.lock().unwrap().exits.is_empty());
+            // A nonzero first cumulative still needs independent fills.
+            // At a later check that same row refutes the earlier zero.
+            let contradicted =
+                !valid && !(matches!(at, ReadAt::Discovery) && matches!(case, Known | Increase));
+            if contradicted {
+                // Clean rereads cannot release a contradicted reservation.
+                set_evidence(&mut state.native_twap.lock().unwrap(), Zero);
+            }
+            for _ in 0..2 {
+                let recovery = ctx.reconcile_account_recovery().await;
+                assert_eq!(recovery.is_ok(), valid, "{case:?} {at:?} {recovery:?}");
+                if contradicted {
+                    let reason = recovery.unwrap_err();
+                    assert!(
+                        reason.contains("Contradictory TWAP evidence for 42"),
+                        "{case:?} {at:?} {reason}"
+                    );
+                }
+                let risk = ctx.risk_gate().status();
+                assert_eq!(risk.open_orders_count, usize::from(!valid));
+                assert_eq!(
+                    risk.total_open_notional,
+                    if valid {
+                        Decimal::ZERO
+                    } else {
+                        Decimal::from(103)
+                    }
+                );
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        http.abort();
+        ws.abort();
+    });
+}
+
+macro_rules! evidence_cases {
+    ($($name:ident, $scoped:literal, $case:ident;)*) => {
+        $(
+            #[test]
+            fn $name() {
+                check_evidence($scoped, ReadAt::Discovery, Evidence::$case);
+            }
+        )*
+    };
+}
+
+evidence_cases! {
+    audit_control, false, Zero;
+    audit_single, false, Known;
+    audit_drop, false, Drop;
+    audit_reversed, false, Reversed;
+    audit_side, false, Side;
+    cross_twap_0_zero, false, Zero;
+    cross_twap_0_side, false, Side;
+    cross_twap_0_different_start, false, DifferentStart;
+    cross_twap_0_other_coin, false, OtherCoin;
+    cross_twap_0_different_shape, false, DifferentShape;
+    cross_twap_0_dup, false, Reversed;
+    cross_twap_0_same_time, false, SameTime;
+    cross_twap_0_increase, false, Increase;
+    cross_twap_0_known, false, Known;
+    cross_twap_0_amount, false, Amount;
+    cross_twap_0_reduce, false, Reduce;
+    cross_twap_0_minutes, false, Minutes;
+    cross_twap_0_random, false, Random;
+    cross_twap_0_known_start, false, KnownStart;
+    cross_twap_1_zero, true, Zero;
+    cross_twap_1_side, true, Side;
+    cross_twap_1_different_start, true, DifferentStart;
+    cross_twap_1_other_coin, true, OtherCoin;
+    cross_twap_1_different_shape, true, DifferentShape;
+    cross_twap_1_dup, true, Reversed;
+    cross_twap_1_same_time, true, SameTime;
+    cross_twap_1_increase, true, Increase;
+    cross_twap_1_known, true, Known;
+    cross_twap_1_amount, true, Amount;
+    cross_twap_1_reduce, true, Reduce;
+    cross_twap_1_minutes, true, Minutes;
+    cross_twap_1_random, true, Random;
+    cross_twap_1_known_start, true, KnownStart;
+}
+
+#[test]
+fn zero_target_preflight_and_final_recheck_parent_evidence() {
+    use Evidence::*;
+    for at in [ReadAt::Preflight, ReadAt::Final] {
+        for scoped in [false, true] {
+            for case in [
+                Side,
+                KnownStart,
+                Drop,
+                Reversed,
+                Known,
+                OlderHigher,
+                DiscardedHigher,
+                Duplicate,
+                Replay,
+            ] {
+                check_evidence(scoped, at, case);
+            }
+        }
+    }
 }

@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    ops::Bound::{Excluded, Unbounded},
     time::Duration,
 };
 
@@ -125,43 +126,71 @@ struct PlanProgress {
     archived_claims: Box<[(FillKey, Decimal)]>,
 }
 
-// Independent extrema are sufficient for all active/terminal pairs in
-// either arrival order. The terminal status itself stays in highest.
-#[derive(Clone, Copy, Default)]
+// Keep the first and last raw event time per distinct cumulative.
+// Replays at the same fill level do not grow the book. The two phases
+// have different tie rules; terminal status stays in highest.
+#[derive(Default)]
 struct ParentBounds {
     last_active: (u64, bool),
-    max_active_quantity: Decimal,
-    terminal: Option<(u64, Decimal)>,
+    active: BTreeMap<Decimal, (u64, u64)>,
+    terminal: BTreeMap<Decimal, (u64, u64)>,
 }
 
 impl ParentBounds {
-    fn including(mut self, row: &VenueTwap) -> Self {
+    fn observe(&mut self, row: &VenueTwap) {
         let time = row.updated_at_ms;
-        let qty = row.executed_quantity;
-        if row.is_active() {
+        let fills = if row.is_active() {
             // Only activation may tie a terminal timestamp.
             self.last_active = self.last_active.max((time, row.status != "activated"));
-            self.max_active_quantity = self.max_active_quantity.max(qty);
+            &mut self.active
         } else {
-            let (first, least) = self.terminal.get_or_insert((time, qty));
-            *first = (*first).min(time);
-            *least = (*least).min(qty);
-        }
-        self
+            &mut self.terminal
+        };
+        let (first, last) = fills.entry(row.executed_quantity).or_insert((time, time));
+        *first = (*first).min(time);
+        *last = (*last).max(time);
     }
 
-    fn contradictory(self) -> bool {
-        self.terminal.is_some_and(|(first, least)| {
-            self.last_active > (first, false) || self.max_active_quantity > least
-        })
+    fn contradicts(&self, row: &VenueTwap) -> bool {
+        let time = row.updated_at_ms;
+        let qty = row.executed_quantity;
+        let active = row.is_active();
+        let fills = if active {
+            if let Some((&least, &(first, _))) = self.terminal.first_key_value()
+                && ((time, row.status != "activated") > (first, false) || qty > least)
+            {
+                return true;
+            }
+            &self.active
+        } else {
+            if self.last_active > (time, false)
+                || self
+                    .active
+                    .last_key_value()
+                    .is_some_and(|(&max, _)| max > qty)
+            {
+                return true;
+            }
+            &self.terminal
+        };
+        // The intervals are ordered until a conflict latches. Only active
+        // events may report different quantities at the same instant.
+        let reversed = |a, b| a > b || (!active && a == b);
+        fills
+            .range(..qty)
+            .next_back()
+            .is_some_and(|(_, &(_, last))| reversed(last, time))
+            || fills
+                .range((Excluded(qty), Unbounded))
+                .next()
+                .is_some_and(|(_, &(first, _))| reversed(time, first))
     }
 }
 
 impl PlanProgress {
     fn contradicts(&self, row: &VenueTwap) -> bool {
         same_plan(&self.highest, row)
-            && (contradicts_terminal(&self.highest, row)
-                || self.parents.including(row).contradictory())
+            && (contradicts_terminal(&self.highest, row) || self.parents.contradicts(row))
     }
 
     fn last_evidence_ms(&self) -> u64 {
@@ -259,6 +288,8 @@ impl TwapHold {
         }
     }
 
+    // A raw replay can precede the last snapshot, which can also include
+    // newer child fills. Compare raw progress only against raw parents.
     fn matches(&self, row: &VenueTwap) -> bool {
         row.coin == self.coin
             && row.quantity == self.order.quantity
@@ -266,9 +297,16 @@ impl TwapHold {
             && row.reduce_only == self.order.reduce_only
             && row.minutes == self.minutes
             && row.randomize == self.randomize
+            && self
+                .last
+                .as_ref()
+                .is_none_or(|prev| prev.started_at_ms == row.started_at_ms)
+    }
+
+    fn matches_snapshot(&self, row: &VenueTwap) -> bool {
+        self.matches(row)
             && self.last.as_ref().is_none_or(|prev| {
-                prev.started_at_ms == row.started_at_ms
-                    && prev.updated_at_ms <= row.updated_at_ms
+                prev.updated_at_ms <= row.updated_at_ms
                     && prev.executed_quantity <= row.executed_quantity
             })
     }
@@ -349,6 +387,20 @@ fn merge_slices(prev: &mut VenueTwap, row: &VenueTwap) -> bool {
 }
 
 impl TwapBook {
+    fn record_identity_conflict(&mut self, id: u64) {
+        if self
+            .live
+            .get(&id)
+            .is_some_and(|h| h.source == HoldSource::Local)
+        {
+            self.record_contradiction(id);
+        } else {
+            // An external identity can still be restored by a matching read.
+            self.conflicts.insert(id);
+            self.observation += 1;
+        }
+    }
+
     fn record_contradiction(&mut self, id: u64) {
         if self.possibly_evicted(id) {
             self.record_replay(id);
@@ -357,7 +409,7 @@ impl TwapBook {
             if let Some(plan) = self.progress.get_mut(&id) {
                 plan.contradictory = true;
                 self.conflicts.insert(id);
-            } else if id == first {
+            } else if id == first || self.live.contains_key(&id) {
                 // Keep the existing single witness for untracked IDs.
                 self.conflicts.insert(id);
             }
@@ -385,13 +437,21 @@ impl TwapBook {
             {
                 self.observation += 1;
             }
+            // An ACK binds the local reservation before the venue supplies
+            // its first timestamp. Never seed progress with a different plan.
+            if self.live.get(&row.twap_id).is_some_and(|h| !h.matches(row)) {
+                self.record_identity_conflict(row.twap_id);
+                continue;
+            }
             let Some(progress) = self.progress.get_mut(&row.twap_id) else {
+                let mut parents = ParentBounds::default();
+                parents.observe(row);
                 self.progress.insert(
                     row.twap_id,
                     PlanProgress {
                         highest: row.clone(),
-                        parents: ParentBounds::default().including(row),
-                        contradictory: false,
+                        parents,
+                        contradictory: self.conflicts.contains(&row.twap_id),
                         covered: Decimal::ZERO,
                         verified_children: 0,
                         archived: false,
@@ -405,17 +465,16 @@ impl TwapBook {
             };
             if !same_plan(&progress.highest, row) {
                 // Invalidate an in-flight read without mixing two identities.
-                self.conflicts.insert(row.twap_id);
-                self.observation += 1;
+                self.record_identity_conflict(row.twap_id);
                 continue;
             }
-            // A later matching identity cannot resolve contradictory terminal
+            // A later matching identity cannot resolve contradictory parent
             // evidence. Invalidate any verification already reading positions.
             if progress.contradicts(row) {
                 self.record_contradiction(row.twap_id);
                 continue;
             }
-            progress.parents = progress.parents.including(row);
+            progress.parents.observe(row);
             if progress.archived {
                 if !progress.matches_archive(row) {
                     self.conflicts.insert(row.twap_id);
@@ -523,15 +582,16 @@ impl TwapBook {
                 if self.terminal.contains(&row.twap_id) {
                     let plan = &self.progress[&row.twap_id];
                     // Raw parents were checked before fetching slices. A
-                    // child-enriched active row has no raw time or quantity
+                    // child-enriched row has no raw time or quantity
                     // to compare again. New children are covered above by
                     // has_uncovered_terminal, even at unchanged cumulative.
                     return !same_plan(&plan.highest, row)
-                        || ((row.slices.is_empty() || !row.is_active()) && plan.contradicts(row));
+                        || (row.slices.is_empty() && plan.contradicts(row))
+                        || (!row.is_active() && row.status != plan.highest.status);
                 }
                 self.live.get(&row.twap_id).map_or_else(
                     || row.is_active(),
-                    |hold| !row.is_active() || !hold.matches(row),
+                    |hold| !row.is_active() || !hold.matches_snapshot(row),
                 )
             })
     }

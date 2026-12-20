@@ -237,7 +237,7 @@ impl LiveNodeContext {
         self.block_twap_conflict();
     }
 
-    // A superseded row may refute an earlier terminal, but cannot advance
+    // A superseded row may refute an earlier parent, but cannot advance
     // progress, bind a submission or clear an existing identity conflict.
     pub(super) fn check_terminal_evidence(&self, row: &VenueTwap) -> bool {
         let conflict = self
@@ -277,7 +277,7 @@ impl LiveNodeContext {
                         Some(_) => return,
                         None => new_plans.entry(row.twap_id).or_default(),
                     };
-                    *bounds = bounds.including(row);
+                    bounds.observe(row);
                 },
                 |rows, conflicts| {
                     // Valid sibling rows may add evidence, never settle a hold.
@@ -299,9 +299,10 @@ impl LiveNodeContext {
                 }
             }
             let mut book = self.execution.twaps.borrow_mut();
-            for (id, bounds) in new_plans {
+            for (id, mut bounds) in new_plans {
                 if let Some(plan) = book.progress.get_mut(&id) {
-                    plan.parents = bounds.including(&plan.highest);
+                    bounds.observe(&plan.highest);
+                    plan.parents = bounds;
                 }
             }
         }
@@ -579,11 +580,17 @@ impl LiveNodeContext {
         {
             let book = self.execution.twaps.borrow();
             for row in &mut history {
-                let highest = &book
-                    .progress
-                    .get(&row.twap_id)
-                    .ok_or_else(|| invalid("Possible replay of an evicted TWAP"))?
-                    .highest;
+                let Some(plan) = book.progress.get(&row.twap_id) else {
+                    if book.live.contains_key(&row.twap_id) && book.conflicts.contains(&row.twap_id)
+                    {
+                        return Err(invalid(format!(
+                            "Conflicting TWAP identity {}",
+                            row.twap_id
+                        )));
+                    }
+                    return Err(invalid("Possible replay of an evicted TWAP"));
+                };
+                let highest = &plan.highest;
                 if same_plan(highest, row) {
                     row.executed_quantity = highest.executed_quantity;
                     row.executed_notional = highest.executed_notional;
@@ -646,7 +653,7 @@ impl LiveNodeContext {
                     )));
                 }
                 if let Some(hold) = book.live.get(&row.twap_id) {
-                    if !hold.matches(row) {
+                    if !hold.matches_snapshot(row) {
                         return Err(invalid(format!(
                             "Conflicting or stale TWAP history for {}",
                             row.twap_id
@@ -969,6 +976,15 @@ impl LiveNodeContext {
         if let Some(id) = book.conflicts.iter().next() {
             return Err(format!("Unresolved account TWAP conflict for {id}"));
         }
+        // A history read can predate its local ACK. Check the complete
+        // account before a mismatched coin could escape a scoped close.
+        for (id, hold) in &book.live {
+            if let Some(plan) = book.progress.get(id)
+                && !hold.matches(&plan.highest)
+            {
+                return Err(format!("Conflicting TWAP identity {id}"));
+            }
+        }
         if emergency && let Some(target) = scope {
             // The scoped position image cannot settle an unrelated TWAP.
             // Unverified evidence there still invalidates the account read.
@@ -1242,7 +1258,7 @@ impl LiveNodeContext {
                     && !book.live.get(&id).is_some_and(|h| {
                         h.source == HoldSource::Local
                             && h.order.reduce_only
-                            && h.matches(&p.highest)
+                            && h.matches_snapshot(&p.highest)
                     })
                 {
                     owner = None;
@@ -1345,7 +1361,7 @@ impl LiveNodeContext {
                 if let Some(hold) = book.live.remove(&id) {
                     if hold.source == HoldSource::Local
                         && hold.order.reduce_only
-                        && hold.matches(&row)
+                        && hold.matches_snapshot(&row)
                         && let Some(proof) = book
                             .position_basis
                             .get_mut(&row.coin)
