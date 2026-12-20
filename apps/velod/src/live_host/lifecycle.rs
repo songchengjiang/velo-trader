@@ -183,6 +183,13 @@ fn subscribe_order_audit_and_equity(
                     instrument_id: e.instrument_id.to_string(),
                 }))
             }
+            OrderEventAny::Triggered(e) => {
+                risk.on_order_triggered(
+                    &cache.borrow(),
+                    e,
+                    Some((ctx_fill.primary_venue, acct_id)),
+                );
+            }
             OrderEventAny::Filled(e) => {
                 if e.account_id != acct_id || e.instrument_id.venue != ctx_fill.primary_venue {
                     return;

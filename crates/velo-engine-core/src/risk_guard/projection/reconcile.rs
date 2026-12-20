@@ -1,6 +1,6 @@
 //! Full snapshots from native reconciliation and simulation startup.
 use super::*;
-use nautilus_model::{data::MarkPriceUpdate, enums::TimeInForce, identifiers::Venue};
+use nautilus_model::{data::MarkPriceUpdate, identifiers::Venue};
 
 #[derive(Clone, Debug)]
 pub struct OpenOrderSnapshot {
@@ -15,7 +15,7 @@ pub struct OpenOrderSnapshot {
 }
 
 impl OpenOrderSnapshot {
-    fn from_order(o: &OrderAny) -> Option<Self> {
+    pub(in crate::risk_guard) fn from_order(o: &OrderAny) -> Option<Self> {
         let remaining_qty = o.leaves_qty().as_decimal().abs();
         if remaining_qty.is_zero() || o.is_closed() {
             return None;
@@ -32,8 +32,7 @@ impl OpenOrderSnapshot {
                 .unwrap_or_else(|| Price::from("0")),
             remaining_qty,
             reduce_only: o.is_reduce_only(),
-            is_resting_limit: o.price().is_some()
-                && !matches!(o.time_in_force(), TimeInForce::Ioc | TimeInForce::Fok),
+            is_resting_limit: Self::resting_price(o).is_some(),
         })
     }
 

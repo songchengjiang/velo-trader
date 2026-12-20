@@ -1519,16 +1519,17 @@ fn market_budget_notional_and_cap(
 ) -> (Decimal, Decimal) {
     let bps = slippage_bps.unwrap_or(DEFAULT_MARKET_ORDER_SLIPPAGE_BPS);
     let is_buy = side == OrderSide::Buy;
-    let derived = derive_market_order_limit_price(
-        ref_price.as_decimal(),
-        is_buy,
-        instrument.price_precision(),
-        bps,
-    )
-    // At 10,000 bps SELL, the lowest executable price is still one tick.
-    .max(instrument.price_increment().as_decimal());
-    // A wider sell execution bound must never discount the risk reservation.
-    let risk_price = derived.max(ref_price.as_decimal());
+    let reference = ref_price.as_decimal();
+    let cap = |bps| {
+        derive_market_order_limit_price(reference, is_buy, instrument.price_precision(), bps)
+            // At 10,000 bps SELL, the lowest executable price is still one tick.
+            .max(instrument.price_increment().as_decimal())
+    };
+    let derived = cap(bps);
+    // Five significant digits can round even the zero-slippage sell above
+    // reference. Keep that floor when a wider bound moves back below it.
+    let zero_cap = if bps == 0 { derived } else { cap(0) };
+    let risk_price = derived.max(reference).max(zero_cap);
     (qty.as_decimal() * risk_price, derived)
 }
 
@@ -1582,8 +1583,10 @@ fn map_to_params(obj: Map<String, Value>) -> Option<Params> {
 mod tests {
     use super::*;
     use crate::{params::approved_order_price, risk_guard::VeloRiskGuard};
+    use nautilus_common::cache::Cache;
     use nautilus_model::{
-        identifiers::{InstrumentId, Symbol, Venue},
+        events::{OrderAccepted, OrderCanceled, OrderEventAny, OrderSubmitted, OrderTriggered},
+        identifiers::{AccountId, InstrumentId, Symbol, Venue, VenueOrderId},
         instruments::CryptoPerpetual,
         types::Currency,
     };
@@ -1721,6 +1724,106 @@ mod tests {
     }
 
     #[test]
+    fn rounded_market_budget_is_monotone_across_all_slippage_steps() {
+        let inst = btc_inst();
+        let qty = Quantity::from("0.01");
+        // Exercise a change of significant-digit scale, rounding in each direction,
+        // and the one-tick floor at the extreme end of the sell range.
+        for reference in ["100006.00", "99999.99", "1234.56", "1234.54", "0.06"] {
+            let px = Price::from(reference);
+            for side in [OrderSide::Buy, OrderSide::Sell] {
+                let mut previous = qty.as_decimal() * px.as_decimal();
+                for bps in 0..=10_000 {
+                    let (budget, cap) =
+                        market_budget_notional_and_cap(&inst, side, qty, px, Some(bps));
+                    assert!(
+                        budget >= previous,
+                        "{side} {reference} {bps}: {budget} < {previous}"
+                    );
+                    assert!(budget >= qty.as_decimal() * cap);
+                    previous = budget;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sell_budget_retains_zero_slippage_rounding_without_changing_signed_prices() {
+        let inst = btc_inst();
+        let mut ctx = market_context(&inst);
+        for (bid, ask, caps, budget) in [
+            (
+                "100006.00",
+                "100008.00",
+                ["100010", "99996", "99506"],
+                "1000.10",
+            ),
+            (
+                "1234.56",
+                "1234.58",
+                ["1234.6", "1234.4", "1228.4"],
+                "12.346",
+            ),
+        ] {
+            let quote = ctx.quote.as_mut().unwrap();
+            quote.bid_price = Price::from(bid);
+            quote.ask_price = Price::from(ask);
+            let budget = Decimal::from_str_exact(budget).unwrap();
+            for (bps, cap) in [0, 1, 50].into_iter().zip(caps) {
+                let input = format!("market sell 0.01 --slippage-bps {bps}");
+                let cmd = Command::parse_repl(&input).unwrap();
+                let PlannedSubmission::Single {
+                    order,
+                    params,
+                    risk,
+                } = OrderPlanner::plan_command(&cmd, &ctx).unwrap()
+                else {
+                    panic!("expected sell")
+                };
+                assert_eq!(
+                    approved_order_price(params.as_ref(), order.client_order_id().as_str()),
+                    Some(Decimal::from_str_exact(cap).unwrap())
+                );
+                assert_eq!(risk[0].notional, Some(budget));
+                check_market_limits(&risk, budget, &input);
+            }
+            let legs = [
+                StrategyBatchOrder::Market {
+                    side: OrderSide::Sell,
+                    amount: "0.01".into(),
+                    slippage_bps: Some(1),
+                    reduce_only: false,
+                },
+                StrategyBatchOrder::Stop {
+                    side: OrderSide::Sell,
+                    amount: "0.01".into(),
+                    trigger: bid.into(),
+                    limit_price: None,
+                    reduce_only: false,
+                },
+            ];
+            let PlannedSubmission::List {
+                orders,
+                params,
+                risk,
+            } = OrderPlanner::plan_batch(&legs, &ctx).unwrap()
+            else {
+                panic!("expected batch")
+            };
+            for i in 0..2 {
+                assert_eq!(risk[i].notional, Some(budget));
+                assert_eq!(
+                    approved_order_price(params.as_ref(), orders[i].client_order_id().as_str()),
+                    Some(Decimal::from_str_exact(caps[i + 1]).unwrap())
+                );
+            }
+            let gate = VeloRiskGuard::in_memory();
+            gate.admit(&risk).unwrap();
+            assert_eq!(gate.status().total_open_notional, budget * Decimal::TWO);
+        }
+    }
+
+    #[test]
     fn batch_market_and_stop_market_reserve_reference_values_per_instrument() {
         let inst = btc_inst();
         let ctx = market_context(&inst);
@@ -1800,6 +1903,292 @@ mod tests {
             market_gate(499).admit(&risk).unwrap_err().code,
             "risk_market_limit"
         );
+    }
+
+    fn accepted_conditional_order(order: OrderAny) -> (Cache, OrderTriggered) {
+        let (trader, sid, inst, cid) = (
+            order.trader_id(),
+            order.strategy_id(),
+            order.instrument_id(),
+            order.client_order_id(),
+        );
+        let account = AccountId::from("HYPERLIQUID-001");
+        let venue_id = VenueOrderId::from("101");
+        let ts = UnixNanos::from(1_000_000_000);
+        let mut cache = Cache::default();
+        cache.add_order(order, None, None, false).unwrap();
+        cache
+            .update_order(&OrderEventAny::Submitted(OrderSubmitted::new(
+                trader,
+                sid,
+                inst,
+                cid,
+                account,
+                UUID4::new(),
+                ts,
+                ts,
+            )))
+            .unwrap();
+        cache
+            .update_order(&OrderEventAny::Accepted(OrderAccepted::new(
+                trader,
+                sid,
+                inst,
+                cid,
+                venue_id,
+                account,
+                UUID4::new(),
+                ts,
+                ts,
+                false,
+            )))
+            .unwrap();
+        let triggered = OrderTriggered::new(
+            trader,
+            sid,
+            inst,
+            cid,
+            UUID4::new(),
+            ts,
+            ts,
+            false,
+            Some(venue_id),
+            Some(account),
+        );
+        (cache, triggered)
+    }
+
+    #[test]
+    fn triggered_limit_preserves_both_sides_and_blocks_later_orders_and_amends() {
+        let inst = btc_inst();
+        let ctx = market_context(&inst);
+        let (exit, bid) = (OrderSide::Sell, OrderSide::Buy);
+        let qty = Quantity::from("0.01");
+        let cid = ClientOrderId::from("STOP");
+        let limit = Price::from("49994");
+        let stop = make_trigger_order(
+            &ctx,
+            cid,
+            exit,
+            qty,
+            (Price::from("49995"), Some(limit), true),
+            true,
+            None,
+        );
+        let pending = risk_for(&stop, limit, qty.as_decimal() * limit.as_decimal(), false);
+        let contra = |name: &str, price: &str| {
+            let px = Price::from(price);
+            let order = make_limit_order(
+                &ctx,
+                ClientOrderId::from(name),
+                bid,
+                qty,
+                px,
+                (TimeInForce::Gtc, false, false),
+                None,
+            );
+            risk_for(&order, px, qty.as_decimal() * px.as_decimal(), true)
+        };
+        let (mut cache, event) = accepted_conditional_order(stop);
+        let gate = VeloRiskGuard::in_memory();
+        let existing = contra("B1", "49995");
+        gate.admit(std::slice::from_ref(&existing)).unwrap();
+        gate.admit(&[pending]).unwrap();
+        assert!(!gate.close_reservations(inst.id(), exit)[0].is_resting_limit);
+        gate.admit(&[contra("B2", "49994")]).unwrap();
+        gate.release(&ClientOrderId::from("B2"));
+        // A pending retreat cannot hide the actual limit when the stop triggers.
+        gate.admit_amend(&cid, Some(Price::from("49999")), None, None)
+            .unwrap();
+        cache
+            .update_order(&OrderEventAny::Triggered(event))
+            .unwrap();
+        gate.on_order_triggered(&cache, &event, None);
+        gate.on_order_triggered(&cache, &event, None);
+        assert_eq!(
+            gate.admit(&[contra("B3", "49994")]).unwrap_err().code,
+            "self_trade_prevented"
+        );
+        gate.reject_amend(&cid, None);
+        for (side, id, px) in [
+            (bid, existing.client_order_id, existing.price),
+            (exit, cid, limit),
+        ] {
+            let open = gate.close_reservations(inst.id(), side);
+            assert_eq!(open.len(), 1);
+            assert_eq!(open[0].client_order_id, id);
+            assert_eq!(open[0].price, px);
+            assert!(open[0].is_resting_limit);
+        }
+        assert_eq!(
+            gate.status().total_open_notional,
+            existing.notional.unwrap()
+        );
+        assert_eq!(
+            gate.admit_amend(&cid, Some(existing.price), None, None)
+                .unwrap_err()
+                .code,
+            "self_trade_prevented"
+        );
+        let safe = contra("B4", "49992");
+        gate.admit(std::slice::from_ref(&safe)).unwrap();
+        assert_eq!(
+            gate.admit_amend(&safe.client_order_id, Some(limit), None, None)
+                .unwrap_err()
+                .code,
+            "self_trade_prevented"
+        );
+        cache
+            .update_order(&OrderEventAny::Canceled(OrderCanceled::new(
+                event.trader_id,
+                event.strategy_id,
+                event.instrument_id,
+                cid,
+                UUID4::new(),
+                event.ts_event,
+                event.ts_init,
+                false,
+                event.venue_order_id,
+                event.account_id,
+                None,
+            )))
+            .unwrap();
+        gate.on_order_canceled(&cid);
+        gate.on_order_triggered(&cache, &event, None);
+        assert!(gate.close_reservations(inst.id(), exit).is_empty());
+        gate.admit_amend(&safe.client_order_id, Some(limit), None, None)
+            .unwrap();
+    }
+
+    #[test]
+    fn replay_amend_observes_a_cache_trigger_even_without_a_callback() {
+        let inst = btc_inst();
+        let ctx = market_context(&inst);
+        let qty = Quantity::from("0.01");
+        let limit = Price::from("49994");
+        let exit = make_trigger_order(
+            &ctx,
+            ClientOrderId::from("STOP"),
+            OrderSide::Sell,
+            qty,
+            (Price::from("49995"), Some(limit), true),
+            true,
+            None,
+        );
+        let (mut cache, event) = accepted_conditional_order(exit);
+        let gate = VeloRiskGuard::in_memory();
+        gate.sync_from_cache(&cache);
+        let bid = ClientOrderId::from("BID");
+        let px = Price::from("49992");
+        let order = make_limit_order(
+            &ctx,
+            bid,
+            OrderSide::Buy,
+            qty,
+            px,
+            (TimeInForce::Gtc, false, false),
+            None,
+        );
+        gate.admit(&[risk_for(
+            &order,
+            px,
+            qty.as_decimal() * px.as_decimal(),
+            true,
+        )])
+        .unwrap();
+        cache.add_order(order, None, None, false).unwrap();
+        cache
+            .update_order(&OrderEventAny::Triggered(event))
+            .unwrap();
+        let legs = [(bid, Some(limit), None)];
+        gate.check_strategy_amendments(&cache, ctx.strategy_id, inst.id(), None, &legs)
+            .unwrap();
+        assert_eq!(
+            gate.admit_batch_amend(&legs, None).unwrap_err().code,
+            "self_trade_prevented"
+        );
+        gate.admit_amend(&bid, Some(Price::from("49993")), None, None)
+            .unwrap();
+    }
+
+    #[test]
+    fn cache_rebuild_only_indexes_triggered_resting_limits() {
+        let inst = btc_inst();
+        let ctx = market_context(&inst);
+        let cid = ClientOrderId::from("EXIT");
+        let side = OrderSide::Buy;
+        let trigger = Price::from("50025");
+        let limit = Price::from("50026");
+        for (is_stop, px) in [(true, None), (true, Some(limit)), (false, Some(limit))] {
+            let mut order = make_trigger_order(
+                &ctx,
+                cid,
+                side,
+                Quantity::from("0.01"),
+                (trigger, px, is_stop),
+                true,
+                None,
+            );
+            if let OrderAny::StopMarket(ref mut stop) = order {
+                stop.protection_price = Some(limit);
+            }
+            let (mut cache, event) = accepted_conditional_order(order);
+            let gate = VeloRiskGuard::in_memory();
+            gate.sync_from_cache(&cache);
+            let external = VeloRiskGuard::in_memory();
+            external
+                .observe_accepted_order(&cache.order(&cid).unwrap())
+                .unwrap();
+            assert!(!external.close_reservations(inst.id(), side)[0].is_resting_limit);
+            let dormant = gate.close_reservations(inst.id(), side);
+            assert_eq!(dormant.len(), 1);
+            assert!(!dormant[0].is_resting_limit);
+            if px.is_none() {
+                continue;
+            }
+            gate.admit_amend(&cid, Some(Price::from("50022")), None, None)
+                .unwrap();
+            cache
+                .update_order(&OrderEventAny::Triggered(event))
+                .unwrap();
+            gate.sync_from_cache(&cache);
+            gate.reject_amend(&cid, None);
+            let cold = VeloRiskGuard::in_memory();
+            let venue = inst.id().venue;
+            let account = event.account_id.unwrap();
+            cold.sync_account_from_cache(&cache, &venue, &account)
+                .unwrap();
+            let other = AccountId::from("HYPERLIQUID-002");
+            external.on_order_triggered(&cache, &event, Some((venue, other)));
+            external.on_order_triggered(&cache, &event, Some((Venue::from("OTHER"), account)));
+            let scope = Some((venue, account));
+            external.on_order_triggered(
+                &cache,
+                &OrderTriggered {
+                    account_id: Some(other),
+                    ..event
+                },
+                scope,
+            );
+            assert!(!external.close_reservations(inst.id(), side)[0].is_resting_limit);
+            external.on_order_triggered(&cache, &event, scope);
+            let version = || {
+                external
+                    .state_version()
+                    .load(std::sync::atomic::Ordering::Acquire)
+            };
+            let promoted = version();
+            external.on_order_triggered(&cache, &event, scope);
+            assert_eq!(version(), promoted);
+            let unsolicited = VeloRiskGuard::in_memory();
+            unsolicited.on_order_triggered(&cache, &event, scope);
+            for view in [&gate, &cold, &external, &unsolicited] {
+                let open = view.close_reservations(inst.id(), side);
+                assert_eq!(open.len(), 1);
+                assert!(open[0].is_resting_limit);
+                assert_eq!(open[0].price, limit);
+            }
+        }
     }
 
     #[test]

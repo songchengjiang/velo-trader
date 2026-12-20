@@ -55,6 +55,7 @@ impl GateInner {
             chain.confirmed.price = order.price;
             chain.confirmed.remaining_qty = rem;
             chain.confirmed.notional = rem * order.price.as_decimal();
+            chain.confirmed.is_resting_limit = order.is_resting_limit;
             self.publish_amend(&cid);
         } else {
             self.ledger.reserve.insert_open_order(cid, order.entry());
@@ -249,28 +250,14 @@ impl VeloRiskGuard {
                 ),
             ));
         }
-        let removed: Vec<_> = active
-            .iter()
-            .filter_map(|(cid, ..)| {
-                inner
-                    .ledger
-                    .reserve
-                    .remove_open_order(cid)
-                    .map(|o| (*cid, o))
-            })
-            .collect();
-        let stp = (|| {
-            let mut prices = HashMap::new();
-            for (_, ex, px, ..) in &active {
-                check_stp_decimal(&inner.ledger, ex.instrument_id, ex.side, px.as_decimal())?;
-                check_batch_cross(&mut prices, ex.instrument_id, ex.side, px.as_decimal())?;
-            }
-            Ok(())
-        })();
-        for (cid, old) in removed {
-            inner.ledger.reserve.insert_open_order(cid, old);
+        // Legs settle independently. Check each target against both the
+        // existing opposite side (including pending prices) and all targets.
+        // The order's own reservation is on the same side and cannot conflict.
+        let mut prices = HashMap::new();
+        for (_, ex, px, ..) in &active {
+            check_stp_decimal(&inner.ledger, ex.instrument_id, ex.side, px.as_decimal())?;
+            check_batch_cross(&mut prices, ex.instrument_id, ex.side, px.as_decimal())?;
         }
-        stp?;
         let now = self.signals.simulated_time();
         if !checks.is_empty() && !inner.rates.try_submit(checks.len(), now) {
             return Err(rerr("order_denied", "Order submit rate limit exceeded"));

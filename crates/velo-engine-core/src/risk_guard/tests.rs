@@ -1280,10 +1280,15 @@ fn batch_final_book_is_order_independent_and_refuses_self_cross() {
             g.inner.lock().unwrap().ledger.account_exposure(),
             Decimal::from(200)
         );
-        g.admit_batch_amend(&legs("102"), None).unwrap();
+        // The old ask at 101 can survive an independently rejected ask amendment.
+        assert_eq!(
+            g.admit_batch_amend(&legs("102"), None).unwrap_err().code,
+            "self_trade_prevented"
+        );
+        g.admit_batch_amend(&legs("100"), None).unwrap();
         assert_eq!(
             g.inner.lock().unwrap().ledger.account_exposure(),
-            Decimal::from(206)
+            Decimal::from(204)
         );
         g.reject_amend(&bid.client_order_id, None);
         assert_eq!(
@@ -1291,6 +1296,188 @@ fn batch_final_book_is_order_independent_and_refuses_self_cross() {
             Decimal::from(203)
         );
     }
+}
+
+#[test]
+fn batch_amend_checks_each_possible_old_book_before_reserving() {
+    let inst = "BTC-USD-PERP.HYPERLIQUID";
+    for (reduce_bid, reduce_ask) in [(false, false), (true, false), (false, true)] {
+        let bid = prop(
+            "B",
+            inst,
+            Some("STRAT-1"),
+            OrderSide::Buy,
+            "50000",
+            "0.01",
+            reduce_bid,
+        );
+        let ask = prop(
+            "A",
+            inst,
+            Some("STRAT-1"),
+            OrderSide::Sell,
+            "50002",
+            "0.01",
+            reduce_ask,
+        );
+        let (b, a) = (bid.client_order_id, ask.client_order_id);
+        let booked = || {
+            let gate = VeloRiskGuard::in_memory();
+            if reduce_bid || reduce_ask {
+                let side = if reduce_bid {
+                    OrderSide::Sell
+                } else {
+                    OrderSide::Buy
+                };
+                let entry = prop("ENTRY", inst, Some("STRAT-1"), side, "50000", "0.02", false);
+                gate.admit(std::slice::from_ref(&entry)).unwrap();
+                gate.on_order_filled(
+                    &entry.client_order_id,
+                    entry.instrument_id,
+                    side,
+                    entry.quantity,
+                    entry.price.as_decimal(),
+                    true,
+                );
+            }
+            gate.admit(&[bid.clone(), ask.clone()]).unwrap();
+            gate
+        };
+        // A single retreat can settle or roll back without moving the opposite side.
+        for (id, px) in [(b, "49997"), (a, "50005")] {
+            for accept in [false, true] {
+                let gate = booked();
+                let px = Price::from(px);
+                let command = UUID4::new();
+                gate.admit_amend(&id, Some(px), None, None).unwrap();
+                gate.bind_amend(&id, command);
+                if accept {
+                    gate.on_order_updated(&id, Some(command), Some(px), None);
+                } else {
+                    gate.reject_amend(&id, Some(command));
+                }
+                for order in [&bid, &ask] {
+                    let changed = accept && id == order.client_order_id;
+                    let expected = if changed { px } else { order.price };
+                    let open = gate.close_reservations(order.instrument_id, order.side);
+                    assert_eq!(open[0].price, expected);
+                }
+            }
+        }
+        for reverse in [false, true] {
+            let legs = |buy: &str, sell: &str| {
+                let mut legs = [
+                    (b, Some(Price::from(buy)), None),
+                    (a, Some(Price::from(sell)), None),
+                ];
+                if reverse {
+                    legs.reverse();
+                }
+                legs
+            };
+            let gate = booked();
+            let before = gate.status().total_open_notional;
+            let version = gate.state_version().load(Ordering::Acquire);
+            // Each target book is uncrossed. If only one leg succeeds the old
+            // contra can lock or cross it, regardless of which reply arrives first.
+            for change in [
+                legs("50002", "50005"),
+                legs("50003", "50005"),
+                legs("49997", "50000"),
+                legs("49997", "49999"),
+            ] {
+                assert_eq!(
+                    gate.admit_batch_amend(&change, None).unwrap_err().code,
+                    "self_trade_prevented"
+                );
+                assert_eq!(gate.state_version().load(Ordering::Acquire), version);
+                assert_eq!(gate.status().total_open_notional, before);
+                let inner = gate.inner.lock().unwrap();
+                assert!(inner.amendments.is_empty());
+                assert_eq!(
+                    inner.ledger.reserve.best_resting_buy(bid.instrument_id),
+                    Some(bid.price)
+                );
+                assert_eq!(
+                    inner.ledger.reserve.best_resting_sell(ask.instrument_id),
+                    Some(ask.price)
+                );
+            }
+            // A safe shift may partially succeed. Both acknowledgement orders
+            // must preserve the confirmed side and discard only the rejected leg.
+            for update_bid in [true, false] {
+                for reject_first in [true, false] {
+                    let gate = booked();
+                    let change = if update_bid {
+                        legs("50001", "50005")
+                    } else {
+                        legs("49997", "50001")
+                    };
+                    gate.admit_batch_amend(&change, None).unwrap();
+                    let (ok, rejected) = if update_bid { (b, a) } else { (a, b) };
+                    let (ok_id, rejected_id) = (UUID4::new(), UUID4::new());
+                    gate.bind_amend(&ok, ok_id);
+                    gate.bind_amend(&rejected, rejected_id);
+                    let price = Price::from("50001");
+                    let update = || gate.on_order_updated(&ok, Some(ok_id), Some(price), None);
+                    let reject = || gate.reject_amend(&rejected, Some(rejected_id));
+                    if reject_first {
+                        reject();
+                        update();
+                    } else {
+                        update();
+                        reject();
+                    }
+                    let inner = gate.inner.lock().unwrap();
+                    let reserve = &inner.ledger.reserve;
+                    assert!(inner.amendments.is_empty());
+                    let buy = if update_bid { price } else { bid.price };
+                    let sell = if update_bid { ask.price } else { price };
+                    assert_eq!(reserve.best_resting_buy(bid.instrument_id), Some(buy));
+                    assert_eq!(reserve.best_resting_sell(ask.instrument_id), Some(sell));
+                    let exposure = [(buy, reduce_bid), (sell, reduce_ask)]
+                        .into_iter()
+                        .filter(|(_, reduce)| !reduce)
+                        .map(|(px, _)| px.as_decimal() * bid.quantity)
+                        .sum::<Decimal>();
+                    assert_eq!(reserve.total_open_notional, exposure);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn batch_amend_respects_an_earlier_unconfirmed_price_and_allows_same_side() {
+    let gate = VeloRiskGuard::in_memory();
+    let inst = "BTC-USD-PERP.HYPERLIQUID";
+    let bid = prop("B", inst, None, OrderSide::Buy, "50000", "1", false);
+    let ask = prop("A", inst, None, OrderSide::Sell, "50002", "1", true);
+    let (b, a) = (bid.client_order_id, ask.client_order_id);
+    gate.admit(&[bid, ask]).unwrap();
+    gate.admit_amend(&a, Some(Price::from("50001")), None, None)
+        .unwrap();
+    let changes = [
+        (b, Some(Price::from("50001")), None),
+        (a, Some(Price::from("50005")), None),
+    ];
+    assert_eq!(
+        gate.admit_batch_amend(&changes, None).unwrap_err().code,
+        "self_trade_prevented"
+    );
+    gate.reject_amend(&a, None);
+    gate.admit_batch_amend(&changes, None).unwrap();
+    let other = prop("B2", inst, None, OrderSide::Buy, "49999", "1", false);
+    let other_id = other.client_order_id;
+    gate.admit(&[other]).unwrap();
+    gate.admit_batch_amend(
+        &[
+            (b, Some(Price::from("49998")), None),
+            (other_id, Some(Price::from("50001")), None),
+        ],
+        None,
+    )
+    .unwrap();
 }
 
 #[test]
@@ -1736,7 +1923,7 @@ fn strategy_position_exposure_batch_amend_stp_and_drawdown_reset() {
         "risk_limit_exceeded",
     );
 
-    // Simultaneous bid+ask upward shift via admit_batch_amend must NOT false-trip STP against old ask!
+    // A simultaneous shift can receive independent venue replies.
     let gate2 = VeloRiskGuard::in_memory();
     gate2
         .admit(&[
@@ -1760,13 +1947,13 @@ fn strategy_position_exposure_batch_amend_stp_and_drawdown_reset() {
             ),
         ])
         .unwrap();
-    // Shift bid to 50150 (above OLD ask 50100) and ask to 50250 simultaneously -> valid non-crossing post-batch book!
+    // Keep the new bid below both the old ask and the target ask.
     gate2
         .admit_batch_amend(
             &[
                 (
                     ClientOrderId::from("BID1"),
-                    Some(Price::from("50150")),
+                    Some(Price::from("50050")),
                     None,
                 ),
                 (

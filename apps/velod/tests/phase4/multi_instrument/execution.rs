@@ -281,32 +281,269 @@ fn market_notional_denies_both_sides_before_execution_but_allows_a_real_close() 
     );
 }
 
-#[test]
-fn resting_exit_stp_is_symmetric_after_a_long_or_short_fill() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    // Keep both limits inside the spread so only the initial market order fills.
-    let times = [60000i64, 61000, 62000, 63000, 64000, 65000, 66000];
-    let mut cols: Vec<(&str, arrow_array::ArrayRef)> =
-        vec![("time", Arc::new(Int64Array::from(times.to_vec())))];
-    for (key, value) in [
-        ("bid_px", "50000"),
-        ("ask_px", "50002"),
-        ("bid_sz", "1"),
-        ("ask_sz", "1"),
-    ] {
-        cols.push((key, Arc::new(StringArray::from(vec![value; times.len()]))));
-    }
+fn quote_shard(root: &Path, rows: &[(&str, &str)]) -> Value {
+    let times = Int64Array::from_iter_values((0..rows.len() as i64).map(|i| 60000 + i * 1000));
+    let cols: [(&str, arrow_array::ArrayRef); 5] = [
+        ("time", Arc::new(times)),
+        (
+            "bid_px",
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.0))),
+        ),
+        (
+            "ask_px",
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.1))),
+        ),
+        ("bid_sz", Arc::new(StringArray::from(vec!["1"; rows.len()]))),
+        ("ask_sz", Arc::new(StringArray::from(vec!["1"; rows.len()]))),
+    ];
     let path = root.join("quotes.parquet");
     let batch = RecordBatch::try_from_iter(cols).unwrap();
     let mut writer =
         ArrowWriter::try_new(fs::File::create(&path).unwrap(), batch.schema(), None).unwrap();
     writer.write(&batch).unwrap();
     writer.close().unwrap();
-    let shard = json!({
+    json!({
         "source":"quotes", "time_unit":"ms", "from":1, "to":360000, "path":"quotes.parquet",
         "sha256":format!("{:x}", Sha256::digest(fs::read(&path).unwrap()))
-    });
+    })
+}
+
+#[test]
+fn rounded_sell_budget_rejects_every_slippage_even_if_the_next_quote_can_fill() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let shard = quote_shard(
+        root,
+        &[
+            ("100006", "100008"),
+            ("100016", "100018"),
+            ("100016", "100018"),
+        ],
+    );
+    for bps in [0, 1, 50] {
+        let program = r#"
+            let sent = false;
+            export default {
+                on_quote(ctx) {
+                    if (sent) return;
+                    sent = true;
+                    ctx.trade.market({side:"SELL", amount:"0.01", slippage_bps:BPS});
+                },
+                on_order_event(ctx, e) {
+                    if (e.type === "OrderDenied") ctx.log(e.reason.split(":")[0]);
+                    if (e.type === "OrderFilled") ctx.log(String(Number(e.last_px)));
+                }
+            };
+        "#
+        .replace("BPS", &bps.to_string());
+        setup(root, std::slice::from_ref(&shard), &program);
+        for (limit, fills, log) in [("1000.08", 0, "risk_order_limit"), ("1000.10", 1, "100016")] {
+            let result = run_headless_backtest_json(&[
+                "--data-dir",
+                root.to_str().unwrap(),
+                "--strategy",
+                root.join("alpha.ts").to_str().unwrap(),
+                "--symbols",
+                "BTC",
+                "--from",
+                "59000",
+                "--to",
+                "63000",
+                "--max-order-notional",
+                limit,
+            ]);
+            assert_eq!(
+                result["summary"]["fill_count"], fills,
+                "{bps} {limit} {result}"
+            );
+            assert_eq!(
+                result["strategies"][0]["recent_logs"],
+                json!([log]),
+                "{bps} {limit} {result}"
+            );
+        }
+    }
+}
+
+#[test]
+fn triggered_exit_uses_the_resting_limit_for_self_trade_prevention() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for (entry, exit, trigger, limit, gap, book, safe) in [
+        (
+            "BUY",
+            "SELL",
+            "49995",
+            "49994",
+            ("49990", "49991"),
+            ("49990", "50010"),
+            "49992",
+        ),
+        (
+            "SELL",
+            "BUY",
+            "50025",
+            "50026",
+            ("50029", "50030"),
+            ("50010", "50030"),
+            "50028",
+        ),
+    ] {
+        let start = ("50000", "50020");
+        let shard = quote_shard(root, &[start, start, start, start, gap, book, book, book]);
+        for price in [limit, trigger, safe] {
+            let program = r#"
+                let n = 0;
+                export default {
+                    on_quote(ctx) {
+                        if (++n === 1) ctx.trade.market({side:"ENTRY", amount:"0.02"});
+                        if (n === 3) ctx.trade.stop({side:"EXIT", trigger:"TRIG", limit_price:"LIMIT_PX",
+                            amount:"0.01", reduce_only:true});
+                        if (n === 6) {
+                            const stop = ctx.query.orders().find(o => o.order_type === "STOP_LIMIT");
+                            ctx.log(stop.order_status + " " + Number(stop.price));
+                            ctx.trade.limit({side:"ENTRY", price:"NEXT", amount:"0.01", tif:"gtc"});
+                        }
+                    },
+                    on_order_event(ctx,e) {
+                        if (e.type === "OrderAccepted") ctx.log("accepted");
+                        if (e.type === "OrderDenied") ctx.log(e.reason.split(":")[0]);
+                    }
+                };
+            "#.replace("ENTRY", entry).replace("EXIT", exit).replace("TRIG", trigger)
+              .replace("LIMIT_PX", limit).replace("NEXT", price);
+            setup(root, std::slice::from_ref(&shard), &program);
+            let result = run_headless_backtest_json(&[
+                "--manifest",
+                root.join("run.json").to_str().unwrap(),
+            ]);
+            let decision = if price == safe {
+                "accepted"
+            } else {
+                "self_trade_prevented"
+            };
+            assert_eq!(
+                result["summary"]["fill_count"], 1,
+                "{entry} {price} {result}"
+            );
+            assert_eq!(
+                result["strategies"][0]["recent_logs"],
+                json!([
+                    "accepted",
+                    "accepted",
+                    format!("TRIGGERED {limit}"),
+                    decision
+                ]),
+                "{entry} {price} {result}"
+            );
+        }
+    }
+}
+
+#[test]
+fn paper_manual_trigger_reaches_the_account_order_subscription() {
+    use nautilus_common::msgbus;
+    use nautilus_core::{UUID4, time::get_atomic_clock_realtime};
+    use nautilus_model::{
+        enums::OrderSide,
+        events::{OrderEventAny, OrderTriggered},
+        identifiers::{AccountId, InstrumentId, TraderId},
+        orders::Order,
+        types::Money,
+    };
+    use velo_command::command::Command as TradeCommand;
+    use velod::live_host::{LIVE_NODE_TEST_LOCK, LiveNodeHost};
+
+    let _lock = LIVE_NODE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(tokio::task::LocalSet::new().run_until(async {
+        let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let host = LiveNodeHost::build_paper(
+            TraderId::from("TRADER-STP"),
+            id.venue,
+            Money::from("50000 USDC"),
+            true,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        host.run_hosted(|ctx| async move {
+            ctx.wait_until_running(Duration::from_secs(5)).await?;
+            let gate = &ctx.execution.risk_gate;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !gate.has_global_event_sync() || ctx.node.cache.borrow().quote(&id).is_none()
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await?;
+            let command = |text| TradeCommand::parse_repl(text).unwrap();
+            ctx.execute_manual_command(&command("buy 0.02"), Some("BTC"))
+                .await
+                .unwrap();
+            let stop = command("stop sell 49000 -a 0.01 --limit 48999 --reduce-only");
+            let result = ctx
+                .execute_manual_command(&stop, Some("BTC"))
+                .await
+                .unwrap();
+            let Some(ExchangeResult::Order(report)) = result.exchange else {
+                panic!("expected stop limit acknowledgement")
+            };
+            let cid = report.client_order_id.unwrap();
+            let sid = ctx.node.cache.borrow().order(&cid).unwrap().strategy_id();
+            let ts = get_atomic_clock_realtime().get_time_ns();
+            let event = OrderTriggered::new(
+                ctx.trader_id,
+                sid,
+                id,
+                cid,
+                UUID4::new(),
+                ts,
+                ts,
+                false,
+                Some(report.venue_order_id),
+                Some(ctx.account_id),
+            );
+            // Inject just the venue transition. The manual desk has no strategy bridge.
+            let triggered = OrderEventAny::Triggered(event);
+            ctx.node.cache.borrow_mut().update_order(&triggered)?;
+            let topic = msgbus::switchboard::get_event_order_topic(sid);
+            let resting = || gate.close_reservations(id, OrderSide::Sell)[0].is_resting_limit;
+            msgbus::publish_order_event(
+                topic,
+                &OrderEventAny::Triggered(OrderTriggered {
+                    account_id: Some(AccountId::from("HYPERLIQUID-OTHER")),
+                    ..event
+                }),
+            );
+            assert!(!resting());
+            msgbus::publish_order_event(topic, &triggered);
+            assert!(resting());
+            let buy = command("limit buy 0.01 48999");
+            let err = ctx
+                .execute_manual_command(&buy, Some("BTC"))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, "self_trade_prevented");
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }));
+}
+
+#[test]
+fn resting_exit_stp_is_symmetric_after_a_long_or_short_fill() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    // Keep both limits inside the spread so only the initial market order fills.
+    let shard = quote_shard(root, &[("50000", "50002"); 7]);
     for entry in ["BUY", "SELL"] {
         for first in ["BUY", "SELL"] {
             for (ask, crosses) in [("50001", true), ("50000.5", true), ("50001.5", false)] {
