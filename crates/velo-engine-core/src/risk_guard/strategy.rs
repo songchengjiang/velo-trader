@@ -173,13 +173,12 @@ impl VeloRiskGuard {
         day: u64,
         delta: Decimal,
     ) -> PnlChange {
-        if limit.max_daily_loss.is_none() || state.day_utc_index.is_some_and(|d| d > day) {
-            return PnlChange::Unchanged;
-        }
-        if state.day_utc_index != Some(day) {
-            state.day_utc_index = Some(day);
-            state.daily_pnl = Decimal::ZERO;
-        } else if delta.is_zero() {
+        // A strategy may be enabled partway through the current ledger day.
+        // Only the shared valuation step resets an existing daily PnL.
+        if limit.max_daily_loss.is_none()
+            || delta.is_zero()
+            || *state.day_utc_index.get_or_insert(day) != day
+        {
             return PnlChange::Unchanged;
         }
         let previous = state.daily_pnl;
@@ -207,7 +206,7 @@ impl VeloRiskGuard {
         day: u64,
         movement: Decimal,
     ) {
-        if inner.strategy_state.is_empty() || inner.ledger.day_utc_index.is_some_and(|d| d > day) {
+        if inner.strategy_state.is_empty() || movement.is_zero() {
             return;
         }
         let Some(holders) = inner.ledger.holders.get(&id) else {
@@ -264,7 +263,20 @@ impl VeloRiskGuard {
         marks: &HashMap<InstrumentId, Decimal>,
         recovered: Option<&HashMap<(StrategyId, InstrumentId), Decimal>>,
     ) {
-        if inner.strategy_state.is_empty() || inner.ledger.day_utc_index != Some(day) {
+        self.apply_valuation_step(inner, day, None, |inner| {
+            self.mark_strategy_snapshot(inner, day, marks, recovered, None);
+        });
+    }
+
+    pub(super) fn mark_strategy_snapshot(
+        &self,
+        inner: &mut GateInner,
+        day: u64,
+        marks: &HashMap<InstrumentId, Decimal>,
+        recovered: Option<&HashMap<(StrategyId, InstrumentId), Decimal>>,
+        event_ns: Option<u64>,
+    ) {
+        if inner.strategy_state.is_empty() {
             return;
         }
         let mut movements = HashMap::<StrategyId, Option<Decimal>>::new();
@@ -283,6 +295,7 @@ impl VeloRiskGuard {
                 marks.get(&id),
                 total.as_mut(),
             ) && *new > Decimal::ZERO
+                && event_ns.is_none_or(|ts| inner.ledger.accepts_mark(id, *new, ts))
                 && recovered.is_none_or(|known| known.get(&(sid, id)) == Some(&qty))
             {
                 *delta += qty * (*new - *old);
@@ -327,37 +340,26 @@ impl VeloRiskGuard {
     ) {
         let sid = fill.strategy_id;
         let day = fill.ts_event.as_millis() / 1000 / SECS_PER_DAY;
-        if change.is_zero()
-            || change.abs() != fill.last_qty.as_decimal()
-            || (change > Decimal::ZERO) != (fill.order_side == OrderSide::Buy)
-            || inner.ledger.day_utc_index.is_some_and(|d| d > day)
-            || fill.reconciliation
-            || sid.is_external()
-        {
+        if fill.reconciliation || sid.is_external() {
             return;
         }
-        let Some(state) = inner.strategy_state.get_mut(sid.as_str()) else {
+        let Some(delta) = valuation::fill_pnl(fill, change, mark) else {
             return;
         };
-        let fee = fill
-            .commission
-            .filter(|f| f.currency == nautilus_model::types::Currency::USDC())
-            .map_or(Decimal::ZERO, |f| f.as_decimal());
-        let limit = &inner.config.per_strategy[sid.as_str()];
-        let pnl = self.add_strategy_pnl(
-            state,
-            sid,
-            limit,
-            day,
-            change * (mark - fill.last_px.as_decimal()) - fee,
-        );
-        if pnl != PnlChange::Unchanged {
-            if pnl == PnlChange::CrossedLimit {
-                inner.bump_strategy_halt(sid.as_str());
-                inner.sync_strategy_gate(sid.as_str());
+        self.apply_valuation_step(inner, day, None, |inner| {
+            let Some(state) = inner.strategy_state.get_mut(sid.as_str()) else {
+                return;
+            };
+            let limit = &inner.config.per_strategy[sid.as_str()];
+            let pnl = self.add_strategy_pnl(state, sid, limit, day, delta);
+            if pnl != PnlChange::Unchanged {
+                if pnl == PnlChange::CrossedLimit {
+                    inner.bump_strategy_halt(sid.as_str());
+                    inner.sync_strategy_gate(sid.as_str());
+                }
+                self.checkpoint_changed(inner);
             }
-            self.checkpoint_changed(inner);
-        }
+        });
     }
 
     pub fn on_order_accepted(&self, cid: &ClientOrderId) {

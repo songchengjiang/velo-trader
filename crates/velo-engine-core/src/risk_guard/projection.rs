@@ -188,6 +188,11 @@ impl ExposureView {
         self.last_price_ns.get(id).copied()
     }
 
+    pub(super) fn record_sample_time(&mut self, event_ms: u64) {
+        self.account_sample_ms = event_ms;
+        self.last_valuation_ms = self.last_valuation_ms.max(event_ms);
+    }
+
     // Both price sources reprice every holder of this instrument. In
     // particular an account-wide TWAP has no submitting strategy ID.
     fn mark_exposure(&mut self, id: InstrumentId, px: Decimal, ts: u64) -> bool {
@@ -231,24 +236,23 @@ impl ExposureView {
         true
     }
 
-    pub(super) fn mark_market(&mut self, id: InstrumentId, px: Decimal, ts: u64) -> bool {
-        if px <= Decimal::ZERO
-            || self
+    pub(super) fn accepts_mark(&self, id: InstrumentId, px: Decimal, ts: u64) -> bool {
+        px > Decimal::ZERO
+            && self
                 .last_valuation_price_ns(&id)
-                .is_some_and(|last| ts < last)
-            || (!self.net_position_qty.contains_key(&id) && !self.holders.contains_key(&id))
-        {
-            return false;
-        }
+                .is_none_or(|last| ts >= last)
+            && (self.net_position_qty.contains_key(&id) || self.holders.contains_key(&id))
+    }
+
+    // Commit only after valuing the holders against the prior mark.
+    pub(super) fn mark_market(&mut self, id: InstrumentId, px: Decimal, ts: u64) {
         self.last_price_ns.insert(id, ts);
         self.position_mark_px.insert(id, px);
         // A market event between two clocks still revalues P&L. Keep the
         // newer exposure quote for both this projection and subsequent fills.
-        if !self.mark_exposure(id, px, ts) {
-            return true;
+        if self.mark_exposure(id, px, ts) {
+            self.admission_px.remove(&id);
         }
-        self.admission_px.remove(&id);
-        true
     }
 
     // A REST quote can be newer than the last market callback.

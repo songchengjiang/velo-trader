@@ -3,6 +3,22 @@
 //! samples, using position quantities projected from Cache.
 use super::*;
 
+// A nonzero, exact Cache delta proves the fill was not in the previous
+// projection, even at the same millisecond as a matched account image.
+pub(super) fn fill_pnl(fill: &OrderFilled, change: Decimal, mark: Decimal) -> Option<Decimal> {
+    if change.is_zero()
+        || change.abs() != fill.last_qty.as_decimal()
+        || (change > Decimal::ZERO) != (fill.order_side == OrderSide::Buy)
+    {
+        return None;
+    }
+    let fee = fill
+        .commission
+        .filter(|f| f.currency == nautilus_model::types::Currency::USDC())
+        .map_or(Decimal::ZERO, |f| f.as_decimal());
+    Some(change * (mark - fill.last_px.as_decimal()) - fee)
+}
+
 impl VeloRiskGuard {
     /// Avoid reading the managed L2 book when there is nothing to revalue.
     pub fn has_positions(&self) -> bool {
@@ -39,7 +55,11 @@ impl VeloRiskGuard {
         }
         let mut inner = self.inner.lock().unwrap();
         let event_ms = ts_ns / 1_000_000;
-        if inner.recovering() || event_ms < inner.ledger.account_sample_ms {
+        let day = event_ms / 1000 / SECS_PER_DAY;
+        if inner.recovering()
+            || event_ms < inner.ledger.account_sample_ms
+            || inner.ledger.day_utc_index.is_some_and(|d| d > day)
+        {
             return false;
         }
         if venue_mark {
@@ -49,29 +69,30 @@ impl VeloRiskGuard {
                 self.publish_change();
             }
         }
-        let view = &mut inner.ledger;
-        let prev = view.position_mark_px.get(&id).copied();
-        if !view.mark_market(id, price, ts_ns) {
+        let view = &inner.ledger;
+        if !view.accepts_mark(id, price, ts_ns) {
             return false;
         }
-        let day = event_ms / 1000 / SECS_PER_DAY;
-        if let Some(last) = prev {
-            self.mark_strategies(&mut inner, id, day, price - last);
-        }
+        let movement = view.position_mark_px.get(&id).map(|last| price - last);
         // Backtest marks all instruments for one timestamp together, then
         // provides a single complete Portfolio valuation. Avoid interim peaks.
-        if self.signals.simulation_ns.load(Ordering::Relaxed) != 0 {
-            return false;
-        }
-        let view = &mut inner.ledger;
-        let (Some(last), Some(equity), Some(qty)) =
-            (prev, view.current_equity, view.net_position_qty.get(&id))
-        else {
-            return false;
+        let next = if self.signals.simulation_ns.load(Ordering::Relaxed) == 0 {
+            movement.and_then(|delta| {
+                Some(view.current_equity? + *view.net_position_qty.get(&id)? * delta)
+            })
+        } else {
+            None
         };
-        let equity = equity + *qty * (price - last);
-        view.last_valuation_ms = view.last_valuation_ms.max(event_ms);
-        self.record_equity(&mut inner, equity, day)
+        self.apply_valuation_step(&mut inner, day, next, |inner| {
+            if let Some(delta) = movement {
+                self.mark_strategies(inner, id, day, delta);
+            }
+            let view = &mut inner.ledger;
+            view.mark_market(id, price, ts_ns);
+            if next.is_some() {
+                view.last_valuation_ms = view.last_valuation_ms.max(event_ms);
+            }
+        })
     }
 
     // On linear perpetuals a fill changes marked equity by the executed
@@ -88,29 +109,30 @@ impl VeloRiskGuard {
         let Some(equity) = inner.ledger.current_equity else {
             return false;
         };
-        // A matched account image had the previous quantity. A non-zero,
-        // exact cache delta proves this fill was not included in that image,
-        // even if the venue timestamp has the very same millisecond.
-        if inner.reconcile_blocking
-            || ts < inner.ledger.account_sample_ms
-            || change.is_zero()
-            || change.abs() != fill.last_qty.as_decimal()
-            || (change > Decimal::ZERO) != (fill.order_side == OrderSide::Buy)
-        {
+        if inner.reconcile_blocking || ts < inner.ledger.account_sample_ms {
             return false;
         }
-        let fee = fill
-            .commission
-            .filter(|f| f.currency == nautilus_model::types::Currency::USDC())
-            .map_or(Decimal::ZERO, |f| f.as_decimal());
-        inner.ledger.last_fill_ms = inner.ledger.last_fill_ms.max(ts);
-        inner.ledger.last_valuation_ms = inner.ledger.last_valuation_ms.max(ts);
-        let next = equity + change * (mark - fill.last_px.as_decimal()) - fee;
-        self.record_equity(inner, next, ts / 1000 / SECS_PER_DAY)
+        let Some(delta) = fill_pnl(fill, change, mark) else {
+            return false;
+        };
+        self.apply_valuation_step(
+            inner,
+            ts / 1000 / SECS_PER_DAY,
+            Some(equity + delta),
+            |inner| {
+                inner.ledger.last_fill_ms = inner.ledger.last_fill_ms.max(ts);
+                inner.ledger.last_valuation_ms = inner.ledger.last_valuation_ms.max(ts);
+            },
+        )
     }
 
     pub fn on_equity_update(&self, equity: Decimal) {
-        self.record_equity(&mut self.inner.lock().unwrap(), equity, utc_day_index());
+        self.apply_valuation_step(
+            &mut self.inner.lock().unwrap(),
+            utc_day_index(),
+            Some(equity),
+            |_| {},
+        );
     }
 
     /// The adapter has verified these quantities against Cache. A later
@@ -132,7 +154,6 @@ impl VeloRiskGuard {
         {
             return false;
         }
-        let mut effective = std::borrow::Cow::Borrowed(marks);
         let mut adjusted = equity;
         for (id, qty) in &view.net_position_qty {
             let Some(&basis) = marks.get(id).filter(|&&p| p > Decimal::ZERO) else {
@@ -146,7 +167,6 @@ impl VeloRiskGuard {
                     return false;
                 };
                 adjusted += *qty * (latest - basis);
-                effective.to_mut().insert(*id, latest);
             }
         }
         // Collateral can change without advancing the venue's position stamp.
@@ -160,11 +180,18 @@ impl VeloRiskGuard {
         {
             return false;
         }
-        self.value_strategy_snapshot(&mut inner, day, &effective, None);
-        for (&id, &price) in marks {
-            inner.ledger.mark_market(id, price, event_ns);
-        }
-        self.replace_equity_sample(&mut inner, adjusted, event_ms);
+        self.apply_valuation_step(&mut inner, day, Some(adjusted), |inner| {
+            // Exclude stale marks for net-flat strategy pairs as well. An
+            // older price must never settle PnL without moving its basis.
+            self.mark_strategy_snapshot(inner, day, marks, None, Some(event_ns));
+            let view = &mut inner.ledger;
+            for (&id, &price) in marks {
+                if view.accepts_mark(id, price, event_ns) {
+                    view.mark_market(id, price, event_ns);
+                }
+            }
+            view.record_sample_time(event_ms);
+        });
         true
     }
 
@@ -172,11 +199,7 @@ impl VeloRiskGuard {
     /// private report must use on_account_valuation.
     pub fn on_equity_at(&self, equity: Decimal, event_ms: u64) {
         let mut inner = self.inner.lock().unwrap();
-        let day = event_ms / 1000 / SECS_PER_DAY;
-        if event_ms < inner.ledger.last_valuation_ms
-            || event_ms < inner.ledger.account_sample_ms
-            || inner.ledger.day_utc_index.is_some_and(|d| d > day)
-        {
+        if event_ms < inner.ledger.last_valuation_ms || event_ms < inner.ledger.account_sample_ms {
             return;
         }
         self.replace_equity_sample(&mut inner, equity, event_ms);
@@ -188,28 +211,44 @@ impl VeloRiskGuard {
         equity: Decimal,
         event_ms: u64,
     ) {
-        inner.ledger.account_sample_ms = event_ms;
-        inner.ledger.last_valuation_ms = inner.ledger.last_valuation_ms.max(event_ms);
-        self.record_equity(inner, equity, event_ms / 1000 / SECS_PER_DAY);
+        self.apply_valuation_step(
+            inner,
+            event_ms / 1000 / SECS_PER_DAY,
+            Some(equity),
+            |inner| {
+                inner.ledger.record_sample_time(event_ms);
+            },
+        );
     }
 
-    fn record_equity(&self, inner: &mut GateInner, equity: Decimal, today: u64) -> bool {
-        let view = &mut inner.ledger;
-        if view.day_utc_index.is_some_and(|day| day > today) {
+    // All paths run under the projection lock. A strategy-only step (e.g.
+    // a cached fill or recovery before rebuilding positions) can arrive
+    // before the authoritative account sample for the very same instant.
+    pub(super) fn apply_valuation_step(
+        &self,
+        inner: &mut GateInner,
+        day: u64,
+        equity: Option<Decimal>,
+        update: impl FnOnce(&mut GateInner),
+    ) -> bool {
+        if inner.ledger.day_utc_index.is_some_and(|d| d > day) {
             return false;
         }
-        let new_day = view.day_utc_index != Some(today) || view.day_start_equity.is_none();
-        if new_day {
-            (view.day_utc_index, view.day_start_equity) = (Some(today), Some(equity));
-        }
+        let new_day = inner.advance_utc_day(day, equity);
+        update(inner);
+        let Some(equity) = equity else {
+            if new_day {
+                self.checkpoint_changed(inner);
+                self.publish_change();
+            }
+            return false;
+        };
+        let view = &mut inner.ledger;
         view.current_equity = Some(equity);
         self.publish_change();
         let new_peak = view.peak_equity.is_none_or(|prev| equity > prev);
         if new_peak {
             view.peak_equity = Some(equity);
-        }
-        if new_day {
-            inner.roll_strategy_day(today);
         }
         if new_day || new_peak {
             self.checkpoint_changed(inner);
@@ -220,5 +259,26 @@ impl VeloRiskGuard {
             inner.sync_gates();
         }
         halted
+    }
+}
+
+impl GateInner {
+    fn advance_utc_day(&mut self, day: u64, sample: Option<Decimal>) -> bool {
+        let view = &self.ledger;
+        if view.day_utc_index == Some(day) && (view.day_start_equity.is_some() || sample.is_none())
+        {
+            return false;
+        }
+        // A restart has no current equity. Never substitute the previous
+        // day's opening balance or peak for a missing closing observation.
+        let start = view.current_equity.or(sample);
+        self.roll_strategy_day(day);
+        if start.is_none() && self.awaiting_equity {
+            // Keep restored watermarks intact until a fresh account arrives.
+            return false;
+        }
+        self.ledger.day_utc_index = Some(day);
+        self.ledger.day_start_equity = start;
+        true
     }
 }
