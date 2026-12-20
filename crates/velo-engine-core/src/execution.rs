@@ -93,6 +93,12 @@ pub trait OrderSchedule: 'static {
         ctx: &DriverContext<'_>,
         event: MarketEvent<'_>,
     ) -> anyhow::Result<MarketPreparation>;
+    /// Schedules that retain their due batch can yield one command at a
+    /// time. Break suppresses delivery after a synchronous callback fault.
+    /// Ordinary batches are already complete when this hook is reached.
+    fn next_dispatch(&mut self) -> std::ops::ControlFlow<(), Option<ReadyCommand>> {
+        std::ops::ControlFlow::Continue(None)
+    }
     fn stop(&mut self, ctx: &DriverContext<'_>) -> Vec<BufferedStrategyCommand>;
     fn release(&mut self, risk: &VeloRiskGuard);
 }

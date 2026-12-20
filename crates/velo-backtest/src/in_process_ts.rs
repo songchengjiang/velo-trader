@@ -793,6 +793,7 @@ impl BacktestStepHandler for SyncDirectDriver {
         if self.execution_callbacks {
             *context = self.receipts.clone();
         }
+        context.borrow_mut().status_tx = Some(self.status_tx.clone());
         self.execution_callbacks
     }
 

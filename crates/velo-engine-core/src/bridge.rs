@@ -257,6 +257,17 @@ impl VeloStrategyBridge {
         for command in ready {
             self.dispatch_command(command);
         }
+        // Replay retains all unsent permits across synchronous callbacks.
+        // End the schedule borrow before dispatch can re-enter the driver.
+        while let Some(schedule) = self.binding.schedule.as_mut() {
+            use std::ops::ControlFlow::{Break, Continue};
+            let next = schedule.next_dispatch();
+            match next {
+                Break(()) => return Ok(()),
+                Continue(None) => break,
+                Continue(Some(command)) => self.dispatch_command(command),
+            }
+        }
         let (binding, ctx) = self.parts();
         binding.events.on_market(&ctx, event)
     }

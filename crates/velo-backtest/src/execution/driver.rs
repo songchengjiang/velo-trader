@@ -17,7 +17,7 @@ use nautilus_model::{
 pub use schedule::DispatchDelays;
 use schedule::ScheduledCommand;
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::{HashMap, VecDeque},
     io,
     rc::{Rc, Weak},
@@ -72,6 +72,11 @@ pub(crate) struct CommandOrigin {
 // actual decisions in FIFO order, never client IDs or time-based guesses.
 #[derive(Default)]
 pub struct ReceiptContext {
+    #[cfg(test)]
+    release_trace: Option<schedule::ReleaseTrace>,
+    #[cfg(feature = "ts")]
+    pub(crate) status_tx:
+        Option<tokio::sync::watch::Sender<velo_command::strategy::StrategyStatus>>,
     pub(crate) paired_quote: Option<(InstrumentId, u64, u64)>,
     pub(crate) commands: VecDeque<CommandOrigin>,
     // Cancel-all commands have no order legs of their own. Keep the TS
@@ -138,14 +143,26 @@ pub struct ReplayDriver {
     streams: Option<Arc<MarketStreams>>,
     startup_decision: Option<UnixNanos>,
     startup_orders: HashMap<InstrumentId, (u64, Vec<schedule::ReplayCommand>)>,
-    startup_receipts: VecDeque<schedule::StartupReceipt>,
+    cold_total: usize,
+    #[cfg(test)]
+    cold_visits: [usize; 3],
+    startup_receipts: Vec<schedule::StartupReceipt>,
     delays: DispatchDelays,
     next_timer_ns: Option<u64>,
-    next_frame_buffer: VecDeque<ScheduledCommand>,
+    pending_by_instrument: HashMap<InstrumentId, VecDeque<ScheduledCommand>>,
+    // Already removed from pending counts. Keep the original sort keys and
+    // visibility clock until each command crosses the dispatch boundary.
+    dispatching: std::vec::IntoIter<(ScheduledCommand, u64)>,
+    pending_total: usize,
+    owned_submits: HashMap<InstrumentId, usize>,
+    schedule_sequence: u64,
+    cancel_run: Option<schedule::CancelRun>,
     pub(crate) frames: QuoteFrames,
     pending_exec_events: Vec<StrategyExecutionEvent>,
     pending_command_rejections: Vec<CommandRejection>,
     pub(crate) paired_mark: Rc<Cell<bool>>,
+    // Shared by this host's bindings, in engine callback order.
+    pub(super) first_error: Rc<OnceCell<String>>,
     warming_up: bool,
     faulted: bool,
 }
@@ -163,13 +180,22 @@ impl ReplayDriver {
             streams: None,
             startup_decision: Some(UnixNanos::default()),
             startup_orders: HashMap::new(),
-            startup_receipts: VecDeque::new(),
+            cold_total: 0,
+            #[cfg(test)]
+            cold_visits: [0; 3],
+            startup_receipts: Vec::new(),
             next_timer_ns: None,
-            next_frame_buffer: VecDeque::new(),
+            pending_by_instrument: HashMap::new(),
+            dispatching: Default::default(),
+            pending_total: 0,
+            owned_submits: HashMap::new(),
+            schedule_sequence: 0,
+            cancel_run: None,
             frames: QuoteFrames::default(),
             pending_exec_events: Vec::new(),
             pending_command_rejections: Vec::new(),
             paired_mark: Rc::default(),
+            first_error: Rc::default(),
             warming_up: false,
             faulted: false,
         }
@@ -251,6 +277,9 @@ impl ReplayDriver {
             return;
         }
         self.drain_startup(ctx);
+        if self.faulted {
+            return;
+        }
         self.flush_startup_receipts();
         let timer = self.timer(ctx, ts_ns);
         self.deliver(ctx, ts_ns, timer, populate);
@@ -435,7 +464,8 @@ impl ReplayDriver {
             }
             _ => Vec::new(),
         };
-        Ok(Deliver(due))
+        self.dispatching = due.into_iter();
+        Ok(Deliver(Vec::new()))
     }
 
     fn on_market(&mut self, ctx: &DriverContext<'_>, event: MarketEvent<'_>) -> anyhow::Result<()> {
@@ -615,6 +645,14 @@ impl OrderSchedule for ReplayPort {
         event: MarketEvent<'_>,
     ) -> anyhow::Result<MarketPreparation> {
         self.0.borrow_mut().prepare_market(ctx, event)
+    }
+    fn next_dispatch(&mut self) -> std::ops::ControlFlow<(), Option<ReadyCommand>> {
+        use std::ops::ControlFlow::{Break, Continue};
+        let mut session = self.0.borrow_mut();
+        if session.faulted {
+            return Break(());
+        }
+        Continue(session.dispatching.next().map(|(cmd, now)| cmd.ready(now)))
     }
     fn stop(&mut self, ctx: &DriverContext<'_>) -> Vec<BufferedStrategyCommand> {
         self.0.borrow_mut().on_stop(ctx)
@@ -810,8 +848,12 @@ mod tests {
             (
                 9,
                 vec![
-                    (order("COLD"), CommandOrigin::default()),
-                    (buy(y.strategy_id, &btc, "OTHER"), CommandOrigin::default()),
+                    (order("COLD"), CommandOrigin::default(), (0, 0)),
+                    (
+                        buy(y.strategy_id, &btc, "OTHER"),
+                        CommandOrigin::default(),
+                        (0, 1),
+                    ),
                 ],
             ),
         );
@@ -822,9 +864,11 @@ mod tests {
                 vec![(
                     buy(x.strategy_id, &eth, "OTHER-MARKET"),
                     CommandOrigin::default(),
+                    (0, 2),
                 )],
             ),
         );
+        a.cold_total = 3;
         let marker = cancel();
         a.receipts
             .borrow_mut()
@@ -835,8 +879,9 @@ mod tests {
         assert_eq!(risk.status().open_orders_count, 2);
         assert_eq!(a.startup_orders[&btc.id()].1.len(), 1);
         assert_eq!(a.startup_orders[&eth.id()].1.len(), 1);
-        assert_eq!(a.next_frame_buffer.len(), 1);
-        assert_eq!(b.next_frame_buffer.len(), 1);
+        assert_eq!(a.cold_total, 2);
+        assert_eq!(a.pending_total, 1);
+        assert_eq!(b.pending_total, 1);
         // A new admission after the early scan must survive the deferred
         // cancel. Only the prefix from the same BBO batch is withdrawn.
         a.reserve(&x, 12, emit(vec![order("UNRELATED")]));
@@ -868,7 +913,7 @@ mod tests {
             a.pending_command_rejections[0].error.code,
             "cancel_rate_limited"
         );
-        assert_eq!(a.next_frame_buffer.len(), 3);
+        assert_eq!(a.pending_total, 3);
         assert_eq!(risk.status().open_orders_count, 4);
         a.reserve(
             &x,

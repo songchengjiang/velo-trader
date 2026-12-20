@@ -1,7 +1,7 @@
 //! Batch-only Nautilus backtest host with cooperative cancellation at batch boundaries.
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::PathBuf,
     rc::Rc,
@@ -438,12 +438,16 @@ impl BacktestHostHandle {
         let join = std::thread::Builder::new()
             .name(format!("velo-backtest-{job_id}"))
             .spawn(move || {
+                // Private to this run. A later stream error, teardown failure
+                // or observer taking public telemetry cannot replace the cause.
+                let first_error = Rc::new(OnceCell::new());
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     run_engine_thread(
                         venue_cfg,
                         boxed_source,
                         cfg,
                         &status_tx,
+                        &first_error,
                         &prog_c,
                         &snap_c,
                         &stop_c,
@@ -461,7 +465,7 @@ impl BacktestHostHandle {
                 }) {
                     status_tx.send_modify(|s| {
                         s.state = BacktestState::Failed;
-                        s.error = Some(err.to_string());
+                        s.error = Some(first_error.get_or_init(|| err.to_string()).clone());
                     });
                 }
             })?;
@@ -703,6 +707,7 @@ fn run_engine_thread(
     source: Box<dyn BacktestDataSource>,
     cfg: BacktestRunConfig,
     status_tx: &watch::Sender<BacktestRunStatus>,
+    first_error: &Rc<OnceCell<String>>,
     progress: &Arc<BacktestAtomicProgress>,
     snapshot: &Arc<Mutex<BacktestSnapshot>>,
     stop_flag: &Arc<AtomicBool>,
@@ -855,6 +860,7 @@ fn run_engine_thread(
                 // Keep this session alive until we know whether it was mounted.
                 let attaching = session.upgrade().expect("new replay binding");
                 attaching.borrow_mut().paired_mark = equity.funding.paired_mark();
+                attaching.borrow_mut().first_error = first_error.clone();
                 match engine.add_strategy(bridge) {
                     Ok(()) => {
                         telemetries.push(strat.telemetry);
@@ -1094,6 +1100,10 @@ fn run_engine_thread(
         run_error = Some(err);
     }
     was_stopped |= stop_flag.load(Ordering::Acquire);
+    // Record an earlier replay error before shutdown can re-enter a driver.
+    if let Some(err) = &run_error {
+        first_error.get_or_init(|| err.to_string());
+    }
     // Streaming run() can already have called end() on native shutdown.
     let ended_in_run = engine.run_finished().is_some();
     if ended_in_run {
@@ -1152,6 +1162,11 @@ fn run_engine_thread(
         Some(summary)
     };
 
+    // Overflow stops its own driver immediately. Let healthy bindings finish
+    // and preserve the partial snapshot, but never score a truncated replay.
+    if let Some(error) = first_error.get() {
+        run_error = Some(anyhow::Error::msg(error.clone()));
+    }
     let final_state = if run_error.is_some() {
         BacktestState::Failed
     } else if was_stopped {
