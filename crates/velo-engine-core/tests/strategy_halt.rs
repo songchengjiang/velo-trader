@@ -424,3 +424,300 @@ fn rejection_after_strategy_commit_invalidates_its_receipt() {
     assert!(!g.config().per_strategy[S].paused);
     expect_still_paused(&g, &dir, 1);
 }
+
+mod clear_crash {
+    use super::*;
+    use std::fs;
+
+    const OTHER: &str = "STRAT-2";
+
+    fn store(dir: &tempfile::TempDir) -> Arc<RiskConfigStore> {
+        let mut store = RiskConfigStore::new(dir.path().join("risk.json"));
+        store.scope_checkpoint("wallet-a").unwrap();
+        Arc::new(store)
+    }
+
+    // The writer runs independently of persist_lock. Observe a real published
+    // checkpoint without asking the in-flight command to finish or flush.
+    fn wait_for_rejection(store: &RiskConfigStore) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let checkpoint = store.load_checkpoint().unwrap().unwrap();
+            assert!(!checkpoint.clean_shutdown);
+            let state = &checkpoint.per_strategy[S];
+            if state.breach.is_some() && state.consecutive_rejections == 1 {
+                return;
+            }
+            assert!(Instant::now() < deadline, "missing rejection checkpoint");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn snapshot(source: &tempfile::TempDir) -> tempfile::TempDir {
+        let image = tempfile::tempdir().unwrap();
+        // Include any recovery records, not just the JSON and checkpoint.
+        for entry in fs::read_dir(source.path()).unwrap() {
+            let entry = entry.unwrap();
+            fs::copy(entry.path(), image.path().join(entry.file_name())).unwrap();
+        }
+        image
+    }
+
+    fn check_restart(image: &tempfile::TempDir, window: &str) {
+        let copy = store(image);
+        let has_limit = copy.load().unwrap().per_strategy.contains_key(S);
+        let checkpoint = copy.load_checkpoint().unwrap().unwrap();
+        let circuit = &checkpoint.per_strategy[S];
+        assert!(!checkpoint.clean_shutdown);
+        assert!(circuit.breach.is_some() && circuit.consecutive_rejections == 1);
+        let restarted = VeloRiskGuard::with_store(copy.clone(), None).unwrap();
+        let boot = copy.load_checkpoint().unwrap().unwrap();
+        restarted.on_equity_update(100.into());
+        assert!(restarted.is_paused());
+        assert!(restarted.admit(&[order("dirty")]).is_err());
+        restarted.set_paused(false, None).unwrap();
+        let status = restarted.status();
+        let persisted = copy.load_checkpoint().unwrap().unwrap();
+        let result = restarted.admit(&[order("fresh")]);
+        let mut other = order("unrelated");
+        other.strategy_id = Some(StrategyId::from(OTHER));
+        let sibling = restarted.admit(&[other]);
+        println!(
+            "{window} config_s={has_limit} checkpoint_s=breach/1 boot_checkpoint_s={} restored_s={} checkpoint_after_s={} global_paused={} admit_s={result:?} admit_s2={sibling:?}",
+            boot.per_strategy.contains_key(S),
+            status.per_strategy.contains_key(S),
+            persisted.per_strategy.contains_key(S),
+            status.paused,
+        );
+        assert!(!status.paused);
+        sibling.unwrap();
+        assert_eq!(
+            result.err().map(|e| e.code).as_deref(),
+            Some("strategy_halted"),
+            "{window}: global recovery alone must not release the rejected strategy"
+        );
+        let s = &status.per_strategy[S];
+        assert!(s.paused);
+        assert_eq!(s.halt_reason, circuit.breach);
+        assert_eq!(s.consecutive_rejections, 1);
+        assert_eq!(s.max_consecutive_rejections, Some(1));
+    }
+
+    fn active_strategies() -> (tempfile::TempDir, VeloRiskGuard) {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = VeloRiskGuard::with_store(store(&dir), None).unwrap();
+        gate.on_equity_update(100.into());
+        for sid in [S, OTHER] {
+            gate.configure(
+                RiskLimitUpdate {
+                    strategy: Some(sid.into()),
+                    max_consecutive_rejections: Some(1),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        }
+        gate.admit(&[order("before")]).unwrap();
+        (dir, gate)
+    }
+
+    fn race(target: Option<&'static str>, after_unlink: bool) {
+        let (dir, gate) = active_strategies();
+        let live = store(&dir);
+        let old = gate.config();
+        let backup = live.path().with_extension("strategy-pending");
+        let staged = backup.clone();
+        gate.on_persistence_for_test(move |point| {
+            if point == "strategy-before" {
+                assert!(staged.is_file());
+            }
+        });
+        let (entered, release) = block_retirement(&gate, after_unlink);
+        let worker = gate.clone();
+        let clear = thread::spawn(move || match target {
+            Some(sid) => worker.clear_strategy_limits(sid),
+            None => worker.clear_limits(None),
+        });
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(backup.exists(), !after_unlink);
+        reject(&gate);
+        wait_for_rejection(&live);
+        let during = snapshot(&dir);
+        assert!(!clear.is_finished());
+        release.send(()).unwrap();
+        let result = clear.join().unwrap();
+        if target == Some(OTHER) {
+            result.unwrap();
+            assert!(!gate.config().per_strategy.contains_key(OTHER));
+        } else {
+            assert_eq!(result.unwrap_err().code, "resume_superseded");
+            assert_eq!(gate.config(), old);
+        }
+        assert_eq!(live.load().unwrap(), gate.config());
+        let returned = snapshot(&dir);
+        println!("target={target:?} after_unlink={after_unlink}");
+        check_restart(&returned, "after-return");
+        check_restart(&during, "in-callback");
+    }
+
+    #[test]
+    fn rejection_after_strategy_unlink_survives_crash() {
+        race(Some(S), true);
+    }
+
+    #[test]
+    fn rejection_after_all_unlink_survives_crash() {
+        race(None, true);
+    }
+
+    #[test]
+    fn rejection_before_unlink_survives_crash() {
+        race(Some(S), false);
+        race(None, false);
+    }
+
+    #[test]
+    fn clearing_only_the_sibling_preserves_rejection() {
+        race(Some(OTHER), true);
+    }
+
+    #[test]
+    fn concurrent_reconciliation_does_not_skip_the_rejection_checkpoint() {
+        for target in [Some(S), None] {
+            let (dir, gate) = active_strategies();
+            let epoch = gate.resume_epoch_for(target).unwrap();
+            gate.set_reconcile_blocking(true);
+            gate.on_order_rejected(&ClientOrderId::from("before"));
+            let error = gate.clear_at(target, epoch).unwrap_err();
+            // No flush or wait. The command receipt is the barrier.
+            let image = snapshot(&dir);
+            println!("queued reconciliation: {}", error.code);
+            check_restart(&image, "early return");
+            assert_eq!(error.code, "resume_superseded");
+        }
+    }
+
+    fn failed_repair(block_marker: bool) {
+        for target in [Some(S), None] {
+            let (dir, gate) = active_strategies();
+            let live = store(&dir);
+            let old = gate.config();
+            let backup = live.path().with_extension("strategy-pending");
+            let held = live.path().with_extension("candidate");
+            let (entered, release) = block_retirement(&gate, true);
+            let worker = gate.clone();
+            let clear = thread::spawn(move || match target {
+                Some(sid) => worker.clear_strategy_limits(sid),
+                None => worker.clear_limits(None),
+            });
+            entered.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert!(!backup.exists());
+            reject(&gate);
+            wait_for_rejection(&live);
+            fs::rename(live.path(), &held).unwrap();
+            fs::create_dir(live.path()).unwrap();
+            if block_marker {
+                fs::create_dir(&backup).unwrap();
+            }
+            release.send(()).unwrap();
+            let error = clear.join().unwrap().unwrap_err();
+            assert_eq!(error.code, "risk_persist_failed");
+            assert!(gate.is_paused() && gate.admit(&[order("blocked")]).is_err());
+            assert_eq!(gate.config(), old);
+            assert_eq!(gate.status().per_strategy[S].consecutive_rejections, 1);
+            // Restore access, leaving the last successfully published files intact.
+            fs::remove_dir(live.path()).unwrap();
+            fs::rename(held, live.path()).unwrap();
+            if block_marker {
+                fs::remove_dir(&backup).unwrap();
+            } else {
+                assert!(backup.is_file());
+            }
+            let image = snapshot(&dir);
+            check_restart(&image, "failed repair");
+            assert_eq!(store(&image).load().unwrap(), old);
+        }
+    }
+
+    #[test]
+    fn failed_json_repair_keeps_the_rejection() {
+        failed_repair(false);
+    }
+
+    #[test]
+    fn failed_json_and_marker_repair_keep_the_rejection() {
+        failed_repair(true);
+    }
+
+    #[test]
+    fn a_clear_epoch_cannot_be_reused_for_another_scope() {
+        let (_dir, gate) = active_strategies();
+        let old = gate.config();
+        for (issued, target) in [(None, Some(S)), (Some(OTHER), Some(S)), (Some(S), None)] {
+            let epoch = gate.resume_epoch_for(issued).unwrap();
+            assert_eq!(
+                gate.clear_at(target, epoch).unwrap_err().code,
+                "resume_superseded"
+            );
+            assert_eq!(gate.config(), old);
+        }
+    }
+
+    #[test]
+    fn explicit_clear_after_rejection_survives_restart() {
+        for target in [Some(S), None] {
+            let (dir, gate) = active_strategies();
+            reject(&gate);
+            wait_for_rejection(&store(&dir));
+            let epoch = gate.resume_epoch_for(target).unwrap();
+            gate.clear_at(target, epoch).unwrap();
+            let image = snapshot(&dir);
+            let restart = VeloRiskGuard::with_store(store(&image), None).unwrap();
+            restart.on_equity_update(100.into());
+            assert!(restart.is_paused());
+            restart.set_paused(false, None).unwrap();
+            assert!(!restart.config().per_strategy.contains_key(S));
+            restart.admit(&[order("authorized")]).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_delayed_snapshot_cannot_bind_newer_strategy_or_recovery_epochs() {
+    for rebind in [false, true] {
+        let (_dir, gate) = fixture();
+        let (started, entered) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let wait = Mutex::new(Some(wait));
+        gate.bind_account_snapshot(
+            move || {
+                if let Some(wait) = wait.lock().unwrap().take() {
+                    started.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(10)).unwrap();
+                }
+                Some((2, 1))
+            },
+            |_, unlink| Some(unlink()),
+        );
+        let worker = gate.clone();
+        let read = thread::spawn(move || worker.resume_epoch_for(Some(S)));
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        if rebind {
+            // Equal venue generations cannot validate a replacement reader.
+            gate.bind_account_snapshot(|| Some((2, 1)), |_, unlink| Some(unlink()));
+        } else {
+            reject(&gate);
+        }
+        release.send(()).unwrap();
+        let error = read.join().unwrap().err().unwrap();
+        assert_eq!(
+            error.code,
+            if rebind {
+                "recovery_in_progress"
+            } else {
+                "resume_superseded"
+            }
+        );
+    }
+}

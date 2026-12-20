@@ -4,6 +4,13 @@
 use super::*;
 use velo_storage::StrategyRiskLimit;
 
+#[derive(PartialEq)]
+enum PnlChange {
+    Unchanged,
+    Updated,
+    CrossedLimit,
+}
+
 impl GateInner {
     pub(super) fn strategy_counter(&mut self, strategy: Option<&str>) -> &Arc<AtomicU64> {
         match strategy {
@@ -62,6 +69,14 @@ impl GateInner {
 }
 
 impl VeloRiskGuard {
+    fn latch_strategy_breach(&self, sid: &str, state: &mut StrategyRiskState, reason: String) {
+        self.audit_breach(
+            &rerr("strategy_halted", reason.clone()),
+            StrategyId::new_checked(sid).ok(),
+        );
+        state.breach = Some(reason);
+    }
+
     fn check_strategy_circuit(
         &self,
         sid: &str,
@@ -85,11 +100,7 @@ impl VeloRiskGuard {
         } else {
             return;
         };
-        self.audit_breach(
-            &rerr("strategy_halted", reason.clone()),
-            StrategyId::new_checked(sid).ok(),
-        );
-        state.breach = Some(reason);
+        self.latch_strategy_breach(sid, state, reason);
     }
 
     pub(super) fn refresh_strategy_limits(&self, inner: &mut GateInner, resume: Option<&str>) {
@@ -124,19 +135,33 @@ impl VeloRiskGuard {
         limit: &StrategyRiskLimit,
         day: u64,
         delta: Decimal,
-    ) -> bool {
-        if limit.max_daily_loss.is_none() || state.day_utc_index.is_some_and(|d| d > day) {
-            return false;
+    ) -> PnlChange {
+        let Some(max) = limit.max_daily_loss else {
+            return PnlChange::Unchanged;
+        };
+        if state.day_utc_index.is_some_and(|d| d > day) {
+            return PnlChange::Unchanged;
         }
         if state.day_utc_index != Some(day) {
             state.day_utc_index = Some(day);
             state.daily_pnl = Decimal::ZERO;
         } else if delta.is_zero() {
-            return false;
+            return PnlChange::Unchanged;
         }
+        let previous = state.daily_pnl;
         state.daily_pnl += delta;
-        self.check_strategy_circuit(sid.as_str(), state, limit);
-        true
+        // A rejection may already have closed the gate. Each *crossing*
+        // still invalidates decisions, even if prices recover before commit.
+        if previous > -max && state.daily_pnl <= -max {
+            let reason = format!(
+                "Strategy {sid} daily PnL {} breached loss limit {max}",
+                state.daily_pnl
+            );
+            self.latch_strategy_breach(sid.as_str(), state, reason);
+            PnlChange::CrossedLimit
+        } else {
+            PnlChange::Updated
+        }
     }
 
     pub(super) fn mark_strategies(
@@ -158,9 +183,9 @@ impl VeloRiskGuard {
             if let Some(state) = inner.strategy_state.get_mut(sid.as_str()) {
                 let qty = inner.ledger.strategy_pos_qty[&(sid, id)];
                 let limit = &inner.config.per_strategy[sid.as_str()];
-                let was_halted = state.breach.is_some();
-                changed |= self.add_strategy_pnl(state, sid, limit, day, qty * movement);
-                if !was_halted && state.breach.is_some() {
+                let change = self.add_strategy_pnl(state, sid, limit, day, qty * movement);
+                changed |= change != PnlChange::Unchanged;
+                if change == PnlChange::CrossedLimit {
                     halted.push(sid);
                 }
             }
@@ -179,16 +204,16 @@ impl VeloRiskGuard {
         let Some(state) = inner.strategy_state.get_mut(sid.as_str()) else {
             return false;
         };
-        if state.breach.is_some()
-            || inner.config.per_strategy[sid.as_str()]
-                .max_daily_loss
-                .is_none()
+        if inner.config.per_strategy[sid.as_str()]
+            .max_daily_loss
+            .is_none()
         {
             return false;
         }
         let reason = format!("Strategy {sid} PnL cannot be verified after recovery");
-        self.audit_breach(&rerr("strategy_halted", reason.clone()), Some(sid));
-        state.breach = Some(reason);
+        // The caller compares ownership proofs before replacing the old
+        // projection. A repeated read of the same image has no lost owner.
+        self.latch_strategy_breach(sid.as_str(), state, reason);
         inner.bump_strategy_halt(sid.as_str());
         inner.sync_strategy_gate(sid.as_str());
         true
@@ -240,10 +265,10 @@ impl VeloRiskGuard {
             let Some(state) = inner.strategy_state.get_mut(sid.as_str()) else {
                 continue;
             };
-            let was_halted = state.breach.is_some();
             let limit = &inner.config.per_strategy[sid.as_str()];
-            changed |= self.add_strategy_pnl(state, sid, limit, day, delta);
-            if !was_halted && state.breach.is_some() {
+            let change = self.add_strategy_pnl(state, sid, limit, day, delta);
+            changed |= change != PnlChange::Unchanged;
+            if change == PnlChange::CrossedLimit {
                 inner.bump_strategy_halt(sid.as_str());
                 inner.sync_strategy_gate(sid.as_str());
             }
@@ -283,15 +308,15 @@ impl VeloRiskGuard {
             .filter(|f| f.currency == nautilus_model::types::Currency::USDC())
             .map_or(Decimal::ZERO, |f| f.as_decimal());
         let limit = &inner.config.per_strategy[sid.as_str()];
-        let was_halted = state.breach.is_some();
-        if self.add_strategy_pnl(
+        let pnl = self.add_strategy_pnl(
             state,
             sid,
             limit,
             day,
             change * (mark - fill.last_px.as_decimal()) - fee,
-        ) {
-            if !was_halted && state.breach.is_some() {
+        );
+        if pnl != PnlChange::Unchanged {
+            if pnl == PnlChange::CrossedLimit {
                 inner.bump_strategy_halt(sid.as_str());
                 inner.sync_strategy_gate(sid.as_str());
             }

@@ -30,6 +30,7 @@ impl OpeningGate for VenueOpeningGate {
     }
 
     fn open(&self) {
-        self.0.open(self.0.state().generation);
+        let generation = self.0.subscribe().borrow().generation;
+        self.0.open(generation);
     }
 }

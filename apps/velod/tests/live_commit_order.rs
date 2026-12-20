@@ -637,3 +637,472 @@ fn slow_marker_preserves_new_rejection_before_and_after_unlink() {
         }
     }
 }
+
+// A writer waiting for the venue's read lease can prevent another read.
+// Neither sampling a second epoch nor publishing an opening may block halt.
+#[test]
+fn queued_snapshot_writer_never_blocks_halt() {
+    use std::{sync::mpsc, thread};
+
+    let mut stalls = Vec::new();
+    for after in [false, true] {
+        for close in [false, true] {
+            for reopen in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let store = scoped(&dir.path().join("risk.json"), "first");
+                let gate = VeloRiskGuard::with_store(store.clone(), None).unwrap();
+                gate.on_equity_update(100.into());
+                gate.set_strategy_paused("S-001", true).unwrap();
+                let connection = OrderGate::new(OrderDenial::Disconnected);
+                connection.open(0);
+                let opening = OrderGate::new(OrderDenial::RiskPaused);
+                opening.bind_account_connection(&connection);
+                opening.confirm_account_snapshot(0);
+                gate.register_opening_gate(VenueOpeningGate::into_arc(opening.clone()));
+                let read = opening.clone();
+                let commit = opening.clone();
+                let (entered, reached) = mpsc::channel();
+                let (release, released) = mpsc::channel();
+                let released = Mutex::new(released);
+                gate.bind_account_snapshot(
+                    move || read.account_snapshot_epoch(),
+                    move |epoch, unlink| {
+                        commit.with_current_account_snapshot(epoch, || {
+                            let wait = || {
+                                entered.send(()).unwrap();
+                                released
+                                    .lock()
+                                    .unwrap()
+                                    .recv_timeout(Duration::from_secs(10))
+                                    .unwrap();
+                            };
+                            if !after {
+                                wait();
+                            }
+                            let result = unlink();
+                            if after {
+                                wait();
+                            }
+                            result
+                        })
+                    },
+                );
+                thread::scope(|scope| {
+                    let clear = scope.spawn(|| gate.clear_strategy_limits("S-001"));
+                    reached.recv_timeout(Duration::from_secs(10)).unwrap();
+                    assert_eq!(
+                        store.path().with_extension("strategy-pending").exists(),
+                        !after
+                    );
+                    if reopen {
+                        gate.set_reconcile_blocking(true);
+                    }
+                    let (writing, ready) = mpsc::sync_channel(0);
+                    let writer = scope.spawn(move || {
+                        writing.send(()).unwrap();
+                        if close {
+                            connection.close();
+                        } else {
+                            opening.confirm_account_snapshot(u64::MAX);
+                        }
+                    });
+                    ready.recv().unwrap();
+                    thread::sleep(Duration::from_millis(30));
+                    let (reading, started) = mpsc::sync_channel(0);
+                    let reader_gate = &gate;
+                    let reader = scope.spawn(move || {
+                        reading.send(()).unwrap();
+                        if reopen {
+                            reader_gate.set_reconcile_blocking(false);
+                        } else {
+                            let _ = reader_gate.resume_epoch_for(Some("S-001"));
+                        }
+                    });
+                    started.recv().unwrap();
+                    thread::sleep(Duration::from_millis(30));
+                    assert!(!writer.is_finished());
+                    let (done, halted) = mpsc::channel();
+                    let halt_gate = &gate;
+                    let halt = scope.spawn(move || {
+                        let start = std::time::Instant::now();
+                        let pending = halt_gate.begin_halt(None);
+                        done.send(start.elapsed()).unwrap();
+                        pending.persist().unwrap();
+                    });
+                    let elapsed = halted.recv_timeout(Duration::from_millis(250));
+                    println!("after={after} close={close} reopen={reopen} halt={elapsed:?}");
+                    release.send(()).unwrap();
+                    if elapsed.is_err() {
+                        stalls.push((after, close, reopen));
+                    }
+                    reader.join().unwrap();
+                    writer.join().unwrap();
+                    halt.join().unwrap();
+                    assert!(clear.join().unwrap().is_err());
+                    assert!(gate.is_paused() && store.load().unwrap().paused);
+                    assert!(store.load().unwrap().per_strategy["S-001"].paused);
+                });
+                gate.flush_risk_state().unwrap();
+                let restart = VeloRiskGuard::with_store(store, None).unwrap();
+                restart.on_equity_update(100.into());
+                assert!(restart.is_paused() && restart.config().per_strategy["S-001"].paused);
+            }
+        }
+    }
+    assert!(
+        stalls.is_empty(),
+        "halt blocked (after, close, reopen) {stalls:?}"
+    );
+}
+
+// Provide both the position and its originating order as ownership proof.
+fn open_position(gate: &VeloRiskGuard, account: AccountId) {
+    use nautilus_common::cache::Cache;
+    use nautilus_core::{UUID4, UnixNanos};
+    use nautilus_model::{
+        enums::{LiquiditySide, OmsType, OrderType, TimeInForce},
+        events::{OrderEventAny, OrderFilled, OrderSubmitted},
+        identifiers::{PositionId, Symbol, TradeId, VenueOrderId},
+        instruments::{CryptoPerpetual, InstrumentAny},
+        orders::{OrderAny, limit::LimitOrder},
+        position::Position,
+        types::{Currency, Quantity},
+    };
+    let entry = ProposedRiskOrder {
+        price: Price::from("100"),
+        notional: Some(100.into()),
+        ..order("entry")
+    };
+    let fill_qty = Quantity::from("1");
+    let mut cache = Cache::default();
+    let inst = InstrumentAny::CryptoPerpetual(
+        CryptoPerpetual::builder()
+            .instrument_id(entry.instrument_id)
+            .raw_symbol(Symbol::from("BTC"))
+            .base_currency(Currency::BTC())
+            .quote_currency(Currency::USDC())
+            .settlement_currency(Currency::USDC())
+            .is_inverse(false)
+            .price_precision(2)
+            .size_precision(4)
+            .price_increment(Price::from("0.10"))
+            .size_increment(Quantity::from("0.0001"))
+            .ts_event(UnixNanos::from(1u64))
+            .ts_init(UnixNanos::from(1u64))
+            .build()
+            .unwrap(),
+    );
+    cache.add_instrument(inst.clone()).unwrap();
+    gate.admit(std::slice::from_ref(&entry)).unwrap();
+    let trader = TraderId::from("TRADER-001");
+    let sid = entry.strategy_id.unwrap();
+    let id = entry.instrument_id;
+    let cid = entry.client_order_id;
+    let ts = UnixNanos::from(1_000_000_000u64);
+    let order = LimitOrder::new(
+        trader,
+        sid,
+        id,
+        cid,
+        entry.side,
+        Quantity::from_decimal(entry.quantity).unwrap(),
+        entry.price,
+        TimeInForce::Gtc,
+        None,
+        false,
+        false,
+        false,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        UUID4::new(),
+        ts,
+    );
+    cache
+        .add_order(OrderAny::Limit(order), None, None, false)
+        .unwrap();
+    cache
+        .update_order(&OrderEventAny::Submitted(OrderSubmitted::new(
+            trader,
+            sid,
+            id,
+            cid,
+            account,
+            UUID4::new(),
+            ts,
+            ts,
+        )))
+        .unwrap();
+    let fill = OrderFilled::new(
+        trader,
+        sid,
+        id,
+        cid,
+        VenueOrderId::from(cid.as_str()),
+        account,
+        TradeId::from(cid.as_str()),
+        entry.side,
+        OrderType::Limit,
+        fill_qty,
+        entry.price,
+        Currency::USDC(),
+        LiquiditySide::Maker,
+        UUID4::new(),
+        ts,
+        ts,
+        false,
+        Some(PositionId::from(cid.as_str())),
+        None,
+        None,
+    );
+    cache
+        .update_order(&OrderEventAny::Filled(fill.clone()))
+        .unwrap();
+    cache
+        .add_position(&Position::new(&inst, fill.clone()), OmsType::Netting)
+        .unwrap();
+
+    assert!(!gate.on_live_fill(&cache, &fill));
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Window {
+    Queued,
+    Written,
+    Before,
+    After,
+}
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Risk {
+    Loss,
+    Rebound,
+    Unverified,
+}
+
+async fn overlapping_risk(cmd: &str, window: Window, risk: Risk) -> bool {
+    let dir = tempfile::tempdir().unwrap();
+    let store = scoped(&dir.path().join("risk.json"), "first");
+    let gate = VeloRiskGuard::with_store(store.clone(), None).unwrap();
+    let mut node = host(None, false).unwrap();
+    node.ctx.execution.risk_gate = gate.clone();
+    let account = AccountId::from("HYPERLIQUID-001");
+    let id = order("entry").instrument_id;
+    gate.on_equity_at(100.into(), 1);
+    gate.configure(
+        RiskLimitUpdate {
+            strategy: Some("S-001".into()),
+            max_daily_loss: Some(5.into()),
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    open_position(&gate, account);
+    admit_pending(&gate);
+    gate.on_order_rejected(&ClientOrderId::from("pending"));
+    assert_rejected(&gate);
+    let old = gate.config();
+    let connection = OrderGate::new(OrderDenial::Disconnected);
+    connection.open(0);
+    let opening = OrderGate::new(OrderDenial::RiskPaused);
+    opening.bind_account_connection(&connection);
+    opening.confirm_account_snapshot(0);
+    gate.register_opening_gate(VenueOpeningGate::into_arc(opening.clone()));
+    let (entered, reached) = tokio::sync::oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let barrier = Mutex::new(Some(move || {
+        entered.send(()).unwrap();
+        released.recv_timeout(Duration::from_secs(10)).unwrap();
+    }));
+    let stop = Arc::new(move || barrier.lock().unwrap().take().unwrap()());
+    let commit = opening.clone();
+    let retire = stop.clone();
+    gate.bind_account_snapshot(
+        move || opening.account_snapshot_epoch(),
+        move |epoch, unlink| {
+            commit.with_current_account_snapshot(epoch, || {
+                if window == Window::Before {
+                    retire();
+                }
+                let result = unlink();
+                if window == Window::After {
+                    retire();
+                }
+                result
+            })
+        },
+    );
+    if window == Window::Queued {
+        tokio::task::spawn_blocking(move || stop());
+    } else if window == Window::Written {
+        gate.on_persistence_for_test(move |p| {
+            if p == "strategy-before" {
+                stop()
+            }
+        });
+    }
+    let command = Command::parse_repl(cmd).unwrap();
+    let mut request = Box::pin(node.ctx.execute_manual_command(&command, None));
+    let wait = tokio::time::timeout(Duration::from_secs(5), reached);
+    if window == Window::Queued {
+        wait.await.unwrap().unwrap();
+        assert!(futures::poll!(&mut request).is_pending());
+    } else {
+        tokio::select! {
+            result = &mut request => panic!("missing barrier: {result:?}"),
+            entered = wait => entered.unwrap().unwrap(),
+        }
+        assert_eq!(
+            store.path().with_extension("strategy-pending").exists(),
+            window != Window::After
+        );
+    }
+    if risk == Risk::Unverified {
+        gate.set_reconcile_blocking(true);
+        gate.sync_verified_account(
+            &nautilus_common::cache::Cache::default(),
+            &id.venue,
+            &account,
+            2000,
+            100.into(),
+            &[],
+        )
+        .unwrap();
+        gate.set_reconcile_blocking(false);
+    } else {
+        gate.on_mark(id, 95.into(), 2_000_000_000);
+        assert_eq!(gate.status().per_strategy["S-001"].daily_pnl, (-5).into());
+        if risk == Risk::Rebound {
+            gate.on_mark(id, 100.into(), 3_000_000_000);
+            assert_eq!(gate.status().per_strategy["S-001"].daily_pnl, 0.into());
+        }
+    }
+    release.send(()).unwrap();
+    let code = request.await.err().map(|err| err.code);
+    let image = tempfile::tempdir().unwrap();
+    let copy = scoped(&image.path().join("risk.json"), "first");
+    std::fs::copy(store.path(), copy.path()).unwrap();
+    std::fs::copy(store.checkpoint_path(), copy.checkpoint_path()).unwrap();
+    let checkpoint = copy.load_checkpoint().unwrap().unwrap();
+    let restart = VeloRiskGuard::with_store(copy, None).unwrap();
+    restart.on_equity_at(100.into(), 4000);
+    restart.set_paused(false, None).unwrap();
+    let blocked = |g: &VeloRiskGuard| {
+        g.admit(&[order("probe")])
+            .err()
+            .is_some_and(|e| e.code == "strategy_halted")
+    };
+    let live = blocked(&gate);
+    let recovered = blocked(&restart);
+    println!("{cmd} {window:?} {risk:?} {code:?} blocked={live} restarted={recovered}");
+    if code.as_deref() != Some("resume_superseded") || !live || !recovered {
+        return false;
+    }
+    assert_eq!(gate.config(), old);
+    assert_eq!(store.load().unwrap(), old);
+    assert_eq!(restart.config(), old);
+    let state = &checkpoint.per_strategy["S-001"];
+    assert!(state.breach.is_some() && state.consecutive_rejections == 1);
+    assert_eq!(
+        state.daily_pnl,
+        gate.status().per_strategy["S-001"].daily_pnl
+    );
+    assert_rejected(&gate);
+    assert_rejected(&restart);
+    true
+}
+
+#[test]
+fn loss_or_lost_ownership_after_rejection_supersedes_old_decisions() {
+    let _lock = LIVE_NODE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let rt = Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    LocalSet::new().block_on(&rt, async {
+        let mut failures = Vec::new();
+        for cmd in [SET, CLEAR, ALL] {
+            for risk in [Risk::Loss, Risk::Rebound, Risk::Unverified] {
+                for window in [
+                    Window::Queued,
+                    Window::Written,
+                    Window::Before,
+                    Window::After,
+                ] {
+                    if !overlapping_risk(cmd, window, risk).await {
+                        failures.push((cmd, window, risk));
+                    }
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "unsafe or stale decisions: {failures:?}"
+        );
+    });
+}
+
+#[test]
+fn repeated_prices_are_not_new_halts_but_a_second_crossing_is() {
+    let gate = VeloRiskGuard::in_memory();
+    gate.on_equity_at(100.into(), 1);
+    gate.configure(
+        RiskLimitUpdate {
+            strategy: Some("S-001".into()),
+            max_daily_loss: Some(5.into()),
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    open_position(&gate, AccountId::from("HYPERLIQUID-001"));
+    let id = order("entry").instrument_id;
+    let target = Some("S-001");
+    gate.on_mark(id, 95.into(), 2_000_000_000);
+    let old = gate.resume_epoch_for(target).unwrap();
+    gate.on_mark(id, 100.into(), 3_000_000_000);
+    gate.on_mark(id, 95.into(), 4_000_000_000);
+    assert_eq!(
+        gate.clear_at(target, old).unwrap_err().code,
+        "resume_superseded"
+    );
+    let fresh = gate.resume_epoch_for(target).unwrap();
+    gate.on_mark(id, 95.into(), 5_000_000_000);
+    gate.on_mark(id, 94.into(), 6_000_000_000);
+    assert!(gate.status().per_strategy["S-001"].paused);
+    gate.clear_at(target, fresh).unwrap();
+    gate.admit(&[order("after-clear")]).unwrap();
+}
+
+#[test]
+fn registering_and_reopening_cannot_bypass_account_confirmation() {
+    let gate = VeloRiskGuard::in_memory();
+    let connection = OrderGate::new(OrderDenial::Disconnected);
+    let opening = OrderGate::new(OrderDenial::RiskPaused);
+    opening.bind_account_connection(&connection);
+    gate.register_opening_gate(VenueOpeningGate::into_arc(opening.clone()));
+    assert!(opening.dms_ready());
+    assert!(!opening.state().ready);
+    connection.open(0);
+    opening.confirm_account_snapshot(0);
+    assert!(opening.state().ready);
+    opening.confirm_account_snapshot(u64::MAX);
+    gate.set_reconcile_blocking(true);
+    gate.set_reconcile_blocking(false);
+    assert!(!opening.state().ready);
+    opening.confirm_account_snapshot(0);
+    assert!(opening.state().ready);
+    connection.close();
+    assert!(!opening.state().ready);
+}
