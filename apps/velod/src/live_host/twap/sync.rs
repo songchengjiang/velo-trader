@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use super::*;
 use crate::nuke_manager::SubmittedClose;
 
@@ -129,6 +131,61 @@ impl Drop for EvidenceRead<'_> {
     }
 }
 
+// Index only this response. A split fill can share a trade ID, and
+// ownership is scoped to the account and exact venue market. Match both
+// the adapter's child identity and the ordinary ledger's FillKey.
+#[derive(Default)]
+struct MarketClaims {
+    by_start: HashMap<(u64, u64, u64, Decimal), u64>,
+    by_fill: HashMap<FillKey, u64>,
+}
+
+#[derive(Default)]
+struct SliceClaims {
+    markets: HashMap<String, MarketClaims>,
+    disputed: BTreeSet<u64>,
+}
+
+impl SliceClaims {
+    fn add(&mut self, id: u64, coin: &str, key: FillKey, start: Decimal) {
+        let market = self.markets.entry(coin.to_owned()).or_default();
+        let wire = (key.oid, key.time, key.tid, start);
+        for other in [
+            market.by_start.insert(wire, id),
+            market.by_fill.insert(key, id),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if other != id {
+                self.disputed.extend([id, other]);
+            }
+        }
+    }
+
+    fn check_prior(&mut self, book: &TwapBook) {
+        for (&id, progress) in &book.progress {
+            let row = &progress.highest;
+            let Some(market) = self.markets.get(&row.coin) else {
+                continue;
+            };
+            // Consult the accumulated children, never just the previous
+            // response. A missing or truncated read cannot revoke ownership.
+            for (key, start) in child_claims(row).chain(progress.archived_claims.iter().copied()) {
+                let wire = (key.oid, key.time, key.tid, start);
+                for &other in [market.by_start.get(&wire), market.by_fill.get(&key)]
+                    .into_iter()
+                    .flatten()
+                {
+                    if other != id {
+                        self.disputed.extend([id, other]);
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl LiveNodeContext {
     pub(super) fn request_twap_sync(&self) {
         self.execution.risk_gate.set_reconcile_blocking(true);
@@ -174,33 +231,86 @@ impl LiveNodeContext {
 
     pub(super) fn record_window_conflict(&self, id: u64) {
         let mut book = self.execution.twaps.borrow_mut();
-        if book.possibly_evicted(id) {
-            book.record_replay(id);
-        } else if book.invalid_window.is_none() {
-            book.invalid_window = Some(id);
-            book.conflicts.insert(id);
-        }
-        book.observation += 1;
+        book.record_contradiction(id);
         book.slice_read = None;
         drop(book);
         self.block_twap_conflict();
     }
 
-    pub(super) async fn read_native_history(
+    // A superseded row may refute an earlier terminal, but cannot advance
+    // progress, bind a submission or clear an existing identity conflict.
+    pub(super) fn check_terminal_evidence(&self, row: &VenueTwap) -> bool {
+        let conflict = self
+            .execution
+            .twaps
+            .borrow()
+            .progress
+            .get(&row.twap_id)
+            .is_some_and(|p| p.contradicts(row));
+        if conflict {
+            self.record_window_conflict(row.twap_id);
+        }
+        conflict
+    }
+
+    pub(crate) async fn read_native_history(
         &self,
         adapter: &HyperliquidAdapter,
     ) -> Result<Vec<VenueTwap>, VenueError> {
         let read = EvidenceRead::begin(self);
+        // A plan may first appear with multiple events. Keep one summary
+        // until the adapter identifies the winner, never a list of events.
+        let mut new_plans = HashMap::<u64, ParentBounds>::new();
         let history = adapter
-            .query_twap_history_observing(|rows, conflict| {
-                // Valid sibling rows may add evidence, never settle a hold.
-                self.record_twap_evidence(rows);
-                if let Some(id) = conflict {
-                    self.record_window_conflict(id);
+            .query_twap_history_with_conflicts(
+                |row| {
+                    if self.check_terminal_evidence(row) {
+                        return;
+                    }
+                    let mut book = self.execution.twaps.borrow_mut();
+                    if book.possibly_evicted(row.twap_id) {
+                        // The winner will trigger the bounded replay guard.
+                        return;
+                    }
+                    let bounds = match book.progress.get_mut(&row.twap_id) {
+                        Some(plan) if same_plan(&plan.highest, row) => &mut plan.parents,
+                        Some(_) => return,
+                        None => new_plans.entry(row.twap_id).or_default(),
+                    };
+                    *bounds = bounds.including(row);
+                },
+                |rows, conflicts| {
+                    // Valid sibling rows may add evidence, never settle a hold.
+                    self.record_twap_evidence(rows);
+                    for &id in conflicts {
+                        self.record_window_conflict(id);
+                    }
+                },
+            )
+            .await;
+        if !new_plans.is_empty() {
+            // Invalid responses have already recorded their valid winners
+            // above. On success only a winner may create a progress entry.
+            if let Ok(rows) = &history {
+                for row in rows {
+                    if new_plans.contains_key(&row.twap_id) {
+                        self.record_twap_evidence(std::slice::from_ref(row));
+                    }
                 }
-            })
-            .await?;
-        read.finish()?;
+            }
+            let mut book = self.execution.twaps.borrow_mut();
+            for (id, bounds) in new_plans {
+                if let Some(plan) = book.progress.get_mut(&id) {
+                    plan.parents = bounds.including(&plan.highest);
+                }
+            }
+        }
+        let history = history?;
+        read.finish().inspect_err(|_| {
+            // As with a malformed sibling, preserve the validated facts,
+            // but do not let this read settle a hold or certify the account.
+            self.record_twap_evidence(&history);
+        })?;
         Ok(history)
     }
 
@@ -218,6 +328,66 @@ impl LiveNodeContext {
         }
         self.refresh_twap_slices(adapter, &mut history).await?;
         Ok(history)
+    }
+
+    fn check_rejected_archives<'a>(
+        &self,
+        staged: impl IntoIterator<Item = &'a VenueTwap>,
+        conflicts: &mut BTreeSet<u64>,
+    ) {
+        // A malformed sibling cannot hide a complete, different archived
+        // execution set. An incomplete set on a failed read proves nothing.
+        let book = self.execution.twaps.borrow();
+        for row in staged {
+            let id = row.twap_id;
+            let Some(p) = book.progress.get(&id) else {
+                continue;
+            };
+            if !p.archived || row.slices.is_empty() || conflicts.contains(&id) {
+                continue;
+            }
+            let total = row
+                .slices
+                .iter()
+                .try_fold(Decimal::ZERO, |sum, child| sum.checked_add(child.qty));
+            if total == Some(p.highest.quantity) && !p.matches_archive(row) {
+                conflicts.insert(id);
+            }
+        }
+    }
+
+    fn record_slice_claims(&self, mut claims: SliceClaims) -> BTreeSet<u64> {
+        claims.check_prior(&self.execution.twaps.borrow());
+        for &id in &claims.disputed {
+            self.record_window_conflict(id);
+        }
+        claims.disputed
+    }
+
+    pub(super) fn record_rejected_slices<'a>(
+        &self,
+        staged: impl IntoIterator<Item = &'a VenueTwap> + Clone,
+        conflicts: BTreeSet<u64>,
+    ) {
+        let mut claims = SliceClaims {
+            disputed: conflicts,
+            ..Default::default()
+        };
+        self.check_rejected_archives(staged.clone(), &mut claims.disputed);
+        for row in staged {
+            if self
+                .execution
+                .twaps
+                .borrow()
+                .progress
+                .contains_key(&row.twap_id)
+            {
+                for (key, start) in child_claims(row) {
+                    claims.add(row.twap_id, &row.coin, key, start);
+                }
+            }
+        }
+        self.record_slice_claims(claims);
     }
 
     // All callers record raw history before awaiting children. Missing
@@ -240,37 +410,55 @@ impl LiveNodeContext {
             (retained, book.evicted_through)
         };
         let read = EvidenceRead::begin(self);
-        let cutoff = adapter
-            .query_twap_slice_window_observing(history, &mut retained, floor, |id| {
-                self.record_window_conflict(id);
-            })
-            .await
-            .inspect_err(|_| {
-                // A malformed sibling cannot hide a complete, different
-                // archived execution set. Never commit a partial response.
-                let conflict = {
-                    let book = self.execution.twaps.borrow();
-                    history.iter().chain(&retained).find_map(|row| {
-                        let p = book.progress.get(&row.twap_id)?;
-                        if !p.archived || row.slices.is_empty() {
-                            return None;
-                        }
-                        let total = row
-                            .slices
-                            .iter()
-                            .try_fold(Decimal::ZERO, |sum, child| sum.checked_add(child.qty));
-                        (total == Some(p.highest.quantity) && !p.matches_archive(row))
-                            .then_some(row.twap_id)
-                    })
-                };
-                if let Some(id) = conflict {
-                    self.record_window_conflict(id);
-                }
-            })?;
-        read.finish()?;
+        let mut claims = SliceClaims::default();
+        let mut rejected = BTreeSet::new();
+        let result = adapter
+            .query_twap_slice_window_with_evidence(
+                history,
+                &mut retained,
+                floor,
+                |id, coin, child| {
+                    // A raw history row below the eviction watermark can
+                    // fail admission even though it appeared in this read.
+                    if !self.execution.twaps.borrow().progress.contains_key(&id) {
+                        return;
+                    }
+                    let key = FillKey {
+                        oid: child.oid,
+                        time: child.time,
+                        tid: child.tid,
+                        side: child.side,
+                        qty: child.qty,
+                    };
+                    claims.add(id, coin, key, child.start_position);
+                },
+                |rows, ids| {
+                    rejected = ids;
+                    self.check_rejected_archives(rows.values(), &mut rejected);
+                },
+            )
+            .await;
+        claims.disputed.extend(rejected);
+        let cutoff = match result {
+            Ok(cutoff) => cutoff,
+            Err(error) => {
+                self.record_slice_claims(claims);
+                return Err(error);
+            }
+        };
+        read.finish().inspect_err(|_| {
+            // A concurrent read failed after this request began. Its
+            // failure cannot erase proof from our otherwise valid window.
+            self.record_rejected_slices(history.iter().chain(&retained), BTreeSet::new());
+        })?;
+        let disputed = self.record_slice_claims(claims);
         let mut book = self.execution.twaps.borrow_mut();
         for row in history.iter().chain(&retained) {
-            book.observe_slices(row);
+            // A valid sibling can still confirm its own cancellation.
+            // Never merge the disputed assignment into either parent.
+            if !disputed.contains(&row.twap_id) {
+                book.observe_slices(row);
+            }
         }
         if !book.conflicts.is_empty() {
             self.block_twap_conflict();
@@ -380,25 +568,29 @@ impl LiveNodeContext {
                 retried: retry,
             });
         }
-        let book = self.execution.twaps.borrow();
-        for row in &mut history {
-            let highest = &book
-                .progress
-                .get(&row.twap_id)
-                .ok_or_else(|| invalid("Possible replay of an evicted TWAP"))?
-                .highest;
-            if same_plan(highest, row) {
-                row.executed_quantity = highest.executed_quantity;
-                row.executed_notional = highest.executed_notional;
-                row.updated_at_ms = highest.updated_at_ms.max(row.updated_at_ms);
-            }
-        }
         Ok((history, window))
     }
 
     pub(in crate::live_host) async fn twap_snapshot(&self) -> Result<TwapSnapshot, CommandError> {
         let overlaps = self.execution.twaps.borrow().overlapping_reads;
-        let (history, window) = self.twap_progress().await?;
+        let (mut history, window) = self.twap_progress().await?;
+        // Only account snapshots need cached progress. The monitor must
+        // retain raw parent fields when it skips a fresh slice read.
+        {
+            let book = self.execution.twaps.borrow();
+            for row in &mut history {
+                let highest = &book
+                    .progress
+                    .get(&row.twap_id)
+                    .ok_or_else(|| invalid("Possible replay of an evicted TWAP"))?
+                    .highest;
+                if same_plan(highest, row) {
+                    row.executed_quantity = highest.executed_quantity;
+                    row.executed_notional = highest.executed_notional;
+                    row.updated_at_ms = highest.updated_at_ms.max(row.updated_at_ms);
+                }
+            }
+        }
         let mut snapshot = self.prepare_twap_snapshot(history).await?;
         snapshot.raced = self.execution.twaps.borrow().overlapping_reads != overlaps;
         snapshot.window = window;
@@ -736,6 +928,15 @@ impl LiveNodeContext {
         self.execution.twaps.borrow().observation
     }
 
+    pub(crate) fn twap_cancel_conflicted(&self, id: u64) -> bool {
+        let book = self.execution.twaps.borrow();
+        book.invalid_window == Some(id) || book.conflicts.contains(&id) || book.possibly_evicted(id)
+    }
+
+    pub(crate) fn invalid_twap_window(&self) -> Option<u64> {
+        self.execution.twaps.borrow().invalid_window
+    }
+
     fn verify_twap_net(
         &self,
         net: &HashMap<InstrumentId, Decimal>,
@@ -764,10 +965,14 @@ impl LiveNodeContext {
         if book.conflicts.iter().any(|id| book.possibly_evicted(*id)) {
             return Err("Possible replay of an evicted TWAP".into());
         }
+        // Conflicts are account-wide, even when no progress row is visible.
+        if let Some(id) = book.conflicts.iter().next() {
+            return Err(format!("Unresolved account TWAP conflict for {id}"));
+        }
         if emergency && let Some(target) = scope {
             // The scoped position image cannot settle an unrelated TWAP.
             // Unverified evidence there still invalidates the account read.
-            if !book.conflicts.is_empty() || book.has_unclaimed_active() {
+            if book.has_unclaimed_active() {
                 return Err("Unresolved account TWAP evidence during scoped close".into());
             }
             for p in book.progress.values() {
@@ -821,7 +1026,7 @@ impl LiveNodeContext {
             let mut children = SliceLedger::default();
             for p in &plans {
                 let row = &p.highest;
-                if book.conflicts.contains(&row.twap_id) || (emergency && row.is_active()) {
+                if emergency && row.is_active() {
                     return Err(format!("Unconfirmed TWAP {} on {coin}", row.twap_id));
                 }
                 if !p.archived {

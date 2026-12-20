@@ -568,7 +568,7 @@ async fn cancel_twaps(
     let discovery_deadline = Instant::now() + VENUE_QUERY_TIMEOUT;
     let in_scope = |row: &VenueTwap| scoped_coin.is_none_or(|coin| coin.as_str() == row.coin);
     let history = async || {
-        timeout_at(deadline, adapter.query_twap_history())
+        timeout_at(deadline, ctx.read_native_history(adapter))
             .await
             .map_err(|_| "TWAP history timed out".to_owned())?
             .map_err(|e| format!("TWAP history unavailable: {e}"))
@@ -652,23 +652,33 @@ async fn cancel_twaps(
             });
         }
         let mut first_poll = true;
-        loop {
-            let mut latest = history().await?;
+        let confirmation = loop {
+            let mut latest = match history().await {
+                Ok(rows) => rows,
+                Err(reason) => break Err(reason),
+            };
             // Capture the first post-cancel window even if a parent has
             // disappeared. Thereafter poll only history until confirmation.
             if first_poll
-                || targets
-                    .iter()
-                    .all(|(plan, _)| confirmed_twap(plan, &latest).is_some())
+                || targets.iter().all(|(plan, _)| {
+                    ctx.twap_cancel_conflicted(plan.twap_id)
+                        || confirmed_twap(plan, &latest).is_some()
+                })
             {
                 first_poll = false;
-                timeout_at(deadline, ctx.refresh_twap_slices(adapter, &mut latest))
-                    .await
-                    .map_err(|_| "TWAP slices timed out".to_owned())?
-                    .map_err(|e| format!("TWAP slices unavailable: {e}"))?;
+                match timeout_at(deadline, ctx.refresh_twap_slices(adapter, &mut latest)).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => break Err(format!("TWAP slices unavailable: {e}")),
+                    Err(_) => break Err("TWAP slices timed out".to_owned()),
+                }
             }
             let mut pending = None;
             for ((plan, _), summary) in targets.iter().zip(orders.iter_mut()) {
+                // A clean scan/confirmation pair cannot override earlier
+                // contradictory evidence. Keep polling the other plans.
+                if ctx.twap_cancel_conflicted(plan.twap_id) {
+                    continue;
+                }
                 if let Some(row) = confirmed_twap(plan, &latest) {
                     summary.filled_qty = row.executed_quantity;
                     summary.status = match row.status.as_str() {
@@ -682,23 +692,47 @@ async fn cancel_twaps(
             }
             let Some(id) = pending else {
                 if let Some(row) = latest.iter().find(|r| in_scope(r) && r.is_active()) {
-                    return Err(format!(
+                    break Err(format!(
                         "TWAP {} still active after cancellation",
                         row.twap_id
                     ));
                 }
-                break;
+                break Ok(());
             };
             let pause = Duration::from_millis(200);
             if Instant::now() + pause >= deadline {
-                return Err(format!("unconfirmed cancellation of TWAP {id}"));
+                break Err(format!("unconfirmed cancellation of TWAP {id}"));
             }
             sleep(pause).await;
+        };
+        // Even a rejected history or slice read can prove a contradiction,
+        // including for an item that a previous poll appeared to confirm.
+        let mut failures: Vec<_> = confirmation.err().into_iter().collect();
+        for ((plan, _), summary) in targets.iter().zip(orders.iter_mut()) {
+            if ctx.twap_cancel_conflicted(plan.twap_id) {
+                let reason = format!(
+                    "Contradictory TWAP evidence for {}, cancellation unconfirmed",
+                    plan.twap_id
+                );
+                summary.status = "unconfirmed".into();
+                summary.message = Some(reason.clone());
+                failures.push(reason);
+            }
+        }
+        if !failures.is_empty() {
+            return Err(failures.join(", "));
         }
     }
     // Still attempt all visible cancels before reporting a missing plan.
     if let Some(id) = missing {
         return Err(format!("TWAP {id} not found in scoped venue history"));
+    }
+    // A retry may see only clean terminal rows and have no new targets.
+    // Propagate the earlier failure without marking unrelated items.
+    if let Some(id) = ctx.invalid_twap_window() {
+        return Err(format!(
+            "Contradictory TWAP evidence for {id}, manual review required"
+        ));
     }
     unresolved.map_or(Ok(()), Err)
 }

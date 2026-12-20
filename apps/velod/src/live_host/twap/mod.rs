@@ -106,6 +106,12 @@ impl Drop for HistoryRead<'_> {
 
 struct PlanProgress {
     highest: VenueTwap,
+    // Only raw parent events establish these bounds. In particular, a late
+    // slice advances highest but cannot move a previously observed end.
+    parents: ParentBounds,
+    // invalid_window names the first bad plan for account verification.
+    // Cancellation needs every affected ID, even after a clean reread.
+    contradictory: bool,
     // Only advanced by a successfully verified account image.
     covered: Decimal,
     // Children are append-only. A newly proved execution can expose a
@@ -114,9 +120,50 @@ struct PlanProgress {
     archived: bool,
     archived_last_ms: u64,
     archived_digest: [u8; 32],
+    // The whole-set digest cannot identify a single reassigned child.
+    // Keep only ownership keys, released with this parent on eviction.
+    archived_claims: Box<[(FillKey, Decimal)]>,
+}
+
+// Independent extrema are sufficient for all active/terminal pairs in
+// either arrival order. The terminal status itself stays in highest.
+#[derive(Clone, Copy, Default)]
+struct ParentBounds {
+    last_active: (u64, bool),
+    max_active_quantity: Decimal,
+    terminal: Option<(u64, Decimal)>,
+}
+
+impl ParentBounds {
+    fn including(mut self, row: &VenueTwap) -> Self {
+        let time = row.updated_at_ms;
+        let qty = row.executed_quantity;
+        if row.is_active() {
+            // Only activation may tie a terminal timestamp.
+            self.last_active = self.last_active.max((time, row.status != "activated"));
+            self.max_active_quantity = self.max_active_quantity.max(qty);
+        } else {
+            let (first, least) = self.terminal.get_or_insert((time, qty));
+            *first = (*first).min(time);
+            *least = (*least).min(qty);
+        }
+        self
+    }
+
+    fn contradictory(self) -> bool {
+        self.terminal.is_some_and(|(first, least)| {
+            self.last_active > (first, false) || self.max_active_quantity > least
+        })
+    }
 }
 
 impl PlanProgress {
+    fn contradicts(&self, row: &VenueTwap) -> bool {
+        same_plan(&self.highest, row)
+            && (contradicts_terminal(&self.highest, row)
+                || self.parents.including(row).contradictory())
+    }
+
     fn last_evidence_ms(&self) -> u64 {
         let row = &self.highest;
         row.slices
@@ -255,6 +302,27 @@ fn same_plan(a: &VenueTwap, b: &VenueTwap) -> bool {
         && a.randomize == b.randomize
 }
 
+fn contradicts_terminal(prev: &VenueTwap, row: &VenueTwap) -> bool {
+    if prev.is_active() || !same_plan(prev, row) {
+        return false;
+    }
+    if !row.is_active() {
+        return row.status != prev.status;
+    }
+    // Only activation can share the terminal timestamp. Even an older
+    // event cannot be a replay if it proves a higher cumulative fill.
+    row.executed_quantity > prev.executed_quantity
+        || row.updated_at_ms > prev.updated_at_ms
+        || (row.updated_at_ms == prev.updated_at_ms && row.status != "activated")
+}
+
+fn child_claims(row: &VenueTwap) -> impl Iterator<Item = (FillKey, Decimal)> {
+    row.slices
+        .iter()
+        .enumerate()
+        .map(|(i, child)| (FillKey::child(row, i), child.start_position))
+}
+
 fn merge_slices(prev: &mut VenueTwap, row: &VenueTwap) -> bool {
     if !row.slices.is_empty() {
         let mut known: HashSet<_> = prev.slices.iter().copied().collect();
@@ -281,6 +349,22 @@ fn merge_slices(prev: &mut VenueTwap, row: &VenueTwap) -> bool {
 }
 
 impl TwapBook {
+    fn record_contradiction(&mut self, id: u64) {
+        if self.possibly_evicted(id) {
+            self.record_replay(id);
+        } else {
+            let first = *self.invalid_window.get_or_insert(id);
+            if let Some(plan) = self.progress.get_mut(&id) {
+                plan.contradictory = true;
+                self.conflicts.insert(id);
+            } else if id == first {
+                // Keep the existing single witness for untracked IDs.
+                self.conflicts.insert(id);
+            }
+        }
+        self.observation += 1;
+    }
+
     // Evidence belongs to the attempt. Recording an observation never consumes
     // the attempt or releases risk, even if the following account read fails.
     fn observe(&mut self, history: &[VenueTwap]) {
@@ -306,16 +390,32 @@ impl TwapBook {
                     row.twap_id,
                     PlanProgress {
                         highest: row.clone(),
+                        parents: ParentBounds::default().including(row),
+                        contradictory: false,
                         covered: Decimal::ZERO,
                         verified_children: 0,
                         archived: false,
                         archived_last_ms: 0,
                         archived_digest: [0; 32],
+                        archived_claims: Box::default(),
                     },
                 );
                 self.observation += 1;
                 continue;
             };
+            if !same_plan(&progress.highest, row) {
+                // Invalidate an in-flight read without mixing two identities.
+                self.conflicts.insert(row.twap_id);
+                self.observation += 1;
+                continue;
+            }
+            // A later matching identity cannot resolve contradictory terminal
+            // evidence. Invalidate any verification already reading positions.
+            if progress.contradicts(row) {
+                self.record_contradiction(row.twap_id);
+                continue;
+            }
+            progress.parents = progress.parents.including(row);
             if progress.archived {
                 if !progress.matches_archive(row) {
                     self.conflicts.insert(row.twap_id);
@@ -324,13 +424,10 @@ impl TwapBook {
                 continue;
             }
             let prev = &mut progress.highest;
-            if !same_plan(prev, row) {
-                // Invalidate an in-flight read without mixing two identities.
-                self.conflicts.insert(row.twap_id);
-                self.observation += 1;
-                continue;
-            }
-            if self.invalid_window != Some(row.twap_id) && self.conflicts.remove(&row.twap_id) {
+            if !progress.contradictory
+                && self.invalid_window != Some(row.twap_id)
+                && self.conflicts.remove(&row.twap_id)
+            {
                 self.observation += 1;
             }
             self.observation += merge_slices(prev, row) as u64;
@@ -424,7 +521,13 @@ impl TwapBook {
             || self.recovery_binding(history).is_some()
             || history.iter().any(|row| {
                 if self.terminal.contains(&row.twap_id) {
-                    return !same_plan(&self.progress[&row.twap_id].highest, row);
+                    let plan = &self.progress[&row.twap_id];
+                    // Raw parents were checked before fetching slices. A
+                    // child-enriched active row has no raw time or quantity
+                    // to compare again. New children are covered above by
+                    // has_uncovered_terminal, even at unchanged cumulative.
+                    return !same_plan(&plan.highest, row)
+                        || ((row.slices.is_empty() || !row.is_active()) && plan.contradicts(row));
                 }
                 self.live.get(&row.twap_id).map_or_else(
                     || row.is_active(),
@@ -701,6 +804,7 @@ impl TwapBook {
                 Some(through.max(basis.ordinary.archived_through.unwrap_or_default()));
             changed.insert(row.coin.clone());
             p.archived_digest = PlanProgress::slice_digest(row);
+            p.archived_claims = child_claims(row).collect();
             row.slices.clear();
             row.slices.shrink_to_fit();
             p.verified_children = 0;
