@@ -556,7 +556,7 @@ impl LiveNodeContext {
             }
             RiskCmd::Clear { strategy } => {
                 let sid = strategy.clone();
-                let epoch = gate.resume_epoch()?;
+                let epoch = gate.resume_epoch_for(sid.as_deref())?;
                 tokio::task::spawn_blocking(move || gate.clear_at(sid.as_deref(), epoch))
                     .await
                     .map_err(|e| {

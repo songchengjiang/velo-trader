@@ -1,7 +1,11 @@
 //! Deterministic barriers at admission, the final generation read and both
 //! sides of the operator commit. No exchange or runtime timing dependencies.
 #![cfg(debug_assertions)]
-use nautilus_model::identifiers::{AccountId, TraderId};
+use nautilus_model::{
+    enums::OrderSide,
+    identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId, TraderId},
+    types::Price,
+};
 use std::{
     path::Path,
     sync::{Arc, Mutex},
@@ -15,7 +19,7 @@ use velod::{
     engine_adapters::VenueOpeningGate,
     live_host::{LIVE_NODE_TEST_LOCK, LiveNodeHost},
     nuke_manager::execute_kill_switch,
-    risk_guard::VeloRiskGuard,
+    risk_guard::{ProposedRiskOrder, RiskLimitUpdate, VeloRiskGuard},
 };
 
 const SET: &str = "risk set --strategy S-001 --strategy-paused false";
@@ -47,6 +51,8 @@ fn scoped(path: &Path, wallet: &str) -> Arc<RiskConfigStore> {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Event {
+    QueueReject,
+    Reject,
     Queue,
     QueueReconfirm,
     Close,
@@ -79,6 +85,10 @@ fn scenario(command: &str, event: Event, after: bool) {
         .unwrap();
     LocalSet::new().block_on(&rt, async {
         gate.on_equity_update(100.into());
+        let rejection = matches!(event, Event::QueueReject | Event::Reject);
+        if rejection {
+            admit_pending(&gate);
+        }
         let initial = if global {
             "halt"
         } else {
@@ -129,7 +139,10 @@ fn scenario(command: &str, event: Event, after: bool) {
             entered.send(()).unwrap();
             released.recv_timeout(Duration::from_secs(10)).unwrap();
         };
-        let queued = matches!(event, Event::Queue | Event::QueueReconfirm);
+        let queued = matches!(
+            event,
+            Event::Queue | Event::QueueReconfirm | Event::QueueReject
+        );
         if queued {
             tokio::task::spawn_blocking(barrier);
             // Wait until the only blocking worker is occupied, then poll the
@@ -162,6 +175,9 @@ fn scenario(command: &str, event: Event, after: bool) {
                 assert_eq!(marker.exists(), !after);
             }
             match event {
+                Event::QueueReject | Event::Reject => {
+                    gate.on_order_rejected(&ClientOrderId::from("pending"))
+                }
                 Event::Close => connection.close(),
                 Event::Reconfirm | Event::QueueReconfirm => {
                     opening.confirm_account_snapshot(u64::MAX);
@@ -197,6 +213,10 @@ fn scenario(command: &str, event: Event, after: bool) {
             release.send(()).unwrap();
         }
         let result = request.await;
+        if rejection {
+            assert_eq!(result.as_ref().unwrap_err().code, "resume_superseded");
+            assert_rejected(&gate);
+        }
         if event == Event::Checkpoint {
             assert_eq!(result.unwrap_err().code, "risk_committed_checkpoint_failed");
             assert_eq!(store.load().unwrap(), gate.config());
@@ -259,6 +279,9 @@ fn scenario(command: &str, event: Event, after: bool) {
             let restart = VeloRiskGuard::with_store(scoped(&path, wallet), None).unwrap();
             restart.on_equity_update(100.into());
             assert_eq!(restart.config(), actual);
+            if rejection && wallet == "first" {
+                assert_rejected(&restart);
+            }
             assert_eq!(restart.is_paused(), actual.paused);
             restart.flush_risk_state().unwrap();
         }
@@ -273,6 +296,12 @@ mod boundaries {
         )*};
     }
     cases! {
+        queued_set_rejected: SET, QueueReject, false;
+        queued_clear_rejected: CLEAR, QueueReject, false;
+        queued_all_rejected: ALL, QueueReject, false;
+        persisting_set_rejected: SET, Reject, false;
+        persisting_clear_rejected: CLEAR, Reject, false;
+        persisting_all_rejected: ALL, Reject, false;
         global_before_close: "resume", Close, false;
         global_before_reconnect: "resume", Reconnect, false;
         same_connection_reconfirmed: "resume", Reconfirm, false;
@@ -422,4 +451,189 @@ fn startup_clear(paused: bool) {
     assert_eq!(gate.status().per_strategy["S-001"].paused, paused);
     gate.flush_risk_state().unwrap();
     assert!(store.load_checkpoint().unwrap().unwrap().clean_shutdown);
+}
+
+fn order(id: &str) -> ProposedRiskOrder {
+    ProposedRiskOrder {
+        client_order_id: ClientOrderId::from(id),
+        instrument_id: InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+        strategy_id: Some(StrategyId::from("S-001")),
+        side: OrderSide::Buy,
+        price: Price::from("10"),
+        quantity: 1.into(),
+        reduce_only: false,
+        notional: Some(10.into()),
+        is_resting_limit: true,
+    }
+}
+
+fn admit_pending(gate: &VeloRiskGuard) {
+    gate.configure(
+        RiskLimitUpdate {
+            strategy: Some("S-001".into()),
+            max_consecutive_rejections: Some(1),
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    gate.admit(&[order("pending")]).unwrap();
+}
+
+fn assert_rejected(gate: &VeloRiskGuard) {
+    let state = &gate.status().per_strategy["S-001"];
+    assert!(state.paused && state.halt_reason.is_some());
+    assert_eq!(state.consecutive_rejections, 1);
+    assert_eq!(
+        gate.admit(&[order("later")]).unwrap_err().code,
+        "strategy_halted"
+    );
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Interrupt {
+    Halt,
+    Emergency,
+    Shutdown,
+    Rejection,
+}
+
+fn slow_retirement(cmd: &'static str, interrupt: Interrupt, after: bool) {
+    use std::{sync::mpsc, thread};
+    let _lock = LIVE_NODE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let store = scoped(&dir.path().join("risk.json"), "first");
+    let gate = VeloRiskGuard::with_store(store.clone(), None).unwrap();
+    let node = host(None, false).unwrap();
+    gate.on_equity_update(100.into());
+    let global = cmd == "resume";
+    if global {
+        gate.set_paused(true, None).unwrap();
+    } else {
+        admit_pending(&gate);
+        if cmd == SET || interrupt != Interrupt::Rejection {
+            gate.set_strategy_paused("S-001", true).unwrap();
+        }
+    }
+    let old = gate.config();
+    let marker = store.path().with_extension(if global {
+        "resume-pending"
+    } else {
+        "strategy-pending"
+    });
+    let connection = OrderGate::new(OrderDenial::Disconnected);
+    connection.open(0);
+    let opening = OrderGate::new(OrderDenial::RiskPaused);
+    opening.bind_account_connection(&connection);
+    opening.confirm_account_snapshot(0);
+    gate.register_opening_gate(VenueOpeningGate::into_arc(opening.clone()));
+    let read = opening.clone();
+    let commit = opening.clone();
+    let (entered, reached) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let released = Mutex::new(released);
+    let (observed, report) = mpsc::channel();
+    gate.bind_account_snapshot(
+        move || read.account_snapshot_epoch(),
+        move |epoch, unlink| {
+            commit.with_current_account_snapshot(epoch, || {
+                let wait = || {
+                    entered.send(()).unwrap();
+                    released
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(3))
+                        .is_ok()
+                };
+                let before_ok = after || wait();
+                let result = unlink();
+                let after_ok = !after || wait();
+                observed
+                    .send((before_ok && after_ok, result.is_ok()))
+                    .unwrap();
+                result
+            })
+        },
+    );
+    let worker = gate.clone();
+    let request = thread::spawn(move || match cmd {
+        "resume" => worker.set_paused(false, None),
+        SET => worker.set_strategy_paused("S-001", false),
+        CLEAR => worker.clear_strategy_limits("S-001"),
+        ALL => worker.clear_limits(None),
+        _ => unreachable!(),
+    });
+    reached.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(marker.exists(), !after);
+    let mut halt = None;
+    match interrupt {
+        Interrupt::Halt => {
+            let pending = gate.begin_halt(None);
+            halt = Some(thread::spawn(move || pending.persist()));
+        }
+        Interrupt::Emergency => gate.latch_emergency(&node.ctx.node.risk_engine),
+        Interrupt::Shutdown => gate.fail_live_session(),
+        Interrupt::Rejection => {
+            gate.on_order_rejected(&ClientOrderId::from("pending"));
+            assert_rejected(&gate);
+        }
+    }
+    assert!(gate.admit(&[order("blocked")]).is_err());
+    let mut reduce = order("reduce");
+    reduce.reduce_only = true;
+    gate.admit(&[reduce]).unwrap();
+    gate.admit_cancel(1).unwrap();
+    if interrupt != Interrupt::Rejection {
+        assert!(!opening.state().ready);
+    }
+    release.send(()).unwrap();
+    let result = request.join().unwrap();
+    let (responsive, removed) = report.recv().unwrap();
+    assert!(responsive, "gate operation blocked on marker I/O");
+    assert_eq!(removed, after, "superseded unlink was not vetoed");
+    let err = result.unwrap_err();
+    assert_eq!(err.code, "resume_superseded", "{cmd} {interrupt:?} {after}");
+    if let Some(job) = halt {
+        job.join().unwrap().unwrap();
+    }
+    let actual = store.load().unwrap();
+    assert_eq!(actual, gate.config());
+    assert_eq!(actual.per_strategy, old.per_strategy);
+    if global || interrupt == Interrupt::Halt {
+        assert!(actual.paused && gate.is_paused() && !opening.state().ready);
+    }
+    if interrupt == Interrupt::Rejection {
+        assert_rejected(&gate);
+    }
+    gate.flush_risk_state().unwrap();
+    let restart = VeloRiskGuard::with_store(store, None).unwrap();
+    restart.on_equity_update(100.into());
+    assert_eq!(restart.config(), actual);
+    if interrupt == Interrupt::Rejection {
+        assert_rejected(&restart);
+    }
+    if global || interrupt == Interrupt::Halt {
+        assert!(restart.is_paused());
+    }
+}
+
+#[test]
+fn slow_marker_allows_halt_emergency_drain_and_defensive_orders() {
+    for after in [false, true] {
+        for interrupt in [Interrupt::Halt, Interrupt::Emergency, Interrupt::Shutdown] {
+            slow_retirement("resume", interrupt, after);
+            slow_retirement(ALL, interrupt, after);
+        }
+    }
+}
+
+#[test]
+fn slow_marker_preserves_new_rejection_before_and_after_unlink() {
+    for after in [false, true] {
+        for cmd in [SET, CLEAR, ALL] {
+            slow_retirement(cmd, Interrupt::Rejection, after);
+        }
+    }
 }

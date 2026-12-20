@@ -5,6 +5,19 @@ use super::*;
 use velo_storage::StrategyRiskLimit;
 
 impl GateInner {
+    pub(super) fn strategy_counter(&mut self, strategy: Option<&str>) -> &Arc<AtomicU64> {
+        match strategy {
+            Some(sid) => self.strategy_halt_epochs.entry(sid.to_owned()).or_default(),
+            None => &self.strategy_halt_epoch,
+        }
+    }
+
+    pub(super) fn bump_strategy_halt(&mut self, sid: &str) {
+        self.strategy_counter(Some(sid))
+            .fetch_add(1, Ordering::Release);
+        self.strategy_halt_epoch.fetch_add(1, Ordering::Release);
+    }
+
     pub(super) fn sync_strategy_gate(&self, sid: &str) {
         for gate in &self.opening_gates {
             gate.set_strategy_paused(sid, self.strategy_paused(sid));
@@ -83,6 +96,7 @@ impl VeloRiskGuard {
         inner
             .strategy_state
             .retain(|sid, _| inner.config.per_strategy.contains_key(sid));
+        let mut halted = Vec::new();
         for (sid, limit) in &inner.config.per_strategy {
             if limit.max_daily_loss.is_none() && limit.max_consecutive_rejections.is_none() {
                 continue;
@@ -92,7 +106,14 @@ impl VeloRiskGuard {
                 state.breach = None;
                 state.consecutive_rejections = 0;
             }
+            let was_halted = state.breach.is_some();
             self.check_strategy_circuit(sid, state, limit);
+            if !was_halted && state.breach.is_some() {
+                halted.push(sid.clone());
+            }
+        }
+        for sid in halted {
+            inner.bump_strategy_halt(&sid);
         }
     }
 
@@ -132,6 +153,7 @@ impl VeloRiskGuard {
             return;
         };
         let mut changed = false;
+        let mut halted = Vec::new();
         for &sid in holders {
             if let Some(state) = inner.strategy_state.get_mut(sid.as_str()) {
                 let qty = inner.ledger.strategy_pos_qty[&(sid, id)];
@@ -139,9 +161,13 @@ impl VeloRiskGuard {
                 let was_halted = state.breach.is_some();
                 changed |= self.add_strategy_pnl(state, sid, limit, day, qty * movement);
                 if !was_halted && state.breach.is_some() {
-                    inner.sync_strategy_gate(sid.as_str());
+                    halted.push(sid);
                 }
             }
+        }
+        for sid in halted {
+            inner.bump_strategy_halt(sid.as_str());
+            inner.sync_strategy_gate(sid.as_str());
         }
         if changed {
             self.checkpoint_changed(inner);
@@ -163,6 +189,7 @@ impl VeloRiskGuard {
         let reason = format!("Strategy {sid} PnL cannot be verified after recovery");
         self.audit_breach(&rerr("strategy_halted", reason.clone()), Some(sid));
         state.breach = Some(reason);
+        inner.bump_strategy_halt(sid.as_str());
         inner.sync_strategy_gate(sid.as_str());
         true
     }
@@ -217,6 +244,7 @@ impl VeloRiskGuard {
             let limit = &inner.config.per_strategy[sid.as_str()];
             changed |= self.add_strategy_pnl(state, sid, limit, day, delta);
             if !was_halted && state.breach.is_some() {
+                inner.bump_strategy_halt(sid.as_str());
                 inner.sync_strategy_gate(sid.as_str());
             }
         }
@@ -255,6 +283,7 @@ impl VeloRiskGuard {
             .filter(|f| f.currency == nautilus_model::types::Currency::USDC())
             .map_or(Decimal::ZERO, |f| f.as_decimal());
         let limit = &inner.config.per_strategy[sid.as_str()];
+        let was_halted = state.breach.is_some();
         if self.add_strategy_pnl(
             state,
             sid,
@@ -262,7 +291,8 @@ impl VeloRiskGuard {
             day,
             change * (mark - fill.last_px.as_decimal()) - fee,
         ) {
-            if state.breach.is_some() {
+            if !was_halted && state.breach.is_some() {
+                inner.bump_strategy_halt(sid.as_str());
                 inner.sync_strategy_gate(sid.as_str());
             }
             self.checkpoint_changed(inner);
@@ -298,12 +328,19 @@ impl VeloRiskGuard {
         };
         if rejected {
             state.consecutive_rejections = state.consecutive_rejections.saturating_add(1);
-            self.check_strategy_circuit(
-                sid.as_str(),
-                state,
-                &inner.config.per_strategy[sid.as_str()],
-            );
+            let limit = &inner.config.per_strategy[sid.as_str()];
+            let was_halted = state.breach.is_some();
+            self.check_strategy_circuit(sid.as_str(), state, limit);
             if state.breach.is_some() {
+                // Each distinct rejection over the threshold is new evidence,
+                // even when an earlier one has already latched the circuit.
+                if !was_halted
+                    || limit
+                        .max_consecutive_rejections
+                        .is_some_and(|max| state.consecutive_rejections >= max)
+                {
+                    inner.bump_strategy_halt(sid.as_str());
+                }
                 inner.sync_strategy_gate(sid.as_str());
             }
         } else if state.consecutive_rejections != 0 {
