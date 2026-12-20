@@ -5,7 +5,12 @@ use super::*;
 use nautilus_model::{enums::BookType, orders::Order};
 use velo_engine_core::{execution::AdmittedCommand, risk_guard::OrderBookFreshness};
 
+#[cfg(test)]
+#[path = "schedule_tests.rs"]
+mod tests;
+
 pub(super) type ReplayCommand = (BufferedStrategyCommand, CommandOrigin);
+const MAX_PENDING_SCHEDULED_COMMANDS: usize = 4096;
 
 // Order denials decided before the first delivery by startup command position.
 // A different market still waiting for a price must never delay that delivery.
@@ -25,12 +30,41 @@ enum AdmissionTime<'a> {
     Step,
 }
 
+// A run describes the original decisions, before a global cancel fans out
+// or a withdrawal removes an intervening submit from the ordered queue.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct CancelRun {
+    target: Option<InstrumentId>,
+    first_sequence: u64,
+}
+
 pub(super) struct ScheduledCommand {
     batch: u64,
-    instrument_id: InstrumentId,
+    sequence: u64,
     eligible_ts_ns: u64,
     owned_submit: bool,
+    cancel_run: Option<CancelRun>,
     admission: AdmittedCommand,
+}
+
+// Reconstruct the old flat queue's stable time order only on global release.
+fn in_release_order(mut pending: Vec<ScheduledCommand>) -> Vec<ScheduledCommand> {
+    pending.sort_unstable_by_key(|c| (c.eligible_ts_ns, c.sequence));
+    pending
+}
+
+fn retain_in_scope<T>(
+    map: &mut HashMap<InstrumentId, T>,
+    target: Option<InstrumentId>,
+    mut keep: impl FnMut(InstrumentId, &mut T) -> bool,
+) {
+    if let Some(id) = target {
+        if map.get_mut(&id).is_some_and(|value| !keep(id, value)) {
+            map.remove(&id);
+        }
+    } else {
+        map.retain(|&id, value| keep(id, value));
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -153,13 +187,8 @@ impl ReplayDriver {
     }
 
     pub(super) fn publish_pending(&self, ctx: &DriverContext<'_>) {
-        let cold: usize = self
-            .startup_orders
-            .values()
-            .map(|(_, orders)| orders.len())
-            .sum();
         ctx.telemetry.pending_unsubmitted_commands.store(
-            (self.next_frame_buffer.len() + cold) as u64,
+            (self.pending_total + self.cold_total) as u64,
             Ordering::Relaxed,
         );
     }
@@ -174,6 +203,7 @@ impl ReplayDriver {
         let Some((decision, commands)) = self.startup_orders.remove(&id) else {
             return;
         };
+        self.cold_total -= commands.len();
         self.reserve_at(
             ctx,
             decision,
@@ -197,20 +227,33 @@ impl ReplayDriver {
         self.admit_startup_orders(ctx, id, current_ts_ns, deltas);
         self.flush_startup_receipts();
         let mut due = Vec::new();
-        let next_frame_buffer = &mut self.next_frame_buffer;
+        let Some(queue) = self.pending_by_instrument.get_mut(&id) else {
+            return due;
+        };
         // Use the price's event time for eligibility and the visibility
         // clock for dispatch checks. A late close cannot fill a newer order.
-        let mut i = 0;
-        while next_frame_buffer
-            .get(i)
+        let mut last_cancel = None;
+        while queue
+            .front()
             .is_some_and(|f| f.eligible_ts_ns <= execution_ts_ns)
         {
-            if next_frame_buffer[i].instrument_id == id {
-                let pending = next_frame_buffer.remove(i).expect("checked index");
-                due.push(pending.admission.ready(current_ts_ns));
-            } else {
-                i += 1;
+            let pending = queue.pop_front().expect("checked front");
+            self.pending_total -= 1;
+            if pending.owned_submit {
+                let count = self.owned_submits.get_mut(&id).expect("counted submit");
+                *count -= 1;
+                if *count == 0 {
+                    self.owned_submits.remove(&id);
+                }
             }
+            if pending.cancel_run.is_some() && pending.cancel_run == last_cancel {
+                continue;
+            }
+            last_cancel = pending.cancel_run;
+            due.push(pending.admission.ready(current_ts_ns));
+        }
+        if queue.is_empty() {
+            self.pending_by_instrument.remove(&id);
         }
         self.publish_pending(ctx);
 
@@ -223,19 +266,11 @@ impl ReplayDriver {
         frame_ts_ns: u64,
         output: BacktestStepOutput,
     ) {
-        if let Some(err) = output.faulted {
-            *ctx.telemetry.fault.lock().unwrap() = Some(err);
-            self.faulted = true;
-            self.frames.clear();
-            self.pending_exec_events.clear();
-            self.pending_command_rejections.clear();
-            self.release_pending(ctx.risk_gate);
-            ctx.telemetry
-                .pending_unsubmitted_commands
-                .store(0, Ordering::Relaxed);
+        if self.faulted {
             return;
         }
-        if self.faulted {
+        if let Some(err) = output.faulted {
+            self.fail(ctx, err, None);
             return;
         }
         // A fill can arrive before due() runs for this book. Withdraw
@@ -246,6 +281,7 @@ impl ReplayDriver {
             return;
         }
         for (cancel, chain) in withdrawals {
+            self.cancel_run = None;
             let target = cancel
                 .command
                 .target_instrument(ctx.plan.strategy().instrument_id);
@@ -275,6 +311,7 @@ impl ReplayDriver {
             return;
         }
         self.reservation_batch += 1;
+        let mut next_receipt = 0;
         for (cmd, origin) in commands {
             let target = cmd.target_instrument(ctx.plan.strategy().instrument_id);
             let command = match &cmd {
@@ -287,6 +324,19 @@ impl ReplayDriver {
                 BufferedStrategyCommand::CancelAllOrders { .. }
                     | BufferedStrategyCommand::CancelAllOwnedOrders
             );
+            // A lease can expire independently at dispatch. A deferred
+            // cancel also has a separate, earlier withdrawal boundary.
+            if !cancel_all
+                || origin.early_cancel.is_some()
+                || matches!(cmd, BufferedStrategyCommand::Leased { .. })
+            {
+                self.cancel_run = None;
+            } else if self.cancel_run.is_none_or(|run| run.target != target) {
+                self.cancel_run = Some(CancelRun {
+                    target,
+                    first_sequence: self.schedule_sequence,
+                });
+            }
             // Park only the prefix seen so far. Both cancel-all scopes must pass
             // admission here, before any replacement is put in either queue.
             let mut cancel_id = None;
@@ -298,6 +348,11 @@ impl ReplayDriver {
                     } else if let Some(id) = target
                         && !self.has_startup_price(ctx, id, frame_ts_ns)
                     {
+                        if self.at_capacity() {
+                            self.overflow(ctx, None);
+                            return;
+                        }
+                        self.cold_total += 1;
                         self.startup_orders
                             .entry(id)
                             .or_insert_with(|| (frame_ts_ns, Vec::new()))
@@ -310,10 +365,13 @@ impl ReplayDriver {
                     None
                 }
                 AdmissionTime::FirstPrice(now, deltas) => {
-                    slot = self.startup_receipts.iter().position(
+                    // FirstPrice handles one instrument in its original FIFO
+                    // order. Never rescan the already matched prefix.
+                    slot = self.startup_receipts.range(next_receipt..).position(
                         |r| matches!(r, StartupReceipt::Waiting { id, .. } if Some(*id) == target),
-                    );
+                    ).map(|offset| next_receipt + offset);
                     if let Some(index) = slot {
+                        next_receipt = index + 1;
                         self.startup_receipts[index] = StartupReceipt::Done;
                     }
                     Some((now, deltas))
@@ -349,7 +407,6 @@ impl ReplayDriver {
                     }
                 }
             };
-            let eligible_ts_ns = self.delays.eligible(frame_ts_ns, admission.is_submit());
             if cancel_all {
                 // A ReplayDriver belongs to exactly one strategy binding. At
                 // this point only earlier admissions are in its local queue,
@@ -365,8 +422,10 @@ impl ReplayDriver {
                         || cache.has_orders_active_local(None, Some(id), owner, None, None)
                 };
                 if let Some(id) = target {
-                    if !withdrawn || native(&id) {
-                        self.schedule(id, eligible_ts_ns, admission, false);
+                    if (!withdrawn || native(&id))
+                        && !self.schedule(ctx, id, frame_ts_ns, admission, false)
+                    {
+                        return;
                     }
                 } else {
                     for id in ctx
@@ -376,13 +435,17 @@ impl ReplayDriver {
                         .into_iter()
                         .filter(native)
                     {
-                        if let Some(cancel) = admission.cancel_for(id) {
-                            self.schedule(id, eligible_ts_ns, cancel, false);
+                        if let Some(cancel) = admission.cancel_for(id)
+                            && !self.schedule(ctx, id, frame_ts_ns, cancel, false)
+                        {
+                            return;
                         }
                     }
                 }
-            } else if let Some(id) = target {
-                self.schedule(id, eligible_ts_ns, admission, owned_submit);
+            } else if let Some(id) = target
+                && !self.schedule(ctx, id, frame_ts_ns, admission, owned_submit)
+            {
+                return;
             }
         }
         self.publish_pending(ctx);
@@ -395,61 +458,122 @@ impl ReplayDriver {
         batch: Option<u64>,
     ) -> bool {
         let mut withdrawn = false;
-        let in_scope =
-            |id| target.is_none_or(|market| market == id) && ctx.plan.inputs(id).is_some();
         // Only the first pass of a deferred BBO cancel scans the cold queue.
         // Unpriced orders have no risk reservation to release.
-        if batch.is_none() && !self.startup_orders.is_empty() {
-            self.startup_orders.retain(|&id, (_, pending)| {
-                if in_scope(id) {
+        if batch.is_none() && self.cold_total > 0 {
+            retain_in_scope(&mut self.startup_orders, target, |id, (_, pending)| {
+                if ctx.plan.inputs(id).is_some() {
                     let before = pending.len();
                     pending.retain(|(cmd, _)| !owned_submit(ctx, cmd, Some(id)));
+                    self.cold_total -= before - pending.len();
                     withdrawn |= pending.len() != before;
                 }
                 !pending.is_empty()
             });
             if withdrawn {
                 self.startup_receipts.retain(|receipt| {
-                    !matches!(receipt, StartupReceipt::Waiting { id, owned_submit: true } if in_scope(*id))
+                    !matches!(receipt, StartupReceipt::Waiting { id, owned_submit: true }
+                        if target.is_none_or(|market| market == *id) && ctx.plan.inputs(*id).is_some())
                 });
             }
         }
-        let queue = &mut self.next_frame_buffer;
-        for _ in 0..queue.len() {
-            let pending = queue.pop_front().expect("original queue length");
-            if pending.owned_submit
-                && batch.is_none_or(|expected| expected == pending.batch)
-                && in_scope(pending.instrument_id)
-            {
-                pending.admission.withdraw(ctx.risk_gate);
-                withdrawn = true;
-            } else {
-                queue.push_back(pending);
+        // Skip queues made up entirely of in-flight cancels and amendments.
+        let mut global = Vec::new();
+        retain_in_scope(&mut self.owned_submits, target, |id, count| {
+            if ctx.plan.inputs(id).is_none() {
+                return true;
             }
+            let queue = self
+                .pending_by_instrument
+                .get_mut(&id)
+                .expect("submit queue");
+            for _ in 0..queue.len() {
+                let pending = queue.pop_front().expect("original queue length");
+                if pending.owned_submit && batch.is_none_or(|expected| expected == pending.batch) {
+                    if target.is_some() {
+                        pending.admission.withdraw(ctx.risk_gate);
+                    } else {
+                        global.push(pending);
+                    }
+                    *count -= 1;
+                    self.pending_total -= 1;
+                    withdrawn = true;
+                } else {
+                    queue.push_back(pending);
+                }
+            }
+            if queue.is_empty() {
+                self.pending_by_instrument.remove(&id);
+            }
+            *count != 0
+        });
+        for command in in_release_order(global) {
+            command.admission.withdraw(ctx.risk_gate);
         }
         withdrawn
     }
 
+    fn at_capacity(&self) -> bool {
+        self.pending_total + self.cold_total >= MAX_PENDING_SCHEDULED_COMMANDS
+    }
+
+    // Returns false on a terminal fault. The caller must stop the entire batch.
     fn schedule(
         &mut self,
-        instrument_id: InstrumentId,
-        eligible_ts_ns: u64,
+        ctx: &DriverContext<'_>,
+        id: InstrumentId,
+        frame_ts_ns: u64,
         admission: AdmittedCommand,
         owned_submit: bool,
-    ) {
-        let index = self
-            .next_frame_buffer
-            .partition_point(|c| c.eligible_ts_ns <= eligible_ts_ns);
-        self.next_frame_buffer.insert(
-            index,
-            ScheduledCommand {
-                batch: self.reservation_batch,
-                instrument_id,
-                eligible_ts_ns,
-                admission,
-                owned_submit,
-            },
-        );
+    ) -> bool {
+        let eligible_ts_ns = self.delays.eligible(frame_ts_ns, admission.is_submit());
+        let pending = ScheduledCommand {
+            batch: self.reservation_batch,
+            sequence: self.schedule_sequence,
+            eligible_ts_ns,
+            admission,
+            owned_submit,
+            cancel_run: self.cancel_run,
+        };
+        self.schedule_sequence += 1;
+        let full = self.at_capacity();
+        let queue = self.pending_by_instrument.entry(id).or_default();
+        let append = queue
+            .back()
+            .is_none_or(|last| last.eligible_ts_ns <= eligible_ts_ns);
+        // Only compact an uninterrupted, append-only run. Keep the earliest
+        // deadline for a lagging execution clock and every still in-flight item.
+        if append
+            && let Some(run) = pending.cancel_run
+            && let Some(last) = queue.back()
+            && last.cancel_run == Some(run)
+        {
+            if last.eligible_ts_ns == eligible_ts_ns {
+                return true;
+            }
+            if last.eligible_ts_ns <= frame_ts_ns
+                && queue.len() >= 2
+                && queue[queue.len() - 2].cancel_run == Some(run)
+            {
+                *queue.back_mut().expect("checked tail") = pending;
+                return true;
+            }
+        }
+        if full {
+            self.overflow(ctx, Some(pending));
+            return false;
+        }
+        if append {
+            queue.push_back(pending);
+        } else {
+            let index = queue.partition_point(|c| c.eligible_ts_ns <= eligible_ts_ns);
+            queue.insert(index, pending);
+        }
+        self.pending_total += 1;
+        if owned_submit {
+            *self.owned_submits.entry(id).or_default() += 1;
+        }
+        true
     }
 
     fn price_guard(
@@ -470,11 +594,44 @@ impl ReplayDriver {
         OrderBookFreshness::healthy(quote, now)
     }
 
+    fn overflow(&mut self, ctx: &DriverContext<'_>, current: Option<ScheduledCommand>) {
+        self.fail(
+            ctx,
+            format!("Pending scheduled command limit exceeded ({MAX_PENDING_SCHEDULED_COMMANDS} including startup orders)"),
+            current,
+        );
+    }
+
+    fn fail(&mut self, ctx: &DriverContext<'_>, error: String, current: Option<ScheduledCommand>) {
+        *ctx.telemetry.fault.lock().unwrap() = Some(error);
+        self.faulted = true;
+        self.frames.clear();
+        self.pending_exec_events.clear();
+        self.pending_command_rejections.clear();
+        self.release_with_current(ctx.risk_gate, current);
+        self.publish_pending(ctx);
+    }
+
     pub(super) fn release_pending(&mut self, risk: &VeloRiskGuard) {
+        self.release_with_current(risk, None);
+    }
+
+    fn release_with_current(&mut self, risk: &VeloRiskGuard, current: Option<ScheduledCommand>) {
         self.startup_orders.clear();
+        self.cold_total = 0;
         self.flush_startup_receipts();
-        for scheduled in self.next_frame_buffer.drain(..) {
-            scheduled.admission.withdraw(risk);
+        self.owned_submits.clear();
+        self.cancel_run = None;
+        // Overflow can follow a successful admission. Include that reservation
+        // in the same stable release order without committing an extra slot.
+        let mut pending = Vec::with_capacity(self.pending_total + usize::from(current.is_some()));
+        for (_, queue) in self.pending_by_instrument.drain() {
+            pending.extend(queue);
+        }
+        pending.extend(current);
+        self.pending_total = 0;
+        for command in in_release_order(pending) {
+            command.admission.withdraw(risk);
         }
     }
 }

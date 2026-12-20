@@ -138,10 +138,15 @@ pub struct ReplayDriver {
     streams: Option<Arc<MarketStreams>>,
     startup_decision: Option<UnixNanos>,
     startup_orders: HashMap<InstrumentId, (u64, Vec<schedule::ReplayCommand>)>,
+    cold_total: usize,
     startup_receipts: VecDeque<schedule::StartupReceipt>,
     delays: DispatchDelays,
     next_timer_ns: Option<u64>,
-    next_frame_buffer: VecDeque<ScheduledCommand>,
+    pending_by_instrument: HashMap<InstrumentId, VecDeque<ScheduledCommand>>,
+    pending_total: usize,
+    owned_submits: HashMap<InstrumentId, usize>,
+    schedule_sequence: u64,
+    cancel_run: Option<schedule::CancelRun>,
     pub(crate) frames: QuoteFrames,
     pending_exec_events: Vec<StrategyExecutionEvent>,
     pending_command_rejections: Vec<CommandRejection>,
@@ -163,9 +168,14 @@ impl ReplayDriver {
             streams: None,
             startup_decision: Some(UnixNanos::default()),
             startup_orders: HashMap::new(),
+            cold_total: 0,
             startup_receipts: VecDeque::new(),
             next_timer_ns: None,
-            next_frame_buffer: VecDeque::new(),
+            pending_by_instrument: HashMap::new(),
+            pending_total: 0,
+            owned_submits: HashMap::new(),
+            schedule_sequence: 0,
+            cancel_run: None,
             frames: QuoteFrames::default(),
             pending_exec_events: Vec::new(),
             pending_command_rejections: Vec::new(),
@@ -251,6 +261,9 @@ impl ReplayDriver {
             return;
         }
         self.drain_startup(ctx);
+        if self.faulted {
+            return;
+        }
         self.flush_startup_receipts();
         let timer = self.timer(ctx, ts_ns);
         self.deliver(ctx, ts_ns, timer, populate);
@@ -825,6 +838,7 @@ mod tests {
                 )],
             ),
         );
+        a.cold_total = 3;
         let marker = cancel();
         a.receipts
             .borrow_mut()
@@ -835,8 +849,9 @@ mod tests {
         assert_eq!(risk.status().open_orders_count, 2);
         assert_eq!(a.startup_orders[&btc.id()].1.len(), 1);
         assert_eq!(a.startup_orders[&eth.id()].1.len(), 1);
-        assert_eq!(a.next_frame_buffer.len(), 1);
-        assert_eq!(b.next_frame_buffer.len(), 1);
+        assert_eq!(a.cold_total, 2);
+        assert_eq!(a.pending_total, 1);
+        assert_eq!(b.pending_total, 1);
         // A new admission after the early scan must survive the deferred
         // cancel. Only the prefix from the same BBO batch is withdrawn.
         a.reserve(&x, 12, emit(vec![order("UNRELATED")]));
@@ -868,7 +883,7 @@ mod tests {
             a.pending_command_rejections[0].error.code,
             "cancel_rate_limited"
         );
-        assert_eq!(a.next_frame_buffer.len(), 3);
+        assert_eq!(a.pending_total, 3);
         assert_eq!(risk.status().open_orders_count, 4);
         a.reserve(
             &x,
