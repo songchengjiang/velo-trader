@@ -508,9 +508,7 @@ impl AsyncHost {
                     "Strategy stop timed out waiting for cleanup",
                 ))
             });
-        if result.is_err() {
-            let _ = self.terminate().await;
-        }
+        // The supervisor fences and sweeps the run before terminating on error.
         (logs, result)
     }
 

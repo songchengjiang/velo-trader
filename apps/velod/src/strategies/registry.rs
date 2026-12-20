@@ -3,6 +3,7 @@ use crate::local::{LiveBackendSlot, PARAM_LEASE, ParamLease, SharedLiveState};
 use nautilus_model::identifiers::{InstrumentId, StrategyId};
 use serde_json::Value;
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, VecDeque},
     io,
     path::PathBuf,
@@ -26,9 +27,8 @@ use velo_command::{
         StrategyState, StrategyStatus,
     },
 };
-use velo_engine_core::strategy_status::bounded_message;
 use velo_storage::run_history::{MAX_FINISHED_RUNS, RunHistory};
-use velod::bridge::BridgeTelemetry;
+use velod::{bridge::BridgeTelemetry, live_host::LiveNodeContext};
 
 /// Backend binding a [`VeloStrategySupervisor`] to the active trading engine.
 #[derive(Clone)]
@@ -94,6 +94,19 @@ pub(super) struct RunInterrupt {
 }
 
 impl RunInterrupt {
+    fn interrupt(&self) {
+        // The mailbox or a failed delivery may already have revoked this run.
+        let _ = self.gate.compare_exchange(
+            self.generation,
+            self.generation.wrapping_add(1),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        self.stop.store(true, Ordering::Release);
+        // Preserve a permit across the transition from callbacks to on_stop.
+        self.wake.notify_one();
+    }
+
     pub(super) fn strategy_id(&self) -> StrategyId {
         StrategyId::from(format!("VELO-STRAT-{}", self.id).as_str())
     }
@@ -160,10 +173,7 @@ impl RunRegistry {
                 let run = weak.upgrade()?;
                 // Fence even an already-completed callback before waking either
                 // side. No data/control queue capacity or worker response needed.
-                run.gate
-                    .store(run.generation.wrapping_add(1), Ordering::Release);
-                run.stop.store(true, Ordering::Release);
-                run.wake.notify_one();
+                run.interrupt();
                 Some(run.id.clone())
             })
             .collect()
@@ -235,7 +245,46 @@ pub(super) struct RunCounters {
     pub(super) bars_processed: AtomicU64,
 }
 
+/// Owned by the local task. Shutdown can still fence it and finish a pending
+/// stop synchronously if the task misses its deadline.
+pub(super) struct RunTask {
+    pub(super) run: Rc<RunInterrupt>,
+    pub(super) status: watch::Sender<StrategyStatus>,
+    pub(super) stop_replies: RefCell<Vec<ControlReply>>,
+    pub(super) live: RefCell<Option<LiveNodeContext>>,
+}
+
+impl RunTask {
+    pub(super) fn detach_live(&self) {
+        if let Some(ctx) = self.live.take() {
+            let _ = ctx.remove_strategy(&self.run.strategy_id());
+        }
+    }
+
+    pub(super) fn finalize_fault(&self, failure: io::Error) -> io::Error {
+        self.run.interrupt();
+        let id = self.run.strategy_id();
+        let epoch = self.run.generation;
+        // Use only this run's original attachment. An already revoked gate
+        // still needs a sweep, but a detached run must never sweep again.
+        let pending = self
+            .live
+            .borrow()
+            .as_ref()
+            .map_or(0, |ctx| ctx.cancel_strategy_orders_on_fault(id, epoch));
+        self.detach_live();
+        if pending == 0 {
+            failure
+        } else {
+            io::Error::other(format!(
+                "Strategy {id} generation {epoch}: {pending} order(s) awaiting terminal confirmation at fault; {failure}"
+            ))
+        }
+    }
+}
+
 pub(super) struct ManagedRun {
+    pub(super) task: Weak<RunTask>,
     pub(super) started: u128,
     pub(super) bars: RunBars,
     pub(super) workdir: Option<PathBuf>,
@@ -470,21 +519,6 @@ pub(super) fn summarize_runs(mut runs: Vec<StrategyStatus>) -> Vec<StrategyStatu
         }
     }
     runs
-}
-pub(super) fn stop_outcome(
-    reply: Option<ControlReply>,
-    result: io::Result<()>,
-) -> io::Result<Option<ControlReply>> {
-    if let Err(failure) = result {
-        if let Some(reply) = reply {
-            let _ = reply.send(Err(error(
-                "strategy_stop_failed",
-                bounded_message(&failure.to_string()),
-            )));
-        }
-        return Err(failure);
-    }
-    Ok(reply)
 }
 pub(super) fn callback_timed_out(_: tokio::time::error::Elapsed) -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "Strategy callback timed out")
