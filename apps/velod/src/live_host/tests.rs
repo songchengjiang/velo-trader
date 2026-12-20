@@ -33,6 +33,7 @@ mod account_burst {
     use futures_util::{SinkExt, StreamExt};
     use nautilus_model::enums::TradingState;
     use serde_json::{Value, json};
+    use std::sync::{Arc, atomic::AtomicU32};
     use tokio::{
         io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
         net::TcpListener,
@@ -42,6 +43,24 @@ mod account_burst {
     use velo_engine_core::risk_guard::RiskLimitUpdate;
 
     const WAIT: Duration = Duration::from_secs(8);
+
+    #[derive(Clone, Copy)]
+    enum Case {
+        Queue(usize),
+        LateLoss(usize),
+        LatePosition,
+        Matching,
+        DeferredAlerts { if_needed: bool },
+    }
+
+    #[derive(Default)]
+    struct Exchange {
+        http_equity: AtomicU32,
+        hold: AtomicBool,
+        waiting: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        buys: AtomicU32,
+    }
 
     fn clearinghouse(equity: u32) -> Value {
         let margin = json!({"accountValue":equity.to_string(),"totalMarginUsed":"10",
@@ -59,7 +78,10 @@ mod account_burst {
         })
     }
 
-    async fn serve_snapshot(stream: tokio::net::TcpStream) -> anyhow::Result<()> {
+    async fn serve_snapshot(
+        stream: tokio::net::TcpStream,
+        exchange: Arc<Exchange>,
+    ) -> anyhow::Result<()> {
         let mut io = BufReader::new(stream);
         let mut length = 0;
         loop {
@@ -89,8 +111,14 @@ mod account_burst {
             "spotMeta" => json!({"tokens":[],"universe":[]}),
             "spotMetaAndAssetCtxs" => json!([{"tokens":[],"universe":[]},[]]),
             "spotClearinghouseState" => json!({"balances":[]}),
-            "clearinghouseState" => clearinghouse(100),
-            "userAbstraction" => json!("disabled"),
+            "clearinghouseState" => clearinghouse(exchange.http_equity.load(Ordering::SeqCst)),
+            "userAbstraction" => {
+                if exchange.hold.swap(false, Ordering::SeqCst) {
+                    exchange.waiting.notify_one();
+                    timeout(WAIT, exchange.release.notified()).await?;
+                }
+                json!("disabled")
+            }
             "userRateLimit" => json!({"nRequestsCap":10000,"nRequestsUsed":0}),
             _ => json!([]),
         }
@@ -106,6 +134,8 @@ mod account_burst {
     async fn serve_feed(
         stream: tokio::net::TcpStream,
         mut bursts: broadcast::Receiver<(usize, u32)>,
+        case: Case,
+        exchange: Arc<Exchange>,
     ) -> anyhow::Result<()> {
         let mut ws = accept_async(stream).await?;
         let mut user = None;
@@ -125,6 +155,9 @@ mod account_burst {
                             let action = &request["request"]["payload"]["action"];
                             let result = if action["type"] == "order" {
                                 let order = &action["orders"][0];
+                                if order["b"] == true {
+                                    exchange.buys.fetch_add(1, Ordering::SeqCst);
+                                }
                                 // Only acknowledge a reduce-only sell on the wire.
                                 if order["r"] == true && order["b"] == false {
                                     let now = get_atomic_clock_realtime().get_time_ms();
@@ -155,9 +188,16 @@ mod account_burst {
                     let (count, last) = batch?;
                     let Some(ref user) = user else { continue };
                     for i in 0..count {
-                        let equity = if i == 0 { 70 } else if i+1 == count { last } else { 100 };
+                        let equity = if i == 0 && matches!(case, Case::Queue(_)) {
+                            70
+                        } else if i+1 == count { last } else { 100 };
+                        let mut state = clearinghouse(equity);
+                        if matches!(case, Case::LatePosition) && count == 1 {
+                            state["assetPositions"][0]["position"]["szi"] = json!("0.002");
+                            state["assetPositions"][0]["position"]["positionValue"] = json!("100");
+                        }
                         let msg = json!({"channel":"clearinghouseState","data":{
-                            "user":user,"dex":"","clearinghouseState":clearinghouse(equity)}});
+                            "user":user,"dex":"","clearinghouseState":state}});
                         ws.feed(Message::Text(msg.to_string().into())).await?;
                     }
                     ws.flush().await?;
@@ -166,7 +206,11 @@ mod account_burst {
         }
     }
 
-    async fn fixture(audit: AuditLog) -> (LiveNodeHost, broadcast::Sender<(usize, u32)>) {
+    async fn fixture(
+        audit: AuditLog,
+        case: Case,
+        exchange: Arc<Exchange>,
+    ) -> (LiveNodeHost, broadcast::Sender<(usize, u32)>) {
         let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let http_addr = http.local_addr().unwrap();
@@ -176,8 +220,8 @@ mod account_burst {
         tokio::spawn(async move {
             loop {
                 tokio::select! {
-                    Ok((stream, _)) = http.accept() => { tokio::spawn(serve_snapshot(stream)); }
-                    Ok((stream, _)) = ws.accept() => { tokio::spawn(serve_feed(stream, subscriptions.subscribe())); }
+                    Ok((stream, _)) = http.accept() => { tokio::spawn(serve_snapshot(stream, exchange.clone())); }
+                    Ok((stream, _)) = ws.accept() => { tokio::spawn(serve_feed(stream, subscriptions.subscribe(), case, exchange.clone())); }
                 }
             }
         });
@@ -244,7 +288,222 @@ mod account_burst {
         }
     }
 
-    fn run(count: usize) {
+    fn spin_until(mut done: impl FnMut() -> bool) {
+        let start = Instant::now();
+        while !done() {
+            assert!(start.elapsed() < WAIT, "recovery barrier timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    // Drive only the real recovery future. Socket readers and loopback servers
+    // keep running, while the LocalSet cannot drain account callbacks.
+    fn finish<F: std::future::Future>(future: F) -> F::Output {
+        let mut future = std::pin::pin!(tokio::task::unconstrained(future));
+        let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+        let mut result = None;
+        spin_until(|| {
+            if let std::task::Poll::Ready(value) = future.as_mut().poll(&mut cx) {
+                result = Some(value);
+            }
+            result.is_some()
+        });
+        result.unwrap()
+    }
+
+    async fn during_recovery(
+        ctx: LiveNodeContext,
+        case: Case,
+        feed: broadcast::Sender<(usize, u32)>,
+        exchange: Arc<Exchange>,
+        path: std::path::PathBuf,
+    ) -> anyhow::Result<()> {
+        let handle = ctx
+            .venue
+            .adapter
+            .as_ref()
+            .unwrap()
+            .execution_handle()
+            .unwrap();
+        let gates = &handle.gates;
+        let risk = ctx.risk_gate();
+        let revision = gates.private_revision();
+        // The initial gap contains no low. Only a subsequent report can trip the limit.
+        feed.send((65, 101)).unwrap();
+        spin_until(|| gates.latest_equity_usdc() == Some(101.into()));
+        assert!(gates.valuation_overflow());
+        assert_eq!(gates.private_revision(), revision + 1);
+        if let Case::DeferredAlerts { if_needed } = case {
+            let recover = || {
+                if if_needed {
+                    risk.set_reconcile_blocking(true);
+                    finish(ctx.reconcile_account_recovery_if_needed()).unwrap();
+                } else {
+                    finish(ctx.reconcile_account_recovery()).unwrap();
+                }
+                assert!(ctx.require_current_account().is_ok());
+            };
+            recover();
+            feed.send((65, 102)).unwrap();
+            spin_until(|| gates.latest_equity_usdc() == Some(102.into()));
+            assert_eq!(gates.private_revision(), revision + 2);
+            assert!(gates.valuation_overflow());
+            if if_needed {
+                // Both incidents are historical when the observer first runs.
+                recover();
+            }
+            ctx.observe_valuation_overflow();
+            assert_eq!(risk.reconcile_blocking(), !if_needed);
+            if !if_needed {
+                recover();
+            }
+            ctx.observe_valuation_overflow();
+            let alerts = || {
+                std::fs::read_to_string(&path)
+                    .unwrap_or_default()
+                    .matches("valuation_overflow")
+                    .count()
+            };
+            until(|| alerts() >= 2).await;
+            assert_eq!(alerts(), 2);
+            assert!(!risk.reconcile_blocking());
+            assert!(ctx.recovery_status().last_error.is_none());
+            assert!(gates.acquire_order_guard(true).is_ok());
+            return Ok(());
+        }
+
+        let account = || {
+            ctx.node
+                .cache
+                .borrow()
+                .account(&ctx.account_id)
+                .unwrap()
+                .last_event()
+                .unwrap()
+        };
+        let balance = || account().balances[0].total.as_decimal();
+        exchange.hold.store(true, Ordering::SeqCst);
+        let mut recovery = Box::pin(tokio::task::unconstrained(ctx.reconcile_account_recovery()));
+        tokio::select! {
+            result = recovery.as_mut() => panic!("early recovery {result:?}"),
+            () = async {
+                timeout(WAIT, exchange.waiting.notified()).await.unwrap();
+                until(|| balance() == Decimal::from(101)).await;
+            } => {}
+        }
+        match case {
+            Case::Matching => {
+                let events = || {
+                    ctx.node
+                        .cache
+                        .borrow()
+                        .account(&ctx.account_id)
+                        .unwrap()
+                        .events()
+                        .len()
+                };
+                let original = events();
+                feed.send((250, 100)).unwrap();
+                until(|| events() >= original + 250).await;
+                exchange.release.notify_one();
+                finish(recovery).unwrap();
+                assert_eq!(gates.private_revision(), revision + 1);
+                assert!(ctx.require_current_account().is_ok());
+                assert!(!gates.valuation_overflow());
+                assert!(gates.acquire_order_guard(true).is_ok());
+                return Ok(());
+            }
+            Case::LatePosition => {
+                // Hold publication after the preliminary position check. Use a
+                // separate observer to prove that the new position was accepted
+                // before releasing the lock, without a timing-based sleep.
+                assert!(!gates.take_position_discrepancy(
+                    &ctx.node.cache.borrow(),
+                    ctx.account_id,
+                    ctx.primary_venue
+                ));
+                let peer = gates.clone();
+                let (id, venue) = (ctx.account_id, ctx.primary_venue);
+                let (ready, rx) = std::sync::mpsc::channel();
+                let writer = std::thread::spawn(move || {
+                    let _hold = peer.latest_equity_usdc.read();
+                    ready.send(()).unwrap();
+                    spin_until(|| peer.latest_equity_usdc.try_read().is_none());
+                    feed.send((1, 100)).unwrap();
+                    let cache = nautilus_common::cache::Cache::default();
+                    spin_until(|| peer.take_position_discrepancy(&cache, id, venue));
+                });
+                rx.recv_timeout(WAIT).unwrap();
+                exchange.release.notify_one();
+                let err = finish(recovery).unwrap_err();
+                writer.join().unwrap();
+                assert!(err.contains("Private positions disagree"), "{err}");
+            }
+            Case::LateLoss(count) => {
+                feed.send((count, 70)).unwrap();
+                spin_until(|| gates.latest_equity_usdc() == Some(70.into()));
+                assert_eq!(balance(), Decimal::from(101));
+                exchange.release.notify_one();
+                let err = finish(recovery).unwrap_err();
+                assert!(err.contains("Account changed"), "{err}");
+                assert_eq!(gates.latest_equity_usdc(), Some(70.into()));
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(gates.private_revision(), revision + 1);
+        assert!(risk.reconcile_blocking());
+        assert!(gates.valuation_overflow());
+        assert!(!gates.opening.account_snapshot_current());
+        assert!(gates.acquire_order_guard(true).is_err());
+        assert!(gates.acquire_order_guard(false).is_ok());
+        assert!(risk.admit(&[order(false)]).is_err());
+        // A fresh request returning the same stale image cannot consume the conflict.
+        finish(ctx.reconcile_account_recovery()).unwrap_err();
+        assert!(!gates.opening.account_snapshot_current());
+        let ts = get_atomic_clock_realtime().get_time_ns();
+        ctx.node
+            .cache
+            .borrow_mut()
+            .add_quote(QuoteTick::new(
+                order(false).instrument_id,
+                Price::from("49999.0"),
+                Price::from("50001.0"),
+                Quantity::from("1.0"),
+                Quantity::from("1.0"),
+                ts,
+                ts,
+            ))
+            .unwrap();
+        let buy = Command::parse_repl("limit buy 0.001 49000").unwrap();
+        ctx.execute_manual_command(&buy, Some("BTC"))
+            .await
+            .unwrap_err();
+        assert_eq!(exchange.buys.load(Ordering::SeqCst), 0);
+        if let Case::LateLoss(_) = case {
+            exchange.http_equity.store(70, Ordering::SeqCst);
+            ctx.reconcile_account_recovery().await.unwrap();
+            until(|| balance() == Decimal::from(70)).await;
+            assert!(!risk.reconcile_blocking());
+            assert_eq!(risk.status().current_equity, Some(70.into()));
+            assert!(
+                risk.status()
+                    .halt_reason
+                    .unwrap()
+                    .contains("max_daily_loss")
+            );
+            assert!(gates.acquire_order_guard(true).is_err());
+            let sell = Command::parse_repl("limit sell 0.001 52000 --reduce-only").unwrap();
+            let ack = ctx
+                .execute_manual_command(&sell, Some("BTC"))
+                .await
+                .unwrap();
+            assert!(matches!(ack.exchange, Some(ExchangeResult::Order(_))));
+            assert_eq!(exchange.buys.load(Ordering::SeqCst), 0);
+        }
+        Ok(())
+    }
+
+    fn run(case: Case) {
         let _lock = LIVE_NODE_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -256,7 +515,10 @@ mod account_burst {
         LocalSet::new().block_on(&rt, async {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("audit.jsonl");
-            let (host, feed) = fixture(AuditLog::open(&path).unwrap()).await;
+            let exchange = Arc::new(Exchange::default());
+            exchange.http_equity.store(100, Ordering::SeqCst);
+            let (host, feed) =
+                fixture(AuditLog::open(&path).unwrap(), case, exchange.clone()).await;
             host.run_hosted(move |ctx| async move {
                 ctx.wait_until_running(WAIT).await?;
                 let handle = ctx
@@ -272,25 +534,25 @@ mod account_burst {
                 assert_eq!(risk.status().current_equity, Some(100.into()));
                 assert!(risk.has_positions());
                 assert!(gates.acquire_order_guard(true).is_ok());
+                let daily = !matches!(case, Case::Queue(64 | 65 | 250));
                 risk.configure(
                     RiskLimitUpdate {
-                        max_daily_loss: (count == 63).then_some(20.into()),
-                        max_drawdown_pct: (count != 63).then_some(20.into()),
+                        max_daily_loss: daily.then_some(20.into()),
+                        max_drawdown_pct: (!daily).then_some(20.into()),
                         ..Default::default()
                     },
                     None,
                 )
                 .unwrap();
+                let Case::Queue(count) = case else {
+                    return during_recovery(ctx, case, feed, exchange, path).await;
+                };
                 // The actual socket reader runs on a separate runtime. Hold this
                 // LocalSet until the final distinct equity proves all reports
                 // arrived, so no spawn_local risk callback can drain the queue.
                 let burst = |n, last: u32| {
                     feed.send((n, last)).unwrap();
-                    let start = Instant::now();
-                    while gates.latest_equity_usdc() != Some(last.into()) {
-                        assert!(start.elapsed() < WAIT, "private stream stalled");
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
+                    spin_until(|| gates.latest_equity_usdc() == Some(last.into()));
                 };
                 if count <= 64 {
                     burst(count, 101);
@@ -436,22 +698,52 @@ mod account_burst {
 
     #[test]
     fn daily_loss_survives_63_queued_reports() {
-        run(63);
+        run(Case::Queue(63));
     }
 
     #[test]
     fn drawdown_survives_64_queued_reports() {
-        run(64);
+        run(Case::Queue(64));
     }
 
     #[test]
     fn overflow_blocks_openings_until_full_recovery_and_rearms() {
-        run(65);
+        run(Case::Queue(65));
     }
 
     #[test]
     fn overflow_allows_a_reduce_only_sell_through_the_live_order_path() {
-        run(250);
+        run(Case::Queue(250));
+    }
+
+    #[test]
+    fn latest_loss_blocks_stale_recovery_before_the_callback_runs() {
+        run(Case::LateLoss(1));
+    }
+
+    #[test]
+    fn latest_loss_after_250_reports_blocks_stale_recovery() {
+        run(Case::LateLoss(250));
+    }
+
+    #[test]
+    fn same_equity_position_change_between_check_and_publish_stays_blocked() {
+        run(Case::LatePosition);
+    }
+
+    #[test]
+    fn matching_reports_during_collection_allow_recovery() {
+        run(Case::Matching);
+    }
+
+    #[test]
+    fn two_incidents_before_observer_are_both_audited() {
+        run(Case::DeferredAlerts { if_needed: false });
+    }
+
+    #[test]
+    fn two_incidents_before_observer_are_both_audited_if_needed() {
+        run(Case::DeferredAlerts { if_needed: true });
     }
 }
 

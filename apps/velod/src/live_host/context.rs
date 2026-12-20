@@ -461,7 +461,7 @@ impl LiveNodeContext {
             return;
         };
         let gates = &handle.gates;
-        let alert = gates.take_valuation_overflow_alert();
+        let mut alert = gates.take_valuation_overflow_alert();
         if gates.valuation_overflow() {
             if !self.execution.risk_gate.reconcile_blocking() {
                 self.execution.risk_gate.set_reconcile_blocking(true);
@@ -472,14 +472,21 @@ impl LiveNodeContext {
                 *error = Some(REASON.to_owned());
             }
         }
-        if alert {
-            self.execution
+        while alert {
+            if !self
+                .execution
                 .audit_log
-                .record(AuditRecord::now(AuditEvent::RiskBreach {
+                .try_record(AuditRecord::now(AuditEvent::RiskBreach {
                     rule: "valuation_overflow".into(),
                     detail: REASON.into(),
                     strategy_id: None,
-                }));
+                }))
+            {
+                // The next watcher tick can retry a saturated audit sink.
+                gates.retry_valuation_overflow_alert();
+                break;
+            }
+            alert = gates.take_valuation_overflow_alert();
         }
     }
 
