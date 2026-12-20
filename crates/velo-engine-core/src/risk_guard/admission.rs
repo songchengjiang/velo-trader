@@ -99,7 +99,7 @@ impl VeloRiskGuard {
         }
         let mut prices = HashMap::new();
         for (idx, order) in proposed.iter().enumerate() {
-            if order.reduce_only {
+            if order.reduce_only && !order.is_resting_limit {
                 continue;
             }
             let stp_px = if !order.is_resting_limit {

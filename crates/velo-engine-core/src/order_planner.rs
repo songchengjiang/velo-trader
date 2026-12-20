@@ -1527,7 +1527,9 @@ fn market_budget_notional_and_cap(
     )
     // At 10,000 bps SELL, the lowest executable price is still one tick.
     .max(instrument.price_increment().as_decimal());
-    (qty.as_decimal() * derived, derived)
+    // A wider sell execution bound must never discount the risk reservation.
+    let risk_price = derived.max(ref_price.as_decimal());
+    (qty.as_decimal() * risk_price, derived)
 }
 
 fn trigger_notional_and_cap(
@@ -1579,11 +1581,13 @@ fn map_to_params(obj: Map<String, Value>) -> Option<Params> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{params::approved_order_price, risk_guard::VeloRiskGuard};
     use nautilus_model::{
         identifiers::{InstrumentId, Symbol, Venue},
         instruments::CryptoPerpetual,
         types::Currency,
     };
+    use velo_storage::{PersistedRiskConfig, StrategyRiskLimit};
 
     fn btc_inst() -> InstrumentAny {
         let id = InstrumentId::new(Symbol::from("BTC-USD-PERP"), Venue::from("HYPERLIQUID"));
@@ -1616,6 +1620,283 @@ mod tests {
             )
             .unwrap(),
         )
+    }
+
+    fn market_context(instrument: &InstrumentAny) -> PlanContext<'_> {
+        PlanContext {
+            trader_id: TraderId::from("TRADER-001"),
+            strategy_id: StrategyId::from("VELO-MANUAL-001"),
+            instrument,
+            quote: Some(QuoteTick::new(
+                instrument.id(),
+                Price::from("50000.00"),
+                Price::from("50001.00"),
+                Quantity::from("2.0"),
+                Quantity::from("2.0"),
+                UnixNanos::from(1_000_000_000),
+                UnixNanos::from(1_000_000_000),
+            )),
+            mark_price: None,
+            available_quote_balance: Some(Decimal::from(10_000)),
+            open_position_qty: None,
+            ts_init: UnixNanos::from(1_000_000_000),
+        }
+    }
+
+    fn check_market_limits(risk: &[ProposedRiskOrder], budget: Decimal, input: &str) {
+        let cent = Decimal::new(1, 2);
+        for limit in [Decimal::from(499), budget - cent, budget, budget + cent] {
+            let mut strategy_cfg = PersistedRiskConfig::default();
+            strategy_cfg.per_strategy.insert(
+                "VELO-MANUAL-001".into(),
+                StrategyRiskLimit {
+                    max_order_notional: Some(limit),
+                    ..Default::default()
+                },
+            );
+            let order_cfg = PersistedRiskConfig {
+                max_order_notional: Some(limit),
+                ..Default::default()
+            };
+            let account_cfg = PersistedRiskConfig {
+                max_account_exposure: Some(limit),
+                ..Default::default()
+            };
+            for (config, code, reason) in [
+                (order_cfg, "risk_order_limit", "Order notional"),
+                (account_cfg, "risk_limit_exceeded", "Account exposure"),
+                (
+                    strategy_cfg,
+                    "risk_limit_exceeded",
+                    "Strategy VELO-MANUAL-001 order notional",
+                ),
+            ] {
+                let gate = VeloRiskGuard::in_memory_with_config(config).unwrap();
+                let result = gate.admit(risk);
+                if limit < budget {
+                    let err = result.unwrap_err();
+                    assert_eq!(err.code, code, "{input} {limit}");
+                    assert!(err.message.starts_with(reason), "{input} {err:?}");
+                    assert_eq!(gate.status().total_open_notional, Decimal::ZERO);
+                } else {
+                    result.unwrap();
+                    assert_eq!(gate.status().total_open_notional, budget, "{input} {limit}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn market_slippage_preserves_execution_caps_and_never_discounts_risk() {
+        let inst = btc_inst();
+        let ctx = market_context(&inst);
+        // For 0.01 BTC, the risk price in dollars is also the budget in cents.
+        for (flags, buy_cap, sell_cap) in [
+            (" --slippage-bps 0", 50001, 50000),
+            (" --slippage-bps 1", 50006, 49995),
+            ("", 50251, 49750),
+            (" --slippage-bps 50", 50251, 49750),
+        ] {
+            for (side, cap, cents) in [("buy", buy_cap, buy_cap), ("sell", sell_cap, 50000)] {
+                let input = format!("market {side} 0.01{flags}");
+                let cmd = Command::parse_repl(&input).unwrap();
+                let PlannedSubmission::Single {
+                    order,
+                    params,
+                    risk,
+                } = OrderPlanner::plan_command(&cmd, &ctx).unwrap()
+                else {
+                    panic!("expected single market order")
+                };
+                let budget = Decimal::new(cents, 2);
+                assert_eq!(
+                    approved_order_price(params.as_ref(), order.client_order_id().as_str()),
+                    Some(cap.into()),
+                    "{input}"
+                );
+                assert_eq!(risk[0].notional, Some(budget), "{input}");
+                check_market_limits(&risk, budget, &input);
+            }
+        }
+    }
+
+    #[test]
+    fn batch_market_and_stop_market_reserve_reference_values_per_instrument() {
+        let inst = btc_inst();
+        let ctx = market_context(&inst);
+        let legs = [
+            StrategyBatchOrder::Market {
+                side: OrderSide::Sell,
+                amount: "0.01".into(),
+                slippage_bps: Some(1),
+                reduce_only: false,
+            },
+            StrategyBatchOrder::Stop {
+                side: OrderSide::Sell,
+                amount: "0.01".into(),
+                trigger: "50000".into(),
+                limit_price: None,
+                reduce_only: false,
+            },
+        ];
+        let PlannedSubmission::List {
+            orders,
+            params,
+            risk,
+        } = OrderPlanner::plan_batch(&legs, &ctx).unwrap()
+        else {
+            panic!("expected batch")
+        };
+        for (i, cap) in [49995, 49750].into_iter().enumerate() {
+            assert_eq!(
+                approved_order_price(params.as_ref(), orders[i].client_order_id().as_str()),
+                Some(cap.into())
+            );
+            assert_eq!(risk[i].notional, Some(500.into()));
+        }
+        let market_gate = |limit: i64| {
+            VeloRiskGuard::in_memory_with_config(PersistedRiskConfig {
+                max_market_exposure: Some(limit.into()),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let gate = market_gate(999);
+        assert_eq!(gate.admit(&risk).unwrap_err().code, "risk_market_limit");
+        assert_eq!(gate.status().total_open_notional, Decimal::ZERO);
+        let gate = market_gate(1000);
+        gate.admit(&risk).unwrap();
+        assert_eq!(gate.status().total_open_notional, Decimal::from(1000));
+
+        let stop = StrategyTrade::Stop {
+            instrument_id: inst.id(),
+            side: OrderSide::Sell,
+            amount: Some("0.01".into()),
+            trigger: "50000".into(),
+            limit_price: None,
+            reduce_only: false,
+            ttl_ms: None,
+            client_order_id: None,
+        };
+        let PlannedStrategyTrade::Submit(sub) =
+            OrderPlanner::plan_strategy_trade(&stop, &ctx).unwrap()
+        else {
+            panic!("expected strategy submission")
+        };
+        let PlannedSubmission::Single {
+            order,
+            params,
+            risk,
+        } = *sub
+        else {
+            panic!("expected stop market")
+        };
+        assert_eq!(
+            approved_order_price(params.as_ref(), order.client_order_id().as_str()),
+            Some(49750.into())
+        );
+        assert_eq!(risk[0].notional, Some(500.into()));
+        assert_eq!(
+            market_gate(499).admit(&risk).unwrap_err().code,
+            "risk_market_limit"
+        );
+    }
+
+    #[test]
+    fn only_reducing_market_ioc_and_fok_orders_bypass_resting_self_cross() {
+        let inst = btc_inst();
+        for (held, side, price) in [
+            (OrderSide::Buy, OrderSide::Sell, 50000),
+            (OrderSide::Sell, OrderSide::Buy, 50001),
+        ] {
+            let mut ctx = market_context(&inst);
+            let qty = Decimal::new(1, 2);
+            ctx.open_position_qty = Some((held, qty));
+            let limit = |side, tif, reduce_only| {
+                OrderPlanner::plan_limit(
+                    &ctx,
+                    side,
+                    Amount::Base(qty),
+                    price.into(),
+                    (tif, false, reduce_only),
+                    EntryOpts {
+                        ttl_ms: None,
+                        explicit_cid: None,
+                        sl: None,
+                        tp: None,
+                    },
+                )
+                .unwrap()
+            };
+            let gate = VeloRiskGuard::in_memory();
+            let PlannedSubmission::Single { risk: entry, .. } =
+                limit(held, TimeInForce::Gtc, false)
+            else {
+                panic!("expected entry")
+            };
+            gate.admit(&entry).unwrap();
+            gate.on_order_filled(
+                &entry[0].client_order_id,
+                inst.id(),
+                held,
+                qty,
+                price.into(),
+                true,
+            );
+            let PlannedSubmission::Single { risk: resting, .. } =
+                limit(held, TimeInForce::Gtc, false)
+            else {
+                panic!("expected resting limit")
+            };
+            gate.admit(&resting).unwrap();
+            for reduce_only in [false, true] {
+                let trade = StrategyTrade::Market {
+                    instrument_id: inst.id(),
+                    side,
+                    amount: "0.01".into(),
+                    slippage_bps: None,
+                    sl: None,
+                    tp: None,
+                    reduce_only,
+                    ttl_ms: None,
+                    client_order_id: None,
+                };
+                let PlannedStrategyTrade::Submit(market) =
+                    OrderPlanner::plan_strategy_trade(&trade, &ctx).unwrap()
+                else {
+                    panic!("expected market submission")
+                };
+                for plan in [
+                    *market,
+                    limit(side, TimeInForce::Ioc, reduce_only),
+                    limit(side, TimeInForce::Fok, reduce_only),
+                ] {
+                    let PlannedSubmission::Single {
+                        order,
+                        params,
+                        risk,
+                    } = plan
+                    else {
+                        panic!("expected single order")
+                    };
+                    assert!(!risk[0].is_resting_limit);
+                    assert_eq!(risk[0].reduce_only, reduce_only);
+                    let checks = crate::risk_guard::extract_opening_price_checks(
+                        &[order],
+                        params.as_ref(),
+                        &inst,
+                        ctx.quote,
+                    );
+                    let result = gate.admit_with_price_guard(&risk, &checks, None, 1);
+                    if reduce_only {
+                        result.unwrap();
+                        gate.release(&risk[0].client_order_id);
+                    } else {
+                        assert_eq!(result.unwrap_err().code, "self_trade_prevented");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1722,24 +2003,10 @@ mod tests {
     #[test]
     fn plans_limit_market_stop_and_close_commands_with_ttl() {
         let inst = btc_inst();
-        let quote = QuoteTick::new(
-            inst.id(),
-            Price::from("50000.00"),
-            Price::from("50001.00"),
-            Quantity::from("2.0"),
-            Quantity::from("2.0"),
-            UnixNanos::from(1_000_000_000),
-            UnixNanos::from(1_000_000_000),
-        );
         let ctx = PlanContext {
-            trader_id: TraderId::from("TRADER-001"),
-            strategy_id: StrategyId::from("VELO-MANUAL-001"),
-            instrument: &inst,
-            quote: Some(quote),
-            mark_price: None,
-            available_quote_balance: Some(Decimal::from(10_000)),
             open_position_qty: Some((OrderSide::Buy, Decimal::from_str_exact("0.5").unwrap())),
             ts_init: UnixNanos::from(1_700_000_000_000_000_000),
+            ..market_context(&inst)
         };
 
         let limit_cmd =

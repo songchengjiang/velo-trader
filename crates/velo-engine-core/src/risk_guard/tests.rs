@@ -544,6 +544,142 @@ fn strategy_loss_marks_only_its_positions_and_rolls_at_utc_midnight() {
 }
 
 #[test]
+fn supplied_notional_cannot_lower_the_admission_or_reservation_floor() {
+    let mut order = prop(
+        "M",
+        "BTC-USD-PERP.HYPERLIQUID",
+        None,
+        OrderSide::Sell,
+        "50000",
+        "0.01",
+        false,
+    );
+    order.is_resting_limit = false;
+    for (reported, expected) in [
+        (None, Decimal::from(500)),
+        (Some(Decimal::new(49750, 2)), Decimal::from(500)),
+        (Some(Decimal::new(50250, 2)), Decimal::new(50250, 2)),
+    ] {
+        order.notional = reported;
+        let gate = VeloRiskGuard::in_memory_with_config(PersistedRiskConfig {
+            max_order_notional: Some(expected - Decimal::new(1, 2)),
+            ..Default::default()
+        })
+        .unwrap();
+        let orders = std::slice::from_ref(&order);
+        assert_eq!(gate.admit(orders).unwrap_err().code, "risk_order_limit");
+        assert_eq!(gate.status().total_open_notional, Decimal::ZERO);
+        let gate = VeloRiskGuard::in_memory();
+        gate.admit(orders).unwrap();
+        assert_eq!(gate.status().total_open_notional, expected);
+    }
+    order.quantity = -order.quantity;
+    order.notional = Some(Decimal::ZERO);
+    assert_eq!(effective_notional(&order), Decimal::from(500));
+}
+
+#[test]
+fn resting_exits_check_both_submission_orders_within_and_across_batches() {
+    let inst = "BTC-USD-PERP.HYPERLIQUID";
+    let sid = Some("STRAT-1");
+    for long in [true, false] {
+        let bid = prop("B", inst, sid, OrderSide::Buy, "50001", "1", !long);
+        for (ask_px, crosses) in [("50001", true), ("50000.5", true), ("50001.5", false)] {
+            let ask = prop("A", inst, sid, OrderSide::Sell, ask_px, "1", long);
+            for [first, second] in [[&bid, &ask], [&ask, &bid]] {
+                let check = |result: Result<(), CommandError>| {
+                    if crosses {
+                        assert_eq!(result.unwrap_err().code, "self_trade_prevented");
+                    } else {
+                        result.unwrap();
+                    }
+                };
+                let gate = VeloRiskGuard::in_memory();
+                check(gate.admit(&[first.clone(), second.clone()]));
+                assert_eq!(gate.status().open_orders_count, usize::from(!crosses));
+                if crosses {
+                    assert!(
+                        gate.close_reservations(bid.instrument_id, first.side)
+                            .is_empty()
+                    );
+                    assert!(
+                        gate.close_reservations(bid.instrument_id, second.side)
+                            .is_empty()
+                    );
+                }
+
+                for batch in [false, true] {
+                    let gate = VeloRiskGuard::in_memory();
+                    let submit = |leg: &ProposedRiskOrder, other_id| {
+                        if batch {
+                            let other = prop(
+                                other_id,
+                                "ETH-USD-PERP.HYPERLIQUID",
+                                sid,
+                                OrderSide::Buy,
+                                "100",
+                                "1",
+                                false,
+                            );
+                            gate.admit(&[other, leg.clone()])
+                        } else {
+                            gate.admit(std::slice::from_ref(leg))
+                        }
+                    };
+                    submit(first, "E1").unwrap();
+                    let before = gate.status().total_open_notional;
+                    check(submit(second, "E2"));
+                    if crosses {
+                        assert_eq!(gate.status().total_open_notional, before);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn amending_either_side_of_a_resting_exit_pair_cannot_cross() {
+    let inst = "BTC-USD-PERP.HYPERLIQUID";
+    for long in [true, false] {
+        let gate = VeloRiskGuard::in_memory();
+        let bid = prop("B", inst, None, OrderSide::Buy, "50001", "1", !long);
+        let ask = prop("A", inst, None, OrderSide::Sell, "50001.5", "1", long);
+        let (b, a) = (bid.client_order_id, ask.client_order_id);
+        gate.admit(&[bid, ask]).unwrap();
+        for (cid, px) in [(b, "50001.5"), (b, "50002"), (a, "50001"), (a, "50000")] {
+            let err = gate
+                .admit_amend(&cid, Some(Price::from(px)), None, None)
+                .unwrap_err();
+            assert_eq!(err.code, "self_trade_prevented");
+        }
+        let mut changes = [
+            (b, Some(Price::from("50001.3")), None),
+            (a, Some(Price::from("50001.2")), None),
+        ];
+        for _ in 0..2 {
+            assert_eq!(
+                gate.admit_batch_amend(&changes, None).unwrap_err().code,
+                "self_trade_prevented"
+            );
+            changes.reverse();
+        }
+        // Until the venue confirms a retreat, the original bid still protects the book.
+        gate.admit_amend(&b, Some(Price::from("50000")), None, None)
+            .unwrap();
+        assert_eq!(
+            gate.admit_amend(&a, Some(Price::from("50001")), None, None)
+                .unwrap_err()
+                .code,
+            "self_trade_prevented"
+        );
+        gate.reject_amend(&b, None);
+        gate.admit_amend(&a, Some(Price::from("50001.1")), None, None)
+            .unwrap();
+    }
+}
+
+#[test]
 fn reduce_only_amend_refreshes_resting_ask() {
     let gate = VeloRiskGuard::in_memory();
     let inst = "BTC-USD-PERP.HYPERLIQUID";
@@ -1506,13 +1642,13 @@ fn reduce_only_exempt_from_open_order_caps_and_submit_rate_limit() {
         .code,
         "risk_limit_exceeded",
     );
-    // reduce_only close/SL must always pass even when open order cap & submit rate are exhausted.
+    // Non-crossing exits still pass with the open order cap and submit rate exhausted.
     gate.admit(&[prop(
         "EXIT1",
         "BTC-USD-PERP.HYPERLIQUID",
         Some("STRAT-1"),
         OrderSide::Sell,
-        "50000",
+        "50001",
         "0.01",
         true,
     )])
@@ -1522,7 +1658,7 @@ fn reduce_only_exempt_from_open_order_caps_and_submit_rate_limit() {
         "BTC-USD-PERP.HYPERLIQUID",
         Some("STRAT-1"),
         OrderSide::Sell,
-        "49500",
+        "50002",
         "0.01",
         true,
     )])

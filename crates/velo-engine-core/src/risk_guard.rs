@@ -578,8 +578,8 @@ fn utc_day_index() -> u64 {
         .map_or(0, |d| d.as_secs() / SECS_PER_DAY)
 }
 fn effective_notional(o: &ProposedRiskOrder) -> Decimal {
-    o.notional
-        .unwrap_or_else(|| o.quantity.abs() * o.price.as_decimal())
+    let base = o.quantity.abs() * o.price.as_decimal();
+    o.notional.map_or(base, |n| n.max(base))
 }
 
 #[cfg(test)]

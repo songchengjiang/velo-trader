@@ -219,6 +219,142 @@ fn delayed_signal_bar_reaches_the_strategy_without_repricing_the_portfolio() {
 }
 
 #[test]
+fn market_notional_denies_both_sides_before_execution_but_allows_a_real_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let quotes = write_stream(root, "quotes", &[60000, 61000, 62000, 63000], &[]);
+    let run = |side: &str, slippage: &str, limit: &str| {
+        let program = r#"
+            let n = 0;
+            export default {
+                on_quote(ctx) {
+                    if (++n === 1) ctx.trade.market({side:"SIDE", amount:"0.01" SLIPPAGE});
+                    if (n === 3 && CLOSE) ctx.trade.market({side:"BUY", amount:"0.01", reduce_only:true});
+                },
+                on_order_event(ctx, e) {
+                    if (e.type === "OrderDenied") ctx.log(e.reason.split(":")[0]);
+                    if (e.type === "OrderFilled") ctx.log(e.order_side + " " + Number(e.last_px));
+                }
+            };
+        "#
+        .replace("SIDE", side)
+        .replace("SLIPPAGE", slippage)
+        .replace("CLOSE", if limit == "500" { "true" } else { "false" });
+        setup(root, std::slice::from_ref(&quotes), &program);
+        run_headless_backtest_json(&[
+            "--data-dir",
+            root.to_str().unwrap(),
+            "--strategy",
+            root.join("alpha.ts").to_str().unwrap(),
+            "--symbols",
+            "BTC",
+            "--from",
+            "59000",
+            "--to",
+            "64000",
+            "--max-order-notional",
+            limit,
+        ])
+    };
+    for side in ["BUY", "SELL"] {
+        for slippage in [", slippage_bps:0", ""] {
+            let result = run(side, slippage, "499");
+            assert_eq!(
+                result["summary"]["fill_count"], 0,
+                "{side} {slippage} {result}"
+            );
+            assert_eq!(
+                result["strategies"][0]["recent_logs"],
+                json!(["risk_order_limit"]),
+                "{side} {slippage} {result}"
+            );
+        }
+    }
+    // The sale reserves exactly 500, fills for 500.10 on the next quote, and
+    // the buy to close exceeds the opening limit even at its reference price.
+    let result = run("SELL", "", "500");
+    assert_eq!(result["summary"]["fill_count"], 2, "{result}");
+    assert_eq!(
+        result["strategies"][0]["recent_logs"],
+        json!(["SELL 50010", "BUY 50032"]),
+        "{result}"
+    );
+}
+
+#[test]
+fn resting_exit_stp_is_symmetric_after_a_long_or_short_fill() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    // Keep both limits inside the spread so only the initial market order fills.
+    let times = [60000i64, 61000, 62000, 63000, 64000, 65000, 66000];
+    let mut cols: Vec<(&str, arrow_array::ArrayRef)> =
+        vec![("time", Arc::new(Int64Array::from(times.to_vec())))];
+    for (key, value) in [
+        ("bid_px", "50000"),
+        ("ask_px", "50002"),
+        ("bid_sz", "1"),
+        ("ask_sz", "1"),
+    ] {
+        cols.push((key, Arc::new(StringArray::from(vec![value; times.len()]))));
+    }
+    let path = root.join("quotes.parquet");
+    let batch = RecordBatch::try_from_iter(cols).unwrap();
+    let mut writer =
+        ArrowWriter::try_new(fs::File::create(&path).unwrap(), batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let shard = json!({
+        "source":"quotes", "time_unit":"ms", "from":1, "to":360000, "path":"quotes.parquet",
+        "sha256":format!("{:x}", Sha256::digest(fs::read(&path).unwrap()))
+    });
+    for entry in ["BUY", "SELL"] {
+        for first in ["BUY", "SELL"] {
+            for (ask, crosses) in [("50001", true), ("50000.5", true), ("50001.5", false)] {
+                let program = r#"
+                    let n = 0;
+                    const entry = "ENTRY", first = "FIRST";
+                    export default {
+                        on_quote(ctx) {
+                            if (++n === 1) ctx.trade.market({side:entry, amount:"0.02"});
+                            if (n !== 3 && n !== 5) return;
+                            const side = n === 3 ? first : (first === "BUY" ? "SELL" : "BUY");
+                            ctx.trade.limit({side, price:side === "BUY" ? "50001" : "ASK",
+                                amount:"0.01", tif:"gtc", reduce_only:side !== entry});
+                        },
+                        on_order_event(ctx, e) {
+                            if (e.type === "OrderAccepted") ctx.log("accepted");
+                            if (e.type === "OrderDenied") ctx.log(e.reason.split(":")[0]);
+                        }
+                    };
+                "#
+                .replace("ENTRY", entry)
+                .replace("FIRST", first)
+                .replace("ASK", ask);
+                setup(root, std::slice::from_ref(&shard), &program);
+                let result = run_headless_backtest_json(&[
+                    "--manifest",
+                    root.join("run.json").to_str().unwrap(),
+                ]);
+                let expected = if crosses {
+                    "self_trade_prevented"
+                } else {
+                    "accepted"
+                };
+                assert_eq!(
+                    result["summary"]["fill_count"], 1,
+                    "{entry} {first} {ask} {result}"
+                );
+                assert_eq!(
+                    result["strategies"][0]["recent_logs"],
+                    json!(["accepted", "accepted", expected]),
+                    "{entry} {first} {ask} {result}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn market_batch_enforces_each_ioc_price_before_matching_the_next_bar() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
