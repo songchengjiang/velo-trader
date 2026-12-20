@@ -1,6 +1,9 @@
 //! Exchange-scheduled TWAPs share the execution client's gates and action writer.
 
-use std::{cmp::Reverse, collections::HashMap};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeSet, HashMap},
+};
 
 use nautilus_core::time::get_atomic_clock_realtime;
 use nautilus_hyperliquid::{
@@ -240,6 +243,19 @@ impl HyperliquidAdapter {
         on_discarded: impl FnMut(&VenueTwap),
         on_invalid: impl FnOnce(&[VenueTwap], Option<u64>),
     ) -> VenueResult<Vec<VenueTwap>> {
+        self.query_twap_history_with_conflicts(on_discarded, |rows, ids| {
+            on_invalid(rows, ids.first().copied());
+        })
+        .await
+    }
+
+    /// Report every affected plan to callers tracking individual cancellations.
+    /// A rejected snapshot is never returned as successful history.
+    pub async fn query_twap_history_with_conflicts(
+        &self,
+        on_discarded: impl FnMut(&VenueTwap),
+        on_invalid: impl FnOnce(&[VenueTwap], &BTreeSet<u64>),
+    ) -> VenueResult<Vec<VenueTwap>> {
         let handle = self.require_exec_handle()?;
         let response = query_account(&handle, HyperliquidInfoRequestType::TwapHistory).await?;
         latest_twaps_with_evidence(response, &handle.account_address, on_discarded, on_invalid)
@@ -397,14 +413,19 @@ fn latest_twaps_observing(
     user: &str,
     on_invalid: impl FnOnce(&[VenueTwap], Option<u64>),
 ) -> VenueResult<Vec<VenueTwap>> {
-    latest_twaps_with_evidence(response, user, |_| {}, on_invalid)
+    latest_twaps_with_evidence(
+        response,
+        user,
+        |_| {},
+        |rows, ids| on_invalid(rows, ids.first().copied()),
+    )
 }
 
 fn latest_twaps_with_evidence(
     response: Value,
     user: &str,
     mut on_discarded: impl FnMut(&VenueTwap),
-    on_invalid: impl FnOnce(&[VenueTwap], Option<u64>),
+    on_invalid: impl FnOnce(&[VenueTwap], &BTreeSet<u64>),
 ) -> VenueResult<Vec<VenueTwap>> {
     let Value::Array(rows) = response else {
         return Err(invalid_snapshot("Malformed Hyperliquid TWAP history"));
@@ -412,7 +433,7 @@ fn latest_twaps_with_evidence(
     let now = get_atomic_clock_realtime().get_time_ns();
     let mut latest = HashMap::<u64, (VenueTwap, HistoryBounds)>::new();
     let mut failure = None;
-    let mut conflict = None;
+    let mut conflicts = BTreeSet::new();
     // One malformed sibling must not hide a later, independently valid
     // active parent or an impossible execution total.
     for raw in rows {
@@ -439,7 +460,7 @@ fn latest_twaps_with_evidence(
             || event.executed_notional < Decimal::ZERO
         {
             if event.size > Decimal::ZERO && event.executed_size > event.size {
-                conflict.get_or_insert(id);
+                conflicts.insert(id);
             }
             failure.get_or_insert("Invalid TWAP market or quantities");
             continue;
@@ -469,12 +490,12 @@ fn latest_twaps_with_evidence(
                 || prev.randomize != next.randomize
                 || prev.started_at_ms != next.started_at_ms
             {
-                conflict.get_or_insert(id);
+                conflicts.insert(id);
                 failure.get_or_insert("Conflicting TWAP history for the same ID");
                 continue;
             }
             if bounds.observe(&next, event.status) {
-                conflict.get_or_insert(id);
+                conflicts.insert(id);
                 failure.get_or_insert("Contradictory TWAP terminal history for the same ID");
             }
             // An immediate cancellation can land in the same second as activation.
@@ -494,7 +515,7 @@ fn latest_twaps_with_evidence(
     let mut result: Vec<_> = latest.into_values().map(|(row, _)| row).collect();
     result.sort_unstable_by_key(|t| Reverse((t.updated_at_ms, t.twap_id)));
     if let Some(reason) = failure {
-        on_invalid(&result, conflict);
+        on_invalid(&result, &conflicts);
         return Err(invalid_snapshot(reason));
     }
     Ok(result)
@@ -863,6 +884,34 @@ mod tests {
         row["time"] = json!(1_700_000_000_000 + ms);
         row["state"]["executedSz"] = json!(executed);
         row
+    }
+
+    #[test]
+    fn rejected_history_reports_all_conflicting_plans_once() {
+        let mut rows = vec![event(43, "terminated")];
+        for id in [44, 42] {
+            for status in ["terminated", "unknown", "unknown"] {
+                let mut row = history_event(status, 2000, "0");
+                row["twapId"] = json!(id);
+                rows.push(row);
+            }
+        }
+        for _ in 0..2 {
+            rows.reverse();
+            let mut reported = Vec::new();
+            let result = latest_twaps_with_evidence(
+                json!(rows),
+                "0xabc",
+                |_| {},
+                |valid, conflicts| {
+                    assert_eq!(valid.len(), 3);
+                    reported.extend(conflicts.iter().copied());
+                },
+            );
+            assert!(result.is_err());
+            reported.sort_unstable();
+            assert_eq!(reported, [42, 44]);
+        }
     }
 
     #[test]

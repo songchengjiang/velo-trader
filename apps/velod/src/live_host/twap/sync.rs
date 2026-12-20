@@ -174,13 +174,7 @@ impl LiveNodeContext {
 
     pub(super) fn record_window_conflict(&self, id: u64) {
         let mut book = self.execution.twaps.borrow_mut();
-        if book.possibly_evicted(id) {
-            book.record_replay(id);
-        } else if book.invalid_window.is_none() {
-            book.invalid_window = Some(id);
-            book.conflicts.insert(id);
-        }
-        book.observation += 1;
+        book.record_contradiction(id);
         book.slice_read = None;
         drop(book);
         self.block_twap_conflict();
@@ -211,7 +205,7 @@ impl LiveNodeContext {
         // until the adapter identifies the winner, never a list of events.
         let mut new_plans = HashMap::<u64, ParentBounds>::new();
         let history = adapter
-            .query_twap_history_with_evidence(
+            .query_twap_history_with_conflicts(
                 |row| {
                     if self.check_terminal_evidence(row) {
                         return;
@@ -228,10 +222,10 @@ impl LiveNodeContext {
                     };
                     *bounds = bounds.including(row);
                 },
-                |rows, conflict| {
+                |rows, conflicts| {
                     // Valid sibling rows may add evidence, never settle a hold.
                     self.record_twap_evidence(rows);
-                    if let Some(id) = conflict {
+                    for &id in conflicts {
                         self.record_window_conflict(id);
                     }
                 },
@@ -439,25 +433,29 @@ impl LiveNodeContext {
                 retried: retry,
             });
         }
-        let book = self.execution.twaps.borrow();
-        for row in &mut history {
-            let highest = &book
-                .progress
-                .get(&row.twap_id)
-                .ok_or_else(|| invalid("Possible replay of an evicted TWAP"))?
-                .highest;
-            if same_plan(highest, row) {
-                row.executed_quantity = highest.executed_quantity;
-                row.executed_notional = highest.executed_notional;
-                row.updated_at_ms = highest.updated_at_ms.max(row.updated_at_ms);
-            }
-        }
         Ok((history, window))
     }
 
     pub(in crate::live_host) async fn twap_snapshot(&self) -> Result<TwapSnapshot, CommandError> {
         let overlaps = self.execution.twaps.borrow().overlapping_reads;
-        let (history, window) = self.twap_progress().await?;
+        let (mut history, window) = self.twap_progress().await?;
+        // Only account snapshots need cached progress. The monitor must
+        // retain raw parent fields when it skips a fresh slice read.
+        {
+            let book = self.execution.twaps.borrow();
+            for row in &mut history {
+                let highest = &book
+                    .progress
+                    .get(&row.twap_id)
+                    .ok_or_else(|| invalid("Possible replay of an evicted TWAP"))?
+                    .highest;
+                if same_plan(highest, row) {
+                    row.executed_quantity = highest.executed_quantity;
+                    row.executed_notional = highest.executed_notional;
+                    row.updated_at_ms = highest.updated_at_ms.max(row.updated_at_ms);
+                }
+            }
+        }
         let mut snapshot = self.prepare_twap_snapshot(history).await?;
         snapshot.raced = self.execution.twaps.borrow().overlapping_reads != overlaps;
         snapshot.window = window;
@@ -793,6 +791,15 @@ impl LiveNodeContext {
 
     pub(crate) fn twap_observation(&self) -> u64 {
         self.execution.twaps.borrow().observation
+    }
+
+    pub(crate) fn twap_cancel_conflicted(&self, id: u64) -> bool {
+        let book = self.execution.twaps.borrow();
+        book.invalid_window == Some(id) || book.conflicts.contains(&id) || book.possibly_evicted(id)
+    }
+
+    pub(crate) fn invalid_twap_window(&self) -> Option<u64> {
+        self.execution.twaps.borrow().invalid_window
     }
 
     fn verify_twap_net(

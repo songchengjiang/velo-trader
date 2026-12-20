@@ -109,6 +109,9 @@ struct PlanProgress {
     // Only raw parent events establish these bounds. In particular, a late
     // slice advances highest but cannot move a previously observed end.
     parents: ParentBounds,
+    // invalid_window names the first bad plan for account verification.
+    // Cancellation needs every affected ID, even after a clean reread.
+    contradictory: bool,
     // Only advanced by a successfully verified account image.
     covered: Decimal,
     // Children are append-only. A newly proved execution can expose a
@@ -336,6 +339,22 @@ fn merge_slices(prev: &mut VenueTwap, row: &VenueTwap) -> bool {
 }
 
 impl TwapBook {
+    fn record_contradiction(&mut self, id: u64) {
+        if self.possibly_evicted(id) {
+            self.record_replay(id);
+        } else {
+            let first = *self.invalid_window.get_or_insert(id);
+            if let Some(plan) = self.progress.get_mut(&id) {
+                plan.contradictory = true;
+                self.conflicts.insert(id);
+            } else if id == first {
+                // Keep the existing single witness for untracked IDs.
+                self.conflicts.insert(id);
+            }
+        }
+        self.observation += 1;
+    }
+
     // Evidence belongs to the attempt. Recording an observation never consumes
     // the attempt or releases risk, even if the following account read fails.
     fn observe(&mut self, history: &[VenueTwap]) {
@@ -362,6 +381,7 @@ impl TwapBook {
                     PlanProgress {
                         highest: row.clone(),
                         parents: ParentBounds::default().including(row),
+                        contradictory: false,
                         covered: Decimal::ZERO,
                         verified_children: 0,
                         archived: false,
@@ -381,9 +401,7 @@ impl TwapBook {
             // A later matching identity cannot resolve contradictory terminal
             // evidence. Invalidate any verification already reading positions.
             if progress.contradicts(row) {
-                self.conflicts.insert(row.twap_id);
-                self.invalid_window.get_or_insert(row.twap_id);
-                self.observation += 1;
+                self.record_contradiction(row.twap_id);
                 continue;
             }
             progress.parents = progress.parents.including(row);
@@ -395,7 +413,10 @@ impl TwapBook {
                 continue;
             }
             let prev = &mut progress.highest;
-            if self.invalid_window != Some(row.twap_id) && self.conflicts.remove(&row.twap_id) {
+            if !progress.contradictory
+                && self.invalid_window != Some(row.twap_id)
+                && self.conflicts.remove(&row.twap_id)
+            {
                 self.observation += 1;
             }
             self.observation += merge_slices(prev, row) as u64;
@@ -490,7 +511,12 @@ impl TwapBook {
             || history.iter().any(|row| {
                 if self.terminal.contains(&row.twap_id) {
                     let plan = &self.progress[&row.twap_id];
-                    return !same_plan(&plan.highest, row) || plan.contradicts(row);
+                    // Raw parents were checked before fetching slices. A
+                    // child-enriched active row has no raw time or quantity
+                    // to compare again. New children are covered above by
+                    // has_uncovered_terminal, even at unchanged cumulative.
+                    return !same_plan(&plan.highest, row)
+                        || ((row.slices.is_empty() || !row.is_active()) && plan.contradicts(row));
                 }
                 self.live.get(&row.twap_id).map_or_else(
                     || row.is_active(),
