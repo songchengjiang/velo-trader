@@ -380,6 +380,8 @@ impl LiveNodeContext {
                 (collected, false)
             }
         };
+        let boundary = snapshot.account.ts_event.min(collection_start);
+        let read = snapshot.verification(generation, private, boundary);
         let mass = &mut snapshot.mass;
         if !self.twap_snapshot_current(&twaps) {
             return Err("TWAP progress changed during account verification, retrying".into());
@@ -404,7 +406,7 @@ impl LiveNodeContext {
             .borrow()
             .account(&self.account_id)
             .and_then(|a| a.last_event())
-            .filter(|s| s.ts_event > snapshot.account.ts_event.min(collection_start));
+            .filter(|s| s.ts_event > boundary);
         if let Some(cached) = &newer
             && (!cached.is_reported
                 || !snapshot.account.is_reported
@@ -415,6 +417,9 @@ impl LiveNodeContext {
                 || !cached.has_same_balances_and_margins(&snapshot.account)
                 || gates.latest_equity_usdc() != Some(snapshot.equity))
         {
+            // Preserve a concurrent private conflict across retries even
+            // when the cache callback won the race with this HTTP response.
+            gates.check_reconciled_account(&read, &self.node.cache.borrow())?;
             return Err("Account changed during snapshot collection, retrying".into());
         }
         gates
@@ -437,13 +442,7 @@ impl LiveNodeContext {
         // Include ordinary fills recovered by the same account image before
         // attributing any remaining signed change to native plans.
         self.verify_twap_positions(&mut twaps, mass)?;
-        if gates.take_position_discrepancy(
-            &self.node.cache.borrow(),
-            self.account_id,
-            self.primary_venue,
-        ) {
-            return Err("Private positions disagree with account snapshot, retrying".into());
-        }
+        gates.check_reconciled_account(&read, &self.node.cache.borrow())?;
         if !current() {
             return Err("Private stream changed during account verification".into());
         }
@@ -478,36 +477,29 @@ impl LiveNodeContext {
             {
                 return Err("Account changed during risk initialization".into());
             }
-            // Replace the quantities, valuation marks and equity of this image
-            // together. A later cache event has no authority over its prices.
-            self.execution.risk_gate.sync_verified_account(
-                &cache,
-                &self.primary_venue,
-                &self.account_id,
-                snapshot.account.ts_event.as_millis(),
-                snapshot.equity,
-                &snapshot.marks,
-            )?;
-        }
-        if !current() {
-            return Err("Connection changed during risk initialization".into());
-        }
-        if newer.is_none() {
-            gates.set_latest_equity_usdc(snapshot.equity);
-        } else if gates.latest_equity_usdc() != Some(snapshot.equity) {
-            return Err("Equity changed during account verification, retrying".into());
-        }
-        self.execution
-            .risk_gate
-            .set_liquidation_prices(snapshot.liquidation_prices);
-        if !current() {
-            return Err("Execution changed before confirming account snapshot".into());
+            // Repeat the private checks under the publication lock. An account
+            // callback may still be queued even after this cache was verified.
+            gates.commit_reconciled_account(&read, &cache, || {
+                self.execution.risk_gate.sync_verified_account(
+                    &cache,
+                    &self.primary_venue,
+                    &self.account_id,
+                    snapshot.account.ts_event.as_millis(),
+                    snapshot.equity,
+                    &snapshot.marks,
+                )?;
+                self.execution
+                    .risk_gate
+                    .set_liquidation_prices(snapshot.liquidation_prices);
+                if !current() || !self.twap_snapshot_current(&twaps) {
+                    return Err("Execution changed before confirming account snapshot".into());
+                }
+                Ok(())
+            })?;
         }
         // A concurrent corrective cancel can revoke the snapshot while this
         // task is committing it. Keep risk blocked and repeat verification.
-        if !self.twap_snapshot_current(&twaps)
-            || !gates.confirm_account_snapshot_if_current(generation, private)
-            || !current()
+        if !current()
             || !self.twap_snapshot_current(&twaps)
             || !gates.opening.account_snapshot_current()
         {

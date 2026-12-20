@@ -12,6 +12,7 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 use velo_command::protocol::{CommandError, RecoveryState, RecoveryStatus, RiskStatus};
 use velo_engine_core::risk_guard::{PreparedResume, ResumeEpoch};
+use velo_storage::{AuditEvent, AuditRecord};
 use velo_venues::HyperliquidAdapter;
 
 use crate::{manual_desk::MANUAL_DESK_STRATEGY_ID, risk_guard::VeloRiskGuard};
@@ -446,25 +447,74 @@ impl LiveNodeContext {
         Some(base + pnls.get(&Currency::USDC())?.as_decimal())
     }
 
+    // Account callbacks and the recovery watcher run on the same LocalSet.
+    // Re-read the latch here: a queued notification can outlive its recovery.
+    pub(super) fn observe_valuation_overflow(&self) {
+        const REASON: &str =
+            "Account valuation queue overflow (64 unread reports), full reconciliation required";
+        let Some(handle) = self
+            .venue
+            .adapter
+            .as_ref()
+            .and_then(|a| a.execution_handle())
+        else {
+            return;
+        };
+        let gates = &handle.gates;
+        let mut alert = gates.take_valuation_overflow_alert();
+        if gates.valuation_overflow() {
+            if !self.execution.risk_gate.reconcile_blocking() {
+                self.execution.risk_gate.set_reconcile_blocking(true);
+            }
+            self.sync_current_trading_state();
+            let mut error = self.execution.last_reconcile_error.borrow_mut();
+            if alert || error.is_none() {
+                *error = Some(REASON.to_owned());
+            }
+        }
+        while alert {
+            if !self
+                .execution
+                .audit_log
+                .try_record(AuditRecord::now(AuditEvent::RiskBreach {
+                    rule: "valuation_overflow".into(),
+                    detail: REASON.into(),
+                    strategy_id: None,
+                }))
+            {
+                // The next watcher tick can retry a saturated audit sink.
+                gates.retry_valuation_overflow_alert();
+                break;
+            }
+            alert = gates.take_valuation_overflow_alert();
+        }
+    }
+
     pub(super) fn update_risk_equity(&self, state: Option<&AccountState>, event_ms: u64) {
         if self.venue.live_execution_enabled && self.venue.adapter.is_some() {
-            if self.require_current_account().is_err() {
+            let Some(handle) = self
+                .venue
+                .adapter
+                .as_ref()
+                .and_then(|a| a.execution_handle())
+            else {
                 return;
-            }
-            let Some((equity, basis)) = state.and_then(|report| {
-                self.venue
-                    .adapter
-                    .as_ref()?
-                    .execution_handle()?
-                    .gates
-                    .take_account_valuation(
-                        report.ts_event,
-                        &self.node.cache.borrow(),
-                        self.account_id,
-                        self.primary_venue,
-                    )
-            }) else {
+            };
+            let Some(report) = state else {
+                self.observe_valuation_overflow();
                 return;
+            };
+            // Inspect the gap before requiring a current account: overflow
+            // synchronously revokes that very snapshot on the socket thread.
+            let (equity, basis) = match handle.gates.take_account_valuation(
+                report.ts_event,
+                &self.node.cache.borrow(),
+                self.account_id,
+                self.primary_venue,
+            ) {
+                Err(_) => return self.observe_valuation_overflow(),
+                Ok(Some(value)) if self.require_current_account().is_ok() => value,
+                Ok(_) => return,
             };
             self.execution
                 .risk_gate
