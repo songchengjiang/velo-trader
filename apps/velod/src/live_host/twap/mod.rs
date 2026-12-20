@@ -120,6 +120,9 @@ struct PlanProgress {
     archived: bool,
     archived_last_ms: u64,
     archived_digest: [u8; 32],
+    // The whole-set digest cannot identify a single reassigned child.
+    // Keep only ownership keys, released with this parent on eviction.
+    archived_claims: Box<[(FillKey, Decimal)]>,
 }
 
 // Independent extrema are sufficient for all active/terminal pairs in
@@ -313,6 +316,13 @@ fn contradicts_terminal(prev: &VenueTwap, row: &VenueTwap) -> bool {
         || (row.updated_at_ms == prev.updated_at_ms && row.status != "activated")
 }
 
+fn child_claims(row: &VenueTwap) -> impl Iterator<Item = (FillKey, Decimal)> {
+    row.slices
+        .iter()
+        .enumerate()
+        .map(|(i, child)| (FillKey::child(row, i), child.start_position))
+}
+
 fn merge_slices(prev: &mut VenueTwap, row: &VenueTwap) -> bool {
     if !row.slices.is_empty() {
         let mut known: HashSet<_> = prev.slices.iter().copied().collect();
@@ -387,6 +397,7 @@ impl TwapBook {
                         archived: false,
                         archived_last_ms: 0,
                         archived_digest: [0; 32],
+                        archived_claims: Box::default(),
                     },
                 );
                 self.observation += 1;
@@ -793,6 +804,7 @@ impl TwapBook {
                 Some(through.max(basis.ordinary.archived_through.unwrap_or_default()));
             changed.insert(row.coin.clone());
             p.archived_digest = PlanProgress::slice_digest(row);
+            p.archived_claims = child_claims(row).collect();
             row.slices.clear();
             row.slices.shrink_to_fit();
             p.verified_children = 0;

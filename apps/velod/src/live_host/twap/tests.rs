@@ -146,6 +146,7 @@ fn opposing_summaries_need_a_new_unambiguous_boundary_in_either_delivery_order()
         archived: false,
         archived_last_ms: 0,
         archived_digest: [0; 32],
+        archived_claims: Box::default(),
     };
     let buy = parent(42, OrderSide::Buy);
     let sell = parent(43, OrderSide::Sell);
@@ -206,6 +207,7 @@ fn summary_amounts_are_eligible_once_and_only_after_venue_creation() {
         archived: false,
         archived_last_ms: 0,
         archived_digest: [0; 32],
+        archived_claims: Box::default(),
     };
     let buy1 = parent(11, OrderSide::Buy, 20, unit);
     let buy2 = parent(12, OrderSide::Buy, 40, unit);
@@ -3572,6 +3574,71 @@ fn rejected_slices_combine_all_complete_archive_mismatches_with_direct_conflicts
             if id <= 4 {
                 assert!(book.progress[&id].highest.slices.is_empty());
             }
+        }
+    });
+}
+
+#[test]
+fn rejected_reassignment_survives_absence_and_archive_without_importing_children() {
+    for archive in [false, true] {
+        with_book(async |ctx, id| {
+            ctx.apply_twap_snapshot(certify(ctx, id, vec![completed(1), completed(2)], 4).await);
+            if archive {
+                ctx.apply_twap_snapshot(outside_snapshot(ctx, id, 4).await);
+            }
+            let fresh = vec![completed(3), completed(4)];
+            let old = certify(ctx, id, fresh.clone(), 8).await;
+            let before = ctx.twap_observation();
+            // Two owners are absent. Each of the other plans claims a
+            // different old execution, alongside its original one.
+            let mut moved = fresh.clone();
+            for (i, row) in moved.iter_mut().enumerate() {
+                row.slices.push(completed(i as u64 + 1).slices[0]);
+                row.slices_truncated = true;
+            }
+            ctx.record_rejected_slices(moved.iter().rev(), Default::default());
+            assert_eq!(ctx.twap_observation(), before + 4);
+            assert!(!ctx.twap_snapshot_current(&old));
+            ctx.apply_twap_snapshot(old);
+            ctx.record_twap_evidence(&fresh);
+            let book = ctx.execution.twaps.borrow();
+            assert_eq!(book.conflicts, [1, 2, 3, 4].into());
+            assert_eq!(book.progress[&1].archived, archive);
+            assert_eq!(book.progress[&1].highest.slices.is_empty(), archive);
+            for row in &fresh {
+                assert_eq!(&book.progress[&row.twap_id].highest, row);
+            }
+        });
+    }
+}
+
+#[test]
+fn rejected_slices_cannot_establish_ownership_or_dispute_independent_fills() {
+    with_book(async |ctx, id| {
+        let rows = vec![completed(1), completed(2)];
+        ctx.apply_twap_snapshot(certify(ctx, id, rows.clone(), 4).await);
+        let before = ctx.twap_observation();
+        let mut candidate = completed(1);
+        let mut split = candidate.clone();
+        split.slices[0].start_position += Decimal::new(1, 3);
+        ctx.record_rejected_slices([&candidate, &split], Default::default());
+        candidate.slices[0].tid += 500;
+        ctx.record_rejected_slices([&candidate], Default::default());
+        candidate.twap_id = 2;
+        ctx.record_rejected_slices([&candidate], Default::default());
+        // A match outside the market or without a known parent is not a claim.
+        candidate.slices = completed(1).slices;
+        candidate.coin = "ETH".into();
+        ctx.record_rejected_slices([&candidate], Default::default());
+        candidate.coin = "BTC".into();
+        candidate.twap_id = 9900;
+        ctx.record_rejected_slices([&candidate], Default::default());
+        ctx.record_rejected_slices(&rows, Default::default());
+        let book = ctx.execution.twaps.borrow();
+        assert_eq!(book.observation, before);
+        assert!(book.conflicts.is_empty() && book.invalid_window.is_none());
+        for row in &rows {
+            assert_eq!(&book.progress[&row.twap_id].highest, row);
         }
     });
 }

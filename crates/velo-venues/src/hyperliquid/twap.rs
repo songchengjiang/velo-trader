@@ -344,14 +344,41 @@ impl HyperliquidAdapter {
         evicted_through: Option<u64>,
         on_invalid: impl FnOnce(&HashMap<u64, VenueTwap>, BTreeSet<u64>),
     ) -> VenueResult<Option<u64>> {
+        self.query_twap_slice_window_with_evidence(
+            history,
+            retained,
+            evicted_through,
+            |_, _, _| {},
+            on_invalid,
+        )
+        .await
+    }
+
+    /// Inspect each identifiable child of a known parent before local
+    /// validation can discard its claim. Only a complete window can commit.
+    pub async fn query_twap_slice_window_with_evidence(
+        &self,
+        history: &mut [VenueTwap],
+        retained: &mut [VenueTwap],
+        evicted_through: Option<u64>,
+        on_claim: impl FnMut(u64, &str, &VenueTwapSlice),
+        on_invalid: impl FnOnce(&HashMap<u64, VenueTwap>, BTreeSet<u64>),
+    ) -> VenueResult<Option<u64>> {
         if history.is_empty() && retained.is_empty() && evicted_through.is_none() {
             return Ok(None);
         }
         let handle = self.require_exec_handle()?;
         let response =
             query_account(&handle, HyperliquidInfoRequestType::UserTwapSliceFills).await?;
-        update_progress_observing(history, retained, response, evicted_through, on_invalid)
-            .map(|(cutoff, _)| cutoff)
+        update_progress_with_evidence(
+            history,
+            retained,
+            response,
+            evicted_through,
+            on_claim,
+            on_invalid,
+        )
+        .map(|(cutoff, _)| cutoff)
     }
 }
 
@@ -585,6 +612,24 @@ fn update_progress_observing(
     evicted_through: Option<u64>,
     on_invalid: impl FnOnce(&HashMap<u64, VenueTwap>, BTreeSet<u64>),
 ) -> VenueResult<(Option<u64>, Option<u64>)> {
+    update_progress_with_evidence(
+        history,
+        retained,
+        response,
+        evicted_through,
+        |_, _, _| {},
+        on_invalid,
+    )
+}
+
+fn update_progress_with_evidence(
+    history: &mut [VenueTwap],
+    retained: &mut [VenueTwap],
+    response: Value,
+    evicted_through: Option<u64>,
+    mut on_claim: impl FnMut(u64, &str, &VenueTwapSlice),
+    on_invalid: impl FnOnce(&HashMap<u64, VenueTwap>, BTreeSet<u64>),
+) -> VenueResult<(Option<u64>, Option<u64>)> {
     let Value::Array(rows) = response else {
         return Err(invalid_snapshot("Malformed Hyperliquid TWAP slice fills"));
     };
@@ -651,6 +696,9 @@ fn update_progress_observing(
                 failure.get_or_insert("Missing or conflicting TWAP child identity");
                 continue;
             }
+            // Even a duplicate, an overfill, or a later row of an already
+            // disputed plan may also identify a different prior owner.
+            on_claim(plan.twap_id, fill.coin.as_str(), &child);
             if let Some(previous) = seen.insert(slice_key(slice), (slice.twap_id, child)) {
                 if previous != (slice.twap_id, child) {
                     conflicts.extend([previous.0, plan.twap_id]);

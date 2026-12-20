@@ -3112,3 +3112,362 @@ fn r5_shared_child() {
         check_partial_confirmation(SecondPoll::SharedChild, force, force);
     }
 }
+
+#[derive(Clone, Copy, PartialEq)]
+enum ChildWindow {
+    Independent,
+    Joint,
+    Malformed,
+    JointMalformed,
+    Transient,
+    Untracked,
+    Reassigned,
+    Missing,
+    Truncated,
+    EarlierConflict,
+    ChangedStart,
+    ChangedQty,
+}
+
+fn r6_partition(mode: ChildWindow, force: bool, reverse: bool) {
+    use ChildWindow::*;
+    run_isolated_local_test(move || async move {
+        let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
+        host.run_hosted(move |ctx| async move {
+            ready(&ctx).await;
+            external(&state);
+            let (a, b) = if reverse { (43, 42) } else { (42, 43) };
+            let rows = |first, last| vec![(a, first), (b, first), (44, last)];
+            let manager = ctx.nuke_manager();
+            let (enter, entered) = tokio::sync::oneshot::channel();
+            let (release, wait) = tokio::sync::oneshot::channel();
+            let (enter2, entered2) = tokio::sync::oneshot::channel();
+            let (release2, wait2) = tokio::sync::oneshot::channel();
+            set_slice(&state, "0.0015");
+            let (one, two) = {
+                let mut p = state.native_twap.lock().unwrap();
+                p.history_offset_ms = Some(2000);
+                p.rows = Some(rows("activated", "activated"));
+                p.executed_by_id.insert(a, "0.001");
+                p.executed_by_id.insert(b, "0.001");
+                p.rows_after_cancel = Some(rows("terminated", "activated"));
+
+                let mut one = p.slices[0].clone();
+                one["twapId"] = json!(a);
+                let mut two = p.slices[1].clone();
+                two["twapId"] = json!(b);
+                two["fill"]["sz"] = json!("0.001");
+                (one, two)
+            };
+            let initial = match mode {
+                Missing => vec![],
+                Truncated => {
+                    let mut unrelated = one.clone();
+                    unrelated["twapId"] = json!(9900);
+                    vec![unrelated; 2000]
+                }
+                _ => vec![one.clone()],
+            };
+            {
+                state.native_twap.lock().unwrap().slices = vec![one.clone(), two.clone()];
+                *state.current_qty.lock().unwrap() = Some("0.002");
+                ctx.reconcile_account_recovery().await.unwrap();
+                assert!(!ctx.risk_gate().reconcile_blocking());
+                let mut p = state.native_twap.lock().unwrap();
+                p.slices = initial.clone();
+                p.slice_pause = Some((enter, wait));
+            }
+            *state.twap_reads.lock().unwrap() = Some(vec![]);
+            let (first, ()) = tokio::join!(manager.execute_nuke(true, force, None), async {
+                timeout(Duration::from_secs(5), entered)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                {
+                    let mut p = state.native_twap.lock().unwrap();
+                    p.rows = Some(rows("terminated", "terminated"));
+                    p.slice_pause = Some((enter2, wait2));
+                }
+                release.send(()).unwrap();
+                timeout(Duration::from_secs(5), entered2)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let mut moved = one.clone();
+                moved["twapId"] = json!(b);
+                state.native_twap.lock().unwrap().slices = match mode {
+                    Independent => vec![two.clone()],
+                    Joint => vec![one.clone(), moved],
+                    Malformed => vec![moved, Value::Null],
+                    JointMalformed => vec![moved, one.clone(), Value::Null],
+                    Transient => vec![two.clone(), Value::Null],
+                    Untracked => {
+                        moved["twapId"] = json!(9900);
+                        vec![moved, two.clone()]
+                    }
+                    ChangedStart => {
+                        moved["fill"]["startPosition"] = json!("0.0005");
+                        vec![moved]
+                    }
+                    ChangedQty => {
+                        moved["fill"]["sz"] = json!("0.0005");
+                        vec![moved]
+                    }
+                    EarlierConflict => {
+                        let mut invalid = two.clone();
+                        invalid["fill"]["side"] = json!("A");
+                        vec![Value::Null, invalid, moved]
+                    }
+                    Reassigned | Missing | Truncated => vec![moved],
+                };
+                release2.send(()).unwrap();
+            });
+            let first = first.unwrap();
+            let reads = state.twap_reads.lock().unwrap().take().unwrap();
+            let hs: Vec<_> = reads.iter().map(|r| r[0].as_str().unwrap()).collect();
+            assert_eq!(
+                &hs[..5],
+                [
+                    "twapHistory",
+                    "twapHistory",
+                    "userTwapSliceFills",
+                    "twapHistory",
+                    "userTwapSliceFills"
+                ]
+            );
+            assert_eq!(reads[2][1], json!(initial));
+            if matches!(
+                mode,
+                Reassigned | Missing | Truncated | Malformed | JointMalformed
+            ) {
+                assert_eq!(reads[4][1][0]["twapId"], b);
+                assert_eq!(reads[4][1][0]["fill"], one["fill"]);
+            }
+            *state.current_qty.lock().unwrap() = Some("0.002");
+            {
+                let mut p = state.native_twap.lock().unwrap();
+                p.rows = Some(rows("activated", "activated"));
+                p.rows_after_cancel = Some(rows("terminated", "terminated"));
+                p.slices = vec![one, two];
+            }
+            let retry = manager
+                .execute_nuke(
+                    true,
+                    !force && !matches!(mode, Transient | Independent | Untracked),
+                    None,
+                )
+                .await
+                .unwrap();
+            let rec = ctx.reconcile_account_recovery().await;
+            for (report, retried) in [(&first, false), (&retry, true)] {
+                assert!(report.latched && report.close_attempts.is_empty());
+                let item = report
+                    .canceled_orders
+                    .iter()
+                    .find(|item| item.venue_order_id.as_deref() == Some("twap:44"))
+                    .unwrap();
+                assert!(
+                    !report
+                        .failure_reasons
+                        .iter()
+                        .any(|reason| reason.contains("Contradictory TWAP evidence for 44"))
+                );
+                if retried
+                    || matches!(
+                        mode,
+                        Reassigned
+                            | Missing
+                            | Truncated
+                            | ChangedStart
+                            | ChangedQty
+                            | Independent
+                            | Untracked
+                    )
+                {
+                    assert_eq!(item.status, "canceled");
+                    assert!(item.message.is_none());
+                }
+            }
+            if mode == Transient {
+                assert_eq!(first.state, HaltedForManualReview);
+                assert!(first.verified_at_ms.is_none() && !first.failure_reasons.is_empty());
+                assert_eq!(retry.state, CompletedLatched);
+                assert!(retry.verified_at_ms.is_some() && retry.failure_reasons.is_empty());
+                rec.unwrap();
+                assert!(!ctx.risk_gate().reconcile_blocking());
+            } else if matches!(mode, Independent | Untracked) {
+                for report in [&first, &retry] {
+                    assert_eq!(report.state, CompletedLatched);
+                    assert!(report.verified_at_ms.is_some() && report.failure_reasons.is_empty());
+                }
+                rec.unwrap();
+                assert!(!ctx.risk_gate().reconcile_blocking());
+            } else {
+                for report in [&first, &retry] {
+                    assert_disputed_cancel(report, 42);
+                    assert_disputed_cancel(report, 43);
+                }
+                assert!(rec.is_err() && ctx.risk_gate().reconcile_blocking());
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        http.abort();
+        ws.abort();
+    });
+}
+
+#[test]
+fn r6_split() {
+    r6_partition(ChildWindow::Reassigned, false, false);
+}
+
+#[test]
+fn r6_split_force_reverse() {
+    r6_partition(ChildWindow::Reassigned, true, true);
+}
+
+#[test]
+fn r6_split_then_bad() {
+    r6_partition(ChildWindow::Malformed, false, false);
+}
+
+#[test]
+fn r6_joint() {
+    r6_partition(ChildWindow::Joint, false, false);
+}
+
+#[test]
+fn r6_distinct() {
+    r6_partition(ChildWindow::Independent, false, false);
+}
+
+#[test]
+fn r6_stray() {
+    r6_partition(ChildWindow::Untracked, false, false);
+}
+
+#[test]
+fn r6_bad_joint() {
+    r6_partition(ChildWindow::JointMalformed, false, false);
+}
+
+#[test]
+fn r6_bad_control() {
+    r6_partition(ChildWindow::Transient, false, false);
+}
+
+#[test]
+fn r6_bad_force() {
+    r6_partition(ChildWindow::Malformed, true, true);
+}
+
+#[test]
+fn r6_missing_then_reassigned() {
+    r6_partition(ChildWindow::Missing, false, false);
+}
+
+#[test]
+fn r6_truncated_then_reassigned() {
+    r6_partition(ChildWindow::Truncated, false, false);
+}
+
+#[test]
+fn r6_earlier_conflict_then_reassigned() {
+    r6_partition(ChildWindow::EarlierConflict, false, false);
+}
+
+#[test]
+fn r6_ledger_identity() {
+    r6_partition(ChildWindow::ChangedStart, false, false);
+}
+
+#[test]
+fn r6_venue_identity() {
+    r6_partition(ChildWindow::ChangedQty, false, false);
+}
+
+fn r6_isolate(same: bool, reassign: bool) {
+    run_isolated_local_test(move || async move {
+        let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
+        host.run_hosted(move |ctx| async move {
+            ready(&ctx).await;
+            external(&state);
+            let rows = |status| vec![(42, status), (43, status)];
+            set_slice(&state, "0.0015");
+            let child = {
+                let mut p = state.native_twap.lock().unwrap();
+                p.rows = Some(rows("activated"));
+                p.history_offset_ms = Some(2000);
+                p.executed_by_id.insert(42, "0.001");
+                p.slices.truncate(1);
+                p.slices[0].clone()
+            };
+            *state.current_qty.lock().unwrap() = Some("0.001");
+            ctx.reconcile_account_recovery().await.unwrap();
+            assert!(!ctx.risk_gate().reconcile_blocking());
+            let manager = ctx.nuke_manager();
+            {
+                let mut p = state.native_twap.lock().unwrap();
+                p.rows_after_cancel = Some(rows("terminated"));
+                if reassign {
+                    p.slices[0]["twapId"] = json!(43);
+                }
+                if same {
+                    p.slices.push(child.clone());
+                }
+                p.slices.push(Value::Null);
+            }
+            let first = manager.execute_nuke(true, true, None).await.unwrap();
+            {
+                let mut p = state.native_twap.lock().unwrap();
+                p.rows = Some(rows("activated"));
+                p.rows_after_cancel = Some(rows("terminated"));
+                p.slices = vec![child];
+            }
+            let retry = manager.execute_nuke(true, false, None).await.unwrap();
+            let rec = ctx.reconcile_account_recovery().await;
+            assert!(
+                first.latched && first.verified_at_ms.is_none() && first.close_attempts.is_empty()
+            );
+            assert!(
+                first
+                    .failure_reasons
+                    .iter()
+                    .any(|r| r.contains("Malformed Hyperliquid TWAP slice fills"))
+            );
+            if !reassign {
+                assert_eq!(first.state, HaltedForManualReview);
+                assert_eq!(retry.state, CompletedLatched);
+                assert!(retry.verified_at_ms.is_some() && retry.failure_reasons.is_empty());
+                rec.unwrap();
+                assert!(!ctx.risk_gate().reconcile_blocking());
+                return Ok(());
+            }
+            for r in [&first, &retry] {
+                assert_disputed_cancel(r, 42);
+                assert_disputed_cancel(r, 43);
+            }
+            assert!(rec.is_err() && ctx.risk_gate().reconcile_blocking());
+            Ok(())
+        })
+        .await
+        .unwrap();
+        http.abort();
+        ws.abort();
+    });
+}
+
+#[test]
+fn r6_reassigned_child_on_failed_read() {
+    r6_isolate(false, true);
+}
+#[test]
+fn r6_identity_joint_bad() {
+    r6_isolate(true, true);
+}
+#[test]
+fn r6_identity_plain_bad() {
+    r6_isolate(false, false);
+}
