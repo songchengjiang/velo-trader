@@ -29,6 +29,10 @@ pub(super) struct MockPlans {
         tokio::sync::oneshot::Receiver<()>,
     )>,
     pub ack: bool,
+    pub ack_pause: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
     pub submits: usize,
     pub cancels: usize,
     pub ordinary_cancels: usize,

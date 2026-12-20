@@ -3935,3 +3935,299 @@ fn b80_time_controls() {
     check_active_replay([30, 20, 10, 20, 30]);
     check_active_replay([10, 20, 30, 30, 30]);
 }
+
+async fn verify_active_child(ctx: &LiveNodeContext, state: &MockLiveState, child_ms: u64) -> u64 {
+    ready(ctx).await;
+    place(ctx, state, BUY).await;
+    set_slice(state, "0.0015");
+    *state.current_qty.lock().unwrap() = Some("0.001");
+    let start = {
+        let mut p = state.native_twap.lock().unwrap();
+        let start = p.starts[&42];
+        p.slices.truncate(1);
+        p.slices[0]["fill"]["time"] = json!(start + child_ms);
+        p.history_offset_ms = Some(10);
+        start
+    };
+    ctx.reconcile_account_recovery().await.unwrap();
+    assert!(!ctx.risk_gate().reconcile_blocking());
+    assert_local_risk(ctx, true);
+    {
+        let mut p = state.native_twap.lock().unwrap();
+        p.executed = Some("0.001");
+        p.history_offset_ms = Some(30);
+    }
+    ctx.reconcile_account_recovery().await.unwrap();
+    assert!(!ctx.risk_gate().reconcile_blocking());
+    assert_local_risk(ctx, true);
+    start
+}
+
+#[derive(Clone, Copy)]
+enum ActiveRead {
+    Query(u64),
+    Monitor(u64),
+}
+
+fn check_child_replay(child_ms: u64, steps: &'static [ActiveRead]) {
+    run_isolated_local_test(move || async move {
+        let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
+        host.run_hosted(move |ctx| async move {
+            let start = verify_active_child(&ctx, &state, child_ms).await;
+            for &step in steps {
+                let (ActiveRead::Query(offset) | ActiveRead::Monitor(offset)) = step;
+                state.native_twap.lock().unwrap().history_offset_ms = Some(offset);
+                *state.twap_reads.lock().unwrap() = Some(vec![]);
+                match step {
+                    ActiveRead::Query(_) => query_account_twaps(&ctx).await,
+                    ActiveRead::Monitor(_) => {
+                        timeout(Duration::from_secs(8), async {
+                            while state
+                                .twap_reads
+                                .lock()
+                                .unwrap()
+                                .as_ref()
+                                .unwrap()
+                                .is_empty()
+                            {
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
+                        })
+                        .await
+                        .unwrap();
+                        // HTTP records the response before writing it. Check
+                        // throughout delivery, before a retry can reopen the gate.
+                        for _ in 0..6 {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            assert!(!ctx.risk_gate().reconcile_blocking());
+                        }
+                    }
+                }
+                assert!(
+                    !ctx.risk_gate().reconcile_blocking(),
+                    "child +{child_ms}, parent +{offset}"
+                );
+                assert_local_risk(&ctx, true);
+                let reads = state.twap_reads.lock().unwrap().take().unwrap();
+                let raw = &reads.iter().find(|r| r[0] == "twapHistory").unwrap()[1][0];
+                assert_eq!(raw["time"], start + offset);
+                assert_eq!(raw["state"]["executedSz"], "0.001");
+            }
+            open_limit(&ctx, "0.001").await.unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+        http.abort();
+        ws.abort();
+    });
+}
+
+#[test]
+fn r80_min_late() {
+    use ActiveRead::Query;
+    check_child_replay(50, &[Query(30)]);
+    check_child_replay(50, &[Query(20), Query(30), Query(20)]);
+}
+
+#[test]
+fn r80_min_early() {
+    use ActiveRead::Query;
+    check_child_replay(5, &[Query(30)]);
+    check_child_replay(30, &[Query(30), Query(20)]);
+}
+
+#[test]
+fn r80_min_monitor() {
+    use ActiveRead::{Monitor, Query};
+    check_child_replay(50, &[Monitor(30)]);
+    check_child_replay(50, &[Query(30), Monitor(20), Query(20)]);
+    check_child_replay(5, &[Query(30), Monitor(20)]);
+}
+
+#[test]
+fn r80_verified_child_does_not_mask_a_new_fill_or_a_dispute() {
+    for change in ["child", "regression", "identity"] {
+        run_isolated_local_test(move || async move {
+            let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
+            host.run_hosted(move |ctx| async move {
+                let start = verify_active_child(&ctx, &state, 50).await;
+                if change == "child" {
+                    set_slice(&state, "0.0015");
+                    let mut p = state.native_twap.lock().unwrap();
+                    p.slices[0]["fill"]["time"] = json!(start + 50);
+                    p.slices[1]["fill"]["time"] = json!(start + 60);
+                } else {
+                    let mut p = state.native_twap.lock().unwrap();
+                    p.history_offset_ms = Some(40);
+                    if change == "regression" {
+                        p.executed = Some("0");
+                    } else {
+                        p.starts.insert(42, start + 1);
+                    }
+                }
+                query_account_twaps(&ctx).await;
+                assert!(ctx.risk_gate().reconcile_blocking(), "{change}");
+                assert_eq!(
+                    open_limit(&ctx, "0.001").await.unwrap_err(),
+                    "recovery_in_progress"
+                );
+                assert_local_risk(&ctx, true);
+                if change == "child" {
+                    *state.current_qty.lock().unwrap() = Some("0.0015");
+                    ctx.reconcile_account_recovery().await.unwrap();
+                    assert!(!ctx.risk_gate().reconcile_blocking());
+                } else {
+                    {
+                        let mut p = state.native_twap.lock().unwrap();
+                        p.executed = Some("0.001");
+                        p.starts.insert(42, start);
+                    }
+                    assert!(ctx.reconcile_account_recovery().await.is_err());
+                    assert!(ctx.risk_gate().reconcile_blocking());
+                }
+                assert_local_risk(&ctx, true);
+                Ok(())
+            })
+            .await
+            .unwrap();
+            http.abort();
+            ws.abort();
+        });
+    }
+}
+
+// A malformed history response can arrive after venue acceptance, before
+// the host knows which ID belongs to the serialized submission.
+async fn with_paused_ack(
+    ctx: &LiveNodeContext,
+    state: &MockLiveState,
+    during: impl Future<Output = ()>,
+) {
+    let (entered, accepted) = tokio::sync::oneshot::channel();
+    let (resume, wait) = tokio::sync::oneshot::channel();
+    state.native_twap.lock().unwrap().ack_pause = Some((entered, wait));
+    // The bounded join owns resume. Cancellation, timeout or unwinding drops
+    // the sender, which also releases the mock WS handler.
+    timeout(Duration::from_secs(5), async {
+        tokio::join!(place(ctx, state, BUY), async move {
+            accepted.await.unwrap();
+            during.await;
+            drop(resume);
+        });
+    })
+    .await
+    .unwrap();
+}
+
+#[derive(Clone, Copy)]
+enum DisputeAt {
+    BeforeAck,
+    BeforeAckWithReread,
+    AfterAck,
+}
+
+fn check_disputed_ids(ids: &'static [u64], scoped: bool, at: DisputeAt) {
+    run_isolated_local_test(move || async move {
+        let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
+        host.run_hosted(move |ctx| async move {
+            ready(&ctx).await;
+            let read = async {
+                {
+                    let mut p = state.native_twap.lock().unwrap();
+                    p.rows = Some(ids.iter().map(|&id| (id, "activated")).collect());
+                    p.executed = Some("0.003");
+                    p.history_offset_ms = Some(10);
+                }
+                let query = Command::parse_repl("query twap 42").unwrap();
+                let error = ctx.execute_manual_command(&query, None).await.unwrap_err();
+                assert_eq!(error.code, "venue_snapshot_invalid");
+                assert!(error.message.contains("Invalid TWAP market or quantities"));
+                {
+                    let mut p = state.native_twap.lock().unwrap();
+                    p.rows = Some(vec![(42, "activated")]);
+                    p.executed = Some("0");
+                    p.history_offset_ms = Some(20);
+                    p.terminate_on_cancel = true;
+                }
+                if matches!(at, DisputeAt::BeforeAckWithReread) {
+                    query_account_twaps(&ctx).await;
+                }
+            };
+            if matches!(at, DisputeAt::AfterAck) {
+                place(&ctx, &state, BUY).await;
+                read.await;
+            } else {
+                with_paused_ack(&ctx, &state, read).await;
+            }
+            let id = ctx.resolve_instrument("BTC").unwrap().id();
+            let report = ctx
+                .nuke_manager()
+                .execute_nuke(!scoped, true, scoped.then_some(id))
+                .await
+                .unwrap();
+            assert_eq!(report.state, HaltedForManualReview, "{report:?}");
+            assert!(
+                report.latched
+                    && report.verified_at_ms.is_none()
+                    && report.close_attempts.is_empty()
+            );
+            assert_eq!(report.canceled_orders.len(), 1);
+            let order = &report.canceled_orders[0];
+            assert_eq!(order.venue_order_id.as_deref(), Some("twap:42"));
+            if ids.contains(&42) {
+                assert_disputed_cancel(&report, 42);
+            } else {
+                assert_eq!(order.status, "canceled");
+                assert!(order.message.is_none());
+            }
+            assert_local_risk(&ctx, true);
+            for _ in 0..2 {
+                assert!(ctx.reconcile_account_recovery().await.is_err());
+                assert_local_risk(&ctx, true);
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        http.abort();
+        ws.abort();
+    });
+}
+
+#[test]
+fn r80_two_before() {
+    check_disputed_ids(&[41, 42], false, DisputeAt::BeforeAck);
+}
+
+#[test]
+fn r80_two_reversed() {
+    check_disputed_ids(&[42, 41], true, DisputeAt::BeforeAck);
+}
+
+#[test]
+fn r80_two_before_then_good() {
+    check_disputed_ids(&[41, 42], false, DisputeAt::BeforeAckWithReread);
+    check_disputed_ids(&[44, 42, 41, 40], true, DisputeAt::BeforeAckWithReread);
+}
+
+#[test]
+fn r80_two_after() {
+    check_disputed_ids(&[41, 42], false, DisputeAt::AfterAck);
+}
+
+#[test]
+fn r80_two_higher() {
+    check_disputed_ids(&[42, 44], false, DisputeAt::BeforeAck);
+}
+
+#[test]
+fn r80_two_only_self() {
+    check_disputed_ids(&[42], false, DisputeAt::BeforeAck);
+}
+
+#[test]
+fn r80_two_only_other() {
+    check_disputed_ids(&[41], false, DisputeAt::BeforeAck);
+    check_disputed_ids(&[41, 44], true, DisputeAt::BeforeAckWithReread);
+}

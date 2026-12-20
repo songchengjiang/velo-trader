@@ -191,18 +191,22 @@ impl ParentBounds {
 }
 
 impl PlanProgress {
+    // A hold records the account snapshot time. A verified child can
+    // advance that time beyond the latest raw parent (and vice versa).
+    // Never write this projection back into ParentBounds.
+    fn snapshot_time(&self, row: &VenueTwap) -> u64 {
+        self.highest
+            .updated_at_ms
+            .max(self.parents.last_active.0)
+            .max(row.updated_at_ms)
+    }
+
     fn project_snapshot(&self, row: &mut VenueTwap) {
         let highest = &self.highest;
         if same_plan(highest, row) {
             row.executed_quantity = highest.executed_quantity;
             row.executed_notional = highest.executed_notional;
-            // A later active parent can have the same cumulative fill.
-            // Retain its time on replay without treating child timestamps
-            // as raw parent evidence.
-            row.updated_at_ms = highest
-                .updated_at_ms
-                .max(row.updated_at_ms)
-                .max(self.parents.last_active.0);
+            row.updated_at_ms = self.snapshot_time(row);
         }
     }
 
@@ -351,6 +355,12 @@ struct PendingTwap {
 }
 
 impl PendingTwap {
+    fn remember_conflict(&mut self, id: u64) {
+        if self.unknown_ms.is_none() && id != 0 && !self.before.contains(&id) {
+            self.pre_ack_conflicts.insert(id);
+        }
+    }
+
     fn candidate(&self, row: &VenueTwap, until: u64) -> bool {
         row.twap_id != 0
             && !self.before.contains(&row.twap_id)
@@ -457,11 +467,8 @@ impl TwapBook {
         } else {
             // A matching reread can clear an external conflict before the
             // ACK arrives. Remember it only for this submission's ID check.
-            if let Some(p) = &mut self.pending
-                && p.unknown_ms.is_none()
-                && !p.before.contains(&id)
-            {
-                p.pre_ack_conflicts.insert(id);
+            if let Some(p) = &mut self.pending {
+                p.remember_conflict(id);
             }
             // An external identity can still be restored by a matching read.
             self.conflicts.insert(id);
@@ -477,9 +484,15 @@ impl TwapBook {
             if let Some(plan) = self.progress.get_mut(&id) {
                 plan.contradictory = true;
                 self.conflicts.insert(id);
-            } else if id == first || self.live.contains_key(&id) {
-                // Keep the existing single witness for untracked IDs.
-                self.conflicts.insert(id);
+            } else {
+                // One untracked witness suffices for the account, but any
+                // new ID in this response could be the pending order's ACK.
+                if let Some(p) = &mut self.pending {
+                    p.remember_conflict(id);
+                }
+                if id == first || self.live.contains_key(&id) {
+                    self.conflicts.insert(id);
+                }
             }
         }
         self.observation += 1;
@@ -660,14 +673,15 @@ impl TwapBook {
                 self.live.get(&row.twap_id).map_or_else(
                     || row.is_active(),
                     |hold| {
-                        // Monitors see raw rows. A replay at the same fill
-                        // level must not block openings and schedule recovery.
+                        // New fills and children required verification above.
+                        // Compare a replay to the hold on the same clock as
+                        // the snapshot, keeping the incoming quantity intact.
                         let latest = self
                             .progress
                             .get(&row.twap_id)
                             .filter(|p| p.highest.is_active() && same_plan(&p.highest, row))
-                            .map_or(0, |p| p.parents.last_active.0);
-                        !row.is_active() || !hold.matches_as_of(row, row.updated_at_ms.max(latest))
+                            .map_or(row.updated_at_ms, |p| p.snapshot_time(row));
+                        !row.is_active() || !hold.matches_as_of(row, latest)
                     },
                 )
             })
