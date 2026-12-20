@@ -4,7 +4,7 @@ use std::{cmp::Reverse, collections::HashMap};
 
 use nautilus_core::time::get_atomic_clock_realtime;
 use nautilus_hyperliquid::{
-    common::enums::HyperliquidInfoRequestType,
+    common::enums::{HyperliquidInfoRequestType, HyperliquidTwapStatus},
     http::{
         models::{HyperliquidExchangeAction, HyperliquidExchangeTwapRequest},
         query::{InfoRequest, InfoRequestParams, OpenOrdersParams},
@@ -346,6 +346,41 @@ fn latest_twaps(response: Value, user: &str) -> VenueResult<Vec<VenueTwap>> {
     latest_twaps_observing(response, user, |_, _| {})
 }
 
+// Check every active/terminal pair in one pass. The latest timestamp and
+// highest cumulative fill can come from different rows, as can the earliest
+// terminal timestamp and lowest terminal fill.
+#[derive(Default)]
+struct HistoryBounds {
+    last_active: (u64, bool),
+    max_active_quantity: Decimal,
+    terminal: Option<(HyperliquidTwapStatus, u64, Decimal)>,
+}
+
+impl HistoryBounds {
+    // Record the row before selecting the latest event. Return true on conflict.
+    fn observe(&mut self, row: &VenueTwap, status: HyperliquidTwapStatus) -> bool {
+        let time = row.updated_at_ms;
+        let qty = row.executed_quantity;
+        if row.is_active() {
+            // Only activation may tie a terminal timestamp.
+            self.last_active = self
+                .last_active
+                .max((time, status != HyperliquidTwapStatus::Activated));
+            self.max_active_quantity = self.max_active_quantity.max(qty);
+        } else {
+            let (prior, first, least) = self.terminal.get_or_insert((status, time, qty));
+            if *prior != status {
+                return true;
+            }
+            *first = (*first).min(time);
+            *least = (*least).min(qty);
+        }
+        self.terminal.is_some_and(|(_, first, least)| {
+            self.last_active > (first, false) || self.max_active_quantity > least
+        })
+    }
+}
+
 fn latest_twaps_observing(
     response: Value,
     user: &str,
@@ -355,7 +390,7 @@ fn latest_twaps_observing(
         return Err(invalid_snapshot("Malformed Hyperliquid TWAP history"));
     };
     let now = get_atomic_clock_realtime().get_time_ns();
-    let mut latest = HashMap::<u64, VenueTwap>::new();
+    let mut latest = HashMap::<u64, (VenueTwap, HistoryBounds)>::new();
     let mut failure = None;
     let mut conflict = None;
     // One malformed sibling must not hide a later, independently valid
@@ -405,7 +440,7 @@ fn latest_twaps_observing(
             slices: Vec::new(),
             slices_truncated: false,
         };
-        if let Some(prev) = latest.get(&id) {
+        if let Some((prev, bounds)) = latest.get_mut(&id) {
             if prev.coin != next.coin
                 || prev.side != next.side
                 || prev.quantity != next.quantity
@@ -418,15 +453,22 @@ fn latest_twaps_observing(
                 failure.get_or_insert("Conflicting TWAP history for the same ID");
                 continue;
             }
+            if bounds.observe(&next, event.status) {
+                conflict.get_or_insert(id);
+                failure.get_or_insert("Contradictory TWAP terminal history for the same ID");
+            }
             // An immediate cancellation can land in the same second as activation.
             let key = |t: &VenueTwap| (t.updated_at_ms, !t.is_active(), t.executed_quantity);
-            if key(prev) >= key(&next) {
-                continue;
+            if key(&next) > key(prev) {
+                *prev = next;
             }
+        } else {
+            let mut bounds = HistoryBounds::default();
+            bounds.observe(&next, event.status);
+            latest.insert(id, (next, bounds));
         }
-        latest.insert(id, next);
     }
-    let mut result: Vec<_> = latest.into_values().collect();
+    let mut result: Vec<_> = latest.into_values().map(|(row, _)| row).collect();
     result.sort_unstable_by_key(|t| Reverse((t.updated_at_ms, t.twap_id)));
     if let Some(reason) = failure {
         on_invalid(&result, conflict);
@@ -790,6 +832,78 @@ mod tests {
             assert_eq!(finished.updated_at_ms, 1_700_000_000_000);
             assert_eq!(finished.executed_quantity, Decimal::new(1, 3));
             assert_eq!(finished.executed_notional, Decimal::new(4325, 2));
+        }
+    }
+
+    fn history_event(status: &str, ms: u64, executed: &str) -> Value {
+        let mut row = event(42, status);
+        row["time"] = json!(1_700_000_000_000 + ms);
+        row["state"]["executedSz"] = json!(executed);
+        row
+    }
+
+    #[test]
+    fn terminal_history_rejects_contradictions_before_deduplication() {
+        let end = history_event("terminated", 2000, "0.001");
+        for (status, ms, executed) in [
+            ("activated", 2001, "0"),
+            ("unknown", 2001, "0.001"),
+            ("unknown", 2000, "0"),
+            ("activated", 2000, "0.002"),
+            ("activated", 1999, "0.002"),
+            ("finished", 1999, "0.001"),
+            ("error", 2000, "0.001"),
+            ("stopped", 2001, "0.001"),
+        ] {
+            let bad = history_event(status, ms, executed);
+            for pair in [[&end, &bad], [&bad, &end]] {
+                let mut conflict = None;
+                let rows = latest_twaps_observing(json!(pair), "0xabc", |_, id| conflict = id);
+                assert!(rows.is_err(), "{pair:?}");
+                assert_eq!(conflict, Some(42));
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_history_cannot_hide_conflicts_behind_a_third_row() {
+        let end = history_event("terminated", 2000, "0.001");
+        let replay = history_event("activated", 2000, "0.001");
+        let later = history_event("terminated", 2010, "0.003");
+        for (bad, other) in [
+            (history_event("activated", 2001, "0.001"), &later),
+            (history_event("unknown", 2000, "0"), &replay),
+            (history_event("activated", 1999, "0.002"), &replay),
+            (history_event("activated", 1999, "0.002"), &later),
+        ] {
+            for [a, b, c] in [
+                [&end, &bad, other],
+                [&bad, other, &end],
+                [other, &end, &bad],
+            ] {
+                for rows in [[a, b, c], [c, b, a]] {
+                    let mut conflict = None;
+                    let result =
+                        latest_twaps_observing(json!(rows), "0xabc", |_, id| conflict = id);
+                    assert!(result.is_err(), "{rows:?}");
+                    assert_eq!(conflict, Some(42));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_history_accepts_older_replays_and_simultaneous_activation() {
+        let end = history_event("terminated", 2000, "0.001");
+        for status in ["activated", "unknown"] {
+            let old = history_event(status, 1999, "0.001");
+            let start = history_event("activated", 2000, "0");
+            for rows in [[&old, &start, &end], [&end, &start, &old]] {
+                let result = latest_twaps(json!(rows), "0xabc").unwrap();
+                assert_eq!(result.len(), 1);
+                assert_eq!(result[0].status, "terminated");
+                assert_eq!(result[0].executed_quantity, Decimal::new(1, 3));
+            }
         }
     }
 

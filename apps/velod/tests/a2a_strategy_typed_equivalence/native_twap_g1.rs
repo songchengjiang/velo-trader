@@ -1258,3 +1258,130 @@ fn late_debit_after_release_preserves_only_the_verified_owner_net() {
         ws.abort();
     });
 }
+
+// Pause after the preflight position read. The final read must check the
+// account's TWAP evidence even if there are no positions to close.
+fn force_final_history(
+    scoped: bool,
+    coin: &'static str,
+    status: &'static str,
+    updated_ms: u64,
+    expected: NukeTaskState,
+) {
+    run_isolated_local_test(move || async move {
+        let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
+        host.run_hosted(move |ctx| async move {
+            ready(&ctx).await;
+            let scope = scoped.then(|| ctx.resolve_instrument("BTC").unwrap().id());
+            if coin == "BTC" {
+                place(&ctx, &state, BUY).await;
+            } else {
+                external(&state);
+            }
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let (resume, wait) = tokio::sync::oneshot::channel();
+            *state.twap_reads.lock().unwrap() = Some(Vec::new());
+            let start = {
+                let mut p = state.native_twap.lock().unwrap();
+                p.coins.insert(42, coin);
+                p.rows = Some(vec![(42, "terminated")]);
+                p.history_offset_ms = Some(2000);
+                p.pause = Some((tx, wait));
+                p.start.unwrap()
+            };
+            let manager = ctx.nuke_manager();
+            let (report, ()) = tokio::join!(manager.execute_nuke(!scoped, true, scope), async {
+                timeout(Duration::from_secs(5), rx).await.unwrap().unwrap();
+                {
+                    let mut p = state.native_twap.lock().unwrap();
+                    p.rows = Some(vec![(42, status)]);
+                    p.history_offset_ms = Some(updated_ms);
+                }
+                resume.send(()).unwrap();
+            });
+            let report = report.unwrap();
+            let reads = state.twap_reads.lock().unwrap().take().unwrap();
+            let history: Vec<_> = reads
+                .iter()
+                .filter(|r| r[0] == "twapHistory")
+                .map(|r| {
+                    let event = &r[1][0];
+                    assert_eq!(event["twapId"], 42);
+                    assert_eq!(event["state"]["coin"], coin);
+                    assert_eq!(event["state"]["executedSz"], "0");
+                    (
+                        event["time"].as_u64().unwrap() - start,
+                        event["status"]["status"].as_str().unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                history,
+                [
+                    (2000, "terminated"),
+                    (2000, "terminated"),
+                    (updated_ms, status)
+                ]
+            );
+            assert_eq!(report.state, expected, "{report:?}");
+            assert!(report.latched && report.close_attempts.is_empty());
+            if expected == NukeTaskState::CompletedLatched {
+                assert!(report.failure_reasons.is_empty());
+                assert!(report.verified_at_ms.is_some());
+            } else {
+                assert!(
+                    report
+                        .failure_reasons
+                        .iter()
+                        .any(|r| r.contains("Contradictory TWAP evidence for 42")),
+                    "{report:?}"
+                );
+                assert_eq!(report.verified_at_ms, None);
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        http.abort();
+        ws.abort();
+    });
+}
+
+use NukeTaskState::{CompletedLatched, HaltedForManualReview};
+
+#[test]
+fn review_force_contradictory_activated() {
+    force_final_history(false, "BTC", "activated", 2005, HaltedForManualReview);
+}
+
+#[test]
+fn review_force_contradictory_unknown() {
+    force_final_history(false, "BTC", "unknown", 2005, HaltedForManualReview);
+}
+
+#[test]
+fn review_force_control_terminated() {
+    force_final_history(false, "BTC", "terminated", 2005, CompletedLatched);
+}
+
+#[test]
+fn force_terminal_replays_do_not_reopen_the_plan() {
+    for ms in [1999, 2000] {
+        force_final_history(false, "BTC", "activated", ms, CompletedLatched);
+    }
+}
+
+#[test]
+fn force_terminal_same_time_unknown_blocks_verification() {
+    force_final_history(false, "BTC", "unknown", 2000, HaltedForManualReview);
+}
+
+#[test]
+fn force_terminal_contradiction_on_scoped_market() {
+    force_final_history(true, "BTC", "activated", 2005, HaltedForManualReview);
+}
+
+#[test]
+fn force_terminal_contradiction_outside_scoped_market() {
+    force_final_history(true, "ETH", "unknown", 2005, HaltedForManualReview);
+}

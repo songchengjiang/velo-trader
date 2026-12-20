@@ -764,10 +764,14 @@ impl LiveNodeContext {
         if book.conflicts.iter().any(|id| book.possibly_evicted(*id)) {
             return Err("Possible replay of an evicted TWAP".into());
         }
+        // Conflicts are account-wide, even when no progress row is visible.
+        if let Some(id) = book.conflicts.iter().next() {
+            return Err(format!("Unresolved account TWAP conflict for {id}"));
+        }
         if emergency && let Some(target) = scope {
             // The scoped position image cannot settle an unrelated TWAP.
             // Unverified evidence there still invalidates the account read.
-            if !book.conflicts.is_empty() || book.has_unclaimed_active() {
+            if book.has_unclaimed_active() {
                 return Err("Unresolved account TWAP evidence during scoped close".into());
             }
             for p in book.progress.values() {
@@ -821,7 +825,7 @@ impl LiveNodeContext {
             let mut children = SliceLedger::default();
             for p in &plans {
                 let row = &p.highest;
-                if book.conflicts.contains(&row.twap_id) || (emergency && row.is_active()) {
+                if emergency && row.is_active() {
                     return Err(format!("Unconfirmed TWAP {} on {coin}", row.twap_id));
                 }
                 if !p.archived {

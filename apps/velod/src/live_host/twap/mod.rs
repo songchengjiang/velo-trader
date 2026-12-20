@@ -255,6 +255,20 @@ fn same_plan(a: &VenueTwap, b: &VenueTwap) -> bool {
         && a.randomize == b.randomize
 }
 
+fn contradicts_terminal(prev: &VenueTwap, row: &VenueTwap) -> bool {
+    if prev.is_active() || !same_plan(prev, row) {
+        return false;
+    }
+    if !row.is_active() {
+        return row.status != prev.status;
+    }
+    // Only activation can share the terminal timestamp. Even an older
+    // event cannot be a replay if it proves a higher cumulative fill.
+    row.executed_quantity > prev.executed_quantity
+        || row.updated_at_ms > prev.updated_at_ms
+        || (row.updated_at_ms == prev.updated_at_ms && row.status != "activated")
+}
+
 fn merge_slices(prev: &mut VenueTwap, row: &VenueTwap) -> bool {
     if !row.slices.is_empty() {
         let mut known: HashSet<_> = prev.slices.iter().copied().collect();
@@ -316,6 +330,14 @@ impl TwapBook {
                 self.observation += 1;
                 continue;
             };
+            // A later matching identity cannot resolve contradictory terminal
+            // evidence. Invalidate any verification already reading positions.
+            if contradicts_terminal(&progress.highest, row) {
+                self.conflicts.insert(row.twap_id);
+                self.invalid_window.get_or_insert(row.twap_id);
+                self.observation += 1;
+                continue;
+            }
             if progress.archived {
                 if !progress.matches_archive(row) {
                     self.conflicts.insert(row.twap_id);
@@ -424,7 +446,8 @@ impl TwapBook {
             || self.recovery_binding(history).is_some()
             || history.iter().any(|row| {
                 if self.terminal.contains(&row.twap_id) {
-                    return !same_plan(&self.progress[&row.twap_id].highest, row);
+                    let prev = &self.progress[&row.twap_id].highest;
+                    return !same_plan(prev, row) || contradicts_terminal(prev, row);
                 }
                 self.live.get(&row.twap_id).map_or_else(
                     || row.is_active(),
