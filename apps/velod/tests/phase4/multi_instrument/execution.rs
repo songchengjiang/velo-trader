@@ -108,12 +108,9 @@ fn startup_cancel_precedes_the_first_trade_of_each_role() {
     }
 }
 
-#[test]
-fn all_owned_cancel_follows_the_resting_market_when_the_primary_goes_quiet() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
+fn write_btc_trades_eth_quotes(root: &Path, quotes: &[i64]) {
     let btc = write_stream(root, "trades", &[60000], &[]);
-    let eth = write_stream(root, "quotes", &[60000, 60200, 60400, 60600, 60800], &[]);
+    let eth = write_stream(root, "quotes", quotes, &[]);
     let instrument = |asset: &str, shard: Value| {
         json!({
             "instrument_id": format!("{asset}-USD-PERP.HYPERLIQUID"), "aliases": [asset],
@@ -127,6 +124,96 @@ fn all_owned_cancel_follows_the_resting_market_when_the_primary_goes_quiet() {
             .to_string(),
     )
     .unwrap();
+}
+
+#[test]
+fn reentrant_cancel_withdraws_the_unsent_submit_on_dispatch_denial() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let strategy = root.join("reentrant.ts");
+    let mut failures = Vec::new();
+    // At 65000 only the first lease has expired. The second submit is
+    // exactly due, still 1 ms away, or already due on that same quote.
+    for (latency, second, fill_ns) in [
+        ("3000", 62000, 65_000_000_000_u64),
+        ("3000", 62001, 65_100_000_000),
+        ("1000", 60001, 65_000_000_000),
+    ] {
+        write_btc_trades_eth_quotes(root, &[60000, second, 65000, 65100]);
+        for cancel in [
+            "ctx.trade.cancelAll({all_owned:true});",
+            "ctx.trade.cancelAll({instrument:'b'});",
+            "",
+        ] {
+            fs::write(
+                &strategy,
+                r#"
+                let n = 0;
+                export default {
+                    roles: [
+                        {name:"a", permission:"trade", inputs:["trade"]},
+                        {name:"b", permission:"trade", inputs:["quote"]}
+                    ],
+                    on_quote(ctx, q) {
+                        if (q.instrument_id === ctx.roles.b && ++n <= 2)
+                            ctx.trade.limit({instrument:"b", side:"BUY", price:"50050", amount:"0.01", tif:"gtc"});
+                    },
+                    on_order_event(ctx, e) {
+                        if (e.type === "OrderDenied") {
+                            ctx.log(e.reason.split(":")[0]+" "+e.ts_event);
+                            CANCEL
+                        }
+                        if (e.type === "OrderFilled") ctx.log("fill "+e.ts_event);
+                    }
+                };"#
+                    .replace("CANCEL", cancel),
+            )
+            .unwrap();
+            let expected = usize::from(cancel.is_empty());
+            let mut logs = vec!["stale_dependency 65000000000".to_owned()];
+            if cancel.is_empty() {
+                logs.push(format!("fill {fill_ns}"));
+            }
+            for chunk in ["1", "3", "8"] {
+                let run = run_headless_backtest_json(&[
+                    "--data-dir",
+                    root.to_str().unwrap(),
+                    "--strategy",
+                    strategy.to_str().unwrap(),
+                    "--bind",
+                    "a=BTC,b=ETH",
+                    "--from",
+                    "59000",
+                    "--to",
+                    "68000",
+                    "--chunk-frames",
+                    chunk,
+                    "--submit-latency-ms",
+                    latency,
+                ]);
+                let summary = &run["summary"];
+                let actual = &run["strategies"][0]["recent_logs"];
+                if *actual != json!(logs)
+                    || summary["order_count"] != expected
+                    || summary["fill_count"] != expected
+                    || summary["cancel_count"] != 0
+                    || summary["pending_unsubmitted_commands"] != 0
+                {
+                    failures.push(format!(
+                        "chunk={chunk} second={second} cancel={cancel:?} logs={actual} summary={summary}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn all_owned_cancel_follows_the_resting_market_when_the_primary_goes_quiet() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_btc_trades_eth_quotes(root, &[60000, 60200, 60400, 60600, 60800]);
     let strategy = root.join("alpha.ts");
     fs::write(
         &strategy,

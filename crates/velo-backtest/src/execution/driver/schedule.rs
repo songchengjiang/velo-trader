@@ -35,6 +35,7 @@ pub(super) struct CancelRun {
 }
 
 pub(super) struct ScheduledCommand {
+    instrument_id: InstrumentId,
     batch: u64,
     sequence: u64,
     eligible_ts_ns: u64,
@@ -49,7 +50,7 @@ impl ScheduledCommand {
     }
 }
 
-// Reconstruct the old flat queue's stable time order only on global release.
+// Withdrawals and faults can both span pending queues and the dispatch tail.
 fn in_release_order(mut pending: Vec<ScheduledCommand>) -> Vec<ScheduledCommand> {
     pending.sort_unstable_by_key(|c| (c.eligible_ts_ns, c.sequence));
     pending
@@ -478,8 +479,28 @@ impl ReplayDriver {
                 !pending.is_empty()
             });
         }
+        let matches =
+            |cmd: &ScheduledCommand| cmd.owned_submit && batch.is_none_or(|b| cmd.batch == b);
+        let mut release = Vec::new();
+        // Only the unsent suffix remains here. due() already debited both
+        // counters, so retain each survivor with its original visibility time.
+        if !self.dispatching.as_slice().is_empty() {
+            self.dispatching = std::mem::take(&mut self.dispatching)
+                .filter_map(|(cmd, now)| {
+                    if matches(&cmd)
+                        && target.is_none_or(|id| id == cmd.instrument_id)
+                        && ctx.plan.inputs(cmd.instrument_id).is_some()
+                    {
+                        release.push(cmd);
+                        None
+                    } else {
+                        Some((cmd, now))
+                    }
+                })
+                .collect::<Vec<_>>()
+                .into_iter();
+        }
         // Skip queues made up entirely of in-flight cancels and amendments.
-        let mut global = Vec::new();
         retain_in_scope(&mut self.owned_submits, target, |id, count| {
             if ctx.plan.inputs(id).is_none() {
                 return true;
@@ -490,15 +511,10 @@ impl ReplayDriver {
                 .expect("submit queue");
             for _ in 0..queue.len() {
                 let pending = queue.pop_front().expect("original queue length");
-                if pending.owned_submit && batch.is_none_or(|expected| expected == pending.batch) {
-                    if target.is_some() {
-                        pending.admission.withdraw(ctx.risk_gate);
-                    } else {
-                        global.push(pending);
-                    }
+                if matches(&pending) {
+                    release.push(pending);
                     *count -= 1;
                     self.pending_total -= 1;
-                    withdrawn = true;
                 } else {
                     queue.push_back(pending);
                 }
@@ -508,9 +524,8 @@ impl ReplayDriver {
             }
             *count != 0
         });
-        for command in in_release_order(global) {
-            command.admission.withdraw(ctx.risk_gate);
-        }
+        withdrawn |= !release.is_empty();
+        self.release_in_order(ctx.risk_gate, release);
         withdrawn
     }
 
@@ -529,6 +544,7 @@ impl ReplayDriver {
     ) -> bool {
         let eligible_ts_ns = self.delays.eligible(frame_ts_ns, admission.is_submit());
         let pending = ScheduledCommand {
+            instrument_id: id,
             batch: self.reservation_batch,
             sequence: self.schedule_sequence,
             eligible_ts_ns,
@@ -655,6 +671,10 @@ impl ReplayDriver {
         }
         pending.extend(current);
         self.pending_total = 0;
+        self.release_in_order(risk, pending);
+    }
+
+    fn release_in_order(&self, risk: &VeloRiskGuard, pending: Vec<ScheduledCommand>) {
         for command in in_release_order(pending) {
             command.admission.withdraw(risk);
             #[cfg(test)]
