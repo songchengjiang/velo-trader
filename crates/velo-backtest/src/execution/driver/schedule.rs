@@ -9,19 +9,12 @@ use velo_engine_core::{execution::AdmittedCommand, risk_guard::OrderBookFreshnes
 #[path = "schedule_tests.rs"]
 mod tests;
 
-pub(super) type ReplayCommand = (BufferedStrategyCommand, CommandOrigin);
+// Carry the decision position with the cold command. Only actual denials
+// need global ordering before the next strategy delivery.
+type Position = (u64, usize);
+pub(super) type ReplayCommand = (BufferedStrategyCommand, CommandOrigin, Position);
+pub(super) type StartupReceipt = (Position, CommandRejection, Option<DenialChain>);
 const MAX_PENDING_SCHEDULED_COMMANDS: usize = 4096;
-
-// Order denials decided before the first delivery by startup command position.
-// A different market still waiting for a price must never delay that delivery.
-pub(super) enum StartupReceipt {
-    Waiting {
-        id: InstrumentId,
-        owned_submit: bool,
-    },
-    Denied(CommandRejection, Option<DenialChain>),
-    Done,
-}
 
 #[derive(Clone, Copy)]
 enum AdmissionTime<'a> {
@@ -151,7 +144,14 @@ impl ReplayDriver {
         let mut context = self.receipts.borrow_mut();
         commands
             .into_iter()
-            .map(|cmd| (cmd, context.commands.pop_front().unwrap_or_default()))
+            .enumerate()
+            .map(|(i, cmd)| {
+                (
+                    cmd,
+                    context.commands.pop_front().unwrap_or_default(),
+                    (self.reservation_batch, i),
+                )
+            })
             .collect()
     }
 
@@ -179,10 +179,14 @@ impl ReplayDriver {
     }
 
     pub(super) fn flush_startup_receipts(&mut self) {
-        while let Some(receipt) = self.startup_receipts.pop_front() {
-            if let StartupReceipt::Denied(rejection, chain) = receipt {
-                self.on_rejection(rejection, chain);
+        let mut denials = std::mem::take(&mut self.startup_receipts);
+        denials.sort_unstable_by_key(|r| r.0);
+        for (_, rejection, chain) in denials {
+            #[cfg(test)]
+            {
+                self.cold_visits[1] += 1;
             }
+            self.on_rejection(rejection, chain);
         }
     }
 
@@ -311,8 +315,7 @@ impl ReplayDriver {
             return;
         }
         self.reservation_batch += 1;
-        let mut next_receipt = 0;
-        for (cmd, origin) in commands {
+        for (cmd, origin, position) in commands {
             let target = cmd.target_instrument(ctx.plan.strategy().instrument_id);
             let command = match &cmd {
                 BufferedStrategyCommand::Leased { command, .. } => command.as_ref(),
@@ -340,7 +343,6 @@ impl ReplayDriver {
             // Park only the prefix seen so far. Both cancel-all scopes must pass
             // admission here, before any replacement is put in either queue.
             let mut cancel_id = None;
-            let mut slot = None;
             let startup_visible = match time {
                 AdmissionTime::Startup => {
                     if cancel_all {
@@ -357,22 +359,15 @@ impl ReplayDriver {
                             .entry(id)
                             .or_insert_with(|| (frame_ts_ns, Vec::new()))
                             .1
-                            .push((cmd, origin));
-                        self.startup_receipts
-                            .push_back(StartupReceipt::Waiting { id, owned_submit });
+                            .push((cmd, origin, position));
                         continue;
                     }
                     None
                 }
                 AdmissionTime::FirstPrice(now, deltas) => {
-                    // FirstPrice handles one instrument in its original FIFO
-                    // order. Never rescan the already matched prefix.
-                    slot = self.startup_receipts.range(next_receipt..).position(
-                        |r| matches!(r, StartupReceipt::Waiting { id, .. } if Some(*id) == target),
-                    ).map(|offset| next_receipt + offset);
-                    if let Some(index) = slot {
-                        next_receipt = index + 1;
-                        self.startup_receipts[index] = StartupReceipt::Done;
+                    #[cfg(test)]
+                    {
+                        self.cold_visits[0] += 1;
                     }
                     Some((now, deltas))
                 }
@@ -394,14 +389,11 @@ impl ReplayDriver {
                             ctx.strategy_id, rejection.error.message
                         );
                         rejection.client_order_ids.extend(cancel_id);
-                        if let Some(index) = slot {
-                            self.startup_receipts[index] =
-                                StartupReceipt::Denied(rejection, origin.chain);
-                        } else if matches!(time, AdmissionTime::Startup) {
-                            self.startup_receipts
-                                .push_back(StartupReceipt::Denied(rejection, origin.chain));
-                        } else {
+                        if matches!(time, AdmissionTime::Step) {
                             self.on_rejection(rejection, origin.chain);
+                        } else {
+                            self.startup_receipts
+                                .push((position, rejection, origin.chain));
                         }
                         continue;
                     }
@@ -464,18 +456,18 @@ impl ReplayDriver {
             retain_in_scope(&mut self.startup_orders, target, |id, (_, pending)| {
                 if ctx.plan.inputs(id).is_some() {
                     let before = pending.len();
-                    pending.retain(|(cmd, _)| !owned_submit(ctx, cmd, Some(id)));
+                    pending.retain(|(cmd, _, _)| {
+                        #[cfg(test)]
+                        {
+                            self.cold_visits[2] += 1;
+                        }
+                        !owned_submit(ctx, cmd, Some(id))
+                    });
                     self.cold_total -= before - pending.len();
                     withdrawn |= pending.len() != before;
                 }
                 !pending.is_empty()
             });
-            if withdrawn {
-                self.startup_receipts.retain(|receipt| {
-                    !matches!(receipt, StartupReceipt::Waiting { id, owned_submit: true }
-                        if target.is_none_or(|market| market == *id) && ctx.plan.inputs(*id).is_some())
-                });
-            }
         }
         // Skip queues made up entirely of in-flight cancels and amendments.
         let mut global = Vec::new();
@@ -536,7 +528,7 @@ impl ReplayDriver {
             cancel_run: self.cancel_run,
         };
         self.schedule_sequence += 1;
-        let full = self.at_capacity();
+        let mut full = self.at_capacity();
         let queue = self.pending_by_instrument.entry(id).or_default();
         let append = queue
             .back()
@@ -551,12 +543,17 @@ impl ReplayDriver {
             if last.eligible_ts_ns == eligible_ts_ns {
                 return true;
             }
-            if last.eligible_ts_ns <= frame_ts_ns
-                && queue.len() >= 2
-                && queue[queue.len() - 2].cancel_run == Some(run)
-            {
-                *queue.back_mut().expect("checked tail") = pending;
-                return true;
+            // The tail may still be in flight for many frames. Find the
+            // mature prefix by deadline, then visit only redundant neighbors.
+            let end = queue.partition_point(|c| c.eligible_ts_ns <= frame_ts_ns);
+            let mut start = end;
+            while start > 0 && queue[start - 1].cancel_run == Some(run) {
+                start -= 1;
+            }
+            if end > start + 1 {
+                queue.drain(start + 1..end);
+                self.pending_total -= end - start - 1;
+                full = false;
             }
         }
         if full {
@@ -600,10 +597,34 @@ impl ReplayDriver {
             format!("Pending scheduled command limit exceeded ({MAX_PENDING_SCHEDULED_COMMANDS} including startup orders)"),
             current,
         );
+        // A strategy reports its own callback faults. A scheduler overflow
+        // happens after it returns, so notify both the host and the strategy.
+        self.first_overflow.get_or_init(|| ctx.telemetry.clone());
+        #[cfg(feature = "ts")]
+        if let Some(tx) = &self.receipts.borrow().status_tx {
+            use velo_command::strategy::StrategyState;
+            let reason = ctx
+                .telemetry
+                .fault
+                .lock()
+                .unwrap()
+                .as_deref()
+                .map(velo_engine_core::strategy_status::bounded_message);
+            tx.send_if_modified(|s| {
+                if matches!(s.state, StrategyState::Faulted | StrategyState::Stopped) {
+                    return false;
+                }
+                s.state = StrategyState::Faulted;
+                if s.last_error.is_none() {
+                    s.last_error = reason;
+                }
+                true
+            });
+        }
     }
 
     fn fail(&mut self, ctx: &DriverContext<'_>, error: String, current: Option<ScheduledCommand>) {
-        *ctx.telemetry.fault.lock().unwrap() = Some(error);
+        ctx.telemetry.fault.lock().unwrap().get_or_insert(error);
         self.faulted = true;
         self.frames.clear();
         self.pending_exec_events.clear();

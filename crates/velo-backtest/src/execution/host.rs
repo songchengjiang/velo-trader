@@ -804,6 +804,7 @@ fn run_engine_thread(
     let window_open = UnixNanos::from(cfg.from_ms.saturating_mul(1_000_000));
     // Pre-mount all strategies BEFORE feeding any data -> ZERO missed frames (including Frame 0).
     let mut telemetries = Vec::with_capacity(cfg.strategies.len());
+    let first_overflow = Rc::new(std::cell::OnceCell::new());
     let mut initial_interval = 0u64;
     let mut bar_subscriptions = BTreeMap::<InstrumentId, Vec<String>>::new();
     let mut mounted = Vec::with_capacity(cfg.strategies.len());
@@ -855,6 +856,7 @@ fn run_engine_thread(
                 // Keep this session alive until we know whether it was mounted.
                 let attaching = session.upgrade().expect("new replay binding");
                 attaching.borrow_mut().paired_mark = equity.funding.paired_mark();
+                attaching.borrow_mut().first_overflow = first_overflow.clone();
                 match engine.add_strategy(bridge) {
                     Ok(()) => {
                         telemetries.push(strat.telemetry);
@@ -1152,6 +1154,14 @@ fn run_engine_thread(
         Some(summary)
     };
 
+    // Overflow stops its own driver immediately. Let healthy bindings finish
+    // and preserve the partial snapshot, but never score a truncated replay.
+    if run_error.is_none()
+        && let Some(telemetry) = first_overflow.get()
+        && let Some(error) = telemetry.fault.lock().unwrap().as_ref()
+    {
+        run_error = Some(anyhow::Error::msg(error.clone()));
+    }
     let final_state = if run_error.is_some() {
         BacktestState::Failed
     } else if was_stopped {

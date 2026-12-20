@@ -17,7 +17,7 @@ use nautilus_model::{
 pub use schedule::DispatchDelays;
 use schedule::ScheduledCommand;
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::{HashMap, VecDeque},
     io,
     rc::{Rc, Weak},
@@ -25,7 +25,7 @@ use std::{
 };
 use velo_command::strategy::{MarkFundingEvent, StrategyExecutionEvent};
 use velo_engine_core::{
-    bridge::capture_book_snapshot,
+    bridge::{BridgeTelemetry, capture_book_snapshot},
     execution::{
         BufferedStrategyCommand, CommandRejection, DEFAULT_BOOK_SNAPSHOT_DEPTH, DriverContext,
         ExecutionNotice, MarketEvent, MarketPreparation, OrderSchedule, ReadyCommand,
@@ -72,6 +72,9 @@ pub(crate) struct CommandOrigin {
 // actual decisions in FIFO order, never client IDs or time-based guesses.
 #[derive(Default)]
 pub struct ReceiptContext {
+    #[cfg(feature = "ts")]
+    pub(crate) status_tx:
+        Option<tokio::sync::watch::Sender<velo_command::strategy::StrategyStatus>>,
     pub(crate) paired_quote: Option<(InstrumentId, u64, u64)>,
     pub(crate) commands: VecDeque<CommandOrigin>,
     // Cancel-all commands have no order legs of their own. Keep the TS
@@ -139,7 +142,9 @@ pub struct ReplayDriver {
     startup_decision: Option<UnixNanos>,
     startup_orders: HashMap<InstrumentId, (u64, Vec<schedule::ReplayCommand>)>,
     cold_total: usize,
-    startup_receipts: VecDeque<schedule::StartupReceipt>,
+    #[cfg(test)]
+    cold_visits: [usize; 3],
+    startup_receipts: Vec<schedule::StartupReceipt>,
     delays: DispatchDelays,
     next_timer_ns: Option<u64>,
     pending_by_instrument: HashMap<InstrumentId, VecDeque<ScheduledCommand>>,
@@ -151,6 +156,8 @@ pub struct ReplayDriver {
     pending_exec_events: Vec<StrategyExecutionEvent>,
     pending_command_rejections: Vec<CommandRejection>,
     pub(crate) paired_mark: Rc<Cell<bool>>,
+    // Shared by this host's bindings, in engine callback order.
+    pub(super) first_overflow: Rc<OnceCell<BridgeTelemetry>>,
     warming_up: bool,
     faulted: bool,
 }
@@ -169,7 +176,9 @@ impl ReplayDriver {
             startup_decision: Some(UnixNanos::default()),
             startup_orders: HashMap::new(),
             cold_total: 0,
-            startup_receipts: VecDeque::new(),
+            #[cfg(test)]
+            cold_visits: [0; 3],
+            startup_receipts: Vec::new(),
             next_timer_ns: None,
             pending_by_instrument: HashMap::new(),
             pending_total: 0,
@@ -180,6 +189,7 @@ impl ReplayDriver {
             pending_exec_events: Vec::new(),
             pending_command_rejections: Vec::new(),
             paired_mark: Rc::default(),
+            first_overflow: Rc::default(),
             warming_up: false,
             faulted: false,
         }
@@ -823,8 +833,12 @@ mod tests {
             (
                 9,
                 vec![
-                    (order("COLD"), CommandOrigin::default()),
-                    (buy(y.strategy_id, &btc, "OTHER"), CommandOrigin::default()),
+                    (order("COLD"), CommandOrigin::default(), (0, 0)),
+                    (
+                        buy(y.strategy_id, &btc, "OTHER"),
+                        CommandOrigin::default(),
+                        (0, 1),
+                    ),
                 ],
             ),
         );
@@ -835,6 +849,7 @@ mod tests {
                 vec![(
                     buy(x.strategy_id, &eth, "OTHER-MARKET"),
                     CommandOrigin::default(),
+                    (0, 2),
                 )],
             ),
         );
