@@ -665,12 +665,14 @@ impl LiveNodeContext {
                 coin: inst.raw_symbol().to_string(),
                 minutes: args.minutes,
                 randomize: args.randomize,
+                start_window: None,
                 last: None,
                 source: HoldSource::Local,
             },
             before,
             submitted_ms: get_atomic_clock_realtime().get_time_ms(),
             candidates: HashSet::new(),
+            pre_ack_conflicts: HashSet::new(),
             unknown_ms: None,
             cancel_on_ack: false,
         });
@@ -711,6 +713,7 @@ impl LiveNodeContext {
                 return Err(venue_err_to_cmd(err));
             }
         };
+        let ack_ms = get_atomic_clock_realtime().get_time_ms();
         let canceled_during_submission = {
             let mut book = self.execution.twaps.borrow_mut();
             let pending = book.pending.take().expect("serialized TWAP");
@@ -727,9 +730,12 @@ impl LiveNodeContext {
                     "Venue returned an already known TWAP ID",
                 ));
             }
-            book.local_ids.insert(id);
-            book.live.insert(id, pending.hold);
-            pending.cancel_on_ack
+            let canceled = pending.cancel_on_ack;
+            book.bind_ack(id, pending, ack_ms);
+            if book.conflicts.contains(&id) {
+                self.block_twap_conflict();
+            }
+            canceled
         };
         audit("accepted", Some(id));
         // The emergency sweep may predate the first visible history row, or

@@ -2,7 +2,10 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    ops::Bound::{Excluded, Unbounded},
+    ops::{
+        Bound::{Excluded, Unbounded},
+        RangeInclusive,
+    },
     time::Duration,
 };
 
@@ -188,6 +191,21 @@ impl ParentBounds {
 }
 
 impl PlanProgress {
+    fn project_snapshot(&self, row: &mut VenueTwap) {
+        let highest = &self.highest;
+        if same_plan(highest, row) {
+            row.executed_quantity = highest.executed_quantity;
+            row.executed_notional = highest.executed_notional;
+            // A later active parent can have the same cumulative fill.
+            // Retain its time on replay without treating child timestamps
+            // as raw parent evidence.
+            row.updated_at_ms = highest
+                .updated_at_ms
+                .max(row.updated_at_ms)
+                .max(self.parents.last_active.0);
+        }
+    }
+
     fn contradicts(&self, row: &VenueTwap) -> bool {
         same_plan(&self.highest, row)
             && (contradicts_terminal(&self.highest, row) || self.parents.contradicts(row))
@@ -272,6 +290,7 @@ struct TwapHold {
     coin: String,
     minutes: u32,
     randomize: bool,
+    start_window: Option<RangeInclusive<u64>>,
     last: Option<VenueTwap>,
     source: HoldSource,
 }
@@ -283,6 +302,7 @@ impl TwapHold {
             coin: row.coin.clone(),
             minutes: row.minutes,
             randomize: row.randomize,
+            start_window: None,
             last: Some(row),
             source,
         }
@@ -298,15 +318,23 @@ impl TwapHold {
             && row.minutes == self.minutes
             && row.randomize == self.randomize
             && self
+                .start_window
+                .as_ref()
+                .is_none_or(|w| w.contains(&row.started_at_ms))
+            && self
                 .last
                 .as_ref()
                 .is_none_or(|prev| prev.started_at_ms == row.started_at_ms)
     }
 
     fn matches_snapshot(&self, row: &VenueTwap) -> bool {
+        self.matches_as_of(row, row.updated_at_ms)
+    }
+
+    fn matches_as_of(&self, row: &VenueTwap, updated_at_ms: u64) -> bool {
         self.matches(row)
             && self.last.as_ref().is_none_or(|prev| {
-                prev.updated_at_ms <= row.updated_at_ms
+                prev.updated_at_ms <= updated_at_ms
                     && prev.executed_quantity <= row.executed_quantity
             })
     }
@@ -316,6 +344,7 @@ struct PendingTwap {
     hold: TwapHold,
     before: HashSet<u64>,
     candidates: HashSet<u64>,
+    pre_ack_conflicts: HashSet<u64>,
     submitted_ms: u64,
     unknown_ms: Option<u64>,
     cancel_on_ack: bool,
@@ -387,6 +416,37 @@ fn merge_slices(prev: &mut VenueTwap, row: &VenueTwap) -> bool {
 }
 
 impl TwapBook {
+    fn bind_ack(&mut self, id: u64, pending: PendingTwap, ack_ms: u64) {
+        // History can carry seconds as well as milliseconds. Allow one
+        // coarse tick of rounding/clock skew at either end of the actual
+        // dispatch interval. A late history read must never extend it.
+        const START_TOLERANCE_MS: u64 = 1_000;
+        let mut hold = pending.hold;
+        let reversed = ack_ms < pending.submitted_ms;
+        hold.start_window = Some(if reversed {
+            // Never turn an inverted local clock interval into a valid one.
+            pending.submitted_ms..=ack_ms
+        } else {
+            pending.submitted_ms.saturating_sub(START_TOLERANCE_MS)
+                ..=ack_ms.saturating_add(START_TOLERANCE_MS)
+        });
+        // A concurrent read may have recorded this ID before its ACK.
+        // Keep the original reservation even if that evidence conflicts.
+        let conflict = reversed
+            || pending.pre_ack_conflicts.contains(&id)
+            || self.conflicts.contains(&id)
+            || self
+                .progress
+                .get(&id)
+                .is_some_and(|p| !hold.matches(&p.highest));
+        self.local_ids.insert(id);
+        self.live.insert(id, hold);
+        if conflict {
+            self.record_contradiction(id);
+            self.slice_read = None;
+        }
+    }
+
     fn record_identity_conflict(&mut self, id: u64) {
         if self
             .live
@@ -395,6 +455,14 @@ impl TwapBook {
         {
             self.record_contradiction(id);
         } else {
+            // A matching reread can clear an external conflict before the
+            // ACK arrives. Remember it only for this submission's ID check.
+            if let Some(p) = &mut self.pending
+                && p.unknown_ms.is_none()
+                && !p.before.contains(&id)
+            {
+                p.pre_ack_conflicts.insert(id);
+            }
             // An external identity can still be restored by a matching read.
             self.conflicts.insert(id);
             self.observation += 1;
@@ -591,7 +659,16 @@ impl TwapBook {
                 }
                 self.live.get(&row.twap_id).map_or_else(
                     || row.is_active(),
-                    |hold| !row.is_active() || !hold.matches_snapshot(row),
+                    |hold| {
+                        // Monitors see raw rows. A replay at the same fill
+                        // level must not block openings and schedule recovery.
+                        let latest = self
+                            .progress
+                            .get(&row.twap_id)
+                            .filter(|p| p.highest.is_active() && same_plan(&p.highest, row))
+                            .map_or(0, |p| p.parents.last_active.0);
+                        !row.is_active() || !hold.matches_as_of(row, row.updated_at_ms.max(latest))
+                    },
                 )
             })
     }

@@ -531,7 +531,8 @@ async fn spawn_minimal_mock_http(
                         }]),
                         "userFills" if btc_position.is_some() => json!([{
                             "coin":"BTC","side":"A","px":"50000","sz":"0.001","oid":42,"tid":123,
-                            "time":1700000001000u64,"startPosition":"0.001","dir":"Close Long",
+                            "time":state.native_twap.lock().unwrap().rest_fill_time_ms.unwrap_or(1700000001000u64),
+                            "startPosition":state.native_twap.lock().unwrap().rest_fill_start_position.unwrap_or("0.001"),"dir":"Close Long",
                             "closedPnl":"0","hash":"0xabc","crossed":true,"fee":"0.01","feeToken":"USDC"
                         }]),
                         "orderStatus" => {

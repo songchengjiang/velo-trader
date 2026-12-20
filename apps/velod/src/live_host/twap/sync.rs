@@ -212,7 +212,7 @@ impl LiveNodeContext {
         }
     }
 
-    fn block_twap_conflict(&self) {
+    pub(super) fn block_twap_conflict(&self) {
         // The emergency latch already prohibits opening. Do not perturb
         // account generation while an emergency read is in flight.
         if !self.is_nuke_in_progress() && !self.execution.risk_gate.reconcile_blocking() {
@@ -590,12 +590,7 @@ impl LiveNodeContext {
                     }
                     return Err(invalid("Possible replay of an evicted TWAP"));
                 };
-                let highest = &plan.highest;
-                if same_plan(highest, row) {
-                    row.executed_quantity = highest.executed_quantity;
-                    row.executed_notional = highest.executed_notional;
-                    row.updated_at_ms = highest.updated_at_ms.max(row.updated_at_ms);
-                }
+                plan.project_snapshot(row);
             }
         }
         let mut snapshot = self.prepare_twap_snapshot(history).await?;

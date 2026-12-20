@@ -505,13 +505,16 @@ fn reconnect_rest_user_fills_replay_counts_the_slice_once() {
             {
                 let mut p=state.native_twap.lock().unwrap();
                 p.orders.clear();
-                // REST and child fixtures below share the historical venue clock.
-                p.starts.insert(42, 1_700_000_000_000);
+                // REST and the TWAP child replay the same trade after acceptance.
+                let fill_time = p.starts[&42] + 1_000;
+                let start_position = "0.008";
+                p.rest_fill_time_ms = Some(fill_time);
+                p.rest_fill_start_position = Some(start_position);
                 p.rows=Some(vec![(42,"terminated")]);
                 p.executed=Some("0.001");
                 p.slices=vec![json!({"twapId":42,"fill":{
                     "coin":"BTC","side":"A","px":"50000","sz":"0.001","oid":42,"tid":123,
-                    "time":1700000001000u64,"startPosition":"0.001","dir":"Close Long",
+                    "time":fill_time,"startPosition":start_position,"dir":"Close Long",
                     "closedPnl":"0","hash":"0xabc","crossed":true,"fee":"0.01","feeToken":"USDC"
                 }})];
             }
@@ -3730,6 +3733,13 @@ fn zero_target_preflight_and_final_recheck_parent_evidence() {
         for scoped in [false, true] {
             for case in [
                 Side,
+                Amount,
+                Reduce,
+                Minutes,
+                Random,
+                OtherCoin,
+                DifferentShape,
+                Zero,
                 KnownStart,
                 Drop,
                 Reversed,
@@ -3743,4 +3753,185 @@ fn zero_target_preflight_and_final_recheck_parent_evidence() {
             }
         }
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum FirstRead {
+    Account,
+    Btc,
+    Recovery,
+}
+
+fn assert_local_risk(ctx: &LiveNodeContext, reserved: bool) {
+    let risk = ctx.risk_gate().status();
+    assert_eq!(risk.open_orders_count, usize::from(reserved));
+    assert_eq!(
+        risk.total_open_notional,
+        if reserved {
+            Decimal::from(103)
+        } else {
+            Decimal::ZERO
+        }
+    );
+}
+
+fn check_first_start(first: FirstRead, shift: i64, valid: bool, repeat: bool) {
+    run_isolated_local_test(move || async move {
+        let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
+        host.run_hosted(move |ctx| async move {
+            ready(&ctx).await;
+            let id = ctx.resolve_instrument("BTC").unwrap().id();
+            let before = get_atomic_clock_realtime().get_time_ms();
+            place(&ctx, &state, BUY).await;
+            let after = get_atomic_clock_realtime().get_time_ms();
+            let start = {
+                let mut p = state.native_twap.lock().unwrap();
+                let accepted = p.starts[&42];
+                assert!((before..=after).contains(&accepted));
+                let reported = accepted.checked_add_signed(shift).unwrap();
+                if !valid {
+                    assert!(reported + 20 < before || reported > after + 3_600_000);
+                }
+                set_evidence(&mut p, Evidence::Zero);
+                p.starts.insert(42, reported);
+                accepted
+            };
+            assert_local_risk(&ctx, true);
+            if matches!(first, FirstRead::Recovery) {
+                let result = ctx.reconcile_account_recovery().await;
+                assert_eq!(result.is_ok(), valid, "{first:?} {shift} {result:?}");
+                assert_local_risk(&ctx, !valid);
+            } else {
+                let all = matches!(first, FirstRead::Account);
+                let report = ctx
+                    .nuke_manager()
+                    .execute_nuke(all, true, (!all).then_some(id))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    report.state,
+                    if valid {
+                        CompletedLatched
+                    } else {
+                        HaltedForManualReview
+                    },
+                    "{first:?} {shift} {report:?}"
+                );
+                assert!(
+                    report.latched
+                        && report.canceled_orders.is_empty()
+                        && report.close_attempts.is_empty()
+                );
+                assert_eq!(report.verified_at_ms.is_some(), valid);
+                assert_eq!(report.failure_reasons.is_empty(), valid);
+                assert_local_risk(&ctx, true);
+            }
+            if !valid {
+                if repeat {
+                    for _ in 0..2 {
+                        assert!(ctx.reconcile_account_recovery().await.is_err());
+                        assert_local_risk(&ctx, true);
+                    }
+                }
+                state.native_twap.lock().unwrap().starts.insert(42, start);
+            }
+            for _ in 0..2 {
+                let result = ctx.reconcile_account_recovery().await;
+                assert_eq!(result.is_ok(), valid, "{first:?} {shift} {result:?}");
+                if !valid {
+                    assert!(
+                        result
+                            .unwrap_err()
+                            .contains("Contradictory TWAP evidence for 42")
+                    );
+                    assert!(ctx.risk_gate().reconcile_blocking());
+                }
+                assert_local_risk(&ctx, !valid);
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        http.abort();
+        ws.abort();
+    });
+}
+
+#[test]
+fn b80_old_first_all() {
+    for shift in [-86_400_000, 86_400_000] {
+        check_first_start(FirstRead::Account, shift, false, true);
+    }
+}
+
+#[test]
+fn b80_old_first_btc() {
+    for shift in [-86_400_000, 86_400_000] {
+        check_first_start(FirstRead::Btc, shift, false, true);
+    }
+}
+
+#[test]
+fn b80_old_first_normal() {
+    for shift in [-86_400_000, 86_400_000] {
+        check_first_start(FirstRead::Recovery, shift, false, true);
+    }
+}
+
+#[test]
+fn b80_first_plus_one() {
+    for first in [FirstRead::Account, FirstRead::Btc, FirstRead::Recovery] {
+        check_first_start(first, 1, true, false);
+    }
+}
+
+#[test]
+fn b80_compare_first_windows() {
+    for first in [FirstRead::Account, FirstRead::Btc, FirstRead::Recovery] {
+        // Immediately restore the real start after the initial read.
+        for (shift, valid) in [
+            (-1, true),
+            (1, true),
+            (-86_400_000, false),
+            (86_400_000, false),
+        ] {
+            check_first_start(first, shift, valid, false);
+        }
+    }
+}
+
+fn check_active_replay(series: [u64; 5]) {
+    run_isolated_local_test(move || async move {
+        let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
+        host.run_hosted(move |ctx| async move {
+            ready(&ctx).await;
+            place(&ctx, &state, BUY).await;
+            for ms in series {
+                state.native_twap.lock().unwrap().history_offset_ms = Some(ms);
+                let result = ctx.reconcile_account_recovery().await;
+                assert!(result.is_ok(), "{series:?} at +{ms}: {result:?}");
+                assert!(!ctx.risk_gate().reconcile_blocking());
+                assert_local_risk(&ctx, true);
+                query_account_twaps(&ctx).await;
+                assert!(!ctx.risk_gate().reconcile_blocking());
+                assert_local_risk(&ctx, true);
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        http.abort();
+        ws.abort();
+    });
+}
+
+#[test]
+fn b80_active_replay() {
+    check_active_replay([10, 30, 20, 20, 30]);
+}
+
+#[test]
+fn b80_time_controls() {
+    check_active_replay([30, 20, 10, 20, 30]);
+    check_active_replay([10, 20, 30, 30, 30]);
 }

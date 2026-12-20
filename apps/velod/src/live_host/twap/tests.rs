@@ -100,12 +100,14 @@ fn pending(id: InstrumentId) -> PendingTwap {
             coin: "BTC".into(),
             minutes: request.minutes,
             randomize: request.randomize,
+            start_window: None,
             last: None,
             source: HoldSource::Local,
         },
         before: HashSet::from([7]),
         submitted_ms: 1000,
         candidates: HashSet::new(),
+        pre_ack_conflicts: HashSet::new(),
         unknown_ms: None,
         cancel_on_ack: false,
     }
@@ -3339,6 +3341,166 @@ fn parent_cumulatives_check_both_neighbours_across_reads() {
             }
         }
     }
+}
+
+#[test]
+fn confirmed_start_uses_fixed_dispatch_bounds_in_either_read_order() {
+    let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+    for (submitted, ack, start, valid) in [
+        (10_999, 18_500, 9_998, false),
+        (10_999, 18_500, 9_999, true),
+        (10_999, 18_500, 10_000, true), // seconds on the wire
+        (10_999, 18_500, 14_000, true), // delayed ACK
+        (10_999, 18_500, 19_500, true),
+        (10_999, 18_500, 19_501, false),
+        (500, 510, 1, true),
+        (u64::MAX - 50, u64::MAX, u64::MAX, true),
+        (10_999, 10_998, 10_999, false),
+    ] {
+        for read_first in [true, false] {
+            let mut attempt = pending(id);
+            attempt.submitted_ms = submitted;
+            let mut book = TwapBook {
+                pending: Some(attempt),
+                ..Default::default()
+            };
+            let row = VenueTwap {
+                started_at_ms: start,
+                updated_at_ms: start.saturating_add(86_400_000),
+                ..terminal_at_2000()
+            };
+            if read_first {
+                book.observe(std::slice::from_ref(&row));
+            }
+            let attempt = book.pending.take().unwrap();
+            book.bind_ack(42, attempt, ack);
+            if !read_first {
+                book.observe(std::slice::from_ref(&row));
+            }
+            assert_eq!(
+                book.invalid_window,
+                (!valid).then_some(42),
+                "{start} {read_first}"
+            );
+            assert_eq!(book.conflicts.contains(&42), !valid);
+            assert_eq!(book.progress.contains_key(&42), read_first || valid);
+            assert!(book.live.contains_key(&42));
+        }
+    }
+    let attempt = pending(id);
+    for (start, expected) in [(999, false), (1000, true), (1100, true), (1101, false)] {
+        let row = VenueTwap {
+            started_at_ms: start,
+            ..active(42)
+        };
+        assert_eq!(attempt.candidate(&row, 1100), expected);
+    }
+}
+
+#[test]
+fn ack_rechecks_prior_history_and_invalidates_a_staged_release() {
+    with_book(async |ctx, id| {
+        let mut attempt = pending(id);
+        attempt.submitted_ms = 90_000;
+        let gate = ctx.risk_gate();
+        gate.admit(std::slice::from_ref(&attempt.hold.order))
+            .unwrap();
+        ctx.execution.twaps.borrow_mut().pending = Some(attempt);
+        let stale = stage_history(ctx, vec![terminal_at_2000()]).await.unwrap();
+        {
+            let mut book = ctx.execution.twaps.borrow_mut();
+            let pending = book.pending.take().unwrap();
+            book.bind_ack(42, pending, 90_010);
+            assert!(book.conflicts.contains(&42) && book.progress[&42].contradictory);
+        }
+        assert!(!ctx.twap_snapshot_current(&stale));
+        ctx.apply_twap_snapshot(stale);
+        for start in [1050, 90_000, 90_000] {
+            ctx.record_twap_evidence(&[VenueTwap {
+                started_at_ms: start,
+                updated_at_ms: start + 20,
+                ..terminal_at_2000()
+            }]);
+            for scope in [None, Some(id)] {
+                let err = ctx
+                    .verify_nuke_twaps(&HashMap::new(), scope, ctx.twap_observation())
+                    .unwrap_err();
+                assert!(err.contains("Contradictory TWAP evidence for 42"), "{err}");
+            }
+            assert_eq!(gate.status().open_orders_count, 1);
+            assert_eq!(gate.status().total_open_notional, Decimal::from(103));
+        }
+    });
+}
+
+#[test]
+fn verification_checks_the_dispatch_window_even_without_a_conflict_flag() {
+    with_book(async |ctx, id| {
+        let mut attempt = pending(id);
+        attempt.submitted_ms = 90_000;
+        {
+            let mut book = ctx.execution.twaps.borrow_mut();
+            book.bind_ack(42, attempt, 90_010);
+            // Inject old progress directly to exercise the independent
+            // account check without observe or bind_ack rejecting it first.
+            let mut old = TwapBook::default();
+            old.observe(&[terminal_at_2000()]);
+            book.progress = old.progress;
+        }
+        for scope in [None, Some(id)] {
+            let err = ctx
+                .verify_nuke_twaps(&HashMap::new(), scope, ctx.twap_observation())
+                .unwrap_err();
+            assert!(err.contains("Conflicting TWAP identity 42"), "{err}");
+        }
+    });
+}
+
+#[test]
+fn ack_latches_a_previously_disputed_identity_only_for_its_own_id() {
+    let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+    for ack_id in [42, 43] {
+        let mut book = TwapBook {
+            pending: Some(pending(id)),
+            ..Default::default()
+        };
+        let wrong = VenueTwap {
+            side: OrderSide::Sell,
+            ..active(42)
+        };
+        book.observe(&[active(42), wrong, active(42)]);
+        assert!(book.conflicts.is_empty());
+        let attempt = book.pending.take().unwrap();
+        book.bind_ack(ack_id, attempt, 1100);
+        assert_eq!(book.invalid_window, (ack_id == 42).then_some(42));
+        assert_eq!(book.conflicts.contains(&42), ack_id == 42);
+    }
+}
+
+#[test]
+fn equal_fill_active_replays_keep_the_latest_parent_time() {
+    let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+    let mut book = TwapBook::default();
+    book.bind_ack(42, pending(id), 1100);
+    for (offset, latest) in [(10, 10), (30, 30), (20, 30), (20, 30), (30, 30)] {
+        let mut row = active(42);
+        row.updated_at_ms = row.started_at_ms + offset;
+        book.observe(std::slice::from_ref(&row));
+        // The query and monitor paths inspect the raw row before recovery.
+        assert!(!book.changed(std::slice::from_ref(&row)), "offset {offset}");
+        let plan = &book.progress[&42];
+        assert_eq!(plan.parents.last_active.0, row.started_at_ms + latest);
+        plan.project_snapshot(&mut row);
+        assert_eq!(row.updated_at_ms, row.started_at_ms + latest);
+        let hold = book.live.get_mut(&42).unwrap();
+        assert!(hold.matches_snapshot(&row));
+        hold.last = Some(row);
+    }
+    assert!(book.conflicts.is_empty() && book.invalid_window.is_none());
+    let mut drift = active(42);
+    drift.started_at_ms += 1;
+    book.observe(&[drift]);
+    assert_eq!(book.invalid_window, Some(42));
 }
 
 #[test]

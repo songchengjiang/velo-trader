@@ -19,6 +19,8 @@ pub(super) struct MockPlans {
     pub sides: std::collections::HashMap<u64, &'static str>,
     pub coins: std::collections::HashMap<u64, &'static str>,
     pub starts: std::collections::HashMap<u64, u64>,
+    pub rest_fill_time_ms: Option<u64>,
+    pub rest_fill_start_position: Option<&'static str>,
     pub executed_by_id: std::collections::HashMap<u64, &'static str>,
     pub exits: Vec<Decimal>,
     pub fill_next_limit: bool,
