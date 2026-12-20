@@ -721,3 +721,131 @@ fn a_delayed_snapshot_cannot_bind_newer_strategy_or_recovery_epochs() {
         );
     }
 }
+
+#[test]
+fn epochs_do_not_transfer_between_guard_instances() {
+    let mut accepted = 0;
+    let mut receipts = 0;
+    for _ in 0..512 {
+        let previous = VeloRiskGuard::in_memory();
+        let old = previous.resume_epoch_for(Some("STRAT-2")).unwrap();
+        let global = previous.resume_epoch().unwrap();
+        drop(previous);
+        let gate = VeloRiskGuard::in_memory();
+        gate.configure(
+            RiskLimitUpdate {
+                strategy: Some(S.into()),
+                max_daily_loss: Some(5.into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let fresh = gate.resume_epoch_for(Some(S)).unwrap();
+        receipts += usize::from(gate.resume_is_current(global));
+        if gate.clear_at(Some(S), old).is_ok() {
+            accepted += 1;
+        } else {
+            assert!(gate.config().per_strategy.contains_key(S));
+            gate.clone().clear_at(Some(S), fresh).unwrap();
+        }
+    }
+    println!("foreign clears={accepted}/512 receipts={receipts}/512");
+    assert_eq!((accepted, receipts), (0, 0));
+}
+
+#[test]
+fn installing_a_first_loss_limit_compares_with_the_restored_pnl() {
+    let (dir, gate) = fixture();
+    reject(&gate);
+    gate.flush_risk_state().unwrap();
+    let store = Arc::new(RiskConfigStore::new(dir.path().join("risk.json")));
+    let mut checkpoint = store.load_checkpoint().unwrap().unwrap();
+    // A previously tracked run can have PnL in the wallet checkpoint
+    // while its environment has only a rejection limit.
+    let watermarks = checkpoint.watermarks.as_ref().unwrap();
+    let state = checkpoint.per_strategy.get_mut(S).unwrap();
+    state.day_utc_index = Some(watermarks.day_utc_index);
+    state.daily_pnl = (-4).into();
+    store.save_checkpoint(&checkpoint).unwrap();
+    let fresh = VeloRiskGuard::with_store(store, None).unwrap();
+    fresh.on_equity_at(100.into(), (watermarks.day_utc_index + 1) * 86_400_000 - 1);
+    assert_eq!(fresh.status().per_strategy[S].daily_pnl, (-4).into());
+    let old = fresh.resume_epoch_for(Some(S)).unwrap();
+    let all = fresh.resume_epoch().unwrap();
+    fresh
+        .configure(
+            RiskLimitUpdate {
+                strategy: Some(S.into()),
+                max_daily_loss: Some(4.into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    for (target, epoch) in [(Some(S), old), (None, all)] {
+        assert_eq!(
+            fresh.clear_at(target, epoch).unwrap_err().code,
+            "resume_superseded"
+        );
+    }
+    assert_eq!(fresh.status().per_strategy[S].consecutive_rejections, 1);
+}
+
+#[test]
+fn tightening_rejection_limit_after_another_breach_expires_only_affected_decisions() {
+    let gate = VeloRiskGuard::in_memory();
+    gate.on_equity_at(100.into(), 1);
+    gate.configure(
+        RiskLimitUpdate {
+            strategy: Some(S.into()),
+            max_daily_loss: Some(5.into()),
+            max_consecutive_rejections: Some(2),
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    gate.admit(&[order("first"), order("second")]).unwrap();
+    for cid in ["first", "second"] {
+        gate.on_order_rejected(&ClientOrderId::from(cid));
+    }
+    let configure = |n| {
+        gate.configure(
+            RiskLimitUpdate {
+                strategy: Some(S.into()),
+                max_consecutive_rejections: Some(n),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap()
+    };
+    configure(3);
+    let old = gate.resume_epoch_for(Some(S)).unwrap();
+    let all = gate.resume_epoch().unwrap();
+    let other = gate.resume_epoch_for(Some("STRAT-2")).unwrap();
+    configure(2);
+    assert_eq!(
+        gate.clear_at(Some(S), old).unwrap_err().code,
+        "resume_superseded"
+    );
+    assert_eq!(
+        gate.clear_at(None, all).unwrap_err().code,
+        "resume_superseded"
+    );
+    gate.clear_at(Some("STRAT-2"), other).unwrap();
+    let mut resume = gate.prepare_resume(all).unwrap();
+    resume.verify().unwrap();
+    resume.commit().unwrap();
+    resume.publish().unwrap();
+    resume.finish().unwrap();
+    assert_eq!(
+        gate.admit(&[order("still")]).unwrap_err().code,
+        "strategy_halted"
+    );
+    let fresh = gate.resume_epoch_for(Some(S)).unwrap();
+    configure(2);
+    configure(1);
+    gate.clear_at(Some(S), fresh).unwrap();
+}

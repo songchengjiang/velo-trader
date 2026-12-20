@@ -119,6 +119,7 @@ struct AccountSnapshot {
 struct GateInner {
     amendments: HashMap<ClientOrderId, AmendChain>,
     signals: Arc<GateSignals>,
+    instance_id: u64,
     halt_epoch: u64,
     // Separate from dispatch leases. Clear must never reset or recycle a
     // counter while an older command still refers to this strategy.
@@ -195,9 +196,16 @@ impl GateInner {
     fn from_config(config: PersistedRiskConfig) -> Result<Self, String> {
         config.validate()?;
         let rates = RateLimits::parse(&config)?;
+        // Allocate only at construction. Counter addresses may be reused
+        // after a guard is dropped, while its Copy receipts still exist.
+        static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
+        let instance_id = NEXT_INSTANCE
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| "risk guard instance IDs exhausted")?;
         Ok(Self {
             amendments: HashMap::new(),
             signals: Arc::default(),
+            instance_id,
             halt_epoch: 0,
             strategy_halt_epoch: Arc::default(),
             strategy_halt_epochs: HashMap::new(),
@@ -330,7 +338,7 @@ impl VeloRiskGuard {
             writer: None,
             audit: None,
         };
-        gate.refresh_strategy_limits(&mut gate.inner.lock().unwrap(), None);
+        gate.refresh_strategy_limits(&mut gate.inner.lock().unwrap(), None, None);
         Ok(gate)
     }
     pub fn with_store(
@@ -366,7 +374,7 @@ impl VeloRiskGuard {
             writer: Some(Arc::new(writer)),
             audit,
         };
-        gate.refresh_strategy_limits(&mut gate.inner.lock().unwrap(), None);
+        gate.refresh_strategy_limits(&mut gate.inner.lock().unwrap(), None, None);
         Ok(gate)
     }
     #[must_use]
@@ -540,7 +548,7 @@ impl VeloRiskGuard {
         inner.strategy_state.clear();
         inner.liquidation = Default::default();
         inner.pending_decisions.clear();
-        self.refresh_strategy_limits(&mut inner, None);
+        self.refresh_strategy_limits(&mut inner, None, None);
         inner.awaiting_equity = false;
         inner.shutting_down = false;
         self.signals.shutting_down.store(false, Ordering::Release);

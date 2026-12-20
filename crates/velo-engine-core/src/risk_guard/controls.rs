@@ -45,6 +45,7 @@ impl RiskLimitUpdate {
 /// Captured on the command thread before queueing any persistence work.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ResumeEpoch {
+    instance_id: u64,
     halt: u64,
     strategy_halt: u64,
     // The counters live for the gate's lifetime, including across clear.
@@ -56,13 +57,19 @@ pub struct ResumeEpoch {
 }
 
 impl GateInner {
+    fn global_scope(&self, expected: ResumeEpoch) -> bool {
+        self.instance_id == expected.instance_id
+            && expected.strategy_scope == Arc::as_ptr(&self.strategy_halt_epoch).addr()
+    }
+
     fn strategy_current(&self, strategy: Option<&str>, expected: ResumeEpoch) -> bool {
         let counter = match strategy {
             Some(sid) => self.strategy_halt_epochs.get(sid),
             None => Some(&self.strategy_halt_epoch),
         };
         counter.is_some_and(|c| {
-            Arc::as_ptr(c).addr() == expected.strategy_scope
+            self.instance_id == expected.instance_id
+                && Arc::as_ptr(c).addr() == expected.strategy_scope
                 && c.load(Ordering::Acquire) == expected.strategy_halt
         })
     }
@@ -438,6 +445,20 @@ impl VeloRiskGuard {
         self.resume_epoch_for(None)
     }
 
+    /// Blocking command worker only. A halt can race the initial account
+    /// sample before there is a configuration transaction to flush it.
+    /// Keep the original failure, never resample or execute the decision.
+    pub fn checkpoint_on_recovery_error(&self, error: CommandError) -> CommandError {
+        if matches!(
+            error.code.as_str(),
+            "resume_superseded" | "recovery_in_progress" | "halt_pending"
+        ) && let Err(failed) = self.sync_checkpoint()
+        {
+            return failed;
+        }
+        error
+    }
+
     /// Bind a strategy recovery to its own halts, or a clear-all to every
     /// strategy. A global operator resume ignores the strategy field.
     pub fn resume_epoch_for(&self, strategy: Option<&str>) -> Result<ResumeEpoch, CommandError> {
@@ -447,6 +468,7 @@ impl VeloRiskGuard {
             let strategy_scope = Arc::as_ptr(counter).addr();
             let strategy_halt = counter.load(Ordering::Acquire);
             let epoch = ResumeEpoch {
+                instance_id: inner.instance_id,
                 halt: inner.halt_epoch,
                 strategy_halt,
                 strategy_scope,
@@ -488,7 +510,7 @@ impl VeloRiskGuard {
     ) -> Result<std::sync::MutexGuard<'_, GateInner>, CommandError> {
         let current = self.account_current(expected);
         let inner = self.inner.lock().unwrap();
-        if expected.strategy_scope != Arc::as_ptr(&inner.strategy_halt_epoch).addr() {
+        if !inner.global_scope(expected) {
             return Err(superseded());
         }
         inner.check_recovery(expected, current)?;
@@ -525,7 +547,7 @@ impl VeloRiskGuard {
     pub fn check_resume_receipt(&self, expected: ResumeEpoch) -> Result<(), CommandError> {
         let current = self.account_current(expected);
         let inner = self.inner.lock().unwrap();
-        if inner.halt_epoch != expected.halt || inner.paused() {
+        if !inner.global_scope(expected) || inner.halt_epoch != expected.halt || inner.paused() {
             return Err(rerr(
                 "resume_superseded",
                 "Resume committed but trading was paused again",
@@ -652,7 +674,7 @@ impl VeloRiskGuard {
                 inner.check_halts(expected)?;
             }
             if let Some(sid) = resume {
-                inner.check_strategy_resume(sid)?;
+                inner.check_strategy_resume(sid, candidate)?;
             }
             Ok(inner)
         };
@@ -798,9 +820,9 @@ impl VeloRiskGuard {
             if let ConfigChange::Pause(sid) = change {
                 inner.bump_strategy_halt(sid);
             }
-            inner.config = candidate;
+            let previous = std::mem::replace(&mut inner.config, candidate);
             inner.refresh_liquidation_buffer();
-            self.refresh_strategy_limits(&mut inner, resume_strategy);
+            self.refresh_strategy_limits(&mut inner, Some(&previous), resume_strategy);
             for sid in inner.config.per_strategy.keys() {
                 inner.sync_strategy_gate(sid);
             }

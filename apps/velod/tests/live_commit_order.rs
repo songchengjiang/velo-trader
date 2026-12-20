@@ -1106,3 +1106,380 @@ fn registering_and_reopening_cannot_bypass_account_confirmation() {
     connection.close();
     assert!(!opening.state().ready);
 }
+
+const LOWER_LOSS: &str = "risk set --strategy S-001 --max-daily-loss 4";
+
+async fn queued_across_limit_change(
+    cmd: &str,
+    rejected: bool,
+    rebound: bool,
+    other_pool: Option<&tokio::runtime::Handle>,
+) -> bool {
+    let dir = tempfile::tempdir().unwrap();
+    let store = scoped(&dir.path().join("risk.json"), "first");
+    let gate = VeloRiskGuard::with_store(store.clone(), None).unwrap();
+    let mut node = host(None, false).unwrap();
+    node.ctx.execution.risk_gate = gate.clone();
+    // The offline fixture has no execution client. Use the same default
+    // execution gates and OrderGuard as the adapter, without a transport.
+    let gates = node
+        .ctx
+        .venue
+        .adapter
+        .as_ref()
+        .and_then(|adapter| adapter.execution_handle())
+        .map(|handle| handle.gates)
+        .unwrap_or_default();
+    gates.mark_connected();
+    gates.mark_recovery_ready();
+    gates.opening.bind_account_connection(&gates.connection);
+    gates.opening.confirm_account_snapshot(0);
+    let read = gates.opening.clone();
+    let commit = read.clone();
+    gate.bind_account_snapshot(
+        move || read.account_snapshot_epoch(),
+        move |epoch, unlink| commit.with_current_account_snapshot(epoch, unlink),
+    );
+    gate.on_equity_at(100.into(), 1);
+    gate.register_opening_gate(VenueOpeningGate::into_arc(gates.opening.clone()));
+    let sid = "S-001";
+    let acquire = || {
+        gates.acquire_strategy_order_guard([(
+            StrategyId::from(sid),
+            nautilus_core::time::get_atomic_clock_realtime().get_time_ns(),
+        )])
+    };
+    gate.configure(
+        RiskLimitUpdate {
+            strategy: Some(sid.into()),
+            max_daily_loss: Some(5.into()),
+            max_consecutive_rejections: Some(1),
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    open_position(&gate, AccountId::from("HYPERLIQUID-001"));
+    let lease = acquire().unwrap();
+    if rejected {
+        gate.admit(&[order("pending")]).unwrap();
+        gate.on_order_rejected(&ClientOrderId::from("pending"));
+        assert_rejected(&gate);
+    }
+    let (entered, reached) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    tokio::task::spawn_blocking(move || {
+        entered.send(()).unwrap();
+        wait.recv_timeout(Duration::from_secs(10)).unwrap();
+    });
+    reached.await.unwrap();
+    let adjust = Command::parse_repl(LOWER_LOSS).unwrap();
+    let decision = Command::parse_repl(cmd).unwrap();
+    let mut edit = Box::pin(node.ctx.execute_manual_command(&adjust, None));
+    let mut old = Box::pin(node.ctx.execute_manual_command(&decision, None));
+    // In a single pool both commands wait with the edit first in line.
+    if other_pool.is_none() {
+        assert!(futures::poll!(&mut edit).is_pending());
+    }
+    assert!(futures::poll!(&mut old).is_pending());
+    let id = order("entry").instrument_id;
+    gate.on_mark(id, 96.into(), 2_000_000_000);
+    assert_eq!(gate.status().per_strategy[sid].daily_pnl, (-4).into());
+    let mut expected = gate.config();
+    expected.per_strategy.get_mut(sid).unwrap().max_daily_loss = Some(4.into());
+    if let Some(pool) = other_pool {
+        {
+            let _enter = pool.enter();
+            assert!(futures::poll!(&mut edit).is_pending());
+        }
+        edit.await.unwrap();
+        assert_eq!(store.load().unwrap(), expected);
+        assert_eq!(
+            gate.admit(&[order("at-limit")]).unwrap_err().code,
+            "strategy_halted"
+        );
+        assert_eq!(acquire().unwrap_err(), OrderDenial::StrategyInvalidated);
+        if rebound {
+            gate.on_mark(id, 100.into(), 3_000_000_000);
+        }
+        release.send(()).unwrap();
+    } else {
+        release.send(()).unwrap();
+        edit.await.unwrap();
+    }
+    let code = old.await.err().map(|e| e.code);
+    let image = tempfile::tempdir().unwrap();
+    let copy = scoped(&image.path().join("risk.json"), "first");
+    std::fs::copy(store.path(), copy.path()).unwrap();
+    std::fs::copy(store.checkpoint_path(), copy.checkpoint_path()).unwrap();
+    let checkpoint = copy.load_checkpoint().unwrap().unwrap();
+    let restart = VeloRiskGuard::with_store(copy, None).unwrap();
+    restart.on_equity_at(100.into(), 4000);
+    restart.set_paused(false, None).unwrap();
+    let blocked = |g: &VeloRiskGuard| {
+        g.admit(&[order("probe")])
+            .err()
+            .is_some_and(|e| e.code == "strategy_halted")
+    };
+    let live = blocked(&gate);
+    let venue = acquire().err() == Some(OrderDenial::StrategyInvalidated);
+    let recovered = blocked(&restart);
+    println!(
+        "tune {cmd} rejected={rejected} rebound={rebound} separate={} {code:?} engine={live} venue={venue} restart={recovered}",
+        other_pool.is_some()
+    );
+    if code.as_deref() != Some("resume_superseded") || !live || !venue || !recovered {
+        return false;
+    }
+    assert_eq!(store.load().unwrap(), expected);
+    assert_eq!(gate.config(), expected);
+    assert_eq!(restart.config(), expected);
+    let streak = u32::from(rejected);
+    let state = &checkpoint.per_strategy[sid];
+    assert!(state.breach.is_some() && !checkpoint.clean_shutdown);
+    assert_eq!(state.consecutive_rejections, streak);
+    assert_eq!(
+        state.daily_pnl,
+        if rebound { 0.into() } else { (-4).into() }
+    );
+    for g in [&gate, &restart] {
+        let s = &g.status().per_strategy[sid];
+        assert_eq!(s.max_daily_loss, Some(4.into()));
+        assert_eq!(s.consecutive_rejections, streak);
+        assert!(s.paused && s.halt_reason.is_some());
+    }
+    if !rebound {
+        assert_eq!(
+            gate.set_strategy_paused(sid, false).unwrap_err().code,
+            "strategy_halted"
+        );
+        gate.on_mark(id, 100.into(), 3_000_000_000);
+    }
+    let fresh = Command::parse_repl(SET).unwrap();
+    node.ctx.execute_manual_command(&fresh, None).await.unwrap();
+    assert_eq!(gate.status().per_strategy[sid].consecutive_rejections, 0);
+    gate.admit(&[order("fresh")]).unwrap();
+    acquire().unwrap().check().unwrap();
+    assert!(lease.check().is_err());
+    true
+}
+
+#[test]
+fn tuning_loss_limit_supersedes_queued_strategy_commands() {
+    let _lock = LIVE_NODE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let pool = || {
+        Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+    };
+    let primary = pool();
+    let secondary = pool();
+    LocalSet::new().block_on(&primary, async {
+        let mut failures = Vec::new();
+        for cmd in [SET, CLEAR, ALL] {
+            for rejected in [true, false] {
+                for (rebound, pool) in [
+                    (false, Some(secondary.handle())),
+                    (true, Some(secondary.handle())),
+                    (false, None),
+                ] {
+                    if !queued_across_limit_change(cmd, rejected, rebound, pool).await {
+                        failures.push((cmd, rejected, rebound, pool.is_some()));
+                    }
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "limit change did not invalidate {failures:?}"
+        );
+    });
+}
+
+#[test]
+fn sampling_failure_waits_for_the_rejection_checkpoint_off_the_local_set() {
+    let _lock = LIVE_NODE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let rt = Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    LocalSet::new().block_on(&rt, async {
+        let mut missing = Vec::new();
+        for cmd in [SET, CLEAR, ALL] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = scoped(&dir.path().join("risk.json"), "first");
+            let gate = VeloRiskGuard::with_store(store.clone(), None).unwrap();
+            let mut node = host(None, false).unwrap();
+            node.ctx.execution.risk_gate = gate.clone();
+            gate.on_equity_at(100.into(), 1);
+            // Simulate a concurrent account change at the first read. In
+            // production a LocalSet callback cannot interrupt its own poll.
+            let once = Mutex::new(Some(gate.clone()));
+            gate.bind_account_snapshot(
+                move || {
+                    if let Some(g) = once.lock().unwrap().take() {
+                        g.set_reconcile_blocking(true);
+                        g.on_order_rejected(&ClientOrderId::from("pending"));
+                    }
+                    Some((1, 1))
+                },
+                |_, unlink| Some(unlink()),
+            );
+            let (start, started) = tokio::sync::oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel();
+            tokio::task::spawn_blocking(move || {
+                start.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(10)).unwrap();
+            });
+            started.await.unwrap();
+            let command = Command::parse_repl(cmd).unwrap();
+            admit_pending(&gate);
+            let mut result = Box::pin(node.ctx.execute_manual_command(&command, None));
+            let first = futures::poll!(&mut result);
+            release.send(()).unwrap();
+            let pending = first.is_pending();
+            let error = match first {
+                std::task::Poll::Pending => result.await,
+                std::task::Poll::Ready(r) => r,
+            }
+            .unwrap_err();
+            let image = tempfile::tempdir().unwrap();
+            let copy = scoped(&image.path().join("risk.json"), "first");
+            std::fs::copy(store.path(), copy.path()).unwrap();
+            std::fs::copy(store.checkpoint_path(), copy.checkpoint_path()).unwrap();
+            let streak = copy.load_checkpoint().unwrap().unwrap().per_strategy["S-001"]
+                .consecutive_rejections;
+            let restart = VeloRiskGuard::with_store(copy, None).unwrap();
+            restart.on_equity_at(100.into(), 2);
+            restart.set_paused(false, None).unwrap();
+            let protected = restart.admit(&[order("after-sample")]).is_err();
+            println!(
+                "sampling {cmd} {} pending={pending} streak={streak} blocked={protected}",
+                error.code
+            );
+            assert_eq!(
+                error.code,
+                if cmd == ALL {
+                    "recovery_in_progress"
+                } else {
+                    "resume_superseded"
+                }
+            );
+            if !pending || streak != 1 || !protected {
+                missing.push(cmd);
+            } else {
+                assert_rejected(&restart);
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "sampling receipt before checkpoint: {missing:?}"
+        );
+    });
+}
+
+#[test]
+fn mixed_resume_cannot_publish_a_limit_that_would_halt_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = scoped(&dir.path().join("risk.json"), "first");
+    let gate = VeloRiskGuard::with_store(store.clone(), None).unwrap();
+    gate.on_equity_at(100.into(), 1);
+    gate.configure(
+        RiskLimitUpdate {
+            strategy: Some("S-001".into()),
+            max_daily_loss: Some(5.into()),
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    open_position(&gate, AccountId::from("HYPERLIQUID-001"));
+    admit_pending(&gate);
+    gate.on_order_rejected(&ClientOrderId::from("pending"));
+    gate.on_mark(order("entry").instrument_id, 96.into(), 2_000_000_000);
+    let old = gate.config();
+    let change = gate
+        .clone()
+        .prepare_configuration(
+            RiskLimitUpdate {
+                strategy: Some("S-001".into()),
+                max_daily_loss: Some(4.into()),
+                ..Default::default()
+            },
+            Some(false),
+        )
+        .unwrap();
+    let err = change().unwrap_err();
+    println!(
+        "mixed {} limit={:?} count={}",
+        err.code,
+        store.load().unwrap().per_strategy["S-001"].max_daily_loss,
+        gate.status().per_strategy["S-001"].consecutive_rejections
+    );
+    assert_eq!(err.code, "strategy_halted");
+    assert_eq!(gate.config(), old);
+    assert_eq!(store.load().unwrap(), old);
+    assert_rejected(&gate);
+}
+
+#[test]
+fn loss_limit_edits_count_only_new_crossings() {
+    let gate = VeloRiskGuard::in_memory();
+    gate.on_equity_at(100.into(), 1);
+    let sid = Some("S-001");
+    let tune = |n: i32| {
+        gate.configure(
+            RiskLimitUpdate {
+                strategy: sid.map(str::to_owned),
+                max_daily_loss: Some(n.into()),
+                ..Default::default()
+            },
+            None,
+        )
+    };
+    let epochs = || {
+        (
+            gate.resume_epoch_for(sid).unwrap(),
+            gate.resume_epoch().unwrap(),
+            gate.resume_epoch_for(Some("S-002")).unwrap(),
+        )
+    };
+    tune(5).unwrap();
+    open_position(&gate, AccountId::from("HYPERLIQUID-001"));
+    admit_pending(&gate);
+    gate.on_order_rejected(&ClientOrderId::from("pending"));
+    gate.on_mark(order("entry").instrument_id, 96.into(), 2_000_000_000);
+    let original = epochs();
+    assert!(tune(0).is_err());
+    for n in [5, 6, 5] {
+        tune(n).unwrap();
+        assert!(original == epochs());
+    }
+    tune(4).unwrap();
+    let crossed = epochs();
+    assert!(original.0 != crossed.0 && original.1 != crossed.1 && original.2 == crossed.2);
+    for n in [4, 3, 4, 5] {
+        tune(n).unwrap();
+        assert!(crossed == epochs());
+    }
+    tune(4).unwrap();
+    assert_eq!(
+        gate.clear_at(None, crossed.1).unwrap_err().code,
+        "resume_superseded"
+    );
+    assert_eq!(
+        gate.clear_at(sid, crossed.0).unwrap_err().code,
+        "resume_superseded"
+    );
+    assert_rejected(&gate);
+    gate.clear_at(Some("S-002"), original.2).unwrap();
+    gate.clear_at(sid, epochs().0).unwrap();
+    gate.admit(&[order("after-explicit-clear")]).unwrap();
+}

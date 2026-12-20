@@ -11,6 +11,14 @@ enum PnlChange {
     CrossedLimit,
 }
 
+fn breached_loss(pnl: Decimal, limit: &StrategyRiskLimit) -> Option<Decimal> {
+    limit.max_daily_loss.filter(|max| pnl <= -*max)
+}
+
+fn breached_rejections(count: u32, limit: &StrategyRiskLimit) -> Option<u32> {
+    limit.max_consecutive_rejections.filter(|max| count >= *max)
+}
+
 impl GateInner {
     pub(super) fn strategy_counter(&mut self, strategy: Option<&str>) -> &Arc<AtomicU64> {
         match strategy {
@@ -39,16 +47,19 @@ impl GateInner {
                 .is_some_and(|s| s.breach.is_some())
     }
 
-    pub(super) fn check_strategy_resume(&self, sid: &str) -> Result<(), CommandError> {
-        if let Some(limit) = self
-            .config
-            .per_strategy
-            .get(sid)
-            .and_then(|s| s.max_daily_loss)
-            && self
-                .strategy_state
-                .get(sid)
-                .is_some_and(|s| s.daily_pnl <= -limit)
+    pub(super) fn check_strategy_resume(
+        &self,
+        sid: &str,
+        candidate: &PersistedRiskConfig,
+    ) -> Result<(), CommandError> {
+        // Mixed Set must pass both the current and proposed limits. PnL,
+        // unlike the acknowledged rejection streak, survives a resume.
+        if let Some(state) = self.strategy_state.get(sid)
+            && [&self.config, candidate].iter().any(|cfg| {
+                cfg.per_strategy
+                    .get(sid)
+                    .is_some_and(|limit| breached_loss(state.daily_pnl, limit).is_some())
+            })
         {
             return Err(rerr(
                 "strategy_halted",
@@ -82,32 +93,43 @@ impl VeloRiskGuard {
         sid: &str,
         state: &mut StrategyRiskState,
         limit: &StrategyRiskLimit,
-    ) {
-        if state.breach.is_some() {
-            return;
-        }
-        let reason = if let Some(max) = limit.max_daily_loss
-            && state.daily_pnl <= -max
+        previous: Option<&StrategyRiskLimit>,
+    ) -> bool {
+        // An existing latch can have a different cause. Evaluate both
+        // policies against the same live state at configuration commit.
+        let first = state.breach.is_none();
+        let reason = if let Some(max) = breached_loss(state.daily_pnl, limit)
+            && (first || previous.is_some_and(|old| breached_loss(state.daily_pnl, old).is_none()))
         {
             format!(
                 "Strategy {sid} daily PnL {} breached loss limit {max}",
                 state.daily_pnl
             )
-        } else if let Some(max) = limit.max_consecutive_rejections
-            && state.consecutive_rejections >= max
+        } else if let Some(max) = breached_rejections(state.consecutive_rejections, limit)
+            && (first
+                || previous.is_some_and(|old| {
+                    breached_rejections(state.consecutive_rejections, old).is_none()
+                }))
         {
             format!("Strategy {sid} reached {max} consecutive order rejections")
         } else {
-            return;
+            return false;
         };
         self.latch_strategy_breach(sid, state, reason);
+        true
     }
 
-    pub(super) fn refresh_strategy_limits(&self, inner: &mut GateInner, resume: Option<&str>) {
+    pub(super) fn refresh_strategy_limits(
+        &self,
+        inner: &mut GateInner,
+        previous: Option<&PersistedRiskConfig>,
+        resume: Option<&str>,
+    ) {
         inner
             .strategy_state
             .retain(|sid, _| inner.config.per_strategy.contains_key(sid));
         let mut halted = Vec::new();
+        let unlimited = StrategyRiskLimit::default();
         for (sid, limit) in &inner.config.per_strategy {
             if limit.max_daily_loss.is_none() && limit.max_consecutive_rejections.is_none() {
                 continue;
@@ -117,9 +139,8 @@ impl VeloRiskGuard {
                 state.breach = None;
                 state.consecutive_rejections = 0;
             }
-            let was_halted = state.breach.is_some();
-            self.check_strategy_circuit(sid, state, limit);
-            if !was_halted && state.breach.is_some() {
+            let old = previous.map(|config| config.per_strategy.get(sid).unwrap_or(&unlimited));
+            if self.check_strategy_circuit(sid, state, limit, old) {
                 halted.push(sid.clone());
             }
         }
@@ -136,10 +157,7 @@ impl VeloRiskGuard {
         day: u64,
         delta: Decimal,
     ) -> PnlChange {
-        let Some(max) = limit.max_daily_loss else {
-            return PnlChange::Unchanged;
-        };
-        if state.day_utc_index.is_some_and(|d| d > day) {
+        if limit.max_daily_loss.is_none() || state.day_utc_index.is_some_and(|d| d > day) {
             return PnlChange::Unchanged;
         }
         if state.day_utc_index != Some(day) {
@@ -152,7 +170,9 @@ impl VeloRiskGuard {
         state.daily_pnl += delta;
         // A rejection may already have closed the gate. Each *crossing*
         // still invalidates decisions, even if prices recover before commit.
-        if previous > -max && state.daily_pnl <= -max {
+        if let Some(max) = breached_loss(state.daily_pnl, limit)
+            && breached_loss(previous, limit).is_none()
+        {
             let reason = format!(
                 "Strategy {sid} daily PnL {} breached loss limit {max}",
                 state.daily_pnl
@@ -354,16 +374,11 @@ impl VeloRiskGuard {
         if rejected {
             state.consecutive_rejections = state.consecutive_rejections.saturating_add(1);
             let limit = &inner.config.per_strategy[sid.as_str()];
-            let was_halted = state.breach.is_some();
-            self.check_strategy_circuit(sid.as_str(), state, limit);
+            let triggered = self.check_strategy_circuit(sid.as_str(), state, limit, None);
             if state.breach.is_some() {
                 // Each distinct rejection over the threshold is new evidence,
                 // even when an earlier one has already latched the circuit.
-                if !was_halted
-                    || limit
-                        .max_consecutive_rejections
-                        .is_some_and(|max| state.consecutive_rejections >= max)
-                {
+                if triggered || breached_rejections(state.consecutive_rejections, limit).is_some() {
                     inner.bump_strategy_halt(sid.as_str());
                 }
                 inner.sync_strategy_gate(sid.as_str());
