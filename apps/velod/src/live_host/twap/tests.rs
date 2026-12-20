@@ -3520,3 +3520,58 @@ fn repeated_verified_slice_projection_keeps_observation_stable() {
     assert_eq!(book.invalid_window, Some(1));
     assert!(book.observation > before && book.changed(&[enriched]));
 }
+
+#[test]
+fn rejected_slices_combine_all_complete_archive_mismatches_with_direct_conflicts() {
+    with_book(async |ctx, id| {
+        let rows = (1..=4).map(completed).collect();
+        ctx.apply_twap_snapshot(certify(ctx, id, rows, 8).await);
+        ctx.apply_twap_snapshot(outside_snapshot(ctx, id, 8).await);
+        assert!(
+            ctx.execution
+                .twaps
+                .borrow()
+                .progress
+                .values()
+                .all(|p| p.archived)
+        );
+        let fresh = vec![completed(5), completed(6)];
+        let snapshot = certify(ctx, id, fresh.clone(), 12).await;
+        let before = ctx.twap_observation();
+        let mut staged: HashMap<_, _> = (1..=6).map(|id| (id, completed(id))).collect();
+        // Neither a partial set nor an unchanged complete copy is proof.
+        staged.get_mut(&3).unwrap().slices[0].qty /= Decimal::TWO;
+        ctx.record_rejected_slices(staged.values(), Default::default());
+        assert!(ctx.twap_snapshot_current(&snapshot));
+        assert_eq!(before, ctx.twap_observation());
+        assert!(ctx.invalid_twap_window().is_none());
+
+        for id in [1, 2] {
+            staged.get_mut(&id).unwrap().slices[0].tid += 100;
+        }
+        ctx.risk_gate().set_reconcile_blocking(false);
+        ctx.record_rejected_slices(staged.values(), [2, 5, 6].into());
+        assert_eq!(ctx.twap_observation(), before + 4);
+        assert!(!ctx.twap_snapshot_current(&snapshot));
+        assert!(ctx.risk_gate().reconcile_blocking());
+        assert!(
+            ctx.verify_nuke_twaps(&HashMap::new(), None, before)
+                .unwrap_err()
+                .contains("progress changed")
+        );
+        ctx.apply_twap_snapshot(snapshot);
+        ctx.record_twap_evidence(&fresh);
+        let book = ctx.execution.twaps.borrow();
+        assert_eq!(book.conflicts, [1, 2, 5, 6].into());
+        assert_eq!(book.invalid_window, Some(1));
+        for id in 1..=6 {
+            assert_eq!(
+                book.progress[&id].contradictory,
+                matches!(id, 1 | 2 | 5 | 6)
+            );
+            if id <= 4 {
+                assert!(book.progress[&id].highest.slices.is_empty());
+            }
+        }
+    });
+}

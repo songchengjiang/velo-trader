@@ -2732,3 +2732,383 @@ fn replay_with_new_or_changed_children_still_requires_reconciliation() {
         });
     }
 }
+
+#[test]
+fn r5_direct_ordinary_and_retry() {
+    run_isolated_local_test(|| async {
+        let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
+        host.run_hosted(move |ctx| async move {
+            ready(&ctx).await;
+            place(&ctx, &state, BUY).await;
+            let start = state.native_twap.lock().unwrap().start.unwrap();
+            tokio::time::sleep(Duration::from_millis(2400)).await;
+            assert!(start + 2300 <= get_atomic_clock_realtime().get_time_ms());
+            state.native_twap.lock().unwrap().history_offset_ms = Some(2300);
+            query_account_twaps(&ctx).await; // activated at 2300
+            {
+                let mut p = state.native_twap.lock().unwrap();
+                p.history_offset_ms = Some(2000); // scan sees activated at 2000
+                p.rows_after_cancel = Some(vec![(42, "terminated")]);
+            }
+            let first = ctx
+                .nuke_manager()
+                .execute_nuke(true, false, None)
+                .await
+                .unwrap();
+            let ordinary = ctx.reconcile_account_recovery().await;
+            assert_disputed_cancel(&first, 42);
+            let retry = ctx
+                .nuke_manager()
+                .execute_nuke(true, true, None)
+                .await
+                .unwrap();
+            assert_eq!(retry.state, HaltedForManualReview);
+            assert!(
+                retry.latched
+                    && retry.verified_at_ms.is_none()
+                    && !retry.failure_reasons.is_empty()
+            );
+            assert!(
+                ordinary
+                    .unwrap_err()
+                    .contains("Contradictory TWAP evidence for 42")
+            );
+            assert_eq!(first.state, HaltedForManualReview);
+            assert!(
+                first.latched
+                    && first.verified_at_ms.is_none()
+                    && !first.failure_reasons.is_empty()
+            );
+            assert_eq!(first.canceled_orders[0].status, "unconfirmed");
+            Ok(())
+        })
+        .await
+        .unwrap();
+        http.abort();
+        ws.abort();
+    });
+}
+
+#[test]
+fn r5_unfiltered_then_filtered_query() {
+    run_isolated_local_test(|| async {
+        let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
+        host.run_hosted(move |ctx| async move {
+            ready(&ctx).await;
+            external(&state);
+            end_parent(&state, "0");
+            state.native_twap.lock().unwrap().history_offset_ms = Some(2000);
+            set_slice(&state, "0.002");
+            *state.current_qty.lock().unwrap() = Some("0.002");
+            ctx.reconcile_account_recovery().await.unwrap();
+            query_account_twaps(&ctx).await;
+            assert!(!ctx.risk_gate().reconcile_blocking());
+            state.native_twap.lock().unwrap().rows = Some(vec![(42, "activated")]);
+            query_account_twaps(&ctx).await;
+            let gate = ctx.risk_gate().reconcile_blocking();
+            let ordinary = ctx.reconcile_account_recovery().await;
+            let q = Command::parse_repl("query twap 42").unwrap();
+            ctx.execute_manual_command(&q, None).await.unwrap();
+            assert!(!ctx.risk_gate().reconcile_blocking());
+            ordinary.unwrap();
+            assert!(
+                !gate,
+                "unchanged children should not create a parent contradiction"
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+        http.abort();
+        ws.abort();
+    });
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum SecondPoll {
+    Both,
+    Newer42,
+    WrongCoin,
+    Only42,
+    Only43,
+    SharedChild,
+    Mixed,
+    History,
+    PriorThenBadHistory,
+    PriorThenBadSlices,
+    Malformed,
+    Clean,
+}
+
+// The first poll provisionally confirms 42 and 43. The next one can
+// invalidate either, both or neither while 44 is awaiting confirmation.
+fn check_partial_confirmation(case: SecondPoll, force: bool, reverse: bool) {
+    use SecondPoll::*;
+
+    run_isolated_local_test(move || async move {
+        let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
+        host.run_hosted(move |ctx| async move {
+            ready(&ctx).await;
+            place(&ctx, &state, BUY).await;
+            let manager = ctx.nuke_manager();
+            let prior = matches!(case, PriorThenBadHistory | PriorThenBadSlices);
+            let history_error = matches!(case, History | PriorThenBadHistory);
+            let order = |mut rows: Vec<_>| {
+                if reverse {
+                    rows.reverse();
+                }
+                rows
+            };
+            let active = || vec![(42, "activated"), (43, "activated"), (44, "activated")];
+            let ends = || vec![(42, "terminated"), (43, "terminated"), (44, "terminated")];
+            if prior {
+                {
+                    let mut p = state.native_twap.lock().unwrap();
+                    p.rows = Some(active());
+                    p.history_offset_ms = Some(2000);
+                    p.history_row = Some((0, 2300, "0"));
+                }
+                query_account_twaps(&ctx).await;
+            }
+            let (poll1, entered1) = tokio::sync::oneshot::channel();
+            let (resume1, wait1) = tokio::sync::oneshot::channel();
+            let (poll2, entered2) = tokio::sync::oneshot::channel();
+            let (resume2, wait2) = tokio::sync::oneshot::channel();
+            {
+                let mut p = state.native_twap.lock().unwrap();
+                p.rows = Some(order(active()));
+                p.history_offset_ms = Some(2000);
+                p.history_row = None;
+                let mut partial = ends();
+                partial[2].1 = "activated";
+                p.rows_after_cancel = Some(order(partial));
+                p.slice_pause = Some((poll1, wait1));
+            }
+            let (first, ()) = tokio::join!(manager.execute_nuke(true, force, None), async {
+                timeout(Duration::from_secs(5), entered1)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                {
+                    let mut p = state.native_twap.lock().unwrap();
+                    let mut final_rows = ends();
+                    match case {
+                        History => final_rows.extend([(42, "unknown"), (43, "unknown")]),
+                        PriorThenBadHistory => final_rows.push((0, "activated")),
+                        Newer42 => p.history_row = Some((0, 2001, "0")),
+                        _ => {}
+                    }
+                    p.rows = Some(order(final_rows));
+                    if !history_error {
+                        p.slice_pause = Some((poll2, wait2));
+                    }
+                }
+                resume1.send(()).unwrap();
+                if history_error {
+                    return;
+                }
+                timeout(Duration::from_secs(5), entered2)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                set_slice(&state, "0.0015");
+                {
+                    let mut p = state.native_twap.lock().unwrap();
+                    p.slices[1]["twapId"] = json!(43);
+                    match case {
+                        WrongCoin => {
+                            for s in &mut p.slices {
+                                s["fill"]["coin"] = json!("ETH");
+                            }
+                        }
+                        SharedChild => p.slices[1]["fill"] = p.slices[0]["fill"].clone(),
+                        Mixed => {
+                            p.slices[0]["fill"]["sz"] = json!("0.003");
+                            p.slices[1]["fill"]["side"] = json!("A");
+                            p.slices.push(Value::Null);
+                        }
+                        Malformed | PriorThenBadSlices => p.slices = vec![Value::Null],
+                        Clean => p.slices.clear(),
+                        Only42 | Only43 | Both | Newer42 => {
+                            if case == Only42 {
+                                p.slices.remove(1);
+                            }
+                            if case == Only43 {
+                                p.slices.remove(0);
+                            }
+                            for s in &mut p.slices {
+                                s["fill"]["side"] = json!("A");
+                            }
+                        }
+                        History | PriorThenBadHistory => unreachable!(),
+                    }
+                    if reverse {
+                        p.slices.reverse();
+                    }
+                }
+                resume2.send(()).unwrap();
+            });
+            let first = first.unwrap();
+            {
+                let mut p = state.native_twap.lock().unwrap();
+                p.rows = Some(order(active()));
+                p.rows_after_cancel = Some(order(ends()));
+                p.slices.clear();
+                p.history_row = None;
+            }
+            let retry = manager.execute_nuke(true, !force, None).await.unwrap();
+            let recovery = ctx.reconcile_account_recovery().await;
+            let bad: &[u64] = match case {
+                Only42 | PriorThenBadHistory | PriorThenBadSlices => &[42],
+                Only43 => &[43],
+                Malformed | Clean => &[],
+                _ => &[42, 43],
+            };
+            assert_eq!(recovery.is_err(), !bad.is_empty());
+            assert_eq!(ctx.risk_gate().reconcile_blocking(), !bad.is_empty());
+            if prior {
+                assert!(
+                    recovery
+                        .unwrap_err()
+                        .contains("Contradictory TWAP evidence for 42")
+                );
+            }
+            if case != Clean {
+                let source = if history_error {
+                    "TWAP history unavailable"
+                } else {
+                    "TWAP slices unavailable"
+                };
+                assert!(
+                    first.failure_reasons.iter().any(|s| s.contains(source)),
+                    "{first:?}"
+                );
+            }
+            for (report, retried) in [(&first, false), (&retry, true)] {
+                assert!(report.latched && report.close_attempts.is_empty());
+                assert_eq!(report.canceled_orders.len(), 3);
+                if case == Clean || (retried && bad.is_empty()) {
+                    assert_eq!(report.state, CompletedLatched);
+                    assert!(report.verified_at_ms.is_some() && report.failure_reasons.is_empty());
+                } else {
+                    assert_eq!(report.state, HaltedForManualReview);
+                    assert!(report.verified_at_ms.is_none() && !report.failure_reasons.is_empty());
+                }
+                for id in [42, 43, 44] {
+                    if bad.contains(&id) {
+                        assert_disputed_cancel(report, id);
+                        continue;
+                    }
+                    let key = format!("twap:{id}");
+                    let good = report
+                        .canceled_orders
+                        .iter()
+                        .find(|o| o.venue_order_id.as_deref() == Some(&key))
+                        .unwrap();
+                    assert!(
+                        !report
+                            .failure_reasons
+                            .iter()
+                            .any(|s| s.contains(&format!("Contradictory TWAP evidence for {id}")))
+                    );
+                    if id == 44 && !retried && case != Clean {
+                        assert_eq!(good.status, "unconfirmed");
+                    } else {
+                        assert_eq!(good.status, "canceled");
+                        assert!(good.message.is_none());
+                    }
+                }
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        http.abort();
+        ws.abort();
+    });
+}
+
+#[test]
+fn r5_two_disputed_slices_after_partial_confirmation() {
+    check_partial_confirmation(SecondPoll::Both, false, false);
+}
+
+#[test]
+fn r5_both_order() {
+    check_partial_confirmation(SecondPoll::Both, true, true);
+}
+
+#[test]
+fn r5_lead42_order() {
+    check_partial_confirmation(SecondPoll::Newer42, false, false);
+}
+
+#[test]
+fn r5_wrong_market() {
+    for force in [false, true] {
+        check_partial_confirmation(SecondPoll::WrongCoin, force, force);
+    }
+}
+
+#[test]
+fn r5_single42_order() {
+    for force in [false, true] {
+        check_partial_confirmation(SecondPoll::Only42, force, force);
+    }
+}
+
+#[test]
+fn r5_single43_order() {
+    for force in [false, true] {
+        check_partial_confirmation(SecondPoll::Only43, force, force);
+    }
+}
+
+#[test]
+fn r5_history_order() {
+    for force in [false, true] {
+        check_partial_confirmation(SecondPoll::History, force, force);
+    }
+}
+
+#[test]
+fn r5_malformed_order() {
+    for force in [false, true] {
+        check_partial_confirmation(SecondPoll::Malformed, force, force);
+    }
+}
+
+#[test]
+fn r5_clean_order() {
+    for force in [false, true] {
+        check_partial_confirmation(SecondPoll::Clean, force, force);
+    }
+}
+
+#[test]
+fn r5_prior_parent_then_history_error() {
+    for force in [false, true] {
+        check_partial_confirmation(SecondPoll::PriorThenBadHistory, force, force);
+    }
+}
+
+#[test]
+fn r5_prior_parent_then_slice_error() {
+    for force in [false, true] {
+        check_partial_confirmation(SecondPoll::PriorThenBadSlices, force, force);
+    }
+}
+
+#[test]
+fn r5_mixed_overfill_wrong_side_and_malformed() {
+    for force in [false, true] {
+        check_partial_confirmation(SecondPoll::Mixed, force, force);
+    }
+}
+
+#[test]
+fn r5_shared_child() {
+    for force in [false, true] {
+        check_partial_confirmation(SecondPoll::SharedChild, force, force);
+    }
+}

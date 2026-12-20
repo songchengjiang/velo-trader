@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use super::*;
 use crate::nuke_manager::SubmittedClose;
 
@@ -273,6 +275,36 @@ impl LiveNodeContext {
         Ok(history)
     }
 
+    pub(super) fn record_rejected_slices<'a>(
+        &self,
+        staged: impl IntoIterator<Item = &'a VenueTwap>,
+        mut conflicts: BTreeSet<u64>,
+    ) {
+        // A malformed sibling cannot hide a complete, different archived
+        // execution set. An incomplete set on a failed read proves nothing.
+        let book = self.execution.twaps.borrow();
+        for row in staged {
+            let id = row.twap_id;
+            let Some(p) = book.progress.get(&id) else {
+                continue;
+            };
+            if !p.archived || row.slices.is_empty() || conflicts.contains(&id) {
+                continue;
+            }
+            let total = row
+                .slices
+                .iter()
+                .try_fold(Decimal::ZERO, |sum, child| sum.checked_add(child.qty));
+            if total == Some(p.highest.quantity) && !p.matches_archive(row) {
+                conflicts.insert(id);
+            }
+        }
+        drop(book);
+        for id in conflicts {
+            self.record_window_conflict(id);
+        }
+    }
+
     // All callers record raw history before awaiting children. Missing
     // identities participate only in fill verification, never in binding,
     // release, conflict resolution or cancellation confirmation.
@@ -294,33 +326,15 @@ impl LiveNodeContext {
         };
         let read = EvidenceRead::begin(self);
         let cutoff = adapter
-            .query_twap_slice_window_observing(history, &mut retained, floor, |id| {
-                self.record_window_conflict(id);
+            .query_twap_slice_window_with_conflicts(history, &mut retained, floor, |rows, ids| {
+                self.record_rejected_slices(rows.values(), ids);
             })
-            .await
-            .inspect_err(|_| {
-                // A malformed sibling cannot hide a complete, different
-                // archived execution set. Never commit a partial response.
-                let conflict = {
-                    let book = self.execution.twaps.borrow();
-                    history.iter().chain(&retained).find_map(|row| {
-                        let p = book.progress.get(&row.twap_id)?;
-                        if !p.archived || row.slices.is_empty() {
-                            return None;
-                        }
-                        let total = row
-                            .slices
-                            .iter()
-                            .try_fold(Decimal::ZERO, |sum, child| sum.checked_add(child.qty));
-                        (total == Some(p.highest.quantity) && !p.matches_archive(row))
-                            .then_some(row.twap_id)
-                    })
-                };
-                if let Some(id) = conflict {
-                    self.record_window_conflict(id);
-                }
-            })?;
-        read.finish()?;
+            .await?;
+        read.finish().inspect_err(|_| {
+            // A concurrent read failed after this request began. Its
+            // failure cannot erase proof from our otherwise valid window.
+            self.record_rejected_slices(history.iter().chain(&retained), BTreeSet::new());
+        })?;
         let mut book = self.execution.twaps.borrow_mut();
         for row in history.iter().chain(&retained) {
             book.observe_slices(row);

@@ -116,8 +116,14 @@ impl VenueTwap {
         evicted_through: Option<u64>,
         on_replay: impl FnOnce(u64),
     ) -> VenueResult<Option<u64>> {
-        update_progress_observing(history, retained, response, evicted_through, on_replay)
-            .map(|(cutoff, _)| cutoff)
+        update_progress_observing(
+            history,
+            retained,
+            response,
+            evicted_through,
+            first_slice_conflict(on_replay),
+        )
+        .map(|(cutoff, _)| cutoff)
     }
 
     /// Unknown or newly introduced venue states must continue to reserve exposure.
@@ -320,13 +326,32 @@ impl HyperliquidAdapter {
         evicted_through: Option<u64>,
         on_replay: impl FnOnce(u64),
     ) -> VenueResult<Option<u64>> {
+        self.query_twap_slice_window_with_conflicts(
+            history,
+            retained,
+            evicted_through,
+            first_slice_conflict(on_replay),
+        )
+        .await
+    }
+
+    /// On rejection, expose all independently disputed IDs and the staged
+    /// children for checking archived evidence. Neither input is committed.
+    pub async fn query_twap_slice_window_with_conflicts(
+        &self,
+        history: &mut [VenueTwap],
+        retained: &mut [VenueTwap],
+        evicted_through: Option<u64>,
+        on_invalid: impl FnOnce(&HashMap<u64, VenueTwap>, BTreeSet<u64>),
+    ) -> VenueResult<Option<u64>> {
         if history.is_empty() && retained.is_empty() && evicted_through.is_none() {
             return Ok(None);
         }
         let handle = self.require_exec_handle()?;
         let response =
             query_account(&handle, HyperliquidInfoRequestType::UserTwapSliceFills).await?;
-        VenueTwap::apply_window_observing(history, retained, response, evicted_through, on_replay)
+        update_progress_observing(history, retained, response, evicted_through, on_invalid)
+            .map(|(cutoff, _)| cutoff)
     }
 }
 
@@ -527,7 +552,30 @@ fn update_progress(
     retained: &mut [VenueTwap],
     response: Value,
 ) -> VenueResult<(Option<u64>, Option<u64>)> {
-    update_progress_observing(history, retained, response, None, |_| {})
+    update_progress_observing(history, retained, response, None, |_, _| {})
+}
+
+fn first_slice_conflict(
+    report: impl FnOnce(u64),
+) -> impl FnOnce(&HashMap<u64, VenueTwap>, BTreeSet<u64>) {
+    move |_, ids| {
+        if let Some(id) = ids.first() {
+            report(*id);
+        }
+    }
+}
+
+// Split executions may share a tid. Ownership is unique only for the
+// complete child identity, including the market and starting position.
+fn slice_key(slice: &WsTwapSliceFillData) -> (&str, u64, u64, u64, Decimal) {
+    let fill = &slice.fill;
+    (
+        fill.coin.as_str(),
+        fill.oid,
+        fill.time,
+        fill.tid,
+        fill.start_position,
+    )
 }
 
 fn update_progress_observing(
@@ -535,7 +583,7 @@ fn update_progress_observing(
     retained: &mut [VenueTwap],
     response: Value,
     evicted_through: Option<u64>,
-    on_conflict: impl FnOnce(u64),
+    on_invalid: impl FnOnce(&HashMap<u64, VenueTwap>, BTreeSet<u64>),
 ) -> VenueResult<(Option<u64>, Option<u64>)> {
     let Value::Array(rows) = response else {
         return Err(invalid_snapshot("Malformed Hyperliquid TWAP slice fills"));
@@ -550,97 +598,80 @@ fn update_progress_observing(
             }
         }
     }
-    // Check the whole set before validating any individual plan. This
-    // keeps a low unknown ID visible even beside a bad retained parent.
-    if let Some(floor) = evicted_through {
-        let known: std::collections::HashSet<_> = history
-            .iter()
-            .chain(retained.iter())
-            .map(|row| row.twap_id)
-            .collect();
-        if let Some(id) = fills
-            .iter()
-            .map(|s| s.twap_id)
-            .filter(|id| *id <= floor && !known.contains(id))
-            .min()
-        {
-            on_conflict(id);
-            return Err(invalid_snapshot(
-                "Unrecognized TWAP slice below eviction watermark",
-            ));
-        }
-    }
     let cutoff = (fills.len() >= 2000)
         .then(|| fills.iter().map(|s| s.fill.time).min())
         .flatten();
     let mut seen = HashMap::new();
+    let mut conflicts = BTreeSet::new();
+    let mut staged = HashMap::new();
     let mut by_plan = HashMap::<_, Vec<_>>::new();
     for slice in &fills {
         by_plan.entry(slice.twap_id).or_default().push(slice);
     }
-    for plan in history.iter_mut().chain(retained) {
-        plan.slices.clear();
-        plan.slices_truncated = cutoff.is_some_and(|time| plan.started_at_ms <= time);
-        let Some(slices) = by_plan.remove(&plan.twap_id) else {
+    for parent in history.iter().chain(retained.iter()) {
+        let Some(slices) = by_plan.remove(&parent.twap_id) else {
             continue;
         };
+        let plan = staged
+            .entry(parent.twap_id)
+            .or_insert_with(|| parent.clone_without_slices());
         let (mut quantity, mut notional, mut last) = (Decimal::ZERO, Decimal::ZERO, 0);
         for slice in slices {
             let fill = &slice.fill;
-            if fill.coin.as_str() != plan.coin || OrderSide::from(fill.side) != plan.side {
-                on_conflict(plan.twap_id);
-                return Err(invalid_snapshot("Invalid or mismatched TWAP slice fill"));
+            let side = OrderSide::from(fill.side);
+            if fill.coin.as_str() != plan.coin || side != plan.side {
+                conflicts.insert(plan.twap_id);
+                failure.get_or_insert("Invalid or mismatched TWAP slice fill");
+            }
+            if let Some(id) = fill.twap_id.as_ref().filter(|id| !id.is_null()) {
+                let nested = id.as_u64().or_else(|| id.as_str()?.parse().ok());
+                if nested != Some(plan.twap_id) {
+                    failure.get_or_insert("Missing or conflicting TWAP child identity");
+                    if nested.is_some_and(|id| id != 0) {
+                        conflicts.insert(plan.twap_id);
+                    } else {
+                        continue;
+                    }
+                }
             }
             if fill.sz <= Decimal::ZERO || fill.px <= Decimal::ZERO {
                 failure.get_or_insert("Invalid or mismatched TWAP slice fill");
                 continue;
             }
-            // Split fills can share a tid. A single child cannot belong
-            // to two parents, even if the nested fill has no twapId.
             let child = VenueTwapSlice {
                 oid: fill.oid,
                 time: fill.time,
                 tid: fill.tid,
-                side: plan.side,
+                side,
                 qty: fill.sz,
                 start_position: fill.start_position,
                 price: fill.px,
             };
-            if fill.twap_id.as_ref().is_some_and(|id| {
-                !id.is_null()
-                    && id.as_u64().or_else(|| id.as_str()?.parse().ok()) != Some(plan.twap_id)
-            }) {
-                on_conflict(plan.twap_id);
-                return Err(invalid_snapshot(
-                    "Missing or conflicting TWAP child identity",
-                ));
-            }
             if fill.oid == 0 || fill.time == 0 || fill.tid == 0 {
                 failure.get_or_insert("Missing or conflicting TWAP child identity");
                 continue;
             }
-            let key = (
-                plan.coin.clone(),
-                fill.oid,
-                fill.time,
-                fill.tid,
-                fill.start_position,
-            );
-            if let Some(previous) = seen.insert(key, (slice.twap_id, child)) {
+            if let Some(previous) = seen.insert(slice_key(slice), (slice.twap_id, child)) {
                 if previous != (slice.twap_id, child) {
-                    on_conflict(plan.twap_id);
-                    return Err(invalid_snapshot("Conflicting duplicate TWAP slice fill"));
+                    conflicts.extend([previous.0, plan.twap_id]);
+                    failure.get_or_insert("Conflicting duplicate TWAP slice fill");
                 }
                 continue;
             }
-            plan.slices.push(child);
+            // Keep checking ownership even after a different child has
+            // disproved this plan. Its totals are no longer usable.
+            if conflicts.contains(&plan.twap_id) {
+                continue;
+            }
             let Some(sum) = quantity
                 .checked_add(fill.sz)
                 .filter(|&q| q <= plan.quantity)
             else {
-                on_conflict(plan.twap_id);
-                return Err(invalid_snapshot("TWAP fills exceed order quantity"));
+                conflicts.insert(plan.twap_id);
+                failure.get_or_insert("TWAP fills exceed order quantity");
+                continue;
             };
+            plan.slices.push(child);
             quantity = sum;
             if let Some(value) = fill
                 .px
@@ -660,8 +691,25 @@ fn update_progress_observing(
             plan.updated_at_ms = plan.updated_at_ms.max(last);
         }
     }
+    // Rows without a known parent count toward the cutoff, but cannot
+    // establish ownership. Keep every possible replay below the watermark.
+    if let Some(floor) = evicted_through {
+        for &id in by_plan.keys().filter(|&&id| id <= floor) {
+            conflicts.insert(id);
+            failure.get_or_insert("Unrecognized TWAP slice below eviction watermark");
+        }
+    }
     if let Some(reason) = failure {
+        on_invalid(&staged, conflicts);
         return Err(invalid_snapshot(reason));
+    }
+    for plan in history.iter_mut().chain(retained) {
+        if let Some(updated) = staged.remove(&plan.twap_id) {
+            *plan = updated;
+        } else {
+            plan.slices.clear();
+        }
+        plan.slices_truncated = cutoff.is_some_and(|time| plan.started_at_ms <= time);
     }
     history.sort_unstable_by_key(|t| Reverse((t.updated_at_ms, t.twap_id)));
     Ok((cutoff, by_plan.into_keys().min()))
@@ -853,6 +901,129 @@ mod tests {
         );
         assert_eq!(recorded, Some((80, None)));
         assert!(latest_twaps(json!([active]), "0xabc").is_ok());
+    }
+
+    fn slice_for(id: u64, oid: u64) -> Value {
+        json!({"twapId":id,"fill":{
+            "coin":"dex:ABC","px":"43000","sz":"0.006","side":"A",
+            "time":1_700_000_001_100_u64,"startPosition":"0.01","dir":"Close Long",
+            "closedPnl":"0","hash":"0xabc","oid":oid,"crossed":true,
+            "fee":"0.02","tid":1,"feeToken":"USDC"
+        }})
+    }
+
+    #[test]
+    fn rejected_slices_leave_both_input_windows_untouched() {
+        let mut history = latest_twaps(json!([event(7, "activated")]), "0xabc").unwrap();
+        let mut retained = latest_twaps(json!([event(8, "finished")]), "0xabc").unwrap();
+        update_progress(&mut history, &mut retained, json!([slice_for(8, 1)])).unwrap();
+        let before = (history.clone(), retained.clone());
+        assert!(
+            update_progress(&mut history, &mut retained, json!([slice_for(7, 2), null])).is_err()
+        );
+        assert_eq!((history, retained), before);
+    }
+
+    #[test]
+    fn retained_claims_conflict_but_untracked_rows_and_bad_fields_do_not_prove_ownership() {
+        let mut history = latest_twaps(json!([event(7, "activated")]), "0xabc").unwrap();
+        for (field, value) in [
+            ("twapId", json!("?")),
+            ("px", json!("0")),
+            ("oid", json!(0)),
+        ] {
+            let mut bad = slice_for(7, 1);
+            bad["fill"][field] = value;
+            let mut ids = None;
+            let result = update_progress_observing(
+                &mut history,
+                &mut [],
+                json!([bad]),
+                None,
+                |_, conflicts| ids = Some(conflicts),
+            );
+            assert!(result.is_err());
+            assert_eq!(ids, Some(BTreeSet::new()));
+        }
+        let mut retained = latest_twaps(json!([event(5, "finished")]), "0xabc").unwrap();
+        for floor in [None, Some(5)] {
+            let mut ids = None;
+            let result = update_progress_observing(
+                &mut history,
+                &mut retained,
+                json!([slice_for(5, 1), slice_for(7, 1), slice_for(9, 1)]),
+                floor,
+                |_, conflicts| ids = Some(conflicts),
+            );
+            assert!(result.is_err());
+            assert_eq!(ids, Some([5, 7].into()));
+        }
+        update_progress(
+            &mut history,
+            &mut [],
+            json!([slice_for(7, 1), slice_for(9, 1)]),
+        )
+        .unwrap();
+        assert_eq!(history[0].slices.len(), 1);
+    }
+
+    #[test]
+    fn rejected_slices_report_each_proven_plan_once_in_any_order() {
+        let parents = (7..=16)
+            .map(|id| event(id, "activated"))
+            .collect::<Vec<_>>();
+        let mut history = latest_twaps(json!(parents), "0xabc").unwrap();
+        let mut retained = history.split_off(5);
+        let mut wrong_side = slice_for(7, 7);
+        wrong_side["fill"]["side"] = json!("B");
+        let mut wrong_coin = slice_for(8, 8);
+        wrong_coin["fill"]["coin"] = json!("ETH");
+        let mut wrong_parent = slice_for(9, 9);
+        wrong_parent["fill"]["twapId"] = json!("99");
+        let mut changed = slice_for(10, 10);
+        changed["fill"]["px"] = json!("42999");
+        let mut invalid = slice_for(16, 16);
+        invalid["fill"]["px"] = json!("0");
+        let mut rows = vec![
+            Value::Null,
+            slice_for(2, 2),
+            slice_for(4, 4),
+            wrong_side.clone(),
+            wrong_side,
+            wrong_coin,
+            wrong_parent,
+            slice_for(10, 10),
+            changed,
+            slice_for(11, 11),
+            slice_for(11, 111),
+            // Even a plan already in conflict can share a later child with others.
+            slice_for(11, 12),
+            slice_for(12, 12),
+            slice_for(13, 12),
+            slice_for(14, 14),
+            slice_for(14, 14),
+            slice_for(15, 0),
+            invalid,
+        ];
+        for _ in 0..2 {
+            for _ in 0..2 {
+                let mut proof = Vec::new();
+                let result = update_progress_observing(
+                    &mut history,
+                    &mut retained,
+                    json!(rows),
+                    Some(6),
+                    |_, ids| proof.extend(ids),
+                );
+                assert!(result.is_err());
+                proof.sort_unstable();
+                assert_eq!(proof, [2, 4, 7, 8, 9, 10, 11, 12, 13]);
+                rows.reverse();
+            }
+            history.reverse();
+            retained.reverse();
+            std::mem::swap(&mut history, &mut retained);
+        }
     }
 
     #[test]
