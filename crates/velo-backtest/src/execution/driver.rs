@@ -150,8 +150,8 @@ pub struct ReplayDriver {
     delays: DispatchDelays,
     next_timer_ns: Option<u64>,
     pending_by_instrument: HashMap<InstrumentId, VecDeque<ScheduledCommand>>,
-    // Already removed from pending counts. Keep the original sort keys and
-    // visibility clock until each command crosses the dispatch boundary.
+    // due() already removed these from pending counts. Until next_dispatch()
+    // takes each command, a synchronous callback can still withdraw it.
     dispatching: std::vec::IntoIter<(ScheduledCommand, u64)>,
     pending_total: usize,
     owned_submits: HashMap<InstrumentId, usize>,

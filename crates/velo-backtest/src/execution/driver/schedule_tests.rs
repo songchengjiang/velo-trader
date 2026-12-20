@@ -44,9 +44,13 @@ fn single(id: InstrumentId, n: usize) -> BufferedStrategyCommand {
 }
 
 fn buy(market: &str, cid: &str) -> BufferedStrategyCommand {
+    buy_for(OWNER, market, cid)
+}
+
+fn buy_for(owner: &str, market: &str, cid: &str) -> BufferedStrategyCommand {
     let inst = test_perp_instrument(market, Currency::USDC());
     plan_backtest_trade(
-        StrategyId::from(OWNER),
+        StrategyId::from(owner),
         &inst,
         StrategyTrade::Limit {
             instrument_id: inst.id(),
@@ -264,9 +268,117 @@ fn cold_first_price_flush_and_target_withdrawal_visit_only_btc() {
     assert_eq!(visits, [1, 0, 1]);
 }
 
+fn quote_role_gate() -> velo_engine_core::role_gate::RoleGate {
+    use velo_command::{binding::RolePlan, strategy::StrategyIndicatorSubscriptions};
+    use velo_engine_core::role_gate::RoleGate;
+
+    let decl = StrategyIndicatorSubscriptions {
+        roles: serde_json::from_str(r#"[{"name":"btc","permission":"trade","inputs":["quote"]},{"name":"eth","permission":"trade","inputs":["quote"]}]"#).unwrap(),
+        ..Default::default()
+    };
+    let bindings = [
+        ("btc".to_owned(), InstrumentId::from(BTC)),
+        ("eth".to_owned(), InstrumentId::from(ETH)),
+    ];
+    let plan = RolePlan::compile(&decl, &bindings.into()).unwrap().unwrap();
+    RoleGate::new(plan, vec![])
+}
+
+#[test]
+fn reentrant_cancel_reaches_the_native_prefix_but_spares_replacements_and_peer() {
+    use nautilus_model::enums::OrderStatus;
+    use velo_engine_core::role_gate::RoleGate;
+
+    struct CancelOnDenial(RoleGate, bool);
+    impl BacktestStepHandler for CancelOnDenial {
+        fn step_on_execution(&self, _: &mut Rc<RefCell<ReceiptContext>>) -> bool {
+            true
+        }
+        fn on_step(&mut self, input: BacktestStepInput) -> BacktestStepOutput {
+            if let Some(denial) = input.rejected_commands.first() {
+                assert_eq!(denial.error.code, "stale_dependency");
+                assert_eq!(denial.client_order_ids, [ClientOrderId::from("EXPIRED")]);
+                let withdraw = if self.1 {
+                    BufferedStrategyCommand::CancelAllOwnedOrders
+                } else {
+                    cancel(InstrumentId::from(BTC))
+                };
+                return emit(vec![withdraw, buy(BTC, "REPLACE")]);
+            }
+            let Some(q) = input.quote else {
+                return Default::default();
+            };
+            match q.ts_init.as_u64() / 1_000_000 {
+                60000 => {
+                    self.0.quote(&q);
+                    let lease = self
+                        .0
+                        .lease(q.instrument_id, true, q.ts_init.as_u64())
+                        .unwrap();
+                    emit(vec![
+                        buy(BTC, "PREFIX"),
+                        BufferedStrategyCommand::Leased {
+                            lease,
+                            command: Box::new(buy(BTC, "EXPIRED")),
+                        },
+                        buy(BTC, "UNSENT"),
+                    ])
+                }
+                65000 => emit(vec![buy(BTC, "LATER")]),
+                _ => Default::default(),
+            }
+        }
+    }
+    struct Peer;
+    impl BacktestStepHandler for Peer {
+        fn on_step(&mut self, input: BacktestStepInput) -> BacktestStepOutput {
+            if input.ts_event_ns == 60_000_000_000 {
+                return emit(vec![buy_for("PEER-002", BTC, "PEER")]);
+            }
+            Default::default()
+        }
+    }
+    for all in [false, true] {
+        let strategies = vec![
+            native_binding("PEER-002", Peer, Default::default()),
+            native_binding(
+                OWNER,
+                CancelOnDenial(quote_role_gate(), all),
+                Default::default(),
+            ),
+        ];
+        let ticks = [60000, 65000, 66001, 66002].map(|ms| (InstrumentId::from(BTC), ms));
+        let (status, snapshot, risk) = native_host_chunked(strategies, ticks.into(), 1000, 1);
+        assert_eq!(status.state, BacktestState::Completed, "{status:?}");
+        assert_eq!(snapshot.summary.pending_unsubmitted_commands, 0);
+        assert_eq!(snapshot.summary.cancel_count, 1);
+        assert_eq!(snapshot.orders.len(), 4);
+        assert!(snapshot.fills.is_empty());
+        for cid in ["PREFIX", "REPLACE", "LATER", "PEER"] {
+            let expected = if cid == "PREFIX" {
+                OrderStatus::Canceled
+            } else {
+                OrderStatus::Accepted
+            };
+            assert!(
+                snapshot.orders.iter().any(|order| {
+                    order.client_order_id == Some(ClientOrderId::from(cid))
+                        && order.order_status == expected
+                }),
+                "{cid}: {:?}",
+                snapshot.orders
+            );
+        }
+        assert_eq!(risk.status().open_orders_count, 3);
+        assert_eq!(
+            risk.status().total_open_notional,
+            rust_decimal::Decimal::new(297, 2)
+        );
+    }
+}
+
 #[test]
 fn native_reentrant_fault_preserves_the_resting_order_but_not_the_unsent_amendment() {
-    use velo_command::{binding::RolePlan, strategy::StrategyIndicatorSubscriptions};
     use velo_engine_core::role_gate::RoleGate;
 
     struct Native(RoleGate);
@@ -301,17 +413,7 @@ fn native_reentrant_fault_preserves_the_resting_order_but_not_the_unsent_amendme
         }
     }
     let (btc, eth) = (InstrumentId::from(BTC), InstrumentId::from(ETH));
-    let decl = StrategyIndicatorSubscriptions {
-        roles: serde_json::from_str(r#"[{"name":"btc","permission":"trade","inputs":["quote"]},{"name":"eth","permission":"trade","inputs":["quote"]}]"#).unwrap(),
-        ..Default::default()
-    };
-    let plan = RolePlan::compile(
-        &decl,
-        &[("btc".to_owned(), btc), ("eth".to_owned(), eth)].into(),
-    )
-    .unwrap()
-    .unwrap();
-    let handler = Native(RoleGate::new(plan, vec![]));
+    let handler = Native(quote_role_gate());
     let ticks = vec![
         (btc, 58000u64),
         (btc, 59001),
@@ -602,6 +704,120 @@ fn different_scopes_and_single_order_actions_break_cancel_runs() {
     assert_eq!(driver.due(&ctx, eth, 11, 11, None).len(), 2);
     assert_eq!(pending(&ctx), 0);
     live.withdraw(ctx.risk_gate);
+}
+
+#[test]
+fn withdrawal_merges_due_and_queued_reservations_in_deadline_order() {
+    use rust_decimal::Decimal;
+
+    let (btc, eth) = (InstrumentId::from(BTC), InstrumentId::from(ETH));
+    for all in [false, true] {
+        let (mut bridge, driver) = setup(DispatchDelays::new(1, 1), vec![buy(ETH, "COLD")]);
+        let ctx = bridge.driver_context();
+        let mut driver = driver.borrow_mut();
+        let trace = ReleaseTrace::default();
+        driver.receipts.borrow_mut().release_trace = Some(trace.clone());
+        driver.on_start(&ctx);
+        price(&ctx, btc);
+        price(&ctx, eth);
+        driver.reserve(
+            &ctx,
+            10_000_000,
+            emit(vec![
+                buy(BTC, "FIRST"),
+                buy(ETH, "MIDDLE"),
+                buy(BTC, "THIRD"),
+            ]),
+        );
+        driver.reserve(&ctx, 9_000_000, emit(vec![buy(ETH, "EARLIEST")]));
+        driver.reserve(&ctx, 11_000_000, emit(vec![buy(BTC, "LATER")]));
+        driver.dispatching = driver
+            .due(&ctx, btc, 11_000_000, 11_000_000, None)
+            .into_iter();
+        assert_eq!(driver.dispatching.len(), 2);
+        assert_eq!(pending(&ctx), 4);
+        assert_eq!(ctx.risk_gate.status().open_orders_count, 5);
+        let withdraw = if all {
+            BufferedStrategyCommand::CancelAllOwnedOrders
+        } else {
+            cancel(btc)
+        };
+        driver.reserve(&ctx, 11_000_000, emit(vec![withdraw]));
+        assert_eq!(driver.dispatching.len(), 0);
+        assert_eq!(pending(&ctx), if all { 0 } else { 3 });
+        let expected = if all {
+            vec![(10, 3), (11, 0), (11, 1), (11, 2), (12, 4)]
+        } else {
+            vec![(11, 0), (11, 2), (12, 4)]
+        };
+        let releases = trace.lock().unwrap();
+        assert_eq!(releases.len(), expected.len());
+        for (i, (deadline, seq)) in expected.into_iter().enumerate() {
+            assert_eq!(
+                releases[i],
+                (deadline, seq, Decimal::new(99 * (4 - i as i64), 2))
+            );
+        }
+        drop(releases);
+        driver.reserve(
+            &ctx,
+            12_000_000,
+            emit(vec![BufferedStrategyCommand::CancelAllOwnedOrders]),
+        );
+        assert_eq!(pending(&ctx), 0);
+        assert_eq!(trace.lock().unwrap().len(), 5);
+        assert_eq!(ctx.risk_gate.status().open_orders_count, 0);
+        assert!(ctx.risk_gate.status().total_open_notional.is_zero());
+        assert!(driver.owned_submits.is_empty());
+    }
+}
+
+#[test]
+fn deferred_withdrawal_filters_the_due_tail_without_freeing_slots_twice() {
+    let (btc, eth) = (InstrumentId::from(BTC), InstrumentId::from(ETH));
+    let (mut bridge, driver) = setup(DispatchDelays::default(), vec![]);
+    let ctx = bridge.driver_context();
+    price(&ctx, btc);
+    let mut driver = driver.borrow_mut();
+    driver.reserve(
+        &ctx,
+        10,
+        emit(vec![
+            single(btc, 0),
+            buy(BTC, "FIRST"),
+            buy_for("PEER-002", BTC, "PEER"),
+            single(btc, 1),
+        ]),
+    );
+    let first = driver.reservation_batch;
+    driver.reserve(&ctx, 11, emit(vec![buy(BTC, "SECOND"), single(btc, 2)]));
+    driver.dispatching = driver.due(&ctx, btc, 13, 12, None).into_iter();
+    assert_eq!(pending(&ctx), 0);
+    assert!(driver.owned_submits.is_empty());
+    assert!(!driver.withdraw_submits(&ctx, Some(eth), None));
+    assert!(driver.withdraw_submits(&ctx, None, Some(first)));
+    assert!(!driver.withdraw_submits(&ctx, None, Some(first)));
+    assert_eq!(ctx.risk_gate.status().open_orders_count, 2);
+    let tail = |driver: &ReplayDriver| {
+        driver
+            .dispatching
+            .as_slice()
+            .iter()
+            .map(|(cmd, now)| (cmd.sequence, *now))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(tail(&driver), [(0, 13), (2, 13), (3, 13), (4, 13), (5, 13)]);
+    // due() already returned every slot. With no native order, withdrawing
+    // SECOND at capacity must neither schedule a cancel nor free another slot.
+    driver.reserve(&ctx, 13, emit((0..4096).map(|i| single(eth, i)).collect()));
+    driver.reserve(&ctx, 13, emit(vec![cancel(btc)]));
+    assert_eq!(tail(&driver), [(0, 13), (2, 13), (3, 13), (5, 13)]);
+    assert_eq!(ctx.risk_gate.status().open_orders_count, 1);
+    assert_eq!(pending(&ctx), 4096);
+    assert_eq!(driver.pending_total, 4096);
+    driver.reserve(&ctx, 13, emit(vec![single(eth, 4096)]));
+    assert_overflow(&driver, &ctx);
+    assert_eq!(driver.dispatching.len(), 0);
 }
 
 #[test]
