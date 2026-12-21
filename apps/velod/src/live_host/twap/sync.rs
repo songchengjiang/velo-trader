@@ -1324,10 +1324,15 @@ impl LiveNodeContext {
                 .record(pending.hold.recovery_audit(id, "recovered"));
             book.local_ids.insert(id);
             if pending.cancel_on_ack {
-                // Keep the original bounds and pre-submit IDs for the final
-                // check. The unsent hold has no history or slices to clone.
+                let pending = Rc::new(pending);
+                let state = if book.pending_sweeps.contains(&(cid, id)) {
+                    RecoveryCancel::Attempted
+                } else {
+                    RecoveryCancel::Queued(pending.clone())
+                };
+                book.pending_sweeps.clear();
                 book.live.insert(id, pending.hold.clone());
-                book.recovery_cancels.insert(id);
+                book.recovery_cancels.insert(id, state);
                 cancel = Some((id, pending));
             } else {
                 book.live.insert(id, pending.hold);
@@ -1396,7 +1401,7 @@ impl LiveNodeContext {
         // Only consuming the original pending attempt can schedule a send.
         // A terminal in this same commit has already retired the intent.
         if let Some((id, pending)) = cancel
-            && book.recovery_cancels.contains(&id)
+            && book.recovery_cancels.contains_key(&id)
         {
             drop(book);
             self.execution

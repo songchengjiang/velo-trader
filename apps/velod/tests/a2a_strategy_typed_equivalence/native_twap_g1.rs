@@ -4699,4 +4699,278 @@ mod late_cancel {
             Ok(())
         });
     }
+
+    fn check_wire(wire: &Wire, state: &MockLiveState, ids: &[u64]) {
+        let actions = wire.actions.lock().unwrap();
+        assert_eq!(state.native_twap.lock().unwrap().cancels, ids.len());
+        assert_eq!(
+            *actions,
+            ids.iter()
+                .map(|id| json!({"type":"twapCancel","a":0,"t":id}))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    async fn confirm_swept(ctx: &LiveNodeContext, state: &MockLiveState, wire: &Wire) {
+        check_wire(wire, state, &[42]);
+        for step in 1..=2 {
+            recover_when_stable(ctx).await.unwrap();
+            // Wait for a decision by the queued task, including when no
+            // second request should reach the socket.
+            check_audit(ctx, "recovery_cancel_already_attempted").await;
+            check_wire(wire, state, &[42]);
+            halted(ctx);
+            let risk = ctx.risk_gate().status();
+            assert_eq!(risk.open_orders_count, 1);
+            assert_eq!(risk.total_open_notional, Decimal::from(103));
+            assert_eq!(ctx.recovery_status().native_unconfirmed_count, 1);
+            println!("L9 RECOVERY {step} wire={:?}", wire.actions.lock().unwrap());
+        }
+        state.native_twap.lock().unwrap().rows = Some(vec![]);
+        recover_when_stable(ctx).await.unwrap();
+        assert_eq!(ctx.risk_gate().status().open_orders_count, 1);
+        assert_eq!(ctx.recovery_status().native_unconfirmed_count, 1);
+        end_parent(state, "0");
+        recover_when_stable(ctx).await.unwrap();
+        assert_eq!(ctx.risk_gate().status().open_orders_count, 0);
+        assert_eq!(ctx.recovery_status().native_unconfirmed_count, 0);
+        check_wire(wire, state, &[42]);
+        halted(ctx);
+    }
+
+    fn l9_visible_case(receipt: Receipt, scoped: bool) {
+        with_host(
+            &TempDir::new().unwrap(),
+            receipt,
+            async move |ctx, state, wire| {
+                unknown(&ctx, &state, false).await;
+                let scope = scoped.then(|| ctx.resolve_instrument("BTC").unwrap().id());
+                state.native_twap.lock().unwrap().rows = Some(vec![(42, "activated")]);
+                let report = ctx
+                    .nuke_manager()
+                    .execute_nuke(!scoped, true, scope)
+                    .await
+                    .unwrap();
+                halted(&ctx);
+                assert_eq!(report.canceled_orders.len(), 1);
+                let order = &report.canceled_orders[0];
+                assert_eq!(order.venue_order_id.as_deref(), Some("twap:42"));
+                assert_eq!(order.status, "unconfirmed");
+                assert!(
+                    report
+                        .failure_reasons
+                        .iter()
+                        .any(|r| r.contains("TWAP submission"))
+                );
+                match receipt {
+                    Receipt::Rejected => assert!(
+                        order
+                            .message
+                            .as_deref()
+                            .unwrap()
+                            .contains("twap_cancel_rejected")
+                    ),
+                    Receipt::Missing => assert!(
+                        order
+                            .message
+                            .as_deref()
+                            .unwrap()
+                            .contains("twap_cancel_outcome_unknown")
+                    ),
+                    Receipt::Ack => assert!(order.message.is_none()),
+                    Receipt::Delayed => unreachable!(),
+                }
+                println!(
+                    "L9 FIRST scoped={scoped} reason={:?} wire={:?}",
+                    order.message,
+                    wire.actions.lock().unwrap()
+                );
+                confirm_swept(&ctx, &state, &wire).await;
+                Ok(())
+            },
+        );
+    }
+
+    #[test]
+    fn l9_visible_rejected() {
+        l9_visible_case(Receipt::Rejected, false);
+    }
+
+    #[test]
+    fn l9_visible_ack_scoped() {
+        l9_visible_case(Receipt::Ack, true);
+    }
+
+    #[test]
+    fn l9_visible_missing() {
+        l9_visible_case(Receipt::Missing, false);
+    }
+
+    // A second ID enters the submit window with a matching side while the
+    // queued send is behind a real account read. Later rows switch it back.
+    fn l9_changed_other(revert: bool) {
+        with_host(
+            &TempDir::new().unwrap(),
+            Receipt::Ack,
+            async move |ctx, state, wire| {
+                unknown(&ctx, &state, true).await;
+                recover_when_stable(&ctx).await.unwrap();
+                {
+                    let mut p = state.native_twap.lock().unwrap();
+                    p.rows = Some(vec![(42, "activated"), (43, "activated")]);
+                    p.sides.insert(43, "A");
+                }
+                ctx.reconcile_account_recovery().await.unwrap();
+                let stage = during_account_read(&ctx, &state, async {
+                    check_wire(&wire, &state, &[]);
+                    state.native_twap.lock().unwrap().sides.clear();
+                    query_account_twaps(&ctx).await;
+                    if revert {
+                        state.native_twap.lock().unwrap().sides.insert(43, "A");
+                        query_account_twaps(&ctx).await;
+                    }
+                    state.native_twap.lock().unwrap().rows = Some(vec![(42, "activated")]);
+                    query_account_twaps(&ctx).await;
+                    check_wire(&wire, &state, &[]);
+                })
+                .await;
+                assert!(stage.unwrap_err().contains("TWAP progress changed"));
+                check_audit(&ctx, "recovery_cancel_withheld").await;
+                for _ in 0..2 {
+                    let recheck = ctx.reconcile_account_recovery().await;
+                    println!(
+                        "L9 CHANGED_OTHER revert={revert} reread={recheck:?} wire={:?}",
+                        wire.actions.lock().unwrap()
+                    );
+                    if revert {
+                        recheck.unwrap();
+                    } else {
+                        assert!(recheck.unwrap_err().contains("conflict for 43"));
+                    }
+                    halted(&ctx);
+                    check_wire(&wire, &state, &[]);
+                    assert_eq!(ctx.recovery_status().native_unconfirmed_count, 1);
+                    assert_eq!(ctx.risk_gate().status().open_orders_count, 2);
+                }
+                Ok(())
+            },
+        );
+    }
+
+    #[test]
+    fn l9_second_candidate_disputed() {
+        l9_changed_other(false);
+    }
+
+    #[test]
+    fn l9_second_candidate_reverted() {
+        l9_changed_other(true);
+    }
+
+    #[test]
+    fn sweep_of_other_plan_leaves_local_cancel_and_later_nuke_independent() {
+        with_host(
+            &TempDir::new().unwrap(),
+            Receipt::Ack,
+            async |ctx, state, wire| {
+                unknown(&ctx, &state, false).await;
+                {
+                    let mut p = state.native_twap.lock().unwrap();
+                    p.sides.insert(43, "A");
+                    p.rows = Some(vec![(43, "activated")]);
+                    p.rows_after_cancel = Some(vec![(43, "terminated")]);
+                }
+                ctx.nuke_manager()
+                    .execute_nuke(true, true, None)
+                    .await
+                    .unwrap();
+                check_wire(&wire, &state, &[43]);
+                halted(&ctx);
+                state.native_twap.lock().unwrap().rows =
+                    Some(vec![(42, "activated"), (43, "terminated")]);
+                recover_when_stable(&ctx).await.unwrap();
+                check_audit(&ctx, "recovery_cancel_acknowledged").await;
+                recover_when_stable(&ctx).await.unwrap();
+                check_wire(&wire, &state, &[43, 42]);
+                assert_eq!(ctx.recovery_status().native_unconfirmed_count, 1);
+                assert_eq!(ctx.risk_gate().status().open_orders_count, 1);
+                halted(&ctx);
+
+                // An explicit new nuke can still cancel 42 after the recovery ACK.
+                state.native_twap.lock().unwrap().terminate_on_cancel = true;
+                ctx.nuke_manager()
+                    .execute_nuke(true, true, None)
+                    .await
+                    .unwrap();
+                check_wire(&wire, &state, &[43, 42, 42]);
+                recover_when_stable(&ctx).await.unwrap();
+                assert_eq!(ctx.recovery_status().native_unconfirmed_count, 0);
+                assert_eq!(ctx.risk_gate().status().open_orders_count, 0);
+                halted(&ctx);
+                Ok(())
+            },
+        );
+    }
+
+    #[test]
+    fn sweep_before_submit_timeout_covers_the_later_binding() {
+        with_host(
+            &TempDir::new().unwrap(),
+            Receipt::Ack,
+            async |ctx, state, wire| {
+                ready(&ctx).await;
+                let cmd = Command::parse_repl(BUY).unwrap();
+                tokio::join!(
+                    async {
+                        let err = ctx.execute_manual_command(&cmd, None).await.unwrap_err();
+                        assert_eq!(err.code, "twap_order_outcome_unknown");
+                        check_wire(&wire, &state, &[42]);
+                    },
+                    async {
+                        timeout(Duration::from_secs(5), async {
+                            while state.native_twap.lock().unwrap().submits == 0 {
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            }
+                        })
+                        .await
+                        .unwrap();
+                        ctx.nuke_manager()
+                            .execute_nuke(true, true, None)
+                            .await
+                            .unwrap();
+                    }
+                );
+                confirm_swept(&ctx, &state, &wire).await;
+                Ok(())
+            },
+        );
+    }
+
+    #[test]
+    fn sweep_can_overtake_a_queued_recovery_cancel() {
+        with_host(
+            &TempDir::new().unwrap(),
+            Receipt::Ack,
+            async |ctx, state, wire| {
+                unknown(&ctx, &state, true).await;
+                recover_when_stable(&ctx).await.unwrap();
+                state.native_twap.lock().unwrap().rows = Some(vec![(42, "activated")]);
+                ctx.reconcile_account_recovery().await.unwrap();
+                // Hold the next account read while a second nuke reaches 42.
+                // That sweep must go out even with the recovery send queued.
+                let stage = during_account_read(&ctx, &state, async {
+                    check_wire(&wire, &state, &[]);
+                    ctx.nuke_manager()
+                        .execute_nuke(true, true, None)
+                        .await
+                        .unwrap();
+                    check_wire(&wire, &state, &[42]);
+                })
+                .await;
+                println!("L9 sweep during account read: {stage:?}");
+                confirm_swept(&ctx, &state, &wire).await;
+                Ok(())
+            },
+        );
+    }
 }

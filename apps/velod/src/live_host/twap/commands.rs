@@ -300,6 +300,34 @@ impl LiveNodeContext {
         self.execution.twaps.borrow_mut().mark_for_cancel(scope)
     }
 
+    // Record the attempt before waiting for its receipt. The book is scoped
+    // to one execution account. Only the recovery path consumes this evidence;
+    // a manual cancel or a new emergency sweep is always independent.
+    pub(crate) fn record_twap_sweep_attempt(&self, row: &VenueTwap, instrument: InstrumentId) {
+        let mut book = self.execution.twaps.borrow_mut();
+        if let Some(pending) = &book.pending
+            && pending.cancel_on_ack
+            && pending.hold.order.instrument_id == instrument
+            // The submission can still be waiting for its ACK. Recovery
+            // will independently enforce the final upper bound at binding.
+            && pending.candidate(row, pending.unknown_ms.unwrap_or(u64::MAX))
+        {
+            let cid = pending.hold.order.client_order_id;
+            book.pending_sweeps.insert((cid, row.twap_id));
+        }
+        // A later explicit sweep can reach the same plan while an older
+        // recovery task is still waiting to cross the account lock.
+        if book
+            .live
+            .get(&row.twap_id)
+            .is_some_and(|hold| hold.order.instrument_id == instrument && hold.matches(row))
+            && let Some(state @ RecoveryCancel::Queued(_)) =
+                book.recovery_cancels.get_mut(&row.twap_id)
+        {
+            *state = RecoveryCancel::Attempted;
+        }
+    }
+
     fn require_live_twap(&self) -> Result<(), CommandError> {
         if !self.venue.live_execution_enabled || self.venue.adapter.is_none() {
             return Err(CommandError::new(
@@ -775,11 +803,14 @@ impl LiveNodeContext {
         id: u64,
         pending: &PendingTwap,
     ) -> &'static str {
-        let instrument = {
+        let (instrument, adapter) = {
             let _guard = self.execution.reconcile_lock.lock().await;
-            let book = self.execution.twaps.borrow();
-            if !book.recovery_cancels.contains(&id) {
-                return "recovery_cancel_retired";
+            let mut book = self.execution.twaps.borrow_mut();
+            match book.recovery_cancels.get_mut(&id) {
+                None => return "recovery_cancel_retired",
+                Some(RecoveryCancel::Withheld) => return "recovery_cancel_withheld",
+                Some(RecoveryCancel::Attempted) => return "recovery_cancel_already_attempted",
+                Some(state @ RecoveryCancel::Queued(_)) => *state = RecoveryCancel::Withheld,
             }
             let (Some(hold), Some(until)) = (book.live.get(&id), pending.unknown_ms) else {
                 return "recovery_cancel_withheld";
@@ -800,23 +831,34 @@ impl LiveNodeContext {
             {
                 return "recovery_cancel_withheld";
             }
-            self.node
+            let Some(inst) = self
+                .node
                 .cache
                 .borrow()
                 .instrument(&hold.order.instrument_id)
                 .filter(|inst| inst.raw_symbol().as_str() == hold.coin)
                 .cloned()
-        };
-        let (Some(inst), Some(adapter)) = (instrument, &self.venue.adapter) else {
-            return "recovery_cancel_unavailable";
+            else {
+                return "recovery_cancel_unavailable";
+            };
+            let Some(adapter) = &self.venue.adapter else {
+                return "recovery_cancel_unavailable";
+            };
+            book.recovery_cancels.insert(id, RecoveryCancel::Attempted);
+            (inst, adapter)
         };
         let result = tokio::time::timeout(
             crate::live_host::VENUE_QUERY_TIMEOUT,
-            adapter.cancel_twap(&inst, id),
+            adapter.cancel_twap(&instrument, id),
         )
         .await;
         // Late ACKs cannot recreate a retired hold or certify a cancellation.
-        if self.execution.twaps.borrow().recovery_cancels.contains(&id)
+        if self
+            .execution
+            .twaps
+            .borrow()
+            .recovery_cancels
+            .contains_key(&id)
             && !self.is_nuke_in_progress()
         {
             self.request_twap_sync();

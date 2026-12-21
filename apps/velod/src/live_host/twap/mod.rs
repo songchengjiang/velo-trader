@@ -6,6 +6,7 @@ use std::{
         Bound::{Excluded, Unbounded},
         RangeInclusive,
     },
+    rc::Rc,
     time::Duration,
 };
 
@@ -63,7 +64,9 @@ pub(super) struct TwapBook {
     live: HashMap<u64, TwapHold>,
     // This session's unknown submissions claimed after an emergency sweep.
     // A cancel receipt cannot retire them. Only a committed terminal can.
-    recovery_cancels: HashSet<u64>,
+    recovery_cancels: HashMap<u64, RecoveryCancel>,
+    // Actual sweep targets of the one serialized, not-yet-bound attempt.
+    pending_sweeps: HashSet<(ClientOrderId, u64)>,
     // A terminal observation alone cannot retire a reservation.
     terminal: HashSet<u64>,
     // Keep provenance after a hold is retired. Later local submissions
@@ -367,6 +370,14 @@ impl TwapHold {
     }
 }
 
+// Only a queued send needs the original dispatch window and pre-submit IDs.
+// Every state continues to count as unconfirmed until terminal commit.
+enum RecoveryCancel {
+    Queued(Rc<PendingTwap>),
+    Withheld,
+    Attempted,
+}
+
 struct PendingTwap {
     hold: TwapHold,
     before: HashSet<u64>,
@@ -546,6 +557,18 @@ impl TwapBook {
             {
                 self.observation += 1;
             }
+            // A queued cancel is still deciding ownership. Inspect the row
+            // before rejecting a changed identity: the old external plan
+            // can be restored later, but this send cannot be reauthorized.
+            for (&id, state) in &mut self.recovery_cancels {
+                if let RecoveryCancel::Queued(pending) = state
+                    && id != row.twap_id
+                    && let Some(until) = pending.unknown_ms
+                    && pending.candidate(row, until)
+                {
+                    *state = RecoveryCancel::Withheld;
+                }
+            }
             // An ACK binds the local reservation before the venue supplies
             // its first timestamp. Never seed progress with a different plan.
             if self.live.get(&row.twap_id).is_some_and(|h| !h.matches(row)) {
@@ -641,6 +664,9 @@ impl TwapBook {
         if let Some(pending) = &mut self.pending
             && scope.is_none_or(|id| id == pending.hold.order.instrument_id)
         {
+            if !pending.cancel_on_ack {
+                self.pending_sweeps.clear();
+            }
             pending.cancel_on_ack = true;
             return true;
         }
