@@ -1099,6 +1099,145 @@ mod account_burst {
         }
     }
 
+    #[test]
+    fn verified_reset_cash_after_a_second_midnight_needs_manual_resume() {
+        let _lock = LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rt = Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        LocalSet::new().block_on(&rt, async {
+            for (flow, fee, early) in [
+                (true, 1, false),
+                (true, 0, false),
+                (false, 0, false),
+                (false, 1, false),
+                (false, 1, true),
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let exchange = Arc::new(Exchange::default());
+                exchange.http_equity.store(100, Ordering::SeqCst);
+                let (host, _feed) = fixture(
+                    AuditLog::open(dir.path().join("audit.jsonl")).unwrap(),
+                    Case::Matching,
+                    exchange.clone(),
+                )
+                .await;
+                host.run_hosted(move |ctx| async move {
+                    ctx.wait_until_running(WAIT).await?;
+                    until(|| ctx.require_current_account().is_ok()).await;
+                    check_reset_boundary(&ctx, &exchange, flow, fee, early);
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            }
+        });
+    }
+
+    fn check_reset_boundary(
+        ctx: &LiveNodeContext,
+        exchange: &Exchange,
+        flow: bool,
+        fee: u32,
+        early: bool,
+    ) {
+        const MS: u64 = 1_000_000;
+        const DAY: u64 = 86_400_000 * MS;
+        let t = (get_atomic_clock_realtime().get_time_ns().as_u64() / DAY + 1) * DAY;
+        let risk = ctx.risk_gate();
+        risk.configure(
+            RiskLimitUpdate {
+                max_daily_loss: Some(10.into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let id = order(false).instrument_id;
+        risk.on_mark(id, 50_000.into(), t - 60 * MS);
+        let pair = |at: u64, commission, second| {
+            [
+                pending_trade(ctx, at.into(), commission, OrderSide::Buy, 50_000., second),
+                pending_trade(
+                    ctx,
+                    (at + MS).into(),
+                    commission,
+                    OrderSide::Sell,
+                    51_000.,
+                    second,
+                ),
+            ]
+        };
+        let first = pair(t - 40 * MS, if flow { 1 } else { fee }, false);
+        let second = flow.then(|| pair(t + DAY + MS, fee, true));
+        let image = |at, e| {
+            exchange.http_equity.store(e, Ordering::SeqCst);
+            risk.set_reconcile_blocking(true);
+            commit_after_midnight(ctx, at, "50000");
+            risk.sync_to_risk_engine(&ctx.node.risk_engine);
+        };
+        image(t, if flow { 99 } else { 100 });
+        risk.reset_drawdown_watermarks().unwrap();
+        for leg in &first {
+            ctx.node.exec_engine.borrow_mut().process(leg);
+        }
+        image(t + DAY - 3 * MS, 97);
+        check_openings(ctx, Some("recovery_in_progress"));
+        if early {
+            image(t + DAY - MS, 99);
+        }
+        if let Some(next) = second {
+            for leg in &next {
+                ctx.node.exec_engine.borrow_mut().process(leg);
+            }
+        }
+        let balance = if flow { 100 - 2 * fee } else { 101 - 2 * fee };
+        let halt = (!early).then_some("risk_breach_halted");
+        for ms in [3, 4] {
+            image(t + DAY + ms * MS, balance);
+            let st = risk.status();
+            assert_eq!(st.current_equity, Some(balance.into()));
+            assert!(!st.recovering);
+            assert_eq!(
+                st.halt_reason.is_some_and(|m| m.contains("reset cash")),
+                !early
+            );
+            check_openings(ctx, halt);
+        }
+        let drop = if fee == 1 { 9 } else { 10 };
+        risk.on_mark(
+            id,
+            Decimal::from(50_000u32 - 1_000 * drop),
+            t + DAY + 5 * MS,
+        );
+        risk.sync_to_risk_engine(&ctx.node.risk_engine);
+        assert_eq!(risk.status().current_equity, Some((balance - drop).into()));
+        check_openings(ctx, halt);
+        let mut exit = order(true);
+        exit.client_order_id = ClientOrderId::from("EXIT-1");
+        risk.admit(std::slice::from_ref(&exit)).unwrap();
+        risk.release(&exit.client_order_id);
+        let handle = ctx
+            .venue
+            .adapter
+            .as_ref()
+            .unwrap()
+            .execution_handle()
+            .unwrap();
+        assert!(handle.gates.acquire_order_guard(false).is_ok());
+        if !early {
+            risk.reset_drawdown_watermarks().unwrap();
+            check_openings(ctx, halt);
+            risk.set_paused(false, Some(&ctx.node.risk_engine)).unwrap();
+            check_openings(ctx, None);
+        }
+        assert_eq!(exchange.buys.load(Ordering::SeqCst), 0);
+    }
+
     async fn fill_at_snapshot_gap(
         ctx: LiveNodeContext,
         exchange: Arc<Exchange>,

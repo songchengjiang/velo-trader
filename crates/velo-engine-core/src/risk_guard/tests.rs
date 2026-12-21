@@ -4062,6 +4062,198 @@ mod close_limits {
     }
 
     #[test]
+    fn reset_cash_crossing_midnight_needs_a_verified_balance_and_operator_receipt() {
+        for (account, strategy) in [(Some(11), None), (None, Some(11)), (Some(11), Some(11))] {
+            for covered in [false, true] {
+                for fee in [0, 1] {
+                    let mut s = Session::new(account, strategy);
+                    let old = s.pair(OTHER, "101.00");
+                    let next = s.pair(SID, "101.00");
+                    let queued = s.order("QUEUED", SID);
+                    let epoch = s.gate.dispatch_epoch();
+                    let initial = if covered { 990 } else { 991 };
+                    s.verify(DAY_NS, initial);
+                    s.gate.reset_drawdown_watermarks().unwrap();
+                    let stale = s.gate.resume_epoch().unwrap();
+                    s.replay_pair(&old, DAY_NS - 2 * MS, 1);
+                    let midnight = 2 * DAY_NS;
+                    s.verify(midnight, 988);
+                    s.gate.on_equity_update(990.into());
+                    s.verify(midnight + MS, 988);
+                    assert_eq!(s.recovery_flags(), (false, true));
+                    assert_eq!(s.gate.status().current_equity, Some(initial.into()));
+                    assert_eq!(
+                        s.gate.reset_drawdown_watermarks().unwrap_err().code,
+                        "recovery_in_progress"
+                    );
+                    assert_eq!(
+                        s.gate.set_paused(false, None).unwrap_err().code,
+                        "recovery_in_progress"
+                    );
+                    assert_eq!(
+                        opening_result(&s.gate).as_deref(),
+                        Some("recovery_in_progress")
+                    );
+                    s.replay_pair(&next, midnight + 2 * MS, fee);
+                    let balance = 991 - 2 * fee;
+                    for ms in [4, 5] {
+                        s.verify(midnight + ms * MS, balance);
+                        assert_eq!(s.recovery_flags(), (false, false));
+                        let st = s.gate.status();
+                        assert!(!st.recovering && st.paused);
+                        assert!(!s.gate.inner.lock().unwrap().ledger.pending_reset());
+                        assert_eq!(st.current_equity, Some(balance.into()));
+                        assert!(st.halt_reason.unwrap().contains("reset cash"));
+                        for sid in [SID, OTHER] {
+                            assert_eq!(
+                                opening_for(&s.gate, BTC, sid).as_deref(),
+                                Some("risk_breach_halted")
+                            );
+                        }
+                    }
+                    assert!(s.gate.prepare_resume(stale).is_err());
+                    s.mark(90, midnight + 6 * MS);
+                    assert_eq!(s.gate.status().current_equity, Some((balance - 1).into()));
+                    if covered {
+                        edit(&s.gate, None, 100);
+                        s.gate.reset_drawdown_watermarks().unwrap();
+                    }
+                    s.gate.set_strategy_paused(OTHER, true).unwrap();
+                    let mut pending = s
+                        .gate
+                        .prepare_resume(s.gate.resume_epoch().unwrap())
+                        .unwrap();
+                    pending.commit().unwrap();
+                    pending.publish().unwrap();
+                    assert!(pending.finish_if_ready(false).is_err());
+                    assert_eq!(
+                        opening_result(&s.gate).as_deref(),
+                        Some("risk_breach_halted")
+                    );
+                    s.gate.set_paused(false, None).unwrap();
+                    assert_eq!(opening_result(&s.gate), None);
+                    assert_eq!(
+                        opening_for(&s.gate, BTC, OTHER).as_deref(),
+                        Some("strategy_halted")
+                    );
+                    assert!(!s.gate.can_dispatch(&queued.client_order_id, epoch));
+                }
+            }
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn rejection_and_inferred_exit_do_not_replace_an_unacknowledged_daily_loss() {
+        for cause in ["reject", "cache", "snapshot"] {
+            for action in ["clear", "all", "resume"] {
+                for success in [false, true] {
+                    let mut s = Session::new(None, Some(10));
+                    let a = s.order("LATE", SID);
+                    let queued = s.order("QUEUED", SID);
+                    let epoch = s.gate.dispatch_epoch();
+                    if cause == "reject" {
+                        s.gate
+                            .configure(
+                                RiskLimitUpdate {
+                                    strategy: Some(SID.into()),
+                                    max_consecutive_rejections: Some(2),
+                                    ..Default::default()
+                                },
+                                None,
+                            )
+                            .unwrap();
+                        let r = s.order("REJECTED", SID);
+                        s.gate.on_order_rejected(&r.client_order_id);
+                    }
+                    s.mark(90, DAY_NS - 3 * MS);
+                    if cause == "reject" {
+                        s.gate
+                            .configure(
+                                RiskLimitUpdate {
+                                    strategy: Some(SID.into()),
+                                    max_consecutive_rejections: Some(1),
+                                    ..Default::default()
+                                },
+                                None,
+                            )
+                            .unwrap();
+                    } else {
+                        let t = UnixNanos::from(DAY_NS - 2 * MS);
+                        let exit = OrderFilled {
+                            reconciliation: true,
+                            order_side: OrderSide::Sell,
+                            last_px: Price::from("90.00"),
+                            trade_id: TradeId::from("RECOVERY"),
+                            client_order_id: ClientOrderId::from("UNKNOWN"),
+                            ts_event: t,
+                            ts_init: t,
+                            ..s.btc.clone()
+                        };
+                        s.gate.set_reconcile_blocking(true);
+                        assert!(
+                            s.cache
+                                .update_position_from_fill(s.btc.position_id.unwrap(), &exit)
+                                .unwrap()
+                                .is_closed()
+                        );
+                        if cause == "cache" {
+                            s.gate.on_cached_fill(&s.cache, &exit);
+                        }
+                    }
+                    s.verify_at(DAY_NS - MS, 990, 90);
+                    assert_eq!(
+                        s.gate.status().per_strategy[SID].daily_pnl,
+                        Decimal::from(-10)
+                    );
+                    s.verify_at(DAY_NS, 990, 90);
+                    if !success {
+                        let pending = Mutex::new(Some(s.gate.clone()));
+                        s.gate.on_persistence_for_test(move |point| {
+                            if point == "strategy-after"
+                                && let Some(g) = pending.lock().unwrap().take()
+                            {
+                                g.set_reconcile_blocking(true);
+                            }
+                        });
+                    }
+                    let receipt = match action {
+                        "resume" => s.gate.set_strategy_paused(SID, false),
+                        "all" => s
+                            .gate
+                            .clear_at(None, s.gate.resume_epoch_for(None).unwrap()),
+                        _ => s.gate.clear_strategy_limits(SID),
+                    };
+                    assert_eq!(
+                        receipt.err().map(|e| e.code).as_deref(),
+                        (!success).then_some("risk_committed_superseded")
+                    );
+                    assert_eq!(
+                        s.gate.config().per_strategy.contains_key(SID),
+                        action == "resume"
+                    );
+                    for i in [1_i64, 2] {
+                        if i == 2 {
+                            s.fill(&a, 1, true);
+                        }
+                        s.verify_at(DAY_NS + i.unsigned_abs() * MS, 991 - i, 90);
+                        assert_eq!(
+                            opening_result(&s.gate).as_deref(),
+                            (!success).then_some("strategy_halted")
+                        );
+                        assert_eq!(opening_for(&s.gate, BTC, OTHER), None);
+                        assert!(!s.gate.can_dispatch(&queued.client_order_id, epoch));
+                        let inner = s.gate.inner.lock().unwrap();
+                        let old = &inner.ledger.prior_close.as_ref().unwrap().strategies[SID];
+                        assert_eq!(old.pnl, Decimal::from(-9 - i));
+                        assert_eq!(old.max_daily_loss, (!success).then_some(10.into()));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn equal_cash_flows_on_different_days_have_independent_execution_ids() {
         for reset in [true, false] {
             for today_first in [false, true] {
@@ -4182,6 +4374,11 @@ mod close_limits {
                             .on_account_valuation(990.into(), 2 * DAY_NS + 2 * MS, &marks)
                     );
                 }
+                // Cash is verified, but it was still unresolved at the second
+                // midnight. A successful account resume must precede release.
+                s.check(990, true, false);
+                assert!(s.gate.status().halt_reason.unwrap().contains("reset cash"));
+                s.gate.set_paused(false, None).unwrap();
                 s.check(990, false, false);
                 assert_eq!(s.gate.inner.lock().unwrap().ledger.day_utc_index, Some(2));
             }

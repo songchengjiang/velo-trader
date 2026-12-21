@@ -199,7 +199,7 @@ impl VeloRiskGuard {
                     breached_rejections(state.consecutive_rejections, old).is_none()
                 }))
         {
-            loss_days.remove(sid);
+            // A new display reason does not acknowledge a daily loss.
             format!("Strategy {sid} reached {max} consecutive order rejections")
         } else {
             return false;
@@ -358,7 +358,7 @@ impl VeloRiskGuard {
         let reason = format!("Strategy {sid} PnL cannot be verified after recovery");
         // The caller compares ownership proofs before replacing the old
         // projection. A repeated read of the same image has no lost owner.
-        inner.ledger.strategy_loss_days.remove(sid.as_str());
+        // Losing ownership proof cannot invalidate an already proven loss.
         self.latch_strategy_breach(sid.as_str(), state, reason);
         inner.bump_strategy_halt(sid.as_str());
         inner.sync_strategy_gate(sid.as_str());

@@ -473,10 +473,34 @@ impl VeloRiskGuard {
         event_ms: u64,
     ) -> bool {
         let view = &mut inner.ledger;
+        // A balance predating a projected execution cannot settle the reset,
+        // even if the cash amounts happen to be equal.
+        if event_ms < view.last_valuation_ms {
+            return false;
+        }
+        let crossed_midnight = view
+            .day_utc_index
+            .is_some_and(|day| event_ms / 1000 / SECS_PER_DAY > day);
         if let Some(missing) = cash.and_then(|cash| view.settle_reset(cash)) {
             if !missing.is_zero() {
                 view.adjust_start(missing);
                 self.checkpoint_changed(inner);
+            }
+            if crossed_midnight {
+                // The verified balance can end recovery, but it cannot prove
+                // a daily split. Close both gates before publishing the image.
+                const REVIEW: &str = "Unverified reset cash crossed a UTC day boundary. Verify equity and explicitly resume trading.";
+                if let Some(breach) = &mut inner.breach {
+                    // Preserve the existing breach and its acknowledgement scope.
+                    breach.message.push(' ');
+                    breach.message.push_str(REVIEW);
+                    self.audit_breach(breach, None);
+                    inner.invalidate_openings();
+                } else {
+                    self.latch_account_loss(inner, None, REVIEW.to_owned());
+                }
+                self.checkpoint_changed(inner);
+                self.publish_change();
             }
             return true;
         }
