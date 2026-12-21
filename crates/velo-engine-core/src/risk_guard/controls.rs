@@ -907,6 +907,9 @@ impl VeloRiskGuard {
             {
                 close.clear_limits(strategy);
             }
+            if resume_strategy.is_none() {
+                inner.clear_unconfigured_losses(strategy);
+            }
         } else {
             self.sync_checkpoint()?;
         }

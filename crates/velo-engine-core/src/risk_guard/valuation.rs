@@ -193,7 +193,7 @@ impl VeloRiskGuard {
     // supersede the cash projection without covering this earlier basis.
     pub(super) fn amend_close(&self, inner: &mut GateInner, ts: u64, pnl: Decimal) -> bool {
         let view = &mut inner.ledger;
-        let Some(close) = view.prior_close.as_ref() else {
+        let Some(close) = view.prior_close.as_mut() else {
             return false;
         };
         let Some(start) = &mut view.day_start_equity else {
@@ -202,9 +202,12 @@ impl VeloRiskGuard {
         if pnl.is_zero() || ts < close.account_sample_ms {
             return false;
         }
+        // Apply the same proven cash adjustment to both bases without
+        // importing today's pre-reset price movement into yesterday.
+        close.end += pnl;
         *start += pnl;
         view.peak_equity = Some(view.peak_equity.unwrap_or(*start).max(*start));
-        let loss = close.start.map(|previous| previous - *start);
+        let loss = close.start.map(|previous| previous - close.end);
         let halted = if let (Some(loss), Some(limit)) = (loss, close.max_daily_loss)
             && loss >= limit
         {

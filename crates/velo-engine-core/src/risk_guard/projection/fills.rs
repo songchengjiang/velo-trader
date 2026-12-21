@@ -220,7 +220,7 @@ impl VeloRiskGuard {
         if let Some(order) = &order {
             self.record_decision(&mut inner, cid, false);
             if let Some(value) = value
-                && !inner.strategy_state.is_empty()
+                && (!value.closing_pnl.is_zero() || !inner.strategy_state.is_empty())
                 && order.strategy_id() == fill.strategy_id
                 && !order.init_event().reconciliation
             {

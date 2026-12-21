@@ -3140,6 +3140,23 @@ mod close_limits {
         }
 
         fn fill(&mut self, order: &ProposedRiskOrder, fee: i64, cached: bool) -> OrderFilled {
+            self.execute(order, fee, cached, None)
+        }
+
+        fn execute(
+            &mut self,
+            order: &ProposedRiskOrder,
+            fee: i64,
+            cached: bool,
+            previous: Option<&OrderFilled>,
+        ) -> OrderFilled {
+            let (position, ts) = match previous {
+                Some(f) => (f.position_id.unwrap(), DAY_NS - MS / 2),
+                None => (
+                    PositionId::from(order.client_order_id.as_str()),
+                    DAY_NS - MS,
+                ),
+            };
             let fill = cache_trade(
                 &mut self.cache,
                 &self.eth,
@@ -3149,12 +3166,19 @@ mod close_limits {
                     Quantity::from("1.0000"),
                     Some(Money::new(fee as f64, Currency::USDC())),
                 ),
-                UnixNanos::from(DAY_NS - MS),
-                PositionId::from(order.client_order_id.as_str()),
+                UnixNanos::from(ts),
+                position,
             );
-            self.cache
-                .add_position(&Position::new(&self.eth, fill.clone()), OmsType::Netting)
-                .unwrap();
+            if let Some(first) = previous {
+                assert_ne!(fill.trade_id, first.trade_id);
+                self.cache
+                    .update_position_from_fill(position, &fill)
+                    .unwrap();
+            } else {
+                self.cache
+                    .add_position(&Position::new(&self.eth, fill.clone()), OmsType::Netting)
+                    .unwrap();
+            }
             if cached {
                 self.gate.set_reconcile_blocking(true);
                 self.gate.on_cached_fill(&self.cache, &fill);
@@ -3165,10 +3189,14 @@ mod close_limits {
         }
 
         fn verify(&self, ns: u64, equity: i64) {
+            self.verify_at(ns, equity, 91);
+        }
+
+        fn verify_at(&self, ns: u64, equity: i64, price: i64) {
             let t = UnixNanos::from(ns);
             let id = self.btc.instrument_id;
             let marks = [
-                MarkPriceUpdate::new(id, Price::from("91.00"), t, t),
+                MarkPriceUpdate::new(id, Price::new(price as f64, 2), t, t),
                 MarkPriceUpdate::new(self.eth.id(), Price::from("100.00"), t, t),
             ];
             self.gate.set_reconcile_blocking(true);
@@ -3513,6 +3541,305 @@ mod close_limits {
             s.fill(&order, 1, false);
             s.check(990, true, true);
         }
+    }
+
+    #[test]
+    fn resetting_today_does_not_set_yesterdays_closing_balance() {
+        for (old, today) in [(91, 92), (92, 91), (91, 91)] {
+            for reset in [true, false] {
+                for entry in ["mark", "account", "rebuild"] {
+                    for cached in [false, true] {
+                        for fee in [0, 1, 2] {
+                            let mut s = Session::new(Some(10), Some(10));
+                            let order = s.order("ADD", SID);
+                            s.mark(old, DAY_NS - 2 * MS);
+                            let balance = 900 + today;
+                            match entry {
+                                "mark" => s.mark(today, DAY_NS),
+                                "account" => assert!(s.gate.on_account_valuation(
+                                    balance.into(),
+                                    DAY_NS,
+                                    &HashMap::from([(s.btc.instrument_id, today.into())])
+                                )),
+                                _ => s.verify_at(DAY_NS, balance, today),
+                            }
+                            if reset {
+                                let st = s.gate.reset_drawdown_watermarks().unwrap();
+                                assert_eq!(st.peak_equity, Some(balance.into()));
+                                assert_eq!(st.day_start_equity, Some(balance.into()));
+                            }
+                            let fill = s.fill(&order, fee, cached);
+                            let hit = 100 - old + fee >= 10;
+                            for ms in [1, 2] {
+                                s.verify_at(DAY_NS + ms * MS, balance - fee, today);
+                                assert!(!s.gate.on_live_fill(&s.cache, &fill));
+                                let start = if reset { balance } else { 900 + old };
+                                let end = s
+                                    .gate
+                                    .inner
+                                    .lock()
+                                    .unwrap()
+                                    .ledger
+                                    .prior_close
+                                    .as_ref()
+                                    .unwrap()
+                                    .end;
+                                assert_eq!(end, Decimal::from(900 + old - fee));
+                                assert_valuation(
+                                    &s.gate,
+                                    start - fee,
+                                    start - balance,
+                                    today - old,
+                                    hit,
+                                    hit,
+                                );
+                                assert_eq!(
+                                    s.gate.status().peak_equity,
+                                    Some(if reset { balance } else { 1000 }.into())
+                                );
+                                assert_eq!(
+                                    opening_for(&s.gate, BTC, OTHER).as_deref(),
+                                    hit.then_some("risk_breach_halted")
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reset_preserves_the_net_of_cached_executions_at_close() {
+        for (old, price, today, hit) in [(92, 101, 94, true), (91, 99, 90, false)] {
+            let mut s = Session::new(Some(10), Some(10));
+            let a = s.order("FIRST", SID);
+            let b = prop(
+                "CACHED",
+                ETH,
+                Some(SID),
+                OrderSide::Buy,
+                &format!("{price}.00"),
+                "1.0000",
+                false,
+            );
+            s.gate.admit(std::slice::from_ref(&b)).unwrap();
+            let c = s.order("LATE", SID);
+            s.mark(old, DAY_NS - 2 * MS);
+            let first = s.fill(&a, 0, false);
+            // The second execution changes the close by -1 or +1. Published
+            // equity stays frozen until the first verified morning balance.
+            let second = s.execute(&b, 0, true, Some(&first));
+            assert_eq!(s.gate.status().current_equity, Some((900 + old).into()));
+            let close = 900 + old + 100 - price;
+            let morning = close + today - old;
+            s.verify_at(DAY_NS, morning, today);
+            assert_eq!(s.gate.status().day_start_equity, Some(close.into()));
+            s.gate.reset_drawdown_watermarks().unwrap();
+            let last = s.execute(&c, 1, true, Some(&second));
+            for ms in [1, 2] {
+                s.verify_at(DAY_NS + ms * MS, morning - 1, today);
+                assert!(!s.gate.on_live_fill(&s.cache, &last));
+                assert_valuation(&s.gate, morning - 1, 0, today - old, hit, hit);
+                let inner = s.gate.inner.lock().unwrap();
+                assert_eq!(
+                    inner.ledger.prior_close.as_ref().unwrap().end,
+                    Decimal::from(close - 1)
+                );
+            }
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn supersede_clear(gate: &VeloRiskGuard, scope: Option<&str>, attempts: usize) {
+        let pending = Mutex::new(vec![gate.clone(); attempts]);
+        gate.on_persistence_for_test(move |point| {
+            if point == "strategy-after"
+                && let Some(g) = pending.lock().unwrap().pop()
+            {
+                g.set_reconcile_blocking(true);
+                g.set_reconcile_blocking(false);
+            }
+        });
+        let receipt = gate.clear_at(scope, gate.resume_epoch_for(scope).unwrap());
+        assert_eq!(receipt.unwrap_err().code, "risk_committed_superseded");
+        assert!(!gate.config().per_strategy.contains_key(SID));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn removed_policy_still_settles_proven_trades_until_clear_is_acknowledged() {
+        for scope in [Some(SID), None] {
+            for sibling in [false, true] {
+                for cached in [false, true] {
+                    for (old, new, fee) in [(10, 19, 2), (10, 10, 1), (10, 19, 1), (19, 10, 2)] {
+                        for cleared in [false, true] {
+                            let mut s = Session::new(None, Some(old));
+                            if sibling {
+                                edit(&s.gate, Some(OTHER), 30);
+                            }
+                            let a = s.order("FIRST", SID);
+                            let b = s.order("SECOND", SID);
+                            s.mark(92, DAY_NS - 2 * MS);
+                            s.mark(92, DAY_NS);
+                            if cleared {
+                                s.gate
+                                    .clear_at(scope, s.gate.resume_epoch_for(scope).unwrap())
+                                    .unwrap();
+                            } else {
+                                supersede_clear(&s.gate, scope, 1);
+                            }
+                            let first = s.fill(&a, fee, cached);
+                            {
+                                let inner = s.gate.inner.lock().unwrap();
+                                let close = inner.ledger.prior_close.as_ref().unwrap();
+                                assert_eq!(close.end, Decimal::from(992 - fee));
+                                assert_eq!(close.strategies[SID].pnl, Decimal::from(-8 - fee));
+                            }
+                            let immediate =
+                                (!cleared && 8 + fee >= old).then_some("strategy_halted");
+                            if !cached {
+                                assert_eq!(opening_result(&s.gate).as_deref(), immediate);
+                            }
+                            s.verify_at(DAY_NS + MS, 992 - fee, 92);
+                            assert_eq!(opening_result(&s.gate).as_deref(), immediate);
+                            assert_eq!(opening_for(&s.gate, BTC, OTHER), None);
+                            // An unrelated edit must not retire a halt even if
+                            // the strategy still has no configuration entry.
+                            edit(&s.gate, Some(OTHER), 29);
+                            assert_eq!(opening_result(&s.gate).as_deref(), immediate);
+                            edit(&s.gate, Some(SID), new);
+                            assert_eq!(opening_result(&s.gate).as_deref(), immediate);
+                            let second = s.execute(&b, 1, cached, Some(&first));
+                            for ms in [2, 3] {
+                                s.verify_at(DAY_NS + ms * MS, 991 - fee, 92);
+                                assert!(!s.gate.on_live_fill(&s.cache, &second));
+                                s.check(991 - fee, false, !cleared && 9 + fee >= old);
+                                let inner = s.gate.inner.lock().unwrap();
+                                assert_eq!(
+                                    inner.ledger.prior_close.as_ref().unwrap().end,
+                                    Decimal::from(991 - fee)
+                                );
+                                let prior =
+                                    &inner.ledger.prior_close.as_ref().unwrap().strategies[SID];
+                                assert_eq!(prior.pnl, Decimal::from(-9 - fee));
+                                assert_eq!(prior.max_daily_loss, (!cleared).then_some(old.into()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_retried_clear_releases_only_the_acknowledged_strategy_in_the_gap() {
+        #[derive(Debug, Default)]
+        struct Opening(AtomicBool);
+        impl OpeningGate for Opening {
+            fn close(&self) {}
+            fn open(&self) {}
+            fn set_strategy_paused(&self, sid: &str, paused: bool) {
+                if sid == SID {
+                    self.0.store(paused, Ordering::SeqCst);
+                }
+            }
+        }
+        for scope in [Some(SID), None] {
+            let mut s = Session::new(None, Some(10));
+            let opening = Arc::new(Opening::default());
+            s.gate.register_opening_gate(opening.clone());
+            let a = s.order("A", SID);
+            s.mark(91, DAY_NS);
+            supersede_clear(&s.gate, scope, 2);
+            let unsent = s.order("QUEUED", SID);
+            let sibling = s.order("SIBLING", OTHER);
+            let exit = prop(
+                "EXIT",
+                BTC,
+                Some(SID),
+                OrderSide::Sell,
+                "110.00",
+                "1.0000",
+                true,
+            );
+            s.gate.admit(std::slice::from_ref(&exit)).unwrap();
+            let epoch = s.gate.dispatch_epoch();
+            assert!(s.gate.can_dispatch(&unsent.client_order_id, epoch));
+            s.fill(&a, 1, false);
+            assert!(!s.gate.can_dispatch(&unsent.client_order_id, epoch));
+            assert!(s.gate.can_dispatch(&sibling.client_order_id, epoch));
+            assert!(s.gate.can_dispatch(&exit.client_order_id, epoch));
+            assert!(opening.0.load(Ordering::SeqCst));
+            assert_eq!(opening_result(&s.gate).as_deref(), Some("strategy_halted"));
+            let retry = s
+                .gate
+                .clear_at(scope, s.gate.resume_epoch_for(scope).unwrap());
+            assert_eq!(retry.unwrap_err().code, "risk_committed_superseded");
+            s.gate.clear_strategy_limits(OTHER).unwrap();
+            assert!(opening.0.load(Ordering::SeqCst));
+            assert_eq!(opening_result(&s.gate).as_deref(), Some("strategy_halted"));
+            s.gate
+                .clear_at(scope, s.gate.resume_epoch_for(scope).unwrap())
+                .unwrap();
+            assert_eq!(
+                (opening_result(&s.gate), opening.0.load(Ordering::SeqCst)),
+                (None, false)
+            );
+            assert!(!s.gate.can_dispatch(&unsent.client_order_id, epoch));
+            assert!(s.gate.can_dispatch(&sibling.client_order_id, epoch));
+            assert!(s.gate.can_dispatch(&exit.client_order_id, epoch));
+            let fresh = s.order("FRESH", SID);
+            assert!(
+                s.gate
+                    .can_dispatch(&fresh.client_order_id, s.gate.dispatch_epoch())
+            );
+            edit(&s.gate, Some(SID), 10);
+            s.check(990, false, false);
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn retrying_a_strategy_clear_preserves_independent_pauses() {
+        let mut s = Session::new(None, Some(10));
+        let a = s.order("A", SID);
+        s.mark(91, DAY_NS);
+        supersede_clear(&s.gate, Some(SID), 1);
+        s.fill(&a, 1, false);
+        s.gate.set_strategy_paused(OTHER, true).unwrap();
+        s.gate.set_paused(true, None).unwrap();
+        s.gate.clear_strategy_limits(SID).unwrap();
+        assert!(s.gate.is_paused());
+        assert!(opening_result(&s.gate).is_some());
+        s.gate.set_paused(false, None).unwrap();
+        assert_eq!(opening_result(&s.gate), None);
+        assert!(opening_for(&s.gate, BTC, OTHER).is_some());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_strategy_can_resume_an_actual_previous_loss_before_reconfiguration() {
+        let mut s = Session::new(None, Some(10));
+        let a = s.order("A", SID);
+        let b = s.order("B", SID);
+        s.mark(91, DAY_NS);
+        supersede_clear(&s.gate, Some(SID), 1);
+        let unsent = s.order("QUEUED", SID);
+        let epoch = s.gate.dispatch_epoch();
+        let first = s.fill(&a, 1, false);
+        assert_eq!(opening_result(&s.gate).as_deref(), Some("strategy_halted"));
+        s.gate.set_strategy_paused(SID, false).unwrap();
+        assert_eq!(opening_result(&s.gate), None);
+        assert!(!s.gate.can_dispatch(&unsent.client_order_id, epoch));
+        edit(&s.gate, Some(SID), 10);
+        s.execute(&b, 1, false, Some(&first));
+        s.check(989, false, false);
+        let inner = s.gate.inner.lock().unwrap();
+        let old = &inner.ledger.prior_close.as_ref().unwrap().strategies[SID];
+        assert_eq!(old.pnl, Decimal::from(-11));
+        assert_eq!(old.max_daily_loss, None);
     }
 
     #[test]

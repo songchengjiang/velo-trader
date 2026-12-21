@@ -68,6 +68,8 @@ pub fn verified_position_owner(cache: &Cache, p: &Position) -> bool {
 pub(super) struct DayClose {
     pub(super) day: u64,
     pub(super) start: Option<Decimal>,
+    // Today's watermarks can be reset independently of yesterday's result.
+    pub(super) end: Decimal,
     pub(super) account_sample_ms: u64,
     pub(super) prices: HashMap<InstrumentId, Decimal>,
     pub(super) max_daily_loss: Option<Decimal>,
@@ -295,7 +297,7 @@ impl ExposureView {
     pub(super) fn remember_close_before(&mut self, day: u64) {
         if let Some(prev) = self.day_utc_index
             && prev < day
-            && self.current_equity.is_some()
+            && let Some(equity) = self.current_equity
             && self
                 .prior_close
                 .as_ref()
@@ -304,6 +306,9 @@ impl ExposureView {
             self.prior_close = Some(DayClose {
                 day: prev,
                 start: self.day_start_equity,
+                end: self
+                    .recovery_equity
+                    .map_or(equity, |pending| pending.latest),
                 account_sample_ms: self.account_sample_ms,
                 prices: self.position_mark_px.clone(),
                 // The shared day transition captures the limits together
