@@ -2,6 +2,7 @@
 
 use std::{collections::HashMap, time::Duration};
 
+use arc_swap::ArcSwap;
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use nautilus_core::{Params, UnixNanos};
 use parking_lot::RwLock;
@@ -69,15 +70,18 @@ pub struct OrderGateState {
 #[derive(Debug)]
 struct AccountSnapshotGate {
     connection: OrderGate,
-    // Confirmed connection generation and revision of the confirmation.
-    // Revoking and confirming on the same socket must expire old leases.
-    confirmed: RwLock<(u64, u64)>,
+    // Publish both full-width counters with one CAS. MAX is never a live
+    // generation. A revoked revision must not be reused on the same socket.
+    confirmed: ArcSwap<(u64, u64)>,
 }
 
 /// A synchronous readiness edge, with leases that expire permanently when it closes.
 #[derive(Clone, Debug)]
 pub struct OrderGate {
     state: watch::Sender<OrderGateState>,
+    // Updated inside the watch writer, so open/close retain their notification
+    // ordering but account checks never borrow the watch. MAX means closed.
+    ready_generation: Arc<AtomicU64>,
     denial: OrderDenial,
     // Shared by every clone, including guards acquired by the WS writer. Only
     // the opening gate is bound; cancellation and reduction remain available.
@@ -130,6 +134,7 @@ impl OrderGate {
                 generation: 0,
                 ready: false,
             }),
+            ready_generation: Arc::new(AtomicU64::new(u64::MAX)),
             denial,
             snapshot: Arc::default(),
             dms_until: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
@@ -168,7 +173,7 @@ impl OrderGate {
         self.snapshot
             .set(AccountSnapshotGate {
                 connection: connection.clone(),
-                confirmed: RwLock::new((u64::MAX, 0)),
+                confirmed: ArcSwap::from_pointee((u64::MAX, 0)),
             })
             .expect("account connection already bound");
     }
@@ -178,13 +183,48 @@ impl OrderGate {
     }
 
     pub fn confirm_account_snapshot(&self, generation: u64) {
-        if let Some(snapshot) = self.snapshot.get() {
-            let mut confirmed = snapshot.confirmed.write();
-            if confirmed.0 != generation {
-                confirmed.0 = generation;
-                confirmed.1 += 1;
+        if generation == u64::MAX {
+            if let Some(snapshot) = self.snapshot.get() {
+                // Even a repeated revocation fences a confirmation in flight.
+                snapshot
+                    .confirmed
+                    .rcu(|old| (u64::MAX, old.1.saturating_add(1)));
             }
+        } else {
+            self.confirm_snapshot_if(generation, || true);
         }
+    }
+
+    pub(crate) fn confirm_snapshot_if(
+        &self,
+        generation: u64,
+        current: impl FnOnce() -> bool,
+    ) -> bool {
+        let Some(snapshot) = self.snapshot.get() else {
+            return current();
+        };
+        // Pin the old pair *before* checking the private revision. A revoke
+        // invalidates either that check or the CAS. Never retry a stale read.
+        let old = snapshot.confirmed.load();
+        if generation == u64::MAX
+            || snapshot.connection.ready_generation.load(Ordering::Acquire) != generation
+            || !current()
+        {
+            return false;
+        }
+        if old.0 == generation {
+            return self.account_snapshot_epoch() == Some(**old);
+        }
+        // Reserve MAX for permanent revocation instead of recycling a lease.
+        let revision = old.1.saturating_add(1);
+        if revision == u64::MAX {
+            return false;
+        }
+        let previous = snapshot
+            .confirmed
+            .compare_and_swap(&old, Arc::new((generation, revision)));
+        Arc::ptr_eq(&old, &previous)
+            && self.account_snapshot_epoch() == Some((generation, revision))
     }
 
     pub fn account_snapshot_current(&self) -> bool {
@@ -193,27 +233,38 @@ impl OrderGate {
 
     /// Lease of the confirmed snapshot, including same-connection revocations.
     pub fn account_snapshot_epoch(&self) -> Option<(u64, u64)> {
-        self.read_account_snapshot(|epoch| epoch)
+        let snapshot = self.snapshot.get()?;
+        let ready = &snapshot.connection.ready_generation;
+        let generation = ready.load(Ordering::Acquire);
+        if generation == u64::MAX {
+            return None;
+        }
+        // An open generation never recurs. Matching reads bracket the
+        // atomic pair load on exactly one live connection.
+        let confirmed = **snapshot.confirmed.load();
+        (confirmed.0 == generation && ready.load(Ordering::Acquire) == generation)
+            .then_some(confirmed)
     }
 
-    /// Serialize one synchronous commit with both snapshot revocation and
-    /// connection close. The callback must not re-enter any gate or await.
+    /// None vetoes the unlink. Once attempted, preserve its exact result:
+    /// successful deletion is durable even if the account changed during I/O.
     pub fn with_current_account_snapshot<T>(
         &self,
         expected: (u64, u64),
         commit: impl FnOnce() -> T,
     ) -> Option<T> {
-        self.read_account_snapshot(|epoch| (epoch == expected).then(commit))?
-    }
-
-    fn read_account_snapshot<T>(&self, read: impl FnOnce((u64, u64)) -> T) -> Option<T> {
-        let snapshot = self.snapshot.get()?;
-        // Always confirmation before watch. Never call state() or borrow the
-        // watch again here: a queued writer can prevent a nested read.
-        let confirmed = snapshot.confirmed.read();
-        let connection = snapshot.connection.state.borrow();
-        (connection.ready && confirmed.0 != u64::MAX && confirmed.0 == connection.generation)
-            .then(|| read(*confirmed))
+        if self.account_snapshot_epoch() != Some(expected) {
+            return None;
+        }
+        let result = commit();
+        if self.account_snapshot_epoch() != Some(expected) {
+            // The mismatch is permanent. PreparedResume::finish_if_ready
+            // checks this same lease and keeps the session paused after a
+            // successful unlink. Returning None here would undo that commit
+            // or hide a real filesystem error.
+            log::warn!("Account snapshot {expected:?} expired during marker retirement");
+        }
+        Some(result)
     }
 
     pub(crate) fn set_dms_deadline(&self, deadline: u64) {
@@ -232,9 +283,15 @@ impl OrderGate {
     }
 
     pub fn state(&self) -> OrderGateState {
+        self.state_with_snapshot().0
+    }
+
+    fn state_with_snapshot(&self) -> (OrderGateState, Option<(u64, u64)>) {
         let mut state = *self.state.borrow();
-        state.ready &= self.account_snapshot_current() && self.dms_ready();
-        state
+        let snapshot = self.account_snapshot_epoch();
+        state.ready &=
+            (!self.requires_account_snapshot() || snapshot.is_some()) && self.dms_ready();
+        (state, snapshot)
     }
 
     pub fn subscribe(&self) -> watch::Receiver<OrderGateState> {
@@ -247,28 +304,39 @@ impl OrderGate {
 
     pub fn close(&self) {
         self.state.send_modify(|state| {
-            state.generation += 1;
+            self.ready_generation.store(u64::MAX, Ordering::Release);
+            state.generation = state.generation.saturating_add(1);
             state.ready = false;
         });
     }
 
     pub fn open(&self, generation: u64) {
         self.state.send_if_modified(|state| {
-            if generation != state.generation || state.ready {
+            if generation == u64::MAX || generation != state.generation || state.ready {
                 return false;
             }
             state.opened_ns = nautilus_core::time::get_atomic_clock_realtime()
                 .get_time_ns()
                 .as_u64();
             state.ready = true;
+            self.ready_generation.store(generation, Ordering::Release);
             true
         });
     }
 }
 
 #[derive(Clone, Debug)]
+struct GateLease {
+    gate: OrderGate,
+    generation: u64,
+    // Only opening leases pin a confirmation. A same-socket revoke and
+    // reconfirm must not revive an order already queued for dispatch.
+    snapshot: Option<(u64, u64)>,
+}
+
+#[derive(Clone, Debug)]
 pub struct OrderGuard {
-    gates: Vec<(OrderGate, u64)>,
+    gates: Vec<GateLease>,
     pre_send_deadline: Option<(tokio::time::Instant, OrderDenial)>,
 }
 
@@ -321,22 +389,28 @@ impl OrderGuard {
         if !state.ready || (state.generation != 0 && created_ns < state.opened_ns) {
             return Err(OrderDenial::StrategyInvalidated);
         }
-        self.push_gate(gate, state.generation);
+        self.push_gate(gate, state.generation, None);
         Ok(())
     }
 
-    fn push_gate(&mut self, gate: OrderGate, generation: u64) {
-        if self.gates.iter().any(|(existing, existing_gen)| {
-            existing.same_gate(&gate) && *existing_gen == generation
+    fn push_gate(&mut self, gate: OrderGate, generation: u64, snapshot: Option<(u64, u64)>) {
+        if self.gates.iter().any(|lease| {
+            lease.gate.same_gate(&gate)
+                && lease.generation == generation
+                && lease.snapshot == snapshot
         }) {
             return;
         }
-        self.gates.push((gate, generation));
+        self.gates.push(GateLease {
+            gate,
+            generation,
+            snapshot,
+        });
     }
 
     pub(crate) fn extend(&mut self, other: &Self) {
-        for (gate, generation) in &other.gates {
-            self.push_gate(gate.clone(), *generation);
+        for lease in &other.gates {
+            self.push_gate(lease.gate.clone(), lease.generation, lease.snapshot);
         }
         if let Some((other_deadline, other_denial)) = other.pre_send_deadline {
             self.pre_send_deadline = match self.pre_send_deadline {
@@ -360,10 +434,10 @@ impl OrderGuard {
                 let connection = &snapshot.connection;
                 (connection.clone(), connection.state().generation)
             });
-            let generation = gate.state().generation;
-            guard.push_gate(gate, generation);
+            let (state, epoch) = gate.state_with_snapshot();
+            guard.push_gate(gate, state.generation, epoch);
             if let Some((conn, conn_gen)) = connection {
-                guard.push_gate(conn, conn_gen);
+                guard.push_gate(conn, conn_gen, None);
             }
         }
         guard.check()?;
@@ -388,10 +462,10 @@ impl OrderGuard {
     }
 
     pub fn check(&self) -> Result<(), OrderDenial> {
-        for (gate, generation) in &self.gates {
-            let state = gate.state();
-            if !state.ready || state.generation != *generation {
-                return Err(gate.denial);
+        for lease in &self.gates {
+            let (state, snapshot) = lease.gate.state_with_snapshot();
+            if !state.ready || state.generation != lease.generation || snapshot != lease.snapshot {
+                return Err(lease.gate.denial);
             }
         }
         if let Some((deadline, denial)) = self.pre_send_deadline
@@ -406,12 +480,12 @@ impl OrderGuard {
         let mut pending = self
             .gates
             .iter()
-            .map(|(gate, generation)| async move {
-                let mut state = gate.subscribe();
+            .map(|lease| async move {
+                let mut state = lease.gate.subscribe();
                 let _ = state
-                    .wait_for(|state| !state.ready || state.generation != *generation)
+                    .wait_for(|state| !state.ready || state.generation != lease.generation)
                     .await;
-                gate.denial
+                lease.gate.denial
             })
             .collect::<FuturesUnordered<_>>();
         let gate_wait = async {
@@ -435,7 +509,7 @@ impl OrderGuard {
 
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use tokio::sync::oneshot;
 
@@ -473,6 +547,107 @@ impl GuardedPost {
     pub(super) fn deny(self, denial: OrderDenial) {
         let _ = self.denied.send(denial);
     }
+}
+
+#[test]
+fn snapshot_revoke_wins_over_a_delayed_confirmation_cas() {
+    let connection = OrderGate::new(OrderDenial::Disconnected);
+    let opening = OrderGate::new(OrderDenial::RiskPaused);
+    opening.bind_account_connection(&connection);
+    connection.open(0);
+    assert!(!opening.confirm_snapshot_if(0, || {
+        opening.confirm_account_snapshot(u64::MAX);
+        true
+    }));
+    assert!(!opening.account_snapshot_current());
+    // A newer valid confirmation cannot stand in for this private read,
+    // whether we started from a revoked or a confirmed snapshot.
+    for _ in 0..2 {
+        assert!(!opening.confirm_snapshot_if(0, || {
+            opening.confirm_account_snapshot(u64::MAX);
+            opening.confirm_account_snapshot(0);
+            true
+        }));
+        assert!(opening.account_snapshot_current());
+    }
+}
+
+#[test]
+fn snapshot_mismatch_vetoes_only_unattempted_deletion() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("pending");
+    std::fs::write(&marker, b"paused").unwrap();
+    let connection = OrderGate::new(OrderDenial::Disconnected);
+    let opening = OrderGate::new(OrderDenial::RiskPaused);
+    opening.bind_account_connection(&connection);
+    connection.open(0);
+    opening.confirm_account_snapshot(0);
+    let old = opening.account_snapshot_epoch().unwrap();
+    opening.confirm_account_snapshot(u64::MAX);
+    opening.confirm_account_snapshot(0);
+    let veto = opening.with_current_account_snapshot(old, || std::fs::remove_file(&marker));
+    assert!(veto.is_none() && marker.is_file());
+
+    let fresh = opening.account_snapshot_epoch().unwrap();
+    let result = opening.with_current_account_snapshot(fresh, || {
+        opening.confirm_account_snapshot(u64::MAX);
+        std::fs::remove_file(dir.path())
+    });
+    assert!(result.unwrap().is_err());
+    assert!(!opening.account_snapshot_current() && marker.is_file());
+}
+
+#[test]
+fn snapshot_counters_fail_closed_at_exhaustion() {
+    let connection = OrderGate::new(OrderDenial::Disconnected);
+    let opening = OrderGate::new(OrderDenial::RiskPaused);
+    opening.bind_account_connection(&connection);
+    opening.confirm_account_snapshot(0);
+    connection.open(0);
+    assert!(!opening.account_snapshot_current());
+    let snapshot = opening.snapshot.get().unwrap();
+    snapshot.confirmed.store(Arc::new((0, u64::MAX - 1)));
+    assert!(opening.account_snapshot_current());
+    opening.confirm_account_snapshot(u64::MAX);
+    opening.confirm_account_snapshot(0);
+    assert!(!opening.account_snapshot_current());
+    connection
+        .state
+        .send_modify(|state| state.generation = u64::MAX - 1);
+    for _ in 0..2 {
+        connection.close();
+        connection.open(u64::MAX);
+        assert_eq!(connection.state().generation, u64::MAX);
+        assert!(!connection.state().ready && !opening.account_snapshot_current());
+    }
+}
+
+#[test]
+fn snapshot_readers_never_mix_confirmations_across_reconnects() {
+    let connection = OrderGate::new(OrderDenial::Disconnected);
+    let opening = OrderGate::new(OrderDenial::RiskPaused);
+    opening.bind_account_connection(&connection);
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            start.wait();
+            for generation in 0..1_000 {
+                connection.open(generation);
+                opening.confirm_account_snapshot(generation);
+                opening.confirm_account_snapshot(u64::MAX);
+                opening.confirm_account_snapshot(generation);
+                connection.close();
+            }
+        });
+        start.wait();
+        while !writer.is_finished() {
+            if let Some((generation, revision)) = opening.account_snapshot_epoch() {
+                assert!(revision == 3 * generation + 1 || revision == 3 * generation + 3);
+            }
+        }
+        writer.join().unwrap();
+    });
+    assert!(opening.account_snapshot_epoch().is_none());
 }
 
 #[test]
