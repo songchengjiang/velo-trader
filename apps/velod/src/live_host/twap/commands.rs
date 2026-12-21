@@ -720,17 +720,17 @@ impl LiveNodeContext {
                 }))
         };
         audit("submit", None);
-        let id = match adapter.submit_twap(inst, request, guard).await {
+        let result = adapter.submit_twap(inst, request, guard).await;
+        let ack_ms = get_atomic_clock_realtime().get_time_ms();
+        let unknown = matches!(result, Err(VenueError::OutcomeUnknown { .. }));
+        self.execution
+            .twaps
+            .borrow_mut()
+            .finish_submission(unknown.then_some(ack_ms));
+        let id = match result {
             Ok(id) => id,
             Err(err) => {
-                if matches!(err, VenueError::OutcomeUnknown { .. }) {
-                    self.execution
-                        .twaps
-                        .borrow_mut()
-                        .pending
-                        .as_mut()
-                        .expect("serialized TWAP")
-                        .unknown_ms = Some(get_atomic_clock_realtime().get_time_ms());
+                if unknown {
                     audit("unknown", None);
                     self.request_twap_sync();
                 } else {
@@ -741,7 +741,6 @@ impl LiveNodeContext {
                 return Err(venue_err_to_cmd(err));
             }
         };
-        let ack_ms = get_atomic_clock_realtime().get_time_ms();
         let canceled_during_submission = {
             let mut book = self.execution.twaps.borrow_mut();
             let pending = book.pending.take().expect("serialized TWAP");

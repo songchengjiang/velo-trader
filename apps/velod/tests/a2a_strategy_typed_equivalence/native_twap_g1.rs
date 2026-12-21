@@ -4973,4 +4973,115 @@ mod late_cancel {
             },
         );
     }
+
+    fn during_submit_then_hidden(skew: u64, ambiguous: bool) {
+        with_host(
+            &TempDir::new().unwrap(),
+            Receipt::Ack,
+            async move |ctx, state, wire| {
+                ready(&ctx).await;
+                state.native_twap.lock().unwrap().rows = Some(vec![]);
+                let cmd = Command::parse_repl(BUY).unwrap();
+                let (result, (start, seen)) =
+                    tokio::join!(ctx.execute_manual_command(&cmd, None), async {
+                        timeout(Duration::from_secs(2), async {
+                            while state.native_twap.lock().unwrap().submits == 0 {
+                                tokio::time::sleep(Duration::from_millis(2)).await;
+                            }
+                        })
+                        .await
+                        .unwrap();
+                        let start = {
+                            let mut plans = state.native_twap.lock().unwrap();
+                            let start = plans.start.unwrap() + skew;
+                            plans.starts.insert(43, start);
+                            plans.sides.insert(43, "A");
+                            plans.rows = Some(vec![(43, "activated")]);
+                            plans.history_offset_ms = Some(0);
+                            start
+                        };
+                        // The only matching row arrives between two reads
+                        // of the original sell identity, all before timeout.
+                        query_account_twaps(&ctx).await;
+                        state.native_twap.lock().unwrap().sides.clear();
+                        query_account_twaps(&ctx).await;
+                        let seen = nautilus_core::time::get_atomic_clock_realtime().get_time_ms();
+                        state.native_twap.lock().unwrap().sides.insert(43, "A");
+                        query_account_twaps(&ctx).await;
+                        state.native_twap.lock().unwrap().rows = Some(vec![]);
+                        (start, seen)
+                    });
+                assert_eq!(result.unwrap_err().code, "twap_order_outcome_unknown");
+                let through = nautilus_core::time::get_atomic_clock_realtime().get_time_ms();
+                let received = state.native_twap.lock().unwrap().start.unwrap();
+                assert_eq!(seen < start, skew > 0);
+                if ambiguous {
+                    assert!((received..=through).contains(&start) && start + 500 < through);
+                } else {
+                    assert!(start > through);
+                }
+
+                let scan = ctx
+                    .nuke_manager()
+                    .execute_nuke(true, true, None)
+                    .await
+                    .unwrap();
+                assert!(scan.canceled_orders.is_empty());
+                check_wire(&wire, &state, &[]);
+                halted(&ctx);
+                assert_eq!(ctx.recovery_status().native_unconfirmed_count, 1);
+                let instrument = ctx.resolve_instrument("BTC").unwrap().id();
+                let reservations = || {
+                    ctx.risk_gate()
+                        .close_reservations(instrument, OrderSide::Buy)
+                };
+                let original = reservations()[0].client_order_id;
+                state.native_twap.lock().unwrap().rows = Some(vec![(42, "activated")]);
+                for step in 1..=2 {
+                    recover_when_stable(&ctx).await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(750)).await;
+                    if ambiguous {
+                        check_wire(&wire, &state, &[]);
+                    }
+                    assert_eq!(ctx.recovery_status().native_unconfirmed_count, 1);
+                    assert_eq!(ctx.risk_gate().status().open_orders_count, 2);
+                    assert!(reservations().iter().any(|r| r.client_order_id == original));
+                    halted(&ctx);
+                    println!(
+                        "L9 R2 skew={skew} seen={seen} started={start} recovery={step} wire={:?}",
+                        wire.actions.lock().unwrap()
+                    );
+                }
+                if ambiguous {
+                    let events = fs::read_to_string(ctx.execution.audit_log.path())
+                        .unwrap()
+                        .lines()
+                        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                        .filter(|e| e["event"] == "native_twap")
+                        .map(|e| e["action"].clone())
+                        .collect::<Vec<_>>();
+                    assert_eq!(events, [json!("submit"), json!("unknown")]);
+                } else {
+                    check_audit(&ctx, "recovery_cancel_acknowledged").await;
+                    check_wire(&wire, &state, &[42]);
+                }
+                Ok(())
+            },
+        );
+    }
+
+    #[test]
+    fn hidden_43_during_submit_synced() {
+        during_submit_then_hidden(0, true);
+    }
+
+    #[test]
+    fn hidden_43_during_submit_ahead() {
+        during_submit_then_hidden(400, true);
+    }
+
+    #[test]
+    fn hidden_43_after_the_final_window_does_not_block_42() {
+        during_submit_then_hidden(60_000, false);
+    }
 }
