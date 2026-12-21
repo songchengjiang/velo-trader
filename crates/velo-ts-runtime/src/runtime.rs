@@ -1693,6 +1693,7 @@ export default defineStrategy({
                 funding_rate: 0.0001,
                 next_funding_ts_ms: 1_700_003_600_000,
                 ts_event_ns: 1_700_000_000_000_000_000,
+                ts_init_ns: 0,
             }],
             quotes: vec![QuoteTick::new(
                 btc,

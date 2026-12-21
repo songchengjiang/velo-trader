@@ -151,6 +151,11 @@ impl fmt::Debug for BridgeTelemetry {
     }
 }
 
+struct MarkFundingFeed {
+    read: Box<dyn Fn() -> (bool, u64, u64)>,
+    generation: Option<u64>,
+}
+
 /// Owns Nautilus registration, native order operations and shared risk hooks.
 /// There is no alternate actor or shadow account behind the driver.
 pub struct VeloStrategyBridge {
@@ -162,6 +167,7 @@ pub struct VeloStrategyBridge {
     risk_gate: VeloRiskGuard,
     telemetry: BridgeTelemetry,
     mark_funding_state: HashMap<InstrumentId, MarkFundingEvent>,
+    mark_funding_feed: Option<MarkFundingFeed>,
 }
 
 impl fmt::Debug for VeloStrategyBridge {
@@ -197,7 +203,17 @@ impl VeloStrategyBridge {
             risk_gate,
             telemetry,
             mark_funding_state: HashMap::new(),
+            mark_funding_feed: None,
         }
+    }
+
+    /// Read live readiness, generation and local open time before merging each
+    /// component. Replay has no socket and keeps its own scheduling barriers.
+    pub fn bind_mark_funding_feed(&mut self, read: impl Fn() -> (bool, u64, u64) + 'static) {
+        self.mark_funding_feed = Some(MarkFundingFeed {
+            read: Box::new(read),
+            generation: None,
+        });
     }
 
     pub(crate) fn belongs_to(&self, identity: &std::rc::Rc<()>) -> bool {
@@ -293,12 +309,30 @@ impl VeloStrategyBridge {
     fn update_mark_funding(
         &mut self,
         id: InstrumentId,
-        ts_ns: u64,
+        ts_event_ns: u64,
+        ts_init_ns: u64,
         funding: bool,
         f: impl FnOnce(&mut MarkFundingEvent),
     ) -> anyhow::Result<()> {
         if !self.plan.strategy.mark_funding || self.plan.inputs(id).is_none() {
             return Ok(());
+        }
+        let ts_init_ns = if ts_init_ns == 0 {
+            ts_event_ns
+        } else {
+            ts_init_ns
+        };
+        // The mailbox carries merged values. A stale component must never
+        // inherit a fresh timestamp from the next component.
+        if let Some(feed) = &mut self.mark_funding_feed {
+            let (ready, generation, opened_ns) = (feed.read)();
+            if !ready || feed.generation != Some(generation) {
+                self.mark_funding_state.clear();
+                feed.generation = Some(generation);
+            }
+            if !ready || ts_init_ns < opened_ns {
+                return Ok(());
+            }
         }
         let mut entry = self
             .mark_funding_state
@@ -310,10 +344,12 @@ impl VeloStrategyBridge {
                 index_price: 0.0,
                 funding_rate: 0.0,
                 next_funding_ts_ms: 0,
-                ts_event_ns: 0,
+                ts_event_ns,
+                ts_init_ns,
             });
         f(&mut entry);
-        entry.ts_event_ns = ts_ns;
+        entry.ts_event_ns = ts_event_ns;
+        entry.ts_init_ns = ts_init_ns;
         self.market(MarketEvent::MarkFunding(entry, funding))
     }
 }
@@ -369,20 +405,34 @@ impl DataActor for VeloStrategyBridge {
         Ok(())
     }
     fn on_mark_price(&mut self, m: &MarkPriceUpdate) -> anyhow::Result<()> {
-        self.update_mark_funding(m.instrument_id, m.ts_event.as_u64(), false, |e| {
-            e.mark_price = m.value.as_f64()
-        })
+        self.update_mark_funding(
+            m.instrument_id,
+            m.ts_event.as_u64(),
+            m.ts_init.as_u64(),
+            false,
+            |e| e.mark_price = m.value.as_f64(),
+        )
     }
     fn on_index_price(&mut self, m: &IndexPriceUpdate) -> anyhow::Result<()> {
-        self.update_mark_funding(m.instrument_id, m.ts_event.as_u64(), false, |e| {
-            e.index_price = m.value.as_f64()
-        })
+        self.update_mark_funding(
+            m.instrument_id,
+            m.ts_event.as_u64(),
+            m.ts_init.as_u64(),
+            false,
+            |e| e.index_price = m.value.as_f64(),
+        )
     }
     fn on_funding_rate(&mut self, f: &FundingRateUpdate) -> anyhow::Result<()> {
-        self.update_mark_funding(f.instrument_id, f.ts_event.as_u64(), true, |e| {
-            e.funding_rate = f.rate.to_f64().unwrap_or(0.0);
-            e.next_funding_ts_ms = f.next_funding_ns.map_or(0, |ns| ns.as_u64() / 1_000_000);
-        })
+        self.update_mark_funding(
+            f.instrument_id,
+            f.ts_event.as_u64(),
+            f.ts_init.as_u64(),
+            true,
+            |e| {
+                e.funding_rate = f.rate.to_f64().unwrap_or(0.0);
+                e.next_funding_ts_ms = f.next_funding_ns.map_or(0, |ns| ns.as_u64() / 1_000_000);
+            },
+        )
     }
     fn on_book_deltas(&mut self, deltas: &OrderBookDeltas) -> anyhow::Result<()> {
         let Some(inputs) = self.plan.inputs(deltas.instrument_id) else {
@@ -537,6 +587,65 @@ impl Drop for VeloStrategyBridge {
             s.release(&self.risk_gate);
         }
     }
+}
+
+#[test]
+fn mark_funding_uses_event_time_for_unstamped_components() {
+    use nautilus_model::types::Price;
+    use rust_decimal::Decimal;
+    use velo_command::strategy_step::StepBatch;
+
+    let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+    let mut subs = BridgeSubscriptions::single(id, false, false, false, vec![]);
+    subs.mark_funding = true;
+    let mailbox = MarketMailbox::new(vec![id]);
+    let mut bridge = VeloStrategyBridge::new(
+        StrategyId::from("VELO-MARK-1"),
+        subs.with_quote_depth(),
+        MailboxDriver::new(mailbox.clone()),
+        VeloRiskGuard::in_memory(),
+        BridgeTelemetry::default(),
+    );
+    let drain = |ts| {
+        let mut batch = StepBatch::default();
+        assert!(mailbox.drain_into_batch(&mut batch));
+        let event = batch.mark_funding[0];
+        assert_eq!((event.ts_event_ns, event.ts_init_ns), (ts, ts));
+        event
+    };
+    bridge
+        .on_index_price(&IndexPriceUpdate::new(
+            id,
+            Price::from("98"),
+            1.into(),
+            0.into(),
+        ))
+        .unwrap();
+    drain(1);
+    bridge
+        .on_mark_price(&MarkPriceUpdate::new(
+            id,
+            Price::from("99"),
+            2.into(),
+            0.into(),
+        ))
+        .unwrap();
+    drain(2);
+    bridge
+        .on_funding_rate(&FundingRateUpdate::new(
+            id,
+            Decimal::new(1, 4),
+            Some(60),
+            None,
+            3.into(),
+            0.into(),
+        ))
+        .unwrap();
+    let event = drain(3);
+    assert_eq!(
+        (event.index_price, event.mark_price, event.funding_rate),
+        (98.0, 99.0, 0.0001)
+    );
 }
 
 #[cfg(test)]

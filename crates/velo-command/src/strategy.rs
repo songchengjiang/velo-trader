@@ -75,6 +75,9 @@ pub struct MarkFundingEvent {
     pub funding_rate: f64,
     pub next_funding_ts_ms: u64,
     pub ts_event_ns: u64,
+    /// Local receive time of the latest component. Older payloads use event time.
+    #[serde(default)]
+    pub ts_init_ns: u64,
 }
 
 /// Top-N L2 order book snapshot cached locally for zero-latency `ctx.book(instrument?, depth?)`.
@@ -979,6 +982,31 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn mark_funding_reads_legacy_json_and_round_trips_receive_time() {
+        let legacy: MarkFundingEvent = serde_json::from_value(json!({
+            "instrument_id": "BTC-USD-PERP.HYPERLIQUID",
+            "mark_price": 99.0,
+            "index_price": 98.0,
+            "funding_rate": 0.0002,
+            "next_funding_ts_ms": 0,
+            "ts_event_ns": 900_000_000
+        }))
+        .unwrap();
+        assert_eq!(legacy.ts_init_ns, 0);
+        let current = MarkFundingEvent {
+            ts_init_ns: 1_000_001_000,
+            ..legacy
+        };
+        let wire = serde_json::to_value(current).unwrap();
+        assert_eq!(wire["ts_event_ns"], 900_000_000);
+        assert_eq!(wire["ts_init_ns"], current.ts_init_ns);
+        assert_eq!(
+            serde_json::from_value::<MarkFundingEvent>(wire).unwrap(),
+            current
+        );
+    }
 
     #[test]
     fn strategy_queries_only_accept_declared_read_only_arguments() {
