@@ -51,15 +51,37 @@ mod account_burst {
         LatePosition,
         Matching,
         DeferredAlerts { if_needed: bool },
+        Fill(Gap, FillTiming),
     }
 
     #[derive(Default)]
     struct Exchange {
         http_equity: AtomicU32,
+        filled_position_value: AtomicU32,
         hold: AtomicBool,
         waiting: tokio::sync::Notify,
         release: tokio::sync::Notify,
         buys: AtomicU32,
+    }
+
+    impl Exchange {
+        // Initial 0.001 BTC at 50,000 plus a buy of 0.001 at 45,000.
+        // Serve the same position to private reports and recovery reads.
+        fn account(&self, equity: u32) -> Value {
+            let mut image = clearinghouse(equity);
+            let value = self.filled_position_value.load(Ordering::SeqCst);
+            if value != 0 {
+                let position = &mut image["assetPositions"][0]["position"];
+                position["szi"] = json!("0.002");
+                position["entryPx"] = json!("47500");
+                position["positionValue"] = json!(value.to_string());
+                position["unrealizedPnl"] = json!((i64::from(value) - 95).to_string());
+                for summary in ["marginSummary", "crossMarginSummary"] {
+                    image[summary]["totalNtlPos"] = json!(value.to_string());
+                }
+            }
+            image
+        }
     }
 
     fn clearinghouse(equity: u32) -> Value {
@@ -111,7 +133,7 @@ mod account_burst {
             "spotMeta" => json!({"tokens":[],"universe":[]}),
             "spotMetaAndAssetCtxs" => json!([{"tokens":[],"universe":[]},[]]),
             "spotClearinghouseState" => json!({"balances":[]}),
-            "clearinghouseState" => clearinghouse(exchange.http_equity.load(Ordering::SeqCst)),
+            "clearinghouseState" => exchange.account(exchange.http_equity.load(Ordering::SeqCst)),
             "userAbstraction" => {
                 if exchange.hold.swap(false, Ordering::SeqCst) {
                     exchange.waiting.notify_one();
@@ -191,7 +213,7 @@ mod account_burst {
                         let equity = if i == 0 && matches!(case, Case::Queue(_)) {
                             70
                         } else if i+1 == count { last } else { 100 };
-                        let mut state = clearinghouse(equity);
+                        let mut state = exchange.account(equity);
                         if matches!(case, Case::LatePosition) && count == 1 {
                             state["assetPositions"][0]["position"]["szi"] = json!("0.002");
                             state["assetPositions"][0]["position"]["positionValue"] = json!("100");
@@ -534,6 +556,9 @@ mod account_burst {
                 assert_eq!(risk.status().current_equity, Some(100.into()));
                 assert!(risk.has_positions());
                 assert!(gates.acquire_order_guard(true).is_ok());
+                if let Case::Fill(gap, timing) = case {
+                    return fill_at_snapshot_gap(ctx, exchange, feed, gap, timing, path).await;
+                }
                 let daily = !matches!(case, Case::Queue(64 | 65 | 250));
                 risk.configure(
                     RiskLimitUpdate {
@@ -744,6 +769,367 @@ mod account_burst {
     #[test]
     fn two_incidents_before_observer_are_both_audited_if_needed() {
         run(Case::DeferredAlerts { if_needed: true });
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Gap {
+        OvernightOverflow,
+        Overflow,
+        Revoked,
+        Disconnected,
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum FillTiming {
+        BeforeRevocation,
+        BeforeObserver,
+        AlreadyBlocked,
+    }
+
+    fn pending_fill(
+        ctx: &LiveNodeContext,
+        ts: nautilus_core::UnixNanos,
+        fee: u32,
+    ) -> OrderEventAny {
+        use nautilus_model::{
+            enums::{LiquiditySide, OmsType, OrderType},
+            events::OrderFilled,
+            identifiers::{TradeId, VenueOrderId},
+            types::Currency,
+        };
+        let mut buy = order(false);
+        let sid = StrategyId::from("BUYER-1");
+        let id = buy.instrument_id;
+        let inst = ctx.node.cache.borrow().instrument(&id).unwrap().clone();
+        let qty = Quantity::new(0.001, inst.size_precision());
+        buy.strategy_id = Some(sid);
+        buy.price = Price::new(45_000., inst.price_precision());
+        ctx.risk_gate().admit(std::slice::from_ref(&buy)).unwrap();
+        ctx.node
+            .exec_engine
+            .borrow_mut()
+            .register_oms_type(sid, OmsType::Netting);
+        submit_pending_buy(ctx, &inst, sid, buy.client_order_id, qty, buy.price);
+        OrderEventAny::Filled(OrderFilled::new(
+            ctx.trader_id,
+            sid,
+            id,
+            buy.client_order_id,
+            VenueOrderId::from("702"),
+            ctx.account_id,
+            TradeId::from("BUY-702"),
+            OrderSide::Buy,
+            OrderType::Limit,
+            qty,
+            buy.price,
+            Currency::USDC(),
+            LiquiditySide::Maker,
+            nautilus_core::UUID4::new(),
+            ts,
+            ts,
+            false,
+            None,
+            Some(Money::new(f64::from(fee), Currency::USDC())),
+            None,
+        ))
+    }
+
+    fn check_openings(ctx: &LiveNodeContext, rejection: Option<&str>) {
+        let mut other = order(false);
+        other.client_order_id = ClientOrderId::from("FOLLOW-1");
+        other.strategy_id = Some(StrategyId::from("OTHER-2"));
+        let risk = ctx.risk_gate();
+        let result = risk.admit(std::slice::from_ref(&other));
+        risk.release(&other.client_order_id);
+        let handle = ctx
+            .venue
+            .adapter
+            .as_ref()
+            .unwrap()
+            .execution_handle()
+            .unwrap();
+        assert_eq!(
+            handle.gates.acquire_order_guard(true).is_err(),
+            rejection.is_some()
+        );
+        assert_eq!(result.err().map(|e| e.code).as_deref(), rejection);
+    }
+
+    // Only the risk timestamp is synthetic. Verify and commit the real
+    // loopback account image while the LocalSet is still holding callbacks.
+    fn commit_after_midnight(ctx: &LiveNodeContext, at: u64) {
+        use nautilus_model::{data::MarkPriceUpdate, identifiers::ClientId};
+        let handle = ctx
+            .venue
+            .adapter
+            .as_ref()
+            .unwrap()
+            .execution_handle()
+            .unwrap();
+        let gates = &handle.gates;
+        let generation = gates.connection.state().generation;
+        let revision = gates.private_revision();
+        let id = order(false).instrument_id;
+        let image = finish(handle.reconnect_snapshot(ClientId::from(id.venue.as_str()))).unwrap();
+        let read = image.verification(generation, revision, image.account.ts_event);
+        let cache = ctx.node.cache.borrow();
+        handle.check_reconnect_cache(&cache, &image.mass).unwrap();
+        gates.check_reconciled_account(&read, &cache).unwrap();
+        let time = nautilus_core::UnixNanos::from(at);
+        let mark = MarkPriceUpdate::new(id, Price::from("44000"), time, time);
+        let risk = ctx.risk_gate();
+        gates
+            .commit_reconciled_account(&read, &cache, || {
+                risk.sync_verified_account(
+                    &cache,
+                    &id.venue,
+                    &ctx.account_id,
+                    time.as_millis(),
+                    image.equity,
+                    &[mark],
+                )
+            })
+            .unwrap();
+        risk.set_reconcile_blocking(false);
+    }
+
+    async fn fill_at_snapshot_gap(
+        ctx: LiveNodeContext,
+        exchange: Arc<Exchange>,
+        feed: broadcast::Sender<(usize, u32)>,
+        gap: Gap,
+        timing: FillTiming,
+        path: std::path::PathBuf,
+    ) -> anyhow::Result<()> {
+        use nautilus_common::msgbus;
+        const MS: u64 = 1_000_000;
+        const DAY: u64 = 86_400_000 * MS;
+        let handle = ctx
+            .venue
+            .adapter
+            .as_ref()
+            .unwrap()
+            .execution_handle()
+            .unwrap();
+        let gates = &handle.gates;
+        let risk = ctx.risk_gate();
+        let overnight = gap == Gap::OvernightOverflow;
+        let overflow = matches!(gap, Gap::OvernightOverflow | Gap::Overflow);
+        // The reconnect control pays 1 in fees and recovers at 45,000.
+        // A drawdown of 10/104 stays below 10%, unlike 12/105 at 44,000.
+        let (fee, position_value, final_equity, halted) = if gap == Gap::Disconnected {
+            (1, 90, 94, false)
+        } else {
+            (0, 88, 93, true)
+        };
+        risk.configure(
+            RiskLimitUpdate {
+                max_daily_loss: overnight.then_some(10.into()),
+                max_drawdown_pct: (!overnight).then_some(10.into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let now = get_atomic_clock_realtime().get_time_ns().as_u64();
+        let boundary = if overnight {
+            (now / DAY + 1) * DAY
+        } else {
+            now + 4 * MS
+        };
+        let buy = order(false);
+        risk.on_mark(buy.instrument_id, 50_000.into(), boundary - 4 * MS);
+        let event = pending_fill(&ctx, (boundary - 2 * MS).into(), fee);
+        let revoke = || {
+            match gap {
+                Gap::Overflow | Gap::OvernightOverflow => {
+                    feed.send((65, 101)).unwrap();
+                    spin_until(|| gates.latest_equity_usdc() == Some(101.into()));
+                }
+                Gap::Revoked => gates.opening.confirm_account_snapshot(u64::MAX),
+                Gap::Disconnected => gates.mark_disconnected(),
+            }
+            assert_eq!(gates.valuation_overflow(), overflow);
+            assert!(ctx.require_current_account().is_err());
+        };
+        if timing != FillTiming::BeforeRevocation {
+            revoke();
+            assert!(!risk.reconcile_blocking());
+            if timing == FillTiming::AlreadyBlocked {
+                if overflow {
+                    ctx.observe_valuation_overflow();
+                } else {
+                    risk.set_reconcile_blocking(true);
+                }
+            }
+        }
+        let revision = ctx.execution.execution_revision.get();
+        ctx.node.exec_engine.borrow_mut().process(&event);
+        assert!(ctx.execution.execution_revision.get() > revision);
+        if timing == FillTiming::BeforeRevocation {
+            assert_eq!(risk.status().current_equity, Some((105 - fee).into()));
+            assert!(!risk.reconcile_blocking());
+            revoke();
+        } else {
+            assert!(risk.reconcile_blocking());
+            assert_eq!(risk.status().current_equity, Some(100.into()));
+            check_openings(&ctx, Some("recovery_in_progress"));
+            if timing == FillTiming::BeforeObserver {
+                assert_eq!(
+                    ctx.node.risk_engine.borrow().trading_state(),
+                    TradingState::Reducing
+                );
+            }
+        }
+        let topic = msgbus::switchboard::get_event_order_topic(StrategyId::from("BUYER-1"));
+        let applied = ctx
+            .node
+            .cache
+            .borrow()
+            .order(&buy.client_order_id)
+            .unwrap()
+            .last_event()
+            .clone();
+        // A replay while already blocked must not start another recovery.
+        if risk.reconcile_blocking() {
+            let version = ctx.state_version().load(Ordering::Acquire);
+            msgbus::publish_order_event(topic, &applied);
+            // One order notification and one projection, no gate transition.
+            assert_eq!(ctx.state_version().load(Ordering::Acquire) - version, 2);
+        }
+        exchange
+            .filled_position_value
+            .store(position_value, Ordering::SeqCst);
+        exchange.http_equity.store(final_equity, Ordering::SeqCst);
+        if overflow {
+            feed.send((1, final_equity)).unwrap();
+            spin_until(|| gates.latest_equity_usdc() == Some(final_equity.into()));
+        }
+        if overnight {
+            ctx.observe_valuation_overflow();
+            commit_after_midnight(&ctx, boundary + 2 * MS);
+        } else {
+            if gap == Gap::Disconnected {
+                gates.mark_connected();
+                gates.mark_recovery_ready();
+            }
+            if timing != FillTiming::BeforeObserver {
+                // The other sequences model an already scheduled correction.
+                gates.account_activity.notify_one();
+            }
+            // For a direct revocation between reads there is no report, no
+            // connection change and no manual recovery request to wake this.
+            until(|| ctx.require_current_account().is_ok()).await;
+        }
+        for repeat in [false, true] {
+            if repeat {
+                if overnight {
+                    risk.set_reconcile_blocking(true);
+                    commit_after_midnight(&ctx, boundary + 3 * MS);
+                } else {
+                    // Revoke again and let the replay wake the watcher. This
+                    // time the verified account already contains the trade.
+                    gates.opening.confirm_account_snapshot(u64::MAX);
+                    msgbus::publish_order_event(topic, &applied);
+                    assert!(risk.reconcile_blocking());
+                    until(|| ctx.require_current_account().is_ok()).await;
+                }
+            }
+            assert!(!risk.reconcile_blocking());
+            assert!(!gates.valuation_overflow());
+            ctx.require_current_account().unwrap();
+            let state = risk.status();
+            assert_eq!(state.peak_equity, Some((105 - fee).into()));
+            assert_eq!(
+                state.day_start_equity,
+                Some(if overnight { 105.into() } else { 100.into() })
+            );
+            assert_eq!(state.current_equity, Some(final_equity.into()));
+            assert_eq!(state.paused, halted);
+            check_openings(&ctx, halted.then_some("risk_breach_halted"));
+        }
+        let alerts = || {
+            std::fs::read_to_string(&path)
+                .unwrap_or_default()
+                .matches("valuation_overflow")
+                .count()
+        };
+        if overflow {
+            until(|| alerts() == 1).await;
+        }
+        assert_eq!(alerts(), usize::from(overflow));
+        assert_eq!(exchange.buys.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    fn run_fill_gap(gap: Gap) {
+        for timing in [
+            FillTiming::BeforeObserver,
+            FillTiming::BeforeRevocation,
+            FillTiming::AlreadyBlocked,
+        ] {
+            run(Case::Fill(gap, timing));
+        }
+    }
+
+    #[test]
+    fn snapshot_gap_preserves_the_previous_close_on_overflow() {
+        run_fill_gap(Gap::OvernightOverflow);
+    }
+
+    #[test]
+    fn snapshot_gap_preserves_the_peak_on_overflow() {
+        run_fill_gap(Gap::Overflow);
+    }
+
+    #[test]
+    fn snapshot_gap_wakes_recovery_after_revocation_without_a_report() {
+        run_fill_gap(Gap::Revoked);
+    }
+
+    #[test]
+    fn snapshot_gap_disconnect_with_fee_recovers_below_the_drawdown_limit() {
+        run_fill_gap(Gap::Disconnected);
+    }
+
+    #[test]
+    fn paper_cached_fill_does_not_start_live_recovery() {
+        let _lock = LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rt = Builder::new_current_thread().enable_all().build().unwrap();
+        LocalSet::new().block_on(&rt, async {
+            let venue = HyperliquidAdapter::venue_id();
+            let host = LiveNodeHost::build_paper(
+                TraderId::from("TRADER-PAPER"),
+                venue,
+                Money::from("1000 USDC"),
+                true,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            host.run_hosted(move |ctx| async move {
+                ctx.wait_until_running(WAIT).await?;
+                let inst = velo_venues_core::default_decoder_for_venue(venue)
+                    .unwrap()
+                    .instrument()
+                    .clone();
+                ctx.node.cache.borrow_mut().add_instrument(inst).unwrap();
+                let event = pending_fill(&ctx, get_atomic_clock_realtime().get_time_ns(), 0);
+                ctx.node.exec_engine.borrow_mut().process(&event);
+                assert!(ctx.risk_gate().has_positions());
+                assert!(!ctx.risk_gate().reconcile_blocking());
+                assert_eq!(
+                    ctx.node.risk_engine.borrow().trading_state(),
+                    TradingState::Active
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+        });
     }
 }
 
@@ -1329,6 +1715,24 @@ fn submit_pending_fixture(
     strategy_id: StrategyId,
     cid: ClientOrderId,
 ) {
+    submit_pending_buy(
+        ctx,
+        inst,
+        strategy_id,
+        cid,
+        Quantity::from("0.01"),
+        Price::from("50000.0"),
+    );
+}
+
+fn submit_pending_buy(
+    ctx: &LiveNodeContext,
+    inst: &InstrumentAny,
+    strategy_id: StrategyId,
+    cid: ClientOrderId,
+    quantity: Quantity,
+    price: Price,
+) {
     use nautilus_model::events::{OrderEventAny, OrderSubmitted};
     let existing = OrderAny::Limit(LimitOrder::new(
         ctx.trader_id,
@@ -1336,8 +1740,8 @@ fn submit_pending_fixture(
         inst.id(),
         cid,
         OrderSide::Buy,
-        Quantity::from("0.01"),
-        Price::from("50000.0"),
+        quantity,
+        price,
         TimeInForce::Gtc,
         None,
         false,

@@ -218,6 +218,25 @@ fn subscribe_order_audit_and_equity(
                         risk.sync_to_risk_engine(&ctx_fill.node.risk_engine);
                     }
                 } else {
+                    // The socket can revoke a live snapshot before the local
+                    // watcher runs. Protect the account before consuming the
+                    // Cache delta, so this execution contributes to recovery.
+                    if ctx_fill.venue.live_execution_enabled && !risk.reconcile_blocking() {
+                        use nautilus_model::enums::TradingState;
+                        risk.set_reconcile_blocking(true);
+                        let mut engine = ctx_fill.node.risk_engine.borrow_mut();
+                        if engine.trading_state() == TradingState::Active {
+                            engine.set_trading_state(TradingState::Reducing);
+                        }
+                        if let Some(handle) = ctx_fill
+                            .venue
+                            .adapter
+                            .as_ref()
+                            .and_then(|a| a.execution_handle())
+                        {
+                            handle.gates.account_activity.notify_one();
+                        }
+                    }
                     risk.on_cached_fill(&cache.borrow(), e);
                 }
                 audit.record(AuditRecord::now(AuditEvent::OrderFilled {
