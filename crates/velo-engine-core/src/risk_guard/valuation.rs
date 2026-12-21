@@ -32,7 +32,11 @@ fn fill_pnl(fill: &OrderFilled, change: Decimal, mark: Decimal) -> Option<Decima
 impl ExposureView {
     // For a linear perpetual, subtracting signed inventory at the marks
     // of this image removes price changes from the cash comparison.
-    fn cash_at(&self, equity: Decimal, marks: &HashMap<InstrumentId, Decimal>) -> Option<Decimal> {
+    pub(super) fn cash_at(
+        &self,
+        equity: Decimal,
+        marks: &HashMap<InstrumentId, Decimal>,
+    ) -> Option<Decimal> {
         self.net_position_qty
             .iter()
             .try_fold(equity, |cash, (id, qty)| {
@@ -47,15 +51,15 @@ impl ExposureView {
             && let Some(close) = self.prior_close.as_mut()
             && self.account_sample_ms / 1000 / SECS_PER_DAY > close.day
         {
-            close.reset = Some(projection::ResetBasis {
-                account_ms: self.account_sample_ms,
+            close.reset = Some(projection::ResetBasis::new(
+                self.account_sample_ms,
                 cash,
-                pending: HashMap::new(),
-            });
+                close.execution_cash,
+            ));
         }
     }
 
-    fn pending_reset(&self) -> bool {
+    pub(super) fn pending_reset(&self) -> bool {
         self.prior_close
             .as_ref()
             .and_then(|c| c.reset.as_ref())
@@ -68,23 +72,39 @@ impl ExposureView {
         let basis = self.prior_close.as_mut()?.reset.as_mut()?;
         let mut missing = Decimal::ZERO;
         let mut expected = basis.cash;
-        let mut flat_cash = Decimal::ZERO;
-        let mut flat_pnl = Decimal::ZERO;
         for fills in basis.pending.values() {
-            if fills.quantity.is_zero() {
-                flat_cash += fills.cash;
-                flat_pnl += fills.pnl;
-            } else {
-                // A signed size change was absent from the matched reset.
-                expected += fills.cash;
-                missing += fills.pnl;
-            }
+            // A signed size change was absent from the matched reset.
+            expected += fills.cash;
+            missing += fills.pnl;
         }
-        if cash != expected {
-            if cash != expected + flat_cash {
+        // Check both sides of the reset. An equal debit in a later balance
+        // could belong to today's round trip, even on the same instrument.
+        // Keep the evidence until confirmed executions reconcile both images.
+        let after = cash - expected;
+        if basis.round_trips.is_empty() {
+            if !after.is_zero() {
                 return None;
             }
-            missing += flat_pnl;
+        } else {
+            let before = basis.unexplained?;
+            let trips = &basis.round_trips;
+            if before + after != trips.iter().map(|t| t.cash).sum::<Decimal>() {
+                return None;
+            }
+            if before.is_zero() {
+                missing += trips.iter().map(|t| t.pnl).sum::<Decimal>();
+            } else if !after.is_zero() {
+                // Partial coverage is identifiable if a complete group
+                // explains one side and every allocation gives the same PnL.
+                if trips.iter().any(|t| t.cash != t.pnl)
+                    || !trips.iter().any(|t| t.cash == before || t.cash == after)
+                {
+                    return None;
+                }
+                missing += after;
+            }
+            basis.unexplained = Some(Decimal::ZERO);
+            basis.round_trips.clear();
         }
         basis.cash = cash;
         basis.pending.clear();
@@ -278,6 +298,9 @@ impl VeloRiskGuard {
         }
         // Keep both legs, even one with zero marked PnL. Executions after
         // the reset image change the cash expected at the next verification.
+        if let Some(cash) = &mut close.execution_cash {
+            *cash += value.cash;
+        }
         let deferred = if let Some(reset) = &mut close.reset {
             if ts >= reset.account_ms {
                 reset.cash += value.cash;
@@ -287,9 +310,15 @@ impl VeloRiskGuard {
                 pending.quantity += value.quantity;
                 pending.cash += value.cash;
                 pending.pnl += value.closing_pnl;
+                if pending.quantity.is_zero() {
+                    reset.round_trips.push(std::mem::take(pending));
+                }
                 inner.awaiting_equity = true;
                 true
             } else {
+                if let Some(unexplained) = &mut reset.unexplained {
+                    *unexplained -= value.cash;
+                }
                 false
             }
         } else {
@@ -434,6 +463,16 @@ impl VeloRiskGuard {
             return true;
         }
         let cash = view.cash_at(equity, marks.unwrap_or(&view.position_mark_px));
+        self.verify_reset_cash(inner, cash, event_ms)
+    }
+
+    pub(super) fn verify_reset_cash(
+        &self,
+        inner: &mut GateInner,
+        cash: Option<Decimal>,
+        event_ms: u64,
+    ) -> bool {
+        let view = &mut inner.ledger;
         if let Some(missing) = cash.and_then(|cash| view.settle_reset(cash)) {
             if !missing.is_zero() {
                 view.adjust_start(missing);
@@ -554,7 +593,11 @@ impl VeloRiskGuard {
         equity: Option<Decimal>,
         update: impl FnOnce(&mut GateInner),
     ) -> bool {
-        if inner.ledger.day_utc_index.is_some_and(|d| d > day) {
+        if inner
+            .ledger
+            .day_utc_index
+            .is_some_and(|d| d > day || (day > d && inner.ledger.pending_reset()))
+        {
             return false;
         }
         let new_day = inner.advance_utc_day(day, equity);

@@ -38,7 +38,8 @@ impl VeloRiskGuard {
         let verify_fill = live && !inner.recovering() && !fill.reconciliation;
         // Reconciliation may project a close before the account advances
         // its UTC day. This can be the last time the old owner is visible.
-        let check_recovery = inner.reconcile_blocking;
+        let check_recovery =
+            inner.reconcile_blocking || (inner.awaiting_equity && inner.ledger.pending_reset());
         let mut unverified = Vec::new();
         let view = &mut inner.ledger;
         let mut net = Decimal::ZERO;
@@ -200,7 +201,7 @@ impl VeloRiskGuard {
                 cache.instrument(&id),
                 Some(InstrumentAny::CryptoPerpetual(_))
             );
-        let value = if perpetual {
+        let value = if perpetual && (!check_execution || inner.ledger.first_reset_execution(fill)) {
             inner
                 .ledger
                 .value_fill(cache, fill, change, px, opening_price)

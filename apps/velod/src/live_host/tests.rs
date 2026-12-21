@@ -51,6 +51,7 @@ mod account_burst {
         LatePosition,
         Matching,
         RoundTrip { fee: u32, late: bool, reset: bool },
+        CashGap { today: bool, covered: bool },
         DeferredAlerts { if_needed: bool },
         Fill(Gap, FillTiming),
     }
@@ -574,6 +575,10 @@ mod account_burst {
                 if let Case::RoundTrip { fee, late, reset } = case {
                     return round_trip(ctx, exchange, feed, fee, late, reset).await;
                 }
+                if let Case::CashGap { today, covered } = case {
+                    verify_cash_gap(&ctx, &exchange, today, covered);
+                    return Ok(());
+                }
                 if let Case::Fill(gap, timing) = case {
                     return fill_at_snapshot_gap(ctx, exchange, feed, gap, timing, path).await;
                 }
@@ -819,6 +824,17 @@ mod account_burst {
         side: OrderSide,
         price: f64,
     ) -> OrderEventAny {
+        pending_trade(ctx, ts, fee, side, price, false)
+    }
+
+    fn pending_trade(
+        ctx: &LiveNodeContext,
+        ts: nautilus_core::UnixNanos,
+        fee: u32,
+        side: OrderSide,
+        price: f64,
+        second: bool,
+    ) -> OrderEventAny {
         use nautilus_model::{
             enums::{LiquiditySide, OmsType, OrderType},
             events::OrderFilled,
@@ -826,14 +842,20 @@ mod account_burst {
             types::Currency,
         };
         let mut leg = order(false);
-        let sid = StrategyId::from("BUYER-1");
+        let sid = StrategyId::from(if second { "SECOND-2" } else { "BUYER-1" });
         let id = leg.instrument_id;
         let inst = ctx.node.cache.borrow().instrument(&id).unwrap().clone();
         let qty = Quantity::new(0.001, inst.size_precision());
         leg.strategy_id = Some(sid);
         leg.price = Price::new(price, inst.price_precision());
         leg.side = side;
-        let (venue, trade) = if side == OrderSide::Sell {
+        let (venue, trade) = if second && side == OrderSide::Sell {
+            leg.client_order_id = ClientOrderId::from("BURST-004");
+            ("705", "SELL-705")
+        } else if second {
+            leg.client_order_id = ClientOrderId::from("BURST-003");
+            ("704", "BUY-704")
+        } else if side == OrderSide::Sell {
             leg.client_order_id = ClientOrderId::from("BURST-002");
             ("703", "SELL-703")
         } else {
@@ -1001,6 +1023,79 @@ mod account_burst {
             for (late, reset) in [(false, true), (true, false), (true, true)] {
                 run(Case::RoundTrip { fee, late, reset });
             }
+        }
+    }
+
+    fn verify_cash_gap(ctx: &LiveNodeContext, exchange: &Exchange, today: bool, covered: bool) {
+        const MS: u64 = 1_000_000;
+        const DAY: u64 = 86_400_000 * MS;
+        let t = (get_atomic_clock_realtime().get_time_ns().as_u64() / DAY + 1) * DAY;
+        let risk = ctx.risk_gate();
+        risk.configure(
+            RiskLimitUpdate {
+                max_daily_loss: Some(if today { 10.into() } else { 3.into() }),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let id = order(false).instrument_id;
+        risk.on_mark(id, 50_000.into(), t - 60 * MS);
+        let pair = |at: u64, second| {
+            [
+                pending_trade(ctx, at.into(), 1, OrderSide::Buy, 50_000., second),
+                pending_trade(ctx, (at + MS).into(), 1, OrderSide::Sell, 51_000., second),
+            ]
+        };
+        let first = pair(t - 40 * MS, false);
+        let second = pair(if today { t + MS } else { t - 20 * MS }, true);
+        let image = |at, equity| {
+            exchange.http_equity.store(equity, Ordering::SeqCst);
+            risk.set_reconcile_blocking(true);
+            commit_after_midnight(ctx, at, "50000");
+            risk.sync_to_risk_engine(&ctx.node.risk_engine);
+        };
+        if !today {
+            image(t - 50 * MS, 99);
+        }
+        let initial = if covered && !today { 97 } else { 99 };
+        image(t, initial);
+        risk.reset_drawdown_watermarks().unwrap();
+        if today {
+            image(t + 3 * MS, 98);
+        }
+        for leg in &first {
+            ctx.node.exec_engine.borrow_mut().process(leg);
+        }
+        image(t + 4 * MS, if today { 98 } else { initial - 2 });
+        check_openings(ctx, Some("recovery_in_progress"));
+        for leg in &second {
+            ctx.node.exec_engine.borrow_mut().process(leg);
+        }
+        for i in [5, 6] {
+            image(t + i * MS, if today { 98 } else { 97 });
+        }
+        if today {
+            assert!(risk.on_mark(id, 41_000.into(), t + 7 * MS));
+            risk.sync_to_risk_engine(&ctx.node.risk_engine);
+        }
+        let st = risk.status();
+        assert!(!st.recovering);
+        assert_eq!(
+            st.day_start_equity,
+            Some(if today { 99.into() } else { 97.into() })
+        );
+        assert_eq!(
+            st.current_equity,
+            Some(if today { 89.into() } else { 97.into() })
+        );
+        check_openings(ctx, Some("risk_breach_halted"));
+    }
+
+    #[test]
+    fn native_cash_evidence_can_arrive_between_two_reconciliations() {
+        for (today, covered) in [(true, true), (false, true), (false, false)] {
+            run(Case::CashGap { today, covered });
         }
     }
 

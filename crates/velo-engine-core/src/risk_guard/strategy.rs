@@ -21,11 +21,15 @@ fn breached_rejections(count: u32, limit: &StrategyRiskLimit) -> Option<u32> {
 
 impl ExposureView {
     pub(super) fn continuing_loss(&self, sid: &str) -> bool {
-        self.strategy_loss_days.get(sid).is_some_and(|&day| {
-            self.prior_close
-                .as_ref()
-                .is_some_and(|close| close.still_breached(sid, day))
-        })
+        self.outstanding_losses.contains_key(sid)
+    }
+
+    pub(super) fn resume_loss_day(&self, sid: &str, close: u64) -> Option<u64> {
+        self.outstanding_losses
+            .get(sid)
+            .or_else(|| self.strategy_loss_days.get(sid))
+            .copied()
+            .filter(|&day| day <= close)
     }
 }
 
@@ -52,18 +56,24 @@ impl GateInner {
     // A retried Clear may have no policy left to remove. Only its successful
     // receipt acknowledges the old losses latched while that policy was absent.
     pub(super) fn clear_unconfigured_losses(&mut self, scope: Option<&str>) {
-        let mut released = Vec::new();
-        self.ledger.strategy_loss_days.retain(|sid, day| {
-            if scope.is_none_or(|id| id == sid)
-                && !self.config.per_strategy.contains_key(sid)
-                && self.ledger.day_utc_index.is_some_and(|today| *day < today)
-            {
-                self.strategy_state.remove(sid);
-                released.push(sid.clone());
-                return false;
-            }
-            true
-        });
+        let mut released = HashSet::new();
+        let today = self.ledger.day_utc_index;
+        for losses in [
+            &mut self.ledger.strategy_loss_days,
+            &mut self.ledger.outstanding_losses,
+        ] {
+            losses.retain(|sid, day| {
+                if scope.is_none_or(|id| id == sid)
+                    && !self.config.per_strategy.contains_key(sid)
+                    && today.is_some_and(|today| *day < today)
+                {
+                    self.strategy_state.remove(sid);
+                    released.insert(sid.clone());
+                    return false;
+                }
+                true
+            });
+        }
         for sid in released {
             self.sync_strategy_gate(&sid);
         }
@@ -74,6 +84,7 @@ impl GateInner {
             // A committed Clear or Resume can have removed the configured
             // circuit while its receipt still owes the previous day's veto.
             || self.ledger.strategy_loss_days.contains_key(sid)
+            || self.ledger.continuing_loss(sid)
             || self
                 .strategy_state
                 .get(sid)
@@ -137,6 +148,13 @@ impl GateInner {
                             max_daily_loss: Some(max),
                         },
                     );
+                    if self.ledger.strategy_loss_days.get(sid) == Some(&close.day)
+                        && close.still_breached(sid, close.day)
+                    {
+                        self.ledger
+                            .outstanding_losses
+                            .insert(sid.clone(), close.day);
+                    }
                 }
                 state.day_utc_index = Some(day);
                 state.daily_pnl = Decimal::ZERO;
@@ -203,11 +221,9 @@ impl VeloRiskGuard {
                 || (state.breach.is_some()
                     && previous.is_some_and(|old| !old.per_strategy.contains_key(sid)))
         });
-        let close = inner.ledger.prior_close.as_ref();
-        inner.ledger.strategy_loss_days.retain(|sid, day| {
+        inner.ledger.strategy_loss_days.retain(|sid, _| {
             inner.strategy_state.contains_key(sid)
                 || previous.is_some_and(|old| !old.per_strategy.contains_key(sid))
-                || close.is_some_and(|c| c.still_breached(sid, *day))
         });
         let mut halted = Vec::new();
         let unlimited = StrategyRiskLimit::default();
@@ -225,9 +241,9 @@ impl VeloRiskGuard {
                 state.day_utc_index = state.day_utc_index.or(inner.ledger.day_utc_index);
             }
             if resume == Some(sid.as_str()) {
-                if !inner.ledger.continuing_loss(sid) {
-                    inner.ledger.strategy_loss_days.remove(sid);
-                }
+                // The independent closed-day veto survives publication
+                // until the matching recovery receipt is confirmed.
+                inner.ledger.strategy_loss_days.remove(sid);
                 state.breach = None;
                 state.consecutive_rejections = 0;
             }
@@ -452,6 +468,20 @@ impl VeloRiskGuard {
             {
                 let before = previous.pnl;
                 previous.pnl += value.closing_pnl;
+                if previous
+                    .max_daily_loss
+                    .is_some_and(|max| previous.pnl > -max)
+                    && inner.ledger.outstanding_losses.get(sid.as_str()) == Some(&close.day)
+                {
+                    // A rebound changes whether an in-flight receipt must
+                    // preserve the veto. It never resumes the circuit itself.
+                    inner.ledger.outstanding_losses.remove(sid.as_str());
+                    inner
+                        .ledger
+                        .strategy_loss_days
+                        .entry(sid.to_string())
+                        .or_insert(close.day);
+                }
                 if let Some(max) = previous.max_daily_loss
                     && previous.pnl <= -max
                     && before > -max
@@ -468,6 +498,10 @@ impl VeloRiskGuard {
                             .insert(sid, inner.dispatch_epoch);
                     }
                     let state = inner.strategy_state.entry(sid.to_string()).or_default();
+                    inner
+                        .ledger
+                        .outstanding_losses
+                        .insert(sid.to_string(), close.day);
                     inner
                         .ledger
                         .strategy_loss_days

@@ -283,6 +283,18 @@ impl VeloRiskGuard {
         // positions, even when no strategy needs a recovery valuation.
         let sample_day = sample.map(|(ms, _)| ms / 1000 / SECS_PER_DAY);
         if let Some(day) = sample_day {
+            // A new date cannot settle a pending reset. Check the actual
+            // snapshot quantities before replacing either the close or marks.
+            if inner.ledger.pending_reset()
+                && let Some((ms, equity)) = sample
+            {
+                let cash = positions
+                    .iter()
+                    .fold(equity, |v, (_, qty, px)| v - *qty * *px);
+                if !self.verify_reset_cash(&mut inner, Some(cash), ms) {
+                    return Ok(());
+                }
+            }
             inner.ledger.remember_close_before(day);
         }
         if account.is_some()

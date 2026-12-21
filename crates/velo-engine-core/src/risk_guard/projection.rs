@@ -70,6 +70,8 @@ pub(super) struct DayClose {
     pub(super) start: Option<Decimal>,
     // Today's watermarks can be reset independently of yesterday's result.
     pub(super) end: Decimal,
+    // Last close minus marked inventory, carried forward by verified trades.
+    pub(super) execution_cash: Option<Decimal>,
     pub(super) reset: Option<ResetBasis>,
     pub(super) account_sample_ms: u64,
     pub(super) prices: HashMap<InstrumentId, Decimal>,
@@ -83,7 +85,23 @@ pub(super) struct DayClose {
 pub(super) struct ResetBasis {
     pub(super) account_ms: u64,
     pub(super) cash: Decimal,
+    pub(super) unexplained: Option<Decimal>,
+    seen: HashSet<(AccountId, InstrumentId, ClientOrderId, TradeId)>,
     pub(super) pending: HashMap<InstrumentId, LateExecutions>,
+    pub(super) round_trips: Vec<LateExecutions>,
+}
+
+impl ResetBasis {
+    pub(super) fn new(account_ms: u64, cash: Decimal, projected: Option<Decimal>) -> Self {
+        Self {
+            account_ms,
+            cash,
+            unexplained: projected.map(|p| cash - p),
+            seen: HashSet::new(),
+            pending: HashMap::new(),
+            round_trips: Vec::new(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -152,6 +170,9 @@ pub(super) struct ExposureView {
     // Like the amendable close these records only exist within a session.
     pub(super) account_loss_day: Option<u64>,
     pub(super) strategy_loss_days: HashMap<String, u64>,
+    // A current-day crossing can replace the displayed reason, but not
+    // acknowledge a closed day's continuing loss for this strategy.
+    pub(super) outstanding_losses: HashMap<String, u64>,
     position_notional: HashMap<InstrumentId, Decimal>,
     total_position_notional: Decimal,
     pub(super) strategy_pos_qty: HashMap<(StrategyId, InstrumentId), Decimal>,
@@ -319,21 +340,38 @@ impl ExposureView {
         }
     }
 
+    fn first_reset_execution(&mut self, fill: &OrderFilled) -> bool {
+        self.prior_close
+            .as_mut()
+            .and_then(|close| close.reset.as_mut())
+            .is_none_or(|basis| {
+                basis.seen.insert((
+                    fill.account_id,
+                    fill.instrument_id,
+                    fill.client_order_id,
+                    fill.trade_id,
+                ))
+            })
+    }
+
     pub(super) fn remember_close_before(&mut self, day: u64) {
         if let Some(prev) = self.day_utc_index
             && prev < day
+            && !self.pending_reset()
             && let Some(equity) = self.current_equity
             && self
                 .prior_close
                 .as_ref()
                 .is_none_or(|close| close.day != prev)
         {
+            let end = self
+                .recovery_equity
+                .map_or(equity, |pending| pending.latest);
             self.prior_close = Some(DayClose {
                 day: prev,
                 start: self.day_start_equity,
-                end: self
-                    .recovery_equity
-                    .map_or(equity, |pending| pending.latest),
+                end,
+                execution_cash: self.cash_at(end, &self.position_mark_px),
                 reset: None,
                 account_sample_ms: self.account_sample_ms,
                 prices: self.position_mark_px.clone(),
@@ -580,6 +618,7 @@ impl ExposureView {
             prior_close: self.prior_close.take(),
             account_loss_day: self.account_loss_day,
             strategy_loss_days: std::mem::take(&mut self.strategy_loss_days),
+            outstanding_losses: std::mem::take(&mut self.outstanding_losses),
             account_sample_ms: self.account_sample_ms,
             portfolio_sample_ms: self.account_sample_ms,
             day_start_equity: self.day_start_equity,

@@ -842,11 +842,7 @@ impl VeloRiskGuard {
                 .as_ref()
                 .and_then(|close| match change {
                     ConfigChange::ClearStrategy(..) | ConfigChange::ClearAll(_) => Some(close.day),
-                    ConfigChange::Resume(sid, _)
-                        if inner.ledger.strategy_loss_days.get(sid) == Some(&close.day) =>
-                    {
-                        Some(close.day)
-                    }
+                    ConfigChange::Resume(sid, _) => inner.ledger.resume_loss_day(sid, close.day),
                     _ => None,
                 });
             let previous = std::mem::replace(&mut inner.config, candidate);
@@ -907,10 +903,13 @@ impl VeloRiskGuard {
                 close.clear_limits(strategy);
             }
             if let Some(sid) = resume_strategy {
-                if retire_day.is_some()
-                    && inner.ledger.strategy_loss_days.get(sid) == retire_day.as_ref()
-                {
-                    inner.ledger.strategy_loss_days.remove(sid);
+                if let Some(day) = retire_day {
+                    if inner.ledger.outstanding_losses.get(sid) == Some(&day) {
+                        inner.ledger.outstanding_losses.remove(sid);
+                    }
+                    if inner.ledger.strategy_loss_days.get(sid) == Some(&day) {
+                        inner.ledger.strategy_loss_days.remove(sid);
+                    }
                     inner.sync_strategy_gate(sid);
                     self.publish_change();
                     return Ok(build_status(&inner, self.audit.as_deref()));
