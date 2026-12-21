@@ -903,6 +903,9 @@ impl VeloRiskGuard {
                 close.clear_limits(strategy);
             }
             if let Some(sid) = resume_strategy {
+                // Only the successful receipt releases earlier, no longer
+                // amendable losses. It cannot retire an untouched close.
+                let older = inner.ledger.older_losses.remove(sid);
                 if let Some(day) = retire_day {
                     if inner.ledger.outstanding_losses.get(sid) == Some(&day) {
                         inner.ledger.outstanding_losses.remove(sid);
@@ -910,6 +913,8 @@ impl VeloRiskGuard {
                     if inner.ledger.strategy_loss_days.get(sid) == Some(&day) {
                         inner.ledger.strategy_loss_days.remove(sid);
                     }
+                }
+                if older || retire_day.is_some() {
                     inner.sync_strategy_gate(sid);
                     self.publish_change();
                     return Ok(build_status(&inner, self.audit.as_deref()));

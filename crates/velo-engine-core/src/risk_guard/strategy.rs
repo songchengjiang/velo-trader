@@ -21,7 +21,7 @@ fn breached_rejections(count: u32, limit: &StrategyRiskLimit) -> Option<u32> {
 
 impl ExposureView {
     pub(super) fn continuing_loss(&self, sid: &str) -> bool {
-        self.outstanding_losses.contains_key(sid)
+        self.outstanding_losses.contains_key(sid) || self.older_losses.contains(sid)
     }
 
     pub(super) fn resume_loss_day(&self, sid: &str, close: u64) -> Option<u64> {
@@ -74,6 +74,13 @@ impl GateInner {
                 true
             });
         }
+        self.ledger.older_losses.retain(|sid| {
+            if scope.is_none_or(|id| id == sid) && !self.config.per_strategy.contains_key(sid) {
+                released.insert(sid.clone());
+                return false;
+            }
+            true
+        });
         for sid in released {
             self.sync_strategy_gate(&sid);
         }

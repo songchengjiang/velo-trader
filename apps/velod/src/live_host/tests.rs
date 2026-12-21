@@ -965,6 +965,15 @@ mod account_burst {
 
     #[test]
     fn reset_receipt_uses_publication_day_even_when_the_request_predates_midnight() {
+        run_reset_cases(verify_reset_receipt);
+    }
+
+    #[test]
+    fn revoked_marks_never_set_the_cost_of_a_recovery_sale() {
+        run_reset_cases(verify_recovery_sale);
+    }
+
+    fn run_reset_cases(check: fn(&LiveNodeContext, &Exchange, bool, bool)) {
         let _lock = LIVE_NODE_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -974,7 +983,7 @@ mod account_burst {
             .build()
             .unwrap();
         LocalSet::new().block_on(&rt, async {
-            for (revoke, late) in [(false, false), (false, true), (true, false), (true, true)] {
+            for (first, second) in [(false, false), (false, true), (true, false), (true, true)] {
                 let dir = tempfile::tempdir().unwrap();
                 let exchange = Arc::new(Exchange::default());
                 exchange.http_equity.store(100, Ordering::SeqCst);
@@ -987,13 +996,96 @@ mod account_burst {
                 host.run_hosted(move |ctx| async move {
                     ctx.wait_until_running(WAIT).await?;
                     until(|| ctx.require_current_account().is_ok()).await;
-                    verify_reset_receipt(&ctx, &exchange, revoke, late);
+                    check(&ctx, &exchange, first, second);
                     Ok(())
                 })
                 .await
                 .unwrap();
             }
         });
+    }
+
+    fn verify_recovery_sale(ctx: &LiveNodeContext, exchange: &Exchange, covered: bool, loss: bool) {
+        const MS: u64 = 1_000_000;
+        const DAY: u64 = 86_400_000 * MS;
+        let t = (get_atomic_clock_realtime().get_time_ns().as_u64() / DAY + 1) * DAY;
+        let risk = ctx.risk_gate();
+        risk.configure(
+            RiskLimitUpdate {
+                max_daily_loss: Some(10.into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        risk.on_mark(order(false).instrument_id, 50_000.into(), t - 60 * MS);
+        let sell = if loss { 40_000. } else { 51_000. };
+        let old_buy = pending_trade(
+            ctx,
+            (t - 40 * MS).into(),
+            1,
+            OrderSide::Buy,
+            sell - 1000.,
+            false,
+        );
+        let old_sell = pending_trade(ctx, (t - 39 * MS).into(), 1, OrderSide::Sell, sell, false);
+        let close = pending_trade(ctx, (t + 3 * MS).into(), 0, OrderSide::Sell, sell, true);
+        let reopen = pending_trade(
+            ctx,
+            (t + 4 * MS).into(),
+            0,
+            OrderSide::Buy,
+            sell - 1000.,
+            true,
+        );
+        let handle = ctx
+            .venue
+            .adapter
+            .as_ref()
+            .unwrap()
+            .execution_handle()
+            .unwrap();
+        let gates = &handle.gates;
+        let lease = gates.acquire_order_guard(true).unwrap();
+        let initial = if covered { 99 } else { 100 };
+        exchange.http_equity.store(initial, Ordering::SeqCst);
+        risk.set_reconcile_blocking(true);
+        commit_after_midnight(ctx, t, "50000");
+        risk.reset_drawdown_watermarks().unwrap();
+        for leg in [&old_buy, &old_sell] {
+            ctx.node.exec_engine.borrow_mut().process(leg);
+        }
+        let (balance, mark) = if loss { (90, "41000") } else { (110, "61000") };
+        risk.set_reconcile_blocking(true);
+        exchange.http_equity.store(balance, Ordering::SeqCst);
+        publish_image(ctx, t + MS, mark, true);
+        risk.set_reconcile_blocking(true);
+        gates.mark_connected();
+        gates.mark_recovery_ready();
+        assert_eq!(risk.status().current_equity, Some(initial.into()));
+        ctx.node.exec_engine.borrow_mut().process(&close);
+        assert_eq!(risk.status().halt_reason.is_some(), loss);
+        ctx.node.exec_engine.borrow_mut().process(&reopen);
+        exchange.http_equity.store(100, Ordering::SeqCst);
+        for at in [t + 5 * MS, t + 6 * MS] {
+            risk.set_reconcile_blocking(true);
+            publish_image(ctx, at, "50000", false);
+            risk.confirm_reset_publication(at / MS, at / MS);
+            risk.set_reconcile_blocking(false);
+            risk.sync_to_risk_engine(&ctx.node.risk_engine);
+            let status = risk.status();
+            assert_eq!(status.day_start_equity, Some(99.into()));
+            assert_eq!(status.current_equity, Some(100.into()));
+            assert!(!status.recovering);
+            check_openings(ctx, loss.then_some("risk_breach_halted"));
+            assert!(gates.acquire_order_guard(false).is_ok());
+        }
+        if loss {
+            risk.set_paused(false, Some(&ctx.node.risk_engine)).unwrap();
+        }
+        check_openings(ctx, None);
+        assert!(lease.check().is_err());
+        assert_eq!(exchange.buys.load(Ordering::SeqCst), 0);
     }
 
     fn verify_reset_receipt(ctx: &LiveNodeContext, exchange: &Exchange, revoke: bool, late: bool) {

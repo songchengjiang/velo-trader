@@ -282,47 +282,49 @@ impl VeloRiskGuard {
         // Capture the validated account's prior marks before rebuilding
         // positions, even when no strategy needs a recovery valuation.
         let sample_day = sample.map(|(ms, _)| ms / 1000 / SECS_PER_DAY);
-        if let Some(day) = sample_day {
-            // A new date cannot settle a pending reset. Check the actual
-            // snapshot quantities before replacing either the close or marks.
-            if inner.ledger.pending_reset()
-                && let Some((ms, equity)) = sample
-            {
+        let mut staged = None;
+        if let Some((ms, equity)) = sample {
+            if inner.ledger.pending_reset() {
                 let cash = positions
                     .iter()
                     .fold(equity, |v, (_, qty, px)| v - *qty * *px);
                 if !self.verify_reset_cash(&mut inner, Some(cash), ms) {
                     return Ok(());
                 }
+                if inner.reconcile_blocking {
+                    staged = Some((ms, equity, cash));
+                }
             }
-            inner.ledger.remember_close_before(day);
+            inner.ledger.remember_close_before(ms / 1000 / SECS_PER_DAY);
         }
-        if account.is_some()
-            && inner.reconcile_blocking
-            && !inner.strategy_state.is_empty()
-            && let Some(day) = sample_day.or(inner.ledger.day_utc_index)
-        {
-            let marks = positions.iter().map(|&(id, _, px)| (id, px)).collect();
-            self.value_strategy_snapshot(&mut inner, day, &marks, Some(&known));
+        let ownership = PositionOwnership {
+            owners,
+            known,
+            cached: cache.is_some(),
+        };
+        // Rebuild reservations immediately, independently of publication.
+        inner.ledger.reserve = OpenOrderReserve::default();
+        if let Some((sample_ms, equity, cash)) = staged {
+            // Fence older reads without treating intervening fills as
+            // already covered by a balance which can still be revoked.
+            inner.ledger.last_valuation_ms = sample_ms;
+            inner.ledger.reset_candidate = Some(ResetCandidate {
+                sample_ms,
+                equity,
+                cash,
+                epoch: inner.signals.recovery_epoch.load(Ordering::Acquire),
+                positions: positions.to_vec(),
+                ownership,
+            });
+        } else {
+            let day = if account.is_some() && inner.reconcile_blocking {
+                sample_day.or(inner.ledger.day_utc_index)
+            } else {
+                None
+            };
+            ownership.install(self, &mut inner, positions, day);
         }
-        inner.ledger.clear_orders_and_positions();
         self.publish_change();
-        inner.ledger.owners = owners;
-        for &(id, qty, px) in positions {
-            inner.ledger.update_position_qty(id, qty, px);
-        }
-        for ((sid, id), qty) in known {
-            if inner.ledger.net_position_qty.contains_key(&id)
-                || (cache.is_some() && inner.ledger.owners.contains_key(&id))
-            {
-                inner
-                    .ledger
-                    .update_strategy_position_qty(sid, id, qty, Decimal::ZERO);
-            }
-        }
-        for &(id, _, _) in positions {
-            inner.ledger.refresh_ownership(id);
-        }
         inner.reset_liquidation_snapshot(positions, cache);
         self.signals.refresh_positions(&inner.ledger);
         let inflight: HashSet<_> = pending.iter().map(|(cid, _)| *cid).collect();
@@ -369,7 +371,9 @@ impl VeloRiskGuard {
             }
             inner.restore_open_order(order);
         }
-        if let Some((ms, equity)) = sample {
+        if let Some((ms, equity)) = sample
+            && staged.is_none()
+        {
             self.replace_equity_sample(&mut inner, equity, ms);
         }
         Ok(())

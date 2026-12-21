@@ -157,6 +157,50 @@ pub(super) struct ResetCandidate {
     pub(super) sample_ms: u64,
     pub(super) equity: Decimal,
     pub(super) epoch: u64,
+    pub(super) cash: Decimal,
+    pub(super) positions: Vec<(InstrumentId, Decimal, Decimal)>,
+    pub(super) ownership: PositionOwnership,
+}
+
+// Valuation and attribution belong to the same image. Neither can be
+// applied ahead of the balance used to settle subsequent executions.
+pub(super) struct PositionOwnership {
+    owners: HashMap<InstrumentId, HashMap<PositionId, OwnerProof>>,
+    known: HashMap<(StrategyId, InstrumentId), Decimal>,
+    cached: bool,
+}
+
+impl PositionOwnership {
+    pub(super) fn install(
+        self,
+        gate: &VeloRiskGuard,
+        inner: &mut GateInner,
+        positions: &[(InstrumentId, Decimal, Decimal)],
+        recovery_day: Option<u64>,
+    ) {
+        if let Some(day) = recovery_day
+            && !inner.strategy_state.is_empty()
+        {
+            let marks = positions.iter().map(|&(id, _, px)| (id, px)).collect();
+            gate.value_strategy_snapshot(inner, day, &marks, Some(&self.known));
+        }
+        let view = &mut inner.ledger;
+        view.clear_positions();
+        view.owners = self.owners;
+        for &(id, qty, px) in positions {
+            view.update_position_qty(id, qty, px);
+        }
+        for ((sid, id), qty) in self.known {
+            if view.net_position_qty.contains_key(&id)
+                || (self.cached && view.owners.contains_key(&id))
+            {
+                view.update_strategy_position_qty(sid, id, qty, Decimal::ZERO);
+            }
+        }
+        for &(id, _, _) in positions {
+            view.refresh_ownership(id);
+        }
+    }
 }
 
 /// Rebuildable projection of Cache, plus the session's equity watermarks.
@@ -185,6 +229,9 @@ pub(super) struct ExposureView {
     // A current-day crossing can replace the displayed reason, but not
     // acknowledge a closed day's continuing loss for this strategy.
     pub(super) outstanding_losses: HashMap<String, u64>,
+    // Once a close is no longer amendable only its unacknowledged veto
+    // matters. Keep a single bit per strategy, not a history of days.
+    pub(super) older_losses: HashSet<String>,
     position_notional: HashMap<InstrumentId, Decimal>,
     total_position_notional: Decimal,
     pub(super) strategy_pos_qty: HashMap<(StrategyId, InstrumentId), Decimal>,
@@ -339,6 +386,7 @@ impl ExposureView {
     // quantity change to its own callback or the verified rebuild. Reusing
     // the verified event prefix is safe, but it cannot advance quantity.
     fn defer_change(&mut self, id: InstrumentId, mut removed: HashMap<PositionId, OwnerProof>) {
+        self.reset_candidate = None;
         if let Some(current) = self.owners.remove(&id) {
             for (position, mut owner) in current {
                 owner.quantity -= owner.change;
@@ -379,6 +427,8 @@ impl ExposureView {
             let end = self
                 .recovery_equity
                 .map_or(equity, |pending| pending.latest);
+            self.older_losses
+                .extend(self.outstanding_losses.drain().map(|(sid, _)| sid));
             self.prior_close = Some(DayClose {
                 day: prev,
                 start: self.day_start_equity,
@@ -438,6 +488,12 @@ impl ExposureView {
         }
     }
     fn update_position_qty(&mut self, id: InstrumentId, new_signed_qty: Decimal, ref_px: Decimal) {
+        // A quantity repair can arrive without a valued execution.
+        if self.reset_candidate.is_some()
+            && self.net_position_qty.get(&id).copied().unwrap_or_default() != new_signed_qty
+        {
+            self.reset_candidate = None;
+        }
         let prev = self.position_notional.remove(&id).unwrap_or(Decimal::ZERO);
         self.total_position_notional = (self.total_position_notional - prev).max(Decimal::ZERO);
         let px = if ref_px > Decimal::ZERO {
@@ -625,8 +681,10 @@ impl ExposureView {
     pub(super) fn account_exposure(&self) -> Decimal {
         self.total_position_notional + self.reserve.total_open_notional
     }
-    fn clear_orders_and_positions(&mut self) {
+    fn clear_positions(&mut self) {
         *self = Self {
+            reserve: std::mem::take(&mut self.reserve),
+            older_losses: std::mem::take(&mut self.older_losses),
             prior_close: self.prior_close.take(),
             account_loss_day: self.account_loss_day,
             strategy_loss_days: std::mem::take(&mut self.strategy_loss_days),

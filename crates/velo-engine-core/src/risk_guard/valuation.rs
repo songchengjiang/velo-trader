@@ -541,9 +541,9 @@ impl VeloRiskGuard {
             }
             return true;
         }
-        // Keep the recovery veto until a fresh matched account confirms
-        // the pending cash. Do not publish or later accept an older image.
-        view.record_sample_time(event_ms);
+        // A conflicting read fences older images, but unlike a committed
+        // account it cannot cover fills delivered after the read.
+        view.last_valuation_ms = event_ms;
         inner.awaiting_equity = true;
         inner.close_opening_gates();
         false
@@ -597,9 +597,13 @@ impl VeloRiskGuard {
         if candidate.epoch != inner.signals.recovery_epoch.load(Ordering::Acquire) {
             return;
         }
-        let view = &inner.ledger;
-        let cash = view.cash_at(candidate.equity, &view.position_mark_px);
-        if self.check_reset_cash(inner, cash, candidate.sample_ms, true) {
+        if self.check_reset_cash(inner, Some(candidate.cash), candidate.sample_ms, true) {
+            let day = candidate.sample_ms / 1000 / SECS_PER_DAY;
+            candidate
+                .ownership
+                .install(self, inner, &candidate.positions, Some(day));
+            self.signals.refresh_positions(&inner.ledger);
+            inner.refresh_liquidation_buffer();
             self.replace_equity_sample(inner, candidate.equity, candidate.sample_ms);
         }
     }
@@ -688,17 +692,6 @@ impl VeloRiskGuard {
         equity: Decimal,
         event_ms: u64,
     ) {
-        if inner.reconcile_blocking && inner.ledger.pending_reset() {
-            // A full rebuild validated the cash before replacing positions.
-            // Keep the ordering fence but do not publish or consume it yet.
-            inner.ledger.record_sample_time(event_ms);
-            inner.ledger.reset_candidate = Some(projection::ResetCandidate {
-                equity,
-                sample_ms: event_ms,
-                epoch: inner.signals.recovery_epoch.load(Ordering::Acquire),
-            });
-            return;
-        }
         if !self.verify_reset(inner, equity, event_ms, None) {
             return;
         }

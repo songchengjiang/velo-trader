@@ -3200,13 +3200,17 @@ mod close_limits {
         }
 
         fn stage_image(&self, ns: u64, equity: i64, price: i64) {
+            self.gate.set_reconcile_blocking(true);
+            self.submit_image(ns, equity, price, 100);
+        }
+
+        fn submit_image(&self, ns: u64, equity: i64, price: i64, eth: i64) {
             let t = UnixNanos::from(ns);
             let id = self.btc.instrument_id;
             let marks = [
                 MarkPriceUpdate::new(id, Price::new(price as f64, 2), t, t),
-                MarkPriceUpdate::new(self.eth.id(), Price::from("100.00"), t, t),
+                MarkPriceUpdate::new(self.eth.id(), Price::new(eth as f64, 2), t, t),
             ];
-            self.gate.set_reconcile_blocking(true);
             self.gate
                 .sync_verified_account(
                     &self.cache,
@@ -4187,6 +4191,249 @@ mod close_limits {
             );
             s.gate.admit(std::slice::from_ref(&exit)).unwrap();
             s.gate.release(&exit.client_order_id);
+        }
+    }
+
+    #[test]
+    fn superseded_position_images_leave_both_markets_on_the_committed_basis() {
+        let mut s = Session::new(Some(11), Some(11));
+        edit(&s.gate, Some(OTHER), 11);
+        let long = s.order("HOLD", OTHER);
+        let old = s.pair(SID, "101.00");
+        s.fill(&long, 0, false);
+        s.verify(DAY_NS, 991);
+        s.gate.reset_drawdown_watermarks().unwrap();
+        s.replay_pair(&old, DAY_NS - 2 * MS, 1);
+        s.gate.set_reconcile_blocking(true);
+        let t = DAY_NS + MS;
+        s.submit_image(t, 990, 61, 130);
+        s.submit_image(t + MS, 990, 121, 70);
+        // Neither response may publish the other read's attribution.
+        for ms in [0, 1] {
+            s.gate.confirm_reset_publication(t / MS + ms, t / MS + 2);
+        }
+        s.gate.set_reconcile_blocking(false);
+        assert_eq!(
+            opening_result(&s.gate).as_deref(),
+            Some("recovery_in_progress")
+        );
+        assert_eq!(s.gate.status().current_equity, Some(991.into()));
+        s.gate.set_reconcile_blocking(true);
+        s.submit_image(t + 3 * MS, 992, 88, 105);
+        s.gate.confirm_reset_publication(t / MS + 3, t / MS + 4);
+        s.gate.set_reconcile_blocking(false);
+        let st = s.gate.status();
+        assert_eq!(st.current_equity, Some(992.into()));
+        assert_eq!(st.day_start_equity, Some(990.into()));
+        assert_eq!(st.per_strategy[SID].daily_pnl, Decimal::from(-3));
+        assert_eq!(st.per_strategy[OTHER].daily_pnl, Decimal::from(5));
+        assert_eq!(opening_result(&s.gate), None);
+        assert_eq!(opening_for(&s.gate, BTC, OTHER), None);
+    }
+
+    #[test]
+    fn only_published_prices_can_revalue_a_fill_during_recovery() {
+        for initial in [990, 991] {
+            for partial in [false, true] {
+                for loss in [false, true] {
+                    for publish in [false, true] {
+                        check_recovery_sale(initial, partial, loss, publish);
+                    }
+                }
+            }
+        }
+    }
+
+    fn check_recovery_sale(initial: i64, partial: bool, loss: bool, publish: bool) {
+        let mut s = Session::new(Some(11), Some(11));
+        let old = s.pair(SID, "101.00");
+        let gain = s.pair(OTHER, "102.00");
+        let size = if partial { "0.5000" } else { "1.0000" };
+        let price = match (loss, partial) {
+            (false, _) => "91.00",
+            (true, true) => "69.00",
+            (true, false) => "80.00",
+        };
+        let sale = prop("REDUCE", BTC, Some(SID), OrderSide::Sell, price, size, true);
+        s.gate.admit(std::slice::from_ref(&sale)).unwrap();
+        s.verify(DAY_NS, initial);
+        s.gate.reset_drawdown_watermarks().unwrap();
+        s.replay_pair(&old, DAY_NS - 2 * MS, 1);
+        let t = DAY_NS + 5 * MS;
+        // Neither a fictitious trough nor a fictitious peak may survive a
+        // failed publication. A second candidate must start at the same mark.
+        for (ms, px) in [(1, 60), (2, 120)] {
+            s.stage_image(DAY_NS + ms * MS, 990 + px - 91, px);
+            s.gate.set_reconcile_blocking(true);
+            let st = s.gate.status();
+            assert_eq!(st.current_equity, Some(initial.into()));
+            assert_eq!(st.peak_equity, Some(initial.into()));
+            assert_eq!(st.per_strategy[SID].daily_pnl, Decimal::ZERO);
+            assert!(!st.per_strategy[SID].paused && st.recovering);
+        }
+        let px = if loss { 82 } else { 102 };
+        s.stage_image(t, 990 + px - 91, px);
+        if partial && !publish {
+            // A conflicting read fences stale images, not executions that
+            // were never included in the committed balance.
+            s.submit_image(t + MS, 970, 91, 100);
+        }
+        if publish {
+            s.gate.confirm_reset_publication(t / MS, t / MS);
+            assert_eq!(
+                s.gate.status().per_strategy[SID].daily_pnl,
+                Decimal::from(px - 91)
+            );
+        }
+        let inst = crate::test_support::test_perp_instrument(BTC, Currency::USDC());
+        let pid = s.btc.position_id.unwrap();
+        // The delivery may race publication even when the fill predates the read.
+        let when = if publish { t + MS } else { t - MS };
+        let fill = cache_order_fill(
+            &mut s.cache,
+            &inst,
+            s.btc.account_id,
+            &sale,
+            Quantity::from(size),
+            when.into(),
+            pid,
+        );
+        s.cache.update_position_from_fill(pid, &fill).unwrap();
+        s.gate.on_cached_fill(&s.cache, &fill);
+        s.gate.confirm_reset_publication(t / MS, t / MS + 2);
+        assert!(s.gate.status().recovering);
+        assert_eq!(s.gate.status().halt_reason.is_some(), loss);
+        if !publish {
+            let i = s.gate.inner.lock().unwrap();
+            let projected = i.ledger.recovery_equity.unwrap().latest;
+            assert_eq!(
+                projected - i.ledger.day_start_equity.unwrap(),
+                Decimal::from(if loss { -11 } else { 0 })
+            );
+            if partial {
+                assert_eq!(
+                    i.ledger.position_mark_px[&s.btc.instrument_id],
+                    Decimal::from(91)
+                );
+            }
+        }
+        if loss {
+            s.replay_pair(&gain, t + 3 * MS, 0);
+        }
+        for step in [6, 7] {
+            s.verify(t + step * MS, if loss { 981 } else { 990 });
+            let st = s.gate.status();
+            assert!(!st.recovering);
+            assert_eq!(st.day_start_equity, Some(990.into()));
+            assert_eq!(
+                st.current_equity,
+                Some(if loss { 981.into() } else { 990.into() })
+            );
+            assert_eq!(
+                st.peak_equity,
+                Some(if publish && !loss {
+                    1001.into()
+                } else {
+                    initial.into()
+                })
+            );
+            assert_eq!(
+                st.per_strategy[SID].daily_pnl,
+                Decimal::from(if loss { -11 } else { 0 })
+            );
+            assert_eq!(st.per_strategy[SID].paused, loss);
+            assert_eq!(
+                opening_for(&s.gate, BTC, OTHER).as_deref(),
+                loss.then_some("risk_breach_halted")
+            );
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_rebounding_close_cannot_release_an_older_loss_on_a_failed_receipt() {
+        for early in [true, false] {
+            for crossed in [true, false] {
+                for action in ["resume", "clear", "all"] {
+                    let mut s = Session::new(None, Some(10));
+                    let pair = s.pair(SID, if crossed { "103.00" } else { "102.00" });
+                    let queued = s.order("HELD", SID);
+                    let epoch = s.gate.dispatch_epoch();
+                    s.mark(90, DAY_NS - 3 * MS);
+                    s.mark(90, DAY_NS);
+                    let px = if crossed { 80 } else { 81 };
+                    s.mark(px, DAY_NS + MS);
+                    let t = 2 * DAY_NS;
+                    if early {
+                        s.replay_pair(&pair, t - 2 * MS, 1);
+                    }
+                    s.mark(px, t);
+                    if !early {
+                        s.replay_pair(&pair, t - 2 * MS, 1);
+                    }
+                    s.verify_at(t + MS, 981, px);
+                    if action == "resume" {
+                        let gate = Mutex::new(Some(s.gate.clone()));
+                        s.gate.on_persistence_for_test(move |point| {
+                            if point == "strategy-after"
+                                && let Some(g) = gate.lock().unwrap().take()
+                            {
+                                g.set_reconcile_blocking(true);
+                            }
+                        });
+                        assert_eq!(
+                            s.gate.set_strategy_paused(SID, false).unwrap_err().code,
+                            "risk_committed_superseded"
+                        );
+                    } else {
+                        supersede_clear(&s.gate, (action == "clear").then_some(SID), 1);
+                    }
+                    for day in [2, 3, 4] {
+                        s.verify_at(day * DAY_NS + 2 * MS, 981, px);
+                        assert_eq!(opening_result(&s.gate).as_deref(), Some("strategy_halted"));
+                        assert_eq!(opening_for(&s.gate, BTC, OTHER), None);
+                    }
+                    s.gate.set_strategy_paused(OTHER, true).unwrap();
+                    if action == "clear" {
+                        s.gate.clear_strategy_limits(SID).unwrap();
+                    } else {
+                        s.gate.set_strategy_paused(SID, false).unwrap();
+                    }
+                    assert_eq!(opening_result(&s.gate), None);
+                    assert!(opening_for(&s.gate, BTC, OTHER).is_some());
+                    assert!(!s.gate.can_dispatch(&queued.client_order_id, epoch));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resuming_an_older_loss_retires_only_a_close_that_also_tripped() {
+        for touched in [false, true] {
+            let mut s = Session::new(None, Some(10));
+            let pair = s.pair(SID, "101.00");
+            s.mark(90, DAY_NS - 3 * MS);
+            s.mark(90, DAY_NS);
+            if touched {
+                s.mark(80, DAY_NS + MS);
+            }
+            s.mark(81, DAY_NS + 2 * MS);
+            let t = 2 * DAY_NS;
+            s.mark(81, t);
+            s.gate.set_strategy_paused(SID, false).unwrap();
+            assert_eq!(opening_result(&s.gate), None);
+            s.replay_pair(&pair, t - 2 * MS, 1);
+            s.verify_at(t + MS, 980, 81);
+            let gate = &s.gate;
+            assert_eq!(
+                opening_result(gate).as_deref(),
+                (!touched).then_some("strategy_halted")
+            );
+            assert_eq!(opening_for(gate, BTC, OTHER), None);
+            let i = gate.inner.lock().unwrap();
+            let prior = &i.ledger.prior_close.as_ref().unwrap().strategies[SID];
+            assert_eq!(prior.pnl, Decimal::from(-10));
+            assert_eq!(prior.max_daily_loss, (!touched).then_some(10.into()));
         }
     }
 
