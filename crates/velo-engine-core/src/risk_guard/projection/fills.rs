@@ -208,10 +208,8 @@ impl VeloRiskGuard {
             None
         };
         let mut halted = if check_recovery && check_execution {
-            // Current cash is frozen until the verified rebuild. A proven
-            // previous-day change still belongs to the opening watermark.
             value.is_some_and(|v| {
-                self.amend_close(&mut inner, fill.ts_event.as_millis(), v.closing_pnl)
+                self.revalue_recovery_fill(&mut inner, fill.ts_event.as_millis(), v)
             })
         } else {
             live && value.is_some_and(|v| self.revalue_live_fill(&mut inner, fill, change, v))

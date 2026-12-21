@@ -1,7 +1,10 @@
 //! Project native positions and orders into risk aggregates. Both fill refreshes
 //! and complete rebuilds use the same ownership proof and exposure arithmetic.
 use super::*;
-use nautilus_model::{identifiers::TradeId, position::Position};
+use nautilus_model::{
+    enums::OmsType, events::OrderEventAny, identifiers::TradeId, position::Position,
+    types::Quantity,
+};
 
 mod fills;
 mod reconcile;
@@ -70,6 +73,14 @@ pub(super) struct DayClose {
     pub(super) strategy_pnl: HashMap<String, Decimal>,
 }
 
+// During recovery only a matched account can replace published equity.
+// Keep the execution-derived close and high-water mark until that sample.
+#[derive(Clone, Copy)]
+pub(super) struct RecoveryEquity {
+    pub(super) latest: Decimal,
+    pub(super) peak: Decimal,
+}
+
 /// Rebuildable projection of Cache, plus the session's equity watermarks.
 #[derive(Default)]
 pub(super) struct ExposureView {
@@ -104,9 +115,76 @@ pub(super) struct ExposureView {
     pub(super) day_utc_index: Option<u64>,
     pub(super) peak_equity: Option<Decimal>,
     pub(super) current_equity: Option<Decimal>,
+    pub(super) recovery_equity: Option<RecoveryEquity>,
 }
 
 impl ExposureView {
+    pub(super) fn record_recovery_fill(
+        &mut self,
+        config: &PersistedRiskConfig,
+        ts: u64,
+        pnl: Decimal,
+    ) -> Option<String> {
+        let equity = self.current_equity?;
+        let pending = self.recovery_equity.get_or_insert(RecoveryEquity {
+            latest: equity,
+            peak: self.peak_equity.unwrap_or(equity),
+        });
+        pending.latest += pnl;
+        pending.peak = pending
+            .peak
+            .max(self.peak_equity.unwrap_or(equity))
+            .max(pending.latest);
+        self.last_valuation_ms = self.last_valuation_ms.max(ts);
+        // Apply the normal policy to proven fills without publishing an
+        // intermediate balance or releasing the recovery gate.
+        let proposed = Self {
+            current_equity: Some(pending.latest),
+            peak_equity: Some(pending.peak),
+            day_start_equity: self.day_start_equity,
+            ..Self::default()
+        };
+        policy::check_drawdown_breach(config, &proposed).map(|(_, detail)| detail)
+    }
+
+    // Nautilus publishes the whole order fill after replacing a NETTING
+    // position with just its opening leg. Reproduce the native split, including
+    // fee rounding, from the previous signed position and the original order.
+    pub(super) fn confirms_flip(
+        cache: &Cache,
+        pos: &Position,
+        fill: &OrderFilled,
+        change: Decimal,
+    ) -> bool {
+        let [open] = pos.events.as_slice() else {
+            return false;
+        };
+        let after = pos.signed_decimal_qty();
+        let before = after - change;
+        if fill.position_id != Some(pos.id)
+            || cache.oms_type(&pos.id) != Some(OmsType::Netting)
+            || open.causation_id != Some(fill.event_id)
+            || open.event_id == fill.event_id
+            || before.is_zero()
+            || after.is_zero()
+            || (before > Decimal::ZERO) == (after > Decimal::ZERO)
+            || (after > Decimal::ZERO) != (fill.order_side == OrderSide::Buy)
+            || after.abs() != open.last_qty.as_decimal()
+            || change.abs() != fill.last_qty.as_decimal()
+            || !cache.order(&fill.client_order_id).is_some_and(|order| {
+                !order.is_reduce_only()
+                    && matches!(order.last_event(), OrderEventAny::Filled(original) if original == fill)
+            })
+        {
+            return false;
+        }
+        let Ok(closing) = Quantity::from_decimal_dp(before.abs(), open.last_qty.precision) else {
+            return false;
+        };
+        fill.split_for_position_flip(closing, Some(pos.id), open.event_id)
+            .is_ok_and(|(_, expected)| &expected == open)
+    }
+
     // A repeated callback can coincide with another execution of the same
     // size. The position must identify the execution whose P&L we split.
     fn confirms_execution(
@@ -164,9 +242,10 @@ impl ExposureView {
                     && event.account_id == fill.account_id
                     && event.strategy_id == sid
                     && event.order_side == fill.order_side
-                    && event.last_qty == fill.last_qty
                     && event.last_px == fill.last_px
                     && event.ts_event == fill.ts_event
+                    && (event.last_qty == fill.last_qty
+                        || Self::confirms_flip(cache, &pos, fill, change))
             })
     }
 
@@ -445,6 +524,7 @@ impl ExposureView {
             day_utc_index: self.day_utc_index,
             peak_equity: self.peak_equity,
             current_equity: self.current_equity,
+            recovery_equity: self.recovery_equity,
             ..Self::default()
         };
     }

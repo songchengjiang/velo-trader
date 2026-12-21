@@ -61,8 +61,10 @@ impl ExposureView {
                     .or_else(|| cache.position_for_order_ref(&fill.client_order_id))
                     .is_some_and(|p| {
                         p.events.last().is_some_and(|e| {
-                            e.trade_id == fill.trade_id && e.commission == fill.commission
-                        })
+                            e.trade_id == fill.trade_id
+                                && e.last_qty == fill.last_qty
+                                && e.commission == fill.commission
+                        }) || Self::confirms_flip(cache, &p, fill, change)
                     }) {
                 change * (basis - fill.last_px.as_decimal())
             } else {
@@ -203,25 +205,58 @@ impl VeloRiskGuard {
         *start += pnl;
         view.peak_equity = Some(view.peak_equity.unwrap_or(*start).max(*start));
         let loss = close.start.map(|previous| previous - *start);
-        let halted = if inner.breach.is_none()
-            && let (Some(loss), Some(limit)) = (loss, inner.config.max_daily_loss)
+        let halted = if let (Some(loss), Some(limit)) = (loss, inner.config.max_daily_loss)
             && loss >= limit
         {
-            let err = rerr(
-                "risk_breach_halted",
+            self.latch_account_loss(
+                inner,
                 format!("Previous UTC daily loss {loss} breached max_daily_loss {limit}"),
-            );
-            inner.close_opening_gates();
-            inner.invalidate_openings();
-            self.audit_breach(&err, None);
-            inner.breach = Some(err);
-            true
+            )
         } else {
             false
         };
         self.checkpoint_changed(inner);
         self.publish_change();
         halted
+    }
+
+    fn latch_account_loss(&self, inner: &mut GateInner, detail: String) -> bool {
+        if inner.breach.is_some() {
+            return false;
+        }
+        let err = rerr("risk_breach_halted", detail);
+        inner.close_opening_gates();
+        inner.invalidate_openings();
+        self.audit_breach(&err, None);
+        inner.breach = Some(err);
+        true
+    }
+
+    // The account can cross midnight either before or after a cached
+    // execution. Amend a known close even behind a newer matched balance,
+    // but carry forward only executions not yet covered by that balance.
+    pub(super) fn revalue_recovery_fill(
+        &self,
+        inner: &mut GateInner,
+        ts: u64,
+        value: FillValuation,
+    ) -> bool {
+        let prior_halt = self.amend_close(inner, ts, value.closing_pnl);
+        if ts < inner.ledger.account_sample_ms || inner.ledger.current_equity.is_none() {
+            return prior_halt;
+        }
+        self.apply_valuation_step(inner, value.day, None, |_| {});
+        if let Some(detail) = inner.ledger.record_recovery_fill(
+            &inner.config,
+            ts,
+            value.closing_pnl + value.daily_pnl,
+        ) && self.latch_account_loss(inner, detail)
+        {
+            self.checkpoint_changed(inner);
+            self.publish_change();
+            return true;
+        }
+        prior_halt
     }
 
     // On linear perpetuals a fill changes marked equity by the executed
@@ -390,9 +425,14 @@ impl VeloRiskGuard {
         let view = &mut inner.ledger;
         view.current_equity = Some(equity);
         self.publish_change();
-        let new_peak = view.peak_equity.is_none_or(|prev| equity > prev);
+        // A complete sample replaces pending cash, including its fees.
+        let peak = view
+            .recovery_equity
+            .take()
+            .map_or(equity, |p| p.peak.max(equity));
+        let new_peak = view.peak_equity.is_none_or(|prev| peak > prev);
         if new_peak {
-            view.peak_equity = Some(equity);
+            view.peak_equity = Some(peak);
         }
         if new_day || new_peak {
             self.checkpoint_changed(inner);
@@ -415,7 +455,11 @@ impl GateInner {
         }
         // A restart has no current equity. Never substitute the previous
         // day's opening balance or peak for a missing closing observation.
-        let start = view.current_equity.or(sample);
+        let start = view
+            .recovery_equity
+            .map(|p| p.latest)
+            .or(view.current_equity)
+            .or(sample);
         self.ledger.remember_close_before(day);
         self.roll_strategy_day(day);
         if start.is_none() && self.awaiting_equity {
