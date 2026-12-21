@@ -355,7 +355,7 @@ flowchart LR
 **恢复放行与持久提交**
 
 - [全局恢复](../../apps/velod/src/live_host/context.rs)及 [manual.rs](../../apps/velod/src/live_host/manual.rs) 中的单策略恢复、清除限制都在交给阻塞线程前固定恢复代次。提交时须复验暂停、紧急锁存、对账状态和 [OrderGate](../../vendor/nautilus-hyperliquid/src/websocket/order_guard.rs) 的账户快照。快照同时绑定连接代次和确认修订号，断线重连或同连接撤销再确认均不能让旧请求通过（防 ABA）。增险受阻期间仍允许减仓、撤单和账户对账。
-- [恢复否决标记](../../crates/velo-engine-core/src/risk_guard/controls.rs)默认为 `risk-<env>.resume-pending`。`VELO_IPC_NAMESPACE` 非空时，将 `risk-<env>.<ns_hash>.json` 的扩展名替换为 `.resume-pending`，得到 `risk-<env>.<ns_hash>.resume-pending`。同一数据目录、环境及 IPC 命名空间内的所有钱包共用该标记，切换钱包不能绕过。启动时存在则按暂停恢复并修复配置，检查出错时禁止放行。解除已持久化的全局暂停以成功删除标记为提交点，删除与断连、撤销互斥。提交前失效须保留否决并修回暂停，提交后账户失效返回 `resume_committed_reconciling`，迟到回执不能解除新一轮 `nuke`。
+- [恢复否决标记](../../crates/velo-engine-core/src/risk_guard/controls.rs)默认为 `risk-<env>.resume-pending`。`VELO_IPC_NAMESPACE` 非空时，将 `risk-<env>.<ns_hash>.json` 的扩展名替换为 `.resume-pending`，得到 `risk-<env>.<ns_hash>.resume-pending`。同一数据目录、环境及 IPC 命名空间内的所有钱包共用该标记，切换钱包不能绕过。启动时存在则按暂停恢复并修复配置，检查出错时禁止放行。解除已持久化的全局暂停以成功删除标记为提交点，删除前后分别核验账户连接代次和确认修订号，删除期间不阻塞断连或撤销。删前核验失配须保留否决并修回暂停，删除成功后复核或回执时发现账户失效返回 `resume_committed_reconciling`，迟到回执不能解除新一轮 `nuke`。
 - 单策略恢复及清除先以 `.strategy-pending` 备份原配置，持久化前后复验，核准后才删除备份并发布内存状态。提交前失败须还原，中断后启动修复并保留更新的全局暂停。
 
 **Live 启停与检查点**

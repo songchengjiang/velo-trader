@@ -372,6 +372,107 @@ fn failed_json_repair_after_unlink_reinstates_restart_veto() {
 }
 
 #[test]
+fn stale_before_unlink_and_failed_unlink_both_repair_the_operator_pause() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    for attempt_unlink in [false, true] {
+        let (dir, gate) = fixture();
+        gate.set_paused(true, None).unwrap();
+        let store = RiskConfigStore::new(dir.path().join("risk.json"));
+        let marker = store.path().with_extension("resume-pending");
+        let path = marker.clone();
+        let revision = Arc::new(AtomicU64::new(1));
+        let read = revision.clone();
+        gate.bind_account_snapshot(
+            move || Some((0, read.load(Ordering::Acquire))),
+            move |expected, unlink| {
+                assert!(path.is_file());
+                assert_eq!(expected, (0, 1));
+                revision.store(2, Ordering::Release);
+                if !attempt_unlink {
+                    return None;
+                }
+                // The account changed during an attempted unlink. Force the
+                // real remove_file to fail and restore the original veto.
+                let held = path.with_extension("held");
+                std::fs::rename(&path, &held).unwrap();
+                std::fs::create_dir(&path).unwrap();
+                let result = unlink();
+                assert!(result.is_err());
+                std::fs::remove_dir(&path).unwrap();
+                std::fs::rename(held, &path).unwrap();
+                Some(result)
+            },
+        );
+        let error = gate.set_paused(false, None).unwrap_err();
+        assert_eq!(
+            error.code,
+            if attempt_unlink {
+                "risk_persist_failed"
+            } else {
+                "recovery_in_progress"
+            }
+        );
+        assert!(marker.is_file() && store.load().unwrap().paused);
+        assert!(gate.is_paused() && gate.config().paused);
+        assert!(gate.admit(&[order("denied")]).is_err());
+    }
+}
+
+#[test]
+fn dirty_checkpoint_fences_a_crash_after_unlink_before_resume_receipt() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(RiskConfigStore::new(dir.path().join("risk.json")));
+    let gate = VeloRiskGuard::with_store(store.clone(), None).unwrap();
+    gate.on_equity_update(100.into());
+    gate.set_paused(true, None).unwrap();
+    let image = tempfile::tempdir().unwrap();
+    let copy = Arc::new(RiskConfigStore::new(image.path().join("risk.json")));
+    let crash = copy.clone();
+    let revision = Arc::new(AtomicU64::new(1));
+    let read = revision.clone();
+    gate.bind_account_snapshot(
+        move || Some((0, read.load(Ordering::Acquire))),
+        move |expected, unlink| {
+            assert_eq!(expected, (0, 1));
+            revision.store(3, Ordering::Release); // revoke and reconfirm
+            unlink().unwrap();
+            assert!(
+                !store
+                    .path()
+                    .with_extension("resume-pending")
+                    .try_exists()
+                    .unwrap()
+            );
+            std::fs::copy(store.path(), crash.path()).unwrap();
+            std::fs::copy(store.checkpoint_path(), crash.checkpoint_path()).unwrap();
+            Some(Ok(()))
+        },
+    );
+    let error = gate.set_paused(false, None).unwrap_err();
+    assert_eq!(error.code, "resume_committed_reconciling");
+    assert!(gate.is_paused() && !gate.config().paused);
+    assert!(!copy.load().unwrap().paused);
+    let checkpoint = copy.load_checkpoint().unwrap().unwrap();
+    assert!(!checkpoint.clean_shutdown && checkpoint.breach.is_none());
+    let restarted = VeloRiskGuard::with_store(copy, None).unwrap();
+    restarted.on_equity_update(100.into());
+    assert!(restarted.is_paused());
+    assert!(
+        restarted
+            .status()
+            .halt_reason
+            .unwrap()
+            .contains("Unclean shutdown")
+    );
+    assert!(restarted.admit(&[order("dirty")]).is_err());
+    restarted.set_paused(false, None).unwrap();
+    restarted.admit(&[order("verified")]).unwrap();
+}
+
+#[test]
 fn reconciliation_during_retirement_respects_the_unlink_boundary() {
     for after in [false, true] {
         let (dir, g) = fixture();

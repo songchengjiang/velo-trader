@@ -343,8 +343,9 @@ mod boundaries {
 
 #[test]
 fn snapshot_commit_orders_close_and_same_socket_revocation() {
-    use std::sync::mpsc;
-    for close in [true, false] {
+    use std::{sync::mpsc, thread, time::Instant};
+
+    for (close, reconfirm) in [(true, false), (false, false), (true, true), (false, true)] {
         let connection = OrderGate::new(OrderDenial::Disconnected);
         let opening = OrderGate::new(OrderDenial::RiskPaused);
         opening.bind_account_connection(&connection);
@@ -352,38 +353,67 @@ fn snapshot_commit_orders_close_and_same_socket_revocation() {
         opening.confirm_account_snapshot(0);
         let old = opening.account_snapshot_epoch().unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let marker = dir.path().join("pending");
-        std::fs::write(&marker, b"pending").unwrap();
-        std::thread::scope(|scope| {
-            let (start, started) = mpsc::sync_channel(0);
-            let (ack, wait) = mpsc::sync_channel(0);
-            let socket = connection.clone();
-            let snapshot = opening.clone();
-            let observed = marker.clone();
-            let writer = scope.spawn(move || {
-                started.recv().unwrap();
-                ack.send(()).unwrap();
-                if close {
-                    socket.close();
-                } else {
-                    snapshot.confirm_account_snapshot(u64::MAX);
-                }
-                assert!(
-                    !observed.exists(),
-                    "revocation overtook the protected unlink"
-                );
-            });
-            opening
-                .with_current_account_snapshot(old, || {
-                    start.send(()).unwrap();
-                    wait.recv().unwrap();
-                    std::fs::remove_file(&marker).unwrap();
+        let store = scoped(&dir.path().join("risk.json"), "first");
+        let marker = store.path().with_extension("resume-pending");
+        let gate = VeloRiskGuard::with_store(store.clone(), None).unwrap();
+        gate.on_equity_update(100.into());
+        gate.register_opening_gate(VenueOpeningGate::into_arc(opening.clone()));
+        assert!(opening.state().ready);
+        gate.set_paused(true, None).unwrap();
+        let read = opening.clone();
+        let commit = opening.clone();
+        let (entered, started) = mpsc::sync_channel(0);
+        let (done, observed) = mpsc::sync_channel(1);
+        let observed = Mutex::new(observed);
+        gate.bind_account_snapshot(
+            move || read.account_snapshot_epoch(),
+            move |epoch, unlink| {
+                commit.with_current_account_snapshot(epoch, || {
+                    // Hold the real unlink until the other thread has observed
+                    // the revocation. A blocking writer must fail this test.
+                    entered.send(()).unwrap();
+                    let start = Instant::now();
+                    observed
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_millis(160))
+                        .unwrap();
+                    thread::sleep(Duration::from_millis(160).saturating_sub(start.elapsed()));
+                    unlink()
                 })
-                .unwrap();
-            writer.join().unwrap();
-        });
-        assert!(opening.account_snapshot_epoch().is_none());
+            },
+        );
         let generation = u64::from(close);
+        let result = thread::scope(|scope| {
+            let resume = scope.spawn(|| gate.set_paused(false, None));
+            started.recv_timeout(Duration::from_secs(10)).unwrap();
+            let start = Instant::now();
+            if close {
+                connection.close();
+            } else {
+                opening.confirm_account_snapshot(u64::MAX);
+            }
+            let elapsed = start.elapsed();
+            println!(
+                "unlink=160ms limit=40ms close={close} reconfirm={reconfirm} elapsed={elapsed:?}"
+            );
+            assert!(elapsed < Duration::from_millis(40));
+            assert!(marker.is_file());
+            assert!(opening.account_snapshot_epoch().is_none());
+            assert!(!opening.state().ready);
+            if reconfirm {
+                connection.open(generation);
+                opening.confirm_account_snapshot(generation);
+                assert!(opening.account_snapshot_current());
+                assert_ne!(opening.account_snapshot_epoch(), Some(old));
+                assert!(!opening.state().ready);
+            }
+            done.send(()).unwrap();
+            resume.join().unwrap()
+        });
+        assert_eq!(result.unwrap_err().code, "resume_committed_reconciling");
+        assert!(!marker.try_exists().unwrap() && !store.load().unwrap().paused);
+        assert!(gate.is_paused() && !opening.state().ready);
         connection.open(generation);
         opening.confirm_account_snapshot(generation);
         let fresh = opening.account_snapshot_epoch().unwrap();
@@ -393,6 +423,9 @@ fn snapshot_commit_orders_close_and_same_socket_revocation() {
             None::<()>
         );
         assert_eq!(opening.with_current_account_snapshot(fresh, || 1), Some(1));
+        assert!(!opening.state().ready && gate.admit(&[order("blocked")]).is_err());
+        gate.set_paused(false, None).unwrap();
+        assert!(opening.state().ready);
     }
 }
 
@@ -638,7 +671,7 @@ fn slow_marker_preserves_new_rejection_before_and_after_unlink() {
     }
 }
 
-// A writer waiting for the venue's read lease can prevent another read.
+// Both revocation and a second reader must complete during retirement.
 // Neither sampling a second epoch nor publishing an opening may block halt.
 #[test]
 fn queued_snapshot_writer_never_blocks_halt() {
@@ -697,30 +730,31 @@ fn queued_snapshot_writer_never_blocks_halt() {
                     if reopen {
                         gate.set_reconcile_blocking(true);
                     }
-                    let (writing, ready) = mpsc::sync_channel(0);
+                    let (written, writer_done) = mpsc::sync_channel(1);
                     let writer = scope.spawn(move || {
-                        writing.send(()).unwrap();
                         if close {
                             connection.close();
                         } else {
                             opening.confirm_account_snapshot(u64::MAX);
                         }
+                        written.send(()).unwrap();
                     });
-                    ready.recv().unwrap();
-                    thread::sleep(Duration::from_millis(30));
-                    let (reading, started) = mpsc::sync_channel(0);
+                    writer_done
+                        .recv_timeout(Duration::from_millis(250))
+                        .expect("snapshot writer blocked on marker I/O");
+                    let (read, reader_done) = mpsc::sync_channel(1);
                     let reader_gate = &gate;
                     let reader = scope.spawn(move || {
-                        reading.send(()).unwrap();
                         if reopen {
                             reader_gate.set_reconcile_blocking(false);
                         } else {
-                            let _ = reader_gate.resume_epoch_for(Some("S-001"));
+                            assert!(reader_gate.resume_epoch_for(Some("S-001")).is_err());
                         }
+                        read.send(()).unwrap();
                     });
-                    started.recv().unwrap();
-                    thread::sleep(Duration::from_millis(30));
-                    assert!(!writer.is_finished());
+                    reader_done
+                        .recv_timeout(Duration::from_millis(250))
+                        .expect("snapshot reader blocked on marker I/O");
                     let (done, halted) = mpsc::channel();
                     let halt_gate = &gate;
                     let halt = scope.spawn(move || {
