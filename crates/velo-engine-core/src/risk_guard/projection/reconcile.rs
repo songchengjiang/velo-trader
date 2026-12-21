@@ -279,12 +279,16 @@ impl VeloRiskGuard {
             }
         }
         let positions = priced.as_ref();
+        // Capture the validated account's prior marks before rebuilding
+        // positions, even when no strategy needs a recovery valuation.
+        let sample_day = sample.map(|(ms, _)| ms / 1000 / SECS_PER_DAY);
+        if let Some(day) = sample_day {
+            inner.ledger.remember_close_before(day);
+        }
         if account.is_some()
             && inner.reconcile_blocking
             && !inner.strategy_state.is_empty()
-            && let Some(day) = sample
-                .map(|(ms, _)| ms / 1000 / SECS_PER_DAY)
-                .or(inner.ledger.day_utc_index)
+            && let Some(day) = sample_day.or(inner.ledger.day_utc_index)
         {
             let marks = positions.iter().map(|&(id, _, px)| (id, px)).collect();
             self.value_strategy_snapshot(&mut inner, day, &marks, Some(&known));

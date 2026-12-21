@@ -88,8 +88,10 @@ impl GateInner {
     pub(super) fn roll_strategy_day(&mut self, day: u64) {
         for (sid, state) in &mut self.strategy_state {
             if state.day_utc_index.is_none_or(|d| d < day) {
+                // Rejection tracking alone does not establish a daily PnL.
                 if let Some(close) = &mut self.ledger.prior_close
                     && state.day_utc_index == Some(close.day)
+                    && self.config.per_strategy[sid].max_daily_loss.is_some()
                 {
                     close.strategy_pnl.insert(sid.clone(), state.daily_pnl);
                 }
@@ -156,6 +158,11 @@ impl VeloRiskGuard {
                 continue;
             }
             let state = inner.strategy_state.entry(sid.clone()).or_default();
+            // A limit enabled mid-day starts tracking even if its first
+            // nonzero PnL arrives after rollover. Preserve any existing run.
+            if limit.max_daily_loss.is_some() {
+                state.day_utc_index = state.day_utc_index.or(inner.ledger.day_utc_index);
+            }
             if resume == Some(sid.as_str()) {
                 state.breach = None;
                 state.consecutive_rejections = 0;
