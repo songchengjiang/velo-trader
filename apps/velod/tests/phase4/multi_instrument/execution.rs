@@ -2,6 +2,172 @@ use super::market_fixture::{opt, setup, write_stream};
 use super::*;
 
 #[test]
+fn cross_seed_repeated_runs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let ts = (0..18).map(|i| 60_000 + i * 1000).collect::<Vec<i64>>();
+    let shard = write_stream(root, "quotes", &ts, &[]);
+    setup(
+        root,
+        &[shard],
+        r#"
+    let n=0;
+    export default {
+        on_quote(ctx, q) {
+            if(++n<=16)ctx.trade.market({side:(n%2)?"BUY":"SELL",amount:"0.001"});
+        },
+        on_order_event(ctx,e){ if(e.type==="OrderFilled")ctx.log("fill/"+Number(e.last_px)); }
+    };
+    "#,
+    );
+    for seed in ["17", "0"] {
+        let mut variants = std::collections::BTreeSet::new();
+        for _ in 0..4 {
+            let r = run_headless_backtest_json(&[
+                "--data-dir",
+                root.to_str().unwrap(),
+                "--strategy",
+                root.join("alpha.ts").to_str().unwrap(),
+                "--symbols",
+                "BTC",
+                "--from",
+                "59000",
+                "--to",
+                "79000",
+                "--seed",
+                seed,
+                "--prob-slippage",
+                "0.5",
+            ]);
+            assert_eq!(r["summary"]["fill_count"], 16);
+            variants.insert(r["strategies"][0]["recent_logs"].to_string());
+        }
+        assert_eq!(variants.len(), 1, "seed={seed} {variants:?}");
+    }
+}
+
+#[test]
+fn seeded_run_and_opt_replay_the_same_fills_and_reports() {
+    use rust_decimal::Decimal;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    // First exercise market slippage. Then touch each resting sell at its
+    // limit before the next, higher print can sweep through it.
+    let quotes = quote_shard(root, &[("49998", "50002"); 36]);
+    let times: Vec<_> = (0..16).map(|i| 77_500 + i * 1000).collect();
+    let trades = write_stream(root, "trades", &times, &[]);
+    setup(
+        root,
+        &[quotes, trades],
+        r#"
+        let n = 0;
+        export default {
+            params: { qty: {type:"decimal", default:"0.001", min:"0.001", max:"0.05"} },
+            on_quote(ctx) {
+                if (++n === 1) ctx.log("random/" + Math.random());
+                if (n <= 16) ctx.trade.market({side:n%2 ? "BUY":"SELL", amount:ctx.params.qty});
+                else if (n <= 32) ctx.trade.limit({side:"SELL", amount:ctx.params.qty,
+                    price:String(50000 + (n - 17) * 10), tif:"gtc"});
+            },
+            on_trade() {}
+        };
+    "#,
+    );
+    let path = root.join("run.json");
+    let strategy = root.join("alpha.ts");
+    let execute = |args: &[&str]| {
+        let args = [
+            args,
+            &["--prob-fill-on-limit", "0.5", "--prob-slippage", "0.5"],
+        ]
+        .concat();
+        let run = run_headless_backtest_json(&args);
+        let out = backtest_command()
+            .arg("opt")
+            .args(&args)
+            .args(["--jobs", "1", "--param", "qty=0.001", "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let opt: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(opt["completed_trials"], 1);
+        (run, opt)
+    };
+    let fills = |ledger: &Value| {
+        ledger
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e.get("fill").map(|f| json!([e["time_ns"], f])))
+            .collect::<Vec<_>>()
+    };
+    let mut default = None;
+    for seed in [None, Some(0), Some(42)] {
+        let mut args = vec![
+            "--data-dir",
+            root.to_str().unwrap(),
+            "--strategy",
+            strategy.to_str().unwrap(),
+            "--symbols",
+            "BTC",
+            "--from",
+            "1",
+            "--to",
+            "360000",
+        ];
+        let mut config = json!({"version":1, "data_dir":root, "strategy":strategy, "symbols":["BTC"],
+            "from":1, "to":360000});
+        let value = seed.unwrap_or(0).to_string();
+        if let Some(s) = seed {
+            args.extend(["--seed", &value]);
+            config["seed"] = json!(s);
+        }
+        fs::write(&path, config.to_string()).unwrap();
+        let reports = execute(&args);
+        let (run, opt) = &reports;
+        let train = &opt["trials"][0]["train"];
+        for manifest in [&run["manifest"], &train["manifest"]] {
+            assert_eq!(manifest["seed"], seed.unwrap_or(0));
+            assert!(manifest.get("mark_price_source").is_none());
+        }
+        let summary = &run["summary"];
+        let trades = fills(&run["ledger"]);
+        assert_eq!(trades, fills(&train["ledger"]));
+        assert_eq!(summary["taker_fills"], 16);
+        assert!(summary["maker_fills"].as_u64().unwrap() > 0);
+        let equity = summary["final_equity"]
+            .as_str()
+            .unwrap()
+            .strip_suffix(" USDC")
+            .unwrap();
+        assert_eq!(
+            Decimal::from_str_exact(equity).unwrap() - Decimal::from(10_000),
+            Decimal::from_str_exact(train["net_pnl"].as_str().unwrap()).unwrap()
+        );
+        assert_eq!(reports, execute(&args));
+        assert_eq!(reports, execute(&["--manifest", path.to_str().unwrap()]));
+        match seed {
+            None => default = Some(reports),
+            Some(0) => assert_eq!(default.as_ref().unwrap(), &reports),
+            Some(_) => {
+                let (zero, _) = default.as_ref().unwrap();
+                assert_ne!(trades, fills(&zero["ledger"]));
+                assert_ne!(summary["final_equity"], zero["summary"]["final_equity"]);
+                assert_ne!(
+                    run["strategies"][0]["recent_logs"],
+                    zero["strategies"][0]["recent_logs"]
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn startup_cancel_precedes_the_first_trade_of_each_role() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

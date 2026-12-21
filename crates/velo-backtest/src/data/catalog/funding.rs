@@ -38,6 +38,8 @@ struct Receipt {
     event_ns: u64,
     block: u64,
     settlement_oracle_price: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mark_price: Option<String>,
     currency: String,
 }
 
@@ -279,6 +281,7 @@ impl Catalog {
                 settlement.hourly_rate = Some(rate);
                 settlement.evidence["rate"] = json!({"source":"https://api.hyperliquid.xyz/info","type":"fundingHistory","coin":r.coin,"time":time,"sha256":hash});
             }
+            let mut mark_price = None;
             if let Some((row, hash)) = pair.oracle {
                 ensure!(
                     row.basis == "settlement_event"
@@ -301,18 +304,26 @@ impl Catalog {
                     continue;
                 }
                 let receipt = self.receipt(id, &row)?;
-                let price = Decimal::from_str_exact(&receipt.settlement_oracle_price)
-                    .context("invalid funding oracle price")?;
-                ensure!(
-                    valid_perp_price(price, sz)
-                        && nautilus_model::types::Price::from_decimal_dp(price, 6 - sz).is_ok(),
-                    "invalid funding oracle precision for {id}"
-                );
-                settlement.oracle_price = Some(price);
+                let price = |raw: &str, field: &str| -> Result<Decimal> {
+                    let value = Decimal::from_str_exact(raw)
+                        .with_context(|| format!("invalid funding {field} price"))?;
+                    ensure!(
+                        valid_perp_price(value, sz)
+                            && nautilus_model::types::Price::from_decimal_dp(value, 6 - sz).is_ok(),
+                        "invalid funding {field} precision for {id}"
+                    );
+                    Ok(value)
+                };
+                settlement.oracle_price = Some(price(&receipt.settlement_oracle_price, "oracle")?);
+                mark_price = receipt
+                    .mark_price
+                    .as_deref()
+                    .map(|raw| price(raw, "mark"))
+                    .transpose()?;
                 settlement.evidence["oracle"] =
                     json!({"table_sha256":hash,"index":row,"receipt":receipt});
             }
-            plan.insert_with_visibility(id, settlement, visibility.0, visibility.1)?;
+            plan.insert_with_mark(id, settlement, mark_price, visibility.0, visibility.1)?;
         }
         Ok(outside)
     }

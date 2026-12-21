@@ -5,7 +5,7 @@ use std::{
     io::{self, BufWriter, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -14,8 +14,8 @@ use crate::execution::host::{
     BacktestHostHandle, BacktestReturnStats, BacktestRunConfig, MountedBacktestStrategy,
     MountedHandler, validate_historical_instrument,
 };
-use crate::replay::MarketStreams;
 use crate::replay::single_file_streams;
+use crate::replay::{BacktestDataSource, BacktestDataStream, MarketStreams};
 use crate::replay::{ReplayBacktestSource, hyperliquid_simulated_venue_spec_with_params};
 use crate::{
     data::{Catalog, ReplayReader},
@@ -37,9 +37,12 @@ use velo_command::{
     strategy::{StrategyState, StrategyStatus},
 };
 use velo_engine_core::{
-    bridge::BridgeTelemetry, risk_guard::VeloRiskGuard, strategy_staging::stage_strategy_file,
+    bridge::{BridgeSubscriptions, BridgeTelemetry},
+    risk_guard::VeloRiskGuard,
+    strategy_staging::stage_strategy_file,
 };
 use velo_ts_runtime::RuntimeGuardConfig;
+use velo_venues_core::funding::{FundingPlan, MarkPriceSource};
 use velo_venues_core::{SimExecutionParams, default_decoder_for_venue};
 
 use crate::in_process_ts::SyncDirectDriverFactory;
@@ -183,7 +186,7 @@ impl SimArgs {
         SimExecutionParams {
             prob_fill_on_limit: self.prob_fill_on_limit,
             prob_slippage: self.prob_slippage,
-            random_seed: (seed != 0).then_some(seed),
+            random_seed: Some(seed),
             maker_fee: self.maker_fee.unwrap_or(d.maker_fee),
             taker_fee: self.taker_fee.unwrap_or(d.taker_fee),
             default_leverage: self.default_leverage.unwrap_or(d.default_leverage),
@@ -296,6 +299,64 @@ fn parse_raw_params(entries: &[String]) -> Result<BTreeMap<String, String>, Stri
         parsed.insert(key.to_owned(), value.to_owned());
     }
     Ok(parsed)
+}
+
+/// Observe the plan the host actually loads. A second catalog read would
+/// charge the history budget twice and might see different receipts.
+struct ManifestSource<S> {
+    inner: S,
+    mark_source: Arc<OnceLock<MarkPriceSource>>,
+}
+
+impl<S: BacktestDataSource> BacktestDataSource for ManifestSource<S> {
+    fn funding(&self) -> anyhow::Result<Option<FundingPlan>> {
+        let plan = self.inner.funding()?;
+        if let Some(source) = plan.as_ref().and_then(FundingPlan::mark_price_source) {
+            let _ = self.mark_source.set(source);
+        }
+        Ok(plan)
+    }
+
+    fn market_streams(&self) -> anyhow::Result<Option<MarketStreams>> {
+        self.inner.market_streams()
+    }
+    fn instrument(&self) -> &InstrumentAny {
+        self.inner.instrument()
+    }
+    fn instruments(&self) -> &[InstrumentAny] {
+        self.inner.instruments()
+    }
+    fn binding_ids(&self) -> Vec<String> {
+        self.inner.binding_ids()
+    }
+    fn record_ledger(&self) -> bool {
+        self.inner.record_ledger()
+    }
+    fn validate_subscription(&self, sub: &BridgeSubscriptions) -> anyhow::Result<()> {
+        self.inner.validate_subscription(sub)
+    }
+    fn open_stream(
+        self: Box<Self>,
+        path: &Path,
+        from: u64,
+        to: u64,
+        chunk: usize,
+    ) -> anyhow::Result<Box<dyn BacktestDataStream>> {
+        Box::new(self.inner).open_stream(path, from, to, chunk)
+    }
+}
+
+pub(crate) fn record_simulation_inputs(
+    manifest: &mut Option<serde_json::Value>,
+    seed: u64,
+    source: Option<MarkPriceSource>,
+) {
+    if let Some(m) = manifest {
+        m["seed"] = serde_json::json!(seed);
+        if let Some(source) = source {
+            m["mark_price_source"] = serde_json::json!(source);
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -667,10 +728,14 @@ fn execute_run(
         risk_gate,
         strategies: mounted,
     };
+    let mark_source = Arc::new(OnceLock::new());
     let handle = match dataset.clone() {
         Some(ds) => BacktestHostHandle::spawn_metered(
             sim_venue,
-            ds,
+            ManifestSource {
+                inner: ds,
+                mark_source: Arc::clone(&mark_source),
+            },
             run_cfg,
             Arc::clone(&stop_flag),
             args.return_bucket_ms,
@@ -678,7 +743,10 @@ fn execute_run(
         ),
         None => BacktestHostHandle::spawn_metered(
             sim_venue,
-            single_file,
+            ManifestSource {
+                inner: single_file,
+                mark_source: Arc::clone(&mark_source),
+            },
             run_cfg,
             Arc::clone(&stop_flag),
             args.return_bucket_ms,
@@ -744,7 +812,7 @@ fn execute_run(
                 "bar_source": run.as_ref().map(|r| r.bar_source), "bar_plan": ds.bar_plan(),
                 "funding": args.funding, "from": from, "to": to, "warmup_ms": ds.warmup_ms,
                 "latency_ms": args.latency_ms, "queue_position": args.sim.queue_position,
-                "clock": "event/visible-ms", "seed": args.seed, "balance": args.balance.normalize(),
+                "clock": "event/visible-ms", "balance": args.balance.normalize(),
                 "max_order_notional": args.max_order_notional, "max_market_exposure": args.max_market_exposure,
                 "bindings": bindings
             })
@@ -758,6 +826,13 @@ fn execute_run(
             &snapshot.bar_subscriptions,
             args.market.bar_source,
         );
+        for details in [
+            &mut manifest,
+            &mut single_file_manifest,
+            &mut funding_manifest,
+        ] {
+            record_simulation_inputs(details, args.seed, mark_source.get().copied());
+        }
         let mk_acc = |m| AccountingOutput {
             manifest: m,
             ledger: snapshot.ledger,
@@ -1004,10 +1079,9 @@ mod tests {
             #[command(flatten)]
             sim: SimArgs,
         }
-        let legacy = Args::try_parse_from(["run"])
-            .unwrap()
-            .sim
-            .to_sim_params(17, 11);
+        let defaults = Args::try_parse_from(["run"]).unwrap();
+        assert_eq!(defaults.sim.to_sim_params(0, 0).random_seed, Some(0));
+        let legacy = defaults.sim.to_sim_params(17, 11);
         assert_eq!(
             [
                 legacy.latency_insert_ms,
