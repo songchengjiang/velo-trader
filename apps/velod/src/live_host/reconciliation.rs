@@ -508,6 +508,14 @@ impl LiveNodeContext {
         // Keep the previous reservations intact on every failed verification.
         // Opening risk remains blocked until this commit returns.
         self.apply_twap_snapshot(twaps);
+        // The venue timestamps the request before HTTP. Only this successful
+        // publication establishes the completion day, even if TWAP still blocks.
+        self.execution.risk_gate.confirm_reset_publication(
+            snapshot.account.ts_event.as_millis(),
+            nautilus_core::time::get_atomic_clock_realtime()
+                .get_time_ns()
+                .as_millis(),
+        );
         Ok(())
     }
 }

@@ -86,6 +86,8 @@ pub(super) struct ResetBasis {
     pub(super) account_ms: u64,
     pub(super) cash: Decimal,
     pub(super) unexplained: Option<Decimal>,
+    // Only evidence of a later day, never a valuation or a sample timestamp.
+    pub(super) observed_day: u64,
     seen: HashSet<(AccountId, InstrumentId, ClientOrderId, TradeId)>,
     pub(super) pending: HashMap<InstrumentId, LateExecutions>,
     pub(super) round_trips: Vec<LateExecutions>,
@@ -97,6 +99,7 @@ impl ResetBasis {
             account_ms,
             cash,
             unexplained: projected.map(|p| cash - p),
+            observed_day: account_ms / 1000 / SECS_PER_DAY,
             seen: HashSet::new(),
             pending: HashMap::new(),
             round_trips: Vec::new(),
@@ -148,6 +151,14 @@ pub(super) struct RecoveryEquity {
     pub(super) peak: Decimal,
 }
 
+// The venue can still revoke an image after the risk callback returns.
+// A new rebuild drops this candidate, but preserves the unsettled ResetBasis.
+pub(super) struct ResetCandidate {
+    pub(super) sample_ms: u64,
+    pub(super) equity: Decimal,
+    pub(super) epoch: u64,
+}
+
 /// Rebuildable projection of Cache, plus the session's equity watermarks.
 #[derive(Default)]
 pub(super) struct ExposureView {
@@ -166,6 +177,7 @@ pub(super) struct ExposureView {
     // Only the last observed close can be amended by a late execution.
     // Keep its prices separate from the continuously repriced projection.
     pub(super) prior_close: Option<DayClose>,
+    pub(super) reset_candidate: Option<ResetCandidate>,
     // Identify the loss actually being acknowledged, even after a rebound.
     // Like the amendable close these records only exist within a session.
     pub(super) account_loss_day: Option<u64>,

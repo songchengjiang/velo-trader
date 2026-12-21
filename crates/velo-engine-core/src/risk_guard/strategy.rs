@@ -502,10 +502,14 @@ impl VeloRiskGuard {
                         .ledger
                         .outstanding_losses
                         .insert(sid.to_string(), close.day);
+                    // The outstanding loss tracks this close independently.
+                    // Its late crossing must not displace today's evidence.
                     inner
                         .ledger
                         .strategy_loss_days
-                        .insert(sid.to_string(), close.day);
+                        .entry(sid.to_string())
+                        .and_modify(|day| *day = (*day).max(close.day))
+                        .or_insert(close.day);
                     self.latch_strategy_breach(
                         sid.as_str(),
                         state,

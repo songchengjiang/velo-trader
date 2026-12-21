@@ -492,7 +492,13 @@ impl VeloRiskGuard {
     pub fn set_reconcile_blocking(&self, blocking: bool) {
         let mut i = self.inner.lock().unwrap();
         if blocking {
+            i.ledger.reset_candidate = None;
             i.signals.recovery_epoch.fetch_add(1, Ordering::Release);
+        } else if i.ledger.reset_candidate.is_some() {
+            let Some(ready) = self.finish_reset_before_open(i) else {
+                return;
+            };
+            i = ready;
         }
         i.reconcile_blocking = blocking;
         self.publish_change();

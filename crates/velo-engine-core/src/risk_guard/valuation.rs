@@ -66,9 +66,15 @@ impl ExposureView {
             .is_some_and(|b| !b.pending.is_empty())
     }
 
+    fn observe_reset_day(&mut self, day: u64) {
+        if let Some(basis) = self.prior_close.as_mut().and_then(|c| c.reset.as_mut()) {
+            basis.observed_day = basis.observed_day.max(day);
+        }
+    }
+
     // A single fill cannot establish coverage. Wait for the verified
     // position image, and never net quantities across instruments.
-    fn settle_reset(&mut self, cash: Decimal) -> Option<Decimal> {
+    fn settle_reset(&mut self, cash: Decimal, publish: bool) -> Option<Decimal> {
         let basis = self.prior_close.as_mut()?.reset.as_mut()?;
         let mut missing = Decimal::ZERO;
         let mut expected = basis.cash;
@@ -103,11 +109,15 @@ impl ExposureView {
                 }
                 missing += after;
             }
-            basis.unexplained = Some(Decimal::ZERO);
-            basis.round_trips.clear();
         }
-        basis.cash = cash;
-        basis.pending.clear();
+        if publish {
+            if !basis.round_trips.is_empty() {
+                basis.unexplained = Some(Decimal::ZERO);
+                basis.round_trips.clear();
+            }
+            basis.cash = cash;
+            basis.pending.clear();
+        }
         Some(missing)
     }
 
@@ -242,7 +252,14 @@ impl VeloRiskGuard {
                     .get(&id)
                     .is_some_and(|&ts| event_ms < ts)
         };
-        if inner.recovering() || before_sample || view.day_utc_index.is_some_and(|d| d > day) {
+        if before_sample || view.day_utc_index.is_some_and(|d| d > day) {
+            return false;
+        }
+        if inner.recovering() {
+            // A valid tick can witness midnight while prices are frozen.
+            if view.accepts_mark(id, price, ts_ns) {
+                inner.ledger.observe_reset_day(day);
+            }
             return false;
         }
         if venue_mark {
@@ -290,6 +307,9 @@ impl VeloRiskGuard {
     // supersede the cash projection without covering this earlier basis.
     fn amend_close(&self, inner: &mut GateInner, ts: u64, value: FillValuation) -> bool {
         let view = &mut inner.ledger;
+        // An intervening execution requires a new matching image.
+        view.reset_candidate = None;
+        view.observe_reset_day(ts / 1000 / SECS_PER_DAY);
         let Some(close) = view.prior_close.as_mut() else {
             return false;
         };
@@ -472,16 +492,33 @@ impl VeloRiskGuard {
         cash: Option<Decimal>,
         event_ms: u64,
     ) -> bool {
+        self.check_reset_cash(inner, cash, event_ms, !inner.reconcile_blocking)
+    }
+
+    fn check_reset_cash(
+        &self,
+        inner: &mut GateInner,
+        cash: Option<Decimal>,
+        event_ms: u64,
+        publish: bool,
+    ) -> bool {
         let view = &mut inner.ledger;
+        view.reset_candidate = None;
         // A balance predating a projected execution cannot settle the reset,
         // even if the cash amounts happen to be equal.
         if event_ms < view.last_valuation_ms {
             return false;
         }
-        let crossed_midnight = view
-            .day_utc_index
-            .is_some_and(|day| event_ms / 1000 / SECS_PER_DAY > day);
-        if let Some(missing) = cash.and_then(|cash| view.settle_reset(cash)) {
+        view.observe_reset_day(event_ms / 1000 / SECS_PER_DAY);
+        if let Some(missing) = cash.and_then(|cash| view.settle_reset(cash, publish)) {
+            if !publish {
+                return true;
+            }
+            let crossed_midnight = view
+                .prior_close
+                .as_ref()
+                .and_then(|c| c.reset.as_ref())
+                .is_some_and(|b| b.observed_day > b.account_ms / 1000 / SECS_PER_DAY);
             if !missing.is_zero() {
                 view.adjust_start(missing);
                 self.checkpoint_changed(inner);
@@ -510,6 +547,61 @@ impl VeloRiskGuard {
         inner.awaiting_equity = true;
         inner.close_opening_gates();
         false
+    }
+
+    /// Called only after the live venue has published the complete image.
+    /// Completion time is evidence for review, not the account event time.
+    pub fn confirm_reset_publication(&self, sample_ms: u64, published_ms: u64) {
+        let mut inner = self.inner.lock().unwrap();
+        inner
+            .ledger
+            .observe_reset_day(published_ms / 1000 / SECS_PER_DAY);
+        if let Some(candidate) = inner.ledger.reset_candidate.as_ref() {
+            if candidate.sample_ms == sample_ms {
+                self.publish_reset_candidate(&mut inner);
+            } else {
+                // A receipt for a different read cannot certify this candidate,
+                // even if a later call releases an unrelated recovery gate.
+                inner.ledger.reset_candidate = None;
+            }
+        }
+    }
+
+    // Synchronous callers use the end of the reconciliation as their receipt.
+    // Never read a venue snapshot under the risk lock (publication takes
+    // those locks in the opposite order).
+    pub(super) fn finish_reset_before_open<'a>(
+        &'a self,
+        mut inner: std::sync::MutexGuard<'a, GateInner>,
+    ) -> Option<std::sync::MutexGuard<'a, GateInner>> {
+        if let Some(source) = inner.account_snapshot.clone() {
+            let epoch = inner.signals.recovery_epoch.load(Ordering::Acquire);
+            drop(inner);
+            let current = (source.read)().is_some();
+            inner = self.inner.lock().unwrap();
+            if inner.signals.recovery_epoch.load(Ordering::Acquire) != epoch {
+                return None;
+            }
+            if !current {
+                inner.ledger.reset_candidate = None;
+            }
+        }
+        self.publish_reset_candidate(&mut inner);
+        Some(inner)
+    }
+
+    fn publish_reset_candidate(&self, inner: &mut GateInner) {
+        let Some(candidate) = inner.ledger.reset_candidate.take() else {
+            return;
+        };
+        if candidate.epoch != inner.signals.recovery_epoch.load(Ordering::Acquire) {
+            return;
+        }
+        let view = &inner.ledger;
+        let cash = view.cash_at(candidate.equity, &view.position_mark_px);
+        if self.check_reset_cash(inner, cash, candidate.sample_ms, true) {
+            self.replace_equity_sample(inner, candidate.equity, candidate.sample_ms);
+        }
     }
 
     /// The adapter has verified these quantities against Cache. A later
@@ -581,7 +673,10 @@ impl VeloRiskGuard {
     /// private report must use on_account_valuation.
     pub fn on_equity_at(&self, equity: Decimal, event_ms: u64) {
         let mut inner = self.inner.lock().unwrap();
-        if event_ms < inner.ledger.last_valuation_ms || event_ms < inner.ledger.account_sample_ms {
+        if (inner.reconcile_blocking && inner.ledger.pending_reset())
+            || event_ms < inner.ledger.last_valuation_ms
+            || event_ms < inner.ledger.account_sample_ms
+        {
             return;
         }
         self.replace_equity_sample(&mut inner, equity, event_ms);
@@ -593,6 +688,17 @@ impl VeloRiskGuard {
         equity: Decimal,
         event_ms: u64,
     ) {
+        if inner.reconcile_blocking && inner.ledger.pending_reset() {
+            // A full rebuild validated the cash before replacing positions.
+            // Keep the ordering fence but do not publish or consume it yet.
+            inner.ledger.record_sample_time(event_ms);
+            inner.ledger.reset_candidate = Some(projection::ResetCandidate {
+                equity,
+                sample_ms: event_ms,
+                epoch: inner.signals.recovery_epoch.load(Ordering::Acquire),
+            });
+            return;
+        }
         if !self.verify_reset(inner, equity, event_ms, None) {
             return;
         }

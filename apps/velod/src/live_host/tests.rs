@@ -915,6 +915,11 @@ mod account_burst {
     // Only the risk timestamp is synthetic. Verify and commit the real
     // loopback account image while the LocalSet is still holding callbacks.
     fn commit_after_midnight(ctx: &LiveNodeContext, at: u64, price: &str) {
+        publish_image(ctx, at, price, false);
+        ctx.risk_gate().set_reconcile_blocking(false);
+    }
+
+    fn publish_image(ctx: &LiveNodeContext, at: u64, price: &str, revoke: bool) {
         use nautilus_model::{data::MarkPriceUpdate, identifiers::ClientId};
         let handle = ctx
             .venue
@@ -935,19 +940,147 @@ mod account_burst {
         let time = nautilus_core::UnixNanos::from(at);
         let mark = MarkPriceUpdate::new(id, Price::from(price), time, time);
         let risk = ctx.risk_gate();
-        gates
-            .commit_reconciled_account(&read, &cache, || {
-                risk.sync_verified_account(
-                    &cache,
-                    &id.venue,
-                    &ctx.account_id,
-                    time.as_millis(),
-                    image.equity,
-                    &[mark],
-                )
-            })
+        let receipt = gates.commit_reconciled_account(&read, &cache, || {
+            risk.sync_verified_account(
+                &cache,
+                &id.venue,
+                &ctx.account_id,
+                time.as_millis(),
+                image.equity,
+                &[mark],
+            )?;
+            if revoke {
+                gates.mark_disconnected();
+            }
+            Ok(())
+        });
+        if !revoke {
+            receipt.unwrap();
+            assert!(gates.opening.account_snapshot_current());
+        } else {
+            assert!(receipt.unwrap_err().contains("Execution changed"));
+            assert!(!gates.opening.account_snapshot_current());
+        }
+    }
+
+    #[test]
+    fn reset_receipt_uses_publication_day_even_when_the_request_predates_midnight() {
+        let _lock = LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rt = Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
             .unwrap();
-        risk.set_reconcile_blocking(false);
+        LocalSet::new().block_on(&rt, async {
+            for (revoke, late) in [(false, false), (false, true), (true, false), (true, true)] {
+                let dir = tempfile::tempdir().unwrap();
+                let exchange = Arc::new(Exchange::default());
+                exchange.http_equity.store(100, Ordering::SeqCst);
+                let (host, _feed) = fixture(
+                    AuditLog::open(dir.path().join("audit.jsonl")).unwrap(),
+                    Case::Matching,
+                    exchange.clone(),
+                )
+                .await;
+                host.run_hosted(move |ctx| async move {
+                    ctx.wait_until_running(WAIT).await?;
+                    until(|| ctx.require_current_account().is_ok()).await;
+                    verify_reset_receipt(&ctx, &exchange, revoke, late);
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            }
+        });
+    }
+
+    fn verify_reset_receipt(ctx: &LiveNodeContext, exchange: &Exchange, revoke: bool, late: bool) {
+        const MS: u64 = 1_000_000;
+        const DAY: u64 = 86_400_000 * MS;
+        let t = (get_atomic_clock_realtime().get_time_ns().as_u64() / DAY + 1) * DAY;
+        let d2 = t + DAY;
+        let risk = ctx.risk_gate();
+        risk.configure(
+            RiskLimitUpdate {
+                max_daily_loss: Some(10.into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        risk.on_mark(order(false).instrument_id, 50_000.into(), t - 60 * MS);
+        let pair = [
+            pending_trade(ctx, (t - 40 * MS).into(), 1, OrderSide::Buy, 50_000., false),
+            pending_trade(
+                ctx,
+                (t - 39 * MS).into(),
+                1,
+                OrderSide::Sell,
+                51_000.,
+                false,
+            ),
+        ];
+        let handle = ctx
+            .venue
+            .adapter
+            .as_ref()
+            .unwrap()
+            .execution_handle()
+            .unwrap();
+        let gates = &handle.gates;
+        let old = gates.acquire_order_guard(true).unwrap();
+        risk.set_reconcile_blocking(true);
+        commit_after_midnight(ctx, t, "50000");
+        risk.reset_drawdown_watermarks().unwrap();
+        for leg in &pair {
+            ctx.node.exec_engine.borrow_mut().process(leg);
+        }
+        risk.set_reconcile_blocking(true);
+        if revoke {
+            for ms in [10, 8] {
+                exchange.http_equity.store(99, Ordering::SeqCst);
+                publish_image(ctx, d2 - ms * MS, "50000", true);
+                risk.set_reconcile_blocking(false);
+                check_openings(ctx, Some("recovery_in_progress"));
+                assert_eq!(risk.status().current_equity, Some(100.into()));
+                gates.mark_connected();
+                gates.mark_recovery_ready();
+                risk.set_reconcile_blocking(true);
+            }
+            exchange.http_equity.store(97, Ordering::SeqCst);
+            commit_after_midnight(ctx, d2 - 6 * MS, "50000");
+            check_openings(ctx, Some("recovery_in_progress"));
+            risk.set_reconcile_blocking(true);
+        }
+        exchange.http_equity.store(99, Ordering::SeqCst);
+        let sample = d2 - 2 * MS;
+        publish_image(ctx, sample, "50000", false);
+        assert_eq!(risk.status().current_equity, Some(100.into()));
+        let published = if late { d2 } else { d2 - MS };
+        risk.confirm_reset_publication(sample / MS, published / MS);
+        assert_eq!(risk.status().current_equity, Some(99.into()));
+        // A published account can remain blocked for independent TWAP work.
+        assert!(risk.reconcile_blocking());
+        risk.set_reconcile_blocking(true);
+        commit_after_midnight(ctx, d2 + MS, "50000");
+        let halt = late.then_some("risk_breach_halted");
+        check_openings(ctx, halt);
+        assert!(!risk.status().recovering);
+        assert_eq!(
+            risk.status()
+                .halt_reason
+                .is_some_and(|m| m.contains("reset cash")),
+            late
+        );
+        assert!(gates.acquire_order_guard(false).is_ok());
+        if late {
+            risk.set_paused(false, Some(&ctx.node.risk_engine)).unwrap();
+        }
+        assert!(old.check().is_err());
+        check_openings(ctx, None);
+        assert_eq!(exchange.buys.load(Ordering::SeqCst), 0);
     }
 
     // The account can match the original BTC size before either native
