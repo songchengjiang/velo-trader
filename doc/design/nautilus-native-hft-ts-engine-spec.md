@@ -285,7 +285,8 @@ flowchart LR
 3. **资金费单一入账者（杜绝重复扣账）**：
    - 严格区分**行情通知**（`on_mark_funding` 给策略看）与**资金费账务结算**（修改账户余额），禁用或隔离原生 `FundingRate` 路径自动按 mark/mid 扣账的行为，确保全系统仅由单一模块入账；
    - 延续 [funding.rs](../../crates/velo-venues-core/src/funding.rs) 契约：使用交易所实际结算时点、逐品种官方小时费率与独立结算预言机价（不假设恰好整点、不用 mark 替代预言机价）；按 `(account, venue, period, instrument)` 幂等，同刻全组校验通过后合成单笔账户调整，仅在 `SimulationModule` 的 `acknowledge` 确认成功后记录归因与残差；
-   - **W5 历史价格来源**。Catalog v1 的结算索引无需新列。经哈希校验的结算收据可附带十进制字符串 `mark_price`，须为正且满足合约价格精度，缺失时用 `settlement_oracle_price` 代理标记价。输出清单的可选 `mark_price_source` 按该窗口已验证的价格收据汇总，独立提供记为 `independent`，全为代理记为 `oracle_fallback`，两者都有记为 `mixed`。来源与是否持仓及两价是否相等无关，无价格证据时省略该字段。
+   - **W5 历史价格来源**。Catalog v1 的结算索引无需新列。经哈希校验的结算收据仅在缺少 `mark_price` 键时用 `settlement_oracle_price` 代理标记价。显式值必须是符合 `[0-9]+(\.[0-9]+)?` 的正十进制字符串，须能按合约价格精度无损表示。允许小数尾零，拒绝 `null`、符号、分隔符、空白和指数记法。输出清单的可选 `mark_price_source` 按该窗口已验证的价格收据汇总，独立提供记为 `independent`，全为代理记为 `oracle_fallback`，两者都有记为 `mixed`。来源与是否持仓及两价是否相等无关，无价格证据时省略该字段。
+   - 同一场所共享结算时钟，价格和费率通知仅发给本次回放选中的标的。已选标的缺少缓存定义时明确报错。原生计划和目录输入都须在发布价格对之前确认两价为正、符合标的精度并可精确表示，任一价格不合格时两条价格消息均不发布。
    - 价格在 `visible_ms` 依次发布 `IndexPriceUpdate(oracle_price)` 与 `MarkPriceUpdate(mark_price 或 oracle_price)`，费率在 `rate_visible_ms` 发布 `FundingRateUpdate`。策略 `on_mark_funding` 一次看到本次完整价格对，同刻可见的对应费率并入该回调，分时可见的更新按各自可见时间回调，禁止提前暴露后续值。
    - 唯一入账模块在实际结算时点按同刻开平仓前的有符号净持仓计算 `-qty × oracle_price × hourly_rate`，只按 USDC 账务精度量化一次。预热期不结算，同刻策略和订单准入读取结算后的可用余额。价格与费率通知均不触发额外入账。
    - 必测无行情跨小时、重复事件、缺价、错时与尾窗；缺证时禁止宣称全成本或进入 Opt 正式排名；Paper 缺结算源时必须明确阻断或显式标为未结算。

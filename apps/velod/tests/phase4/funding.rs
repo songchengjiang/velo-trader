@@ -915,6 +915,91 @@ fn parquet_command(dir: &Path, from: i64, to: i64, optimize: bool) -> Command {
 }
 
 #[test]
+fn present_invalid_marks_fail_before_ranking_in_all_four_entry_points() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let (from, to) = (H - 2000, T + 300);
+    fixture(dir, &[from, H - 1000, T, T + 250], to, &[(T, "0.001", "0")]);
+    revise(&dir.join("run.json"), |v| v["symbols"] = json!(["BTC"]));
+    for (mark, expected) in [
+        (Value::Null, "invalid funding receipt"),
+        (json!("5__2_0_0_0_"), "invalid funding mark"),
+    ] {
+        revise_btc_receipt(dir, T, |v| v["mark_price"] = mark);
+        for single in [false, true] {
+            for optimize in [false, true] {
+                let out = if single {
+                    parquet_command(dir, from, to, optimize)
+                        .arg("--funding-catalog")
+                        .arg(dir)
+                        .args(["--bars", "1m:mid"])
+                        .output()
+                        .unwrap()
+                } else if optimize {
+                    opt(dir, "1", &[])
+                } else {
+                    backtest_command()
+                        .args(["run", "--manifest"])
+                        .arg(dir.join("run.json"))
+                        .arg("--json")
+                        .output()
+                        .unwrap()
+                };
+                let err = String::from_utf8_lossy(&out.stderr);
+                assert!(
+                    !out.status.success() && err.contains(expected),
+                    "single={single} opt={optimize}: {err}"
+                );
+                if optimize && !out.stdout.is_empty() {
+                    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+                    assert_eq!(report["completed_trials"], 0);
+                    assert_eq!(report["top_trials"], json!([]));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn single_file_with_bars_reports_explicit_seed_and_independent_equal_mark() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let (from, to) = (H - 2000, T + 300);
+    fixture(dir, &[from, H - 1000, T, T + 250], to, &[(T, "0.001", "0")]);
+    revise_btc_receipt(dir, T, |v| v["mark_price"] = json!("51000.00"));
+    for seed in [0, 42] {
+        for optimize in [false, true] {
+            let out = parquet_command(dir, from, to, optimize)
+                .arg("--funding-catalog")
+                .arg(dir)
+                .args(["--bars", "1m:mid", "--seed", &seed.to_string()])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+            let check = |manifest: &Value| {
+                assert_eq!(manifest["seed"], seed);
+                assert_eq!(manifest["mark_price_source"], "independent");
+            };
+            if optimize {
+                assert_eq!(report["completed_trials"], 2);
+                for trial in report["trials"].as_array().unwrap() {
+                    check(&trial["train"]["manifest"]);
+                }
+            } else {
+                check(&report["manifest"]);
+                check(&report["summary"]["funding_catalog"]["manifest"]);
+                assert_eq!(report["summary"]["funding_cashflow"], "-0.51");
+            }
+        }
+    }
+}
+
+#[test]
 fn parquet_funding_is_explicit_and_matches_the_same_market_in_the_catalog() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();

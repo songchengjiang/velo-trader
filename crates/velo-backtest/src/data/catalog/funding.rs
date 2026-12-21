@@ -38,9 +38,42 @@ struct Receipt {
     event_ns: u64,
     block: u64,
     settlement_oracle_price: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present_mark",
+        skip_serializing_if = "Option::is_none"
+    )]
     mark_price: Option<String>,
     currency: String,
+}
+
+// Only a missing key gets the serde default. A present null is not a price.
+fn present_mark<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
+}
+
+fn mark_price(raw: &str, id: InstrumentId, sz: u8) -> Result<Decimal> {
+    // Decimal also accepts separators and signs. Receipts use ASCII digits
+    // with an optional nonempty fraction. Retain the original text in evidence.
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let number = if let Some((whole, fraction)) = raw.split_once('.') {
+        ensure!(
+            digits(whole) && digits(fraction),
+            "invalid funding mark price"
+        );
+        raw.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        ensure!(digits(raw), "invalid funding mark price");
+        raw
+    };
+    let value = Decimal::from_str_exact(number).context("invalid funding mark price")?;
+    ensure!(
+        valid_perp_price(value, sz)
+            && nautilus_model::types::Price::from_decimal_dp(value, 6 - sz)
+                .is_ok_and(|price| price.as_decimal() == value),
+        "invalid funding mark precision for {id}"
+    );
+    Ok(value)
 }
 
 #[derive(Default)]
@@ -103,7 +136,7 @@ impl Catalog {
         Ok(bytes)
     }
 
-    fn receipt(&self, id: InstrumentId, row: &Index) -> Result<Receipt> {
+    fn receipt(&self, id: InstrumentId, sz: u8, row: &Index) -> Result<(Receipt, Option<Decimal>)> {
         let receipt: Receipt = serde_json::from_slice(&self.funding_bytes(&row.path, &row.sha256)?)
             .context("invalid funding receipt")?;
         ensure!(
@@ -113,7 +146,12 @@ impl Catalog {
                 && receipt.currency == "USD",
             "funding receipt identity, time, block or currency mismatch"
         );
-        Ok(receipt)
+        let mark = receipt
+            .mark_price
+            .as_deref()
+            .map(|raw| mark_price(raw, id, sz))
+            .transpose()?;
+        Ok((receipt, mark))
     }
 
     pub(crate) fn funding_plan(
@@ -129,7 +167,7 @@ impl Catalog {
                 outside
                     .entry((id.venue, row.period_ms))
                     .or_default()
-                    .push((id, row));
+                    .push((id, sz, row));
             }
         }
         // A validated rate can independently prove timing for its own
@@ -137,9 +175,9 @@ impl Catalog {
         // candidate times for conflicts even when no receipt is needed.
         for ((venue, period), rows) in outside {
             let verified = plan.event_time(venue, period).is_some();
-            for (id, row) in rows {
+            for (id, sz, row) in rows {
                 if !verified {
-                    self.receipt(id, &row)?;
+                    self.receipt(id, sz, &row)?;
                 }
                 plan.record_time(venue, row.event_ms)?;
             }
@@ -303,23 +341,16 @@ impl Catalog {
                     outside.push(row);
                     continue;
                 }
-                let receipt = self.receipt(id, &row)?;
-                let price = |raw: &str, field: &str| -> Result<Decimal> {
-                    let value = Decimal::from_str_exact(raw)
-                        .with_context(|| format!("invalid funding {field} price"))?;
-                    ensure!(
-                        valid_perp_price(value, sz)
-                            && nautilus_model::types::Price::from_decimal_dp(value, 6 - sz).is_ok(),
-                        "invalid funding {field} precision for {id}"
-                    );
-                    Ok(value)
-                };
-                settlement.oracle_price = Some(price(&receipt.settlement_oracle_price, "oracle")?);
-                mark_price = receipt
-                    .mark_price
-                    .as_deref()
-                    .map(|raw| price(raw, "mark"))
-                    .transpose()?;
+                let (receipt, mark) = self.receipt(id, sz, &row)?;
+                let price = Decimal::from_str_exact(&receipt.settlement_oracle_price)
+                    .context("invalid funding oracle price")?;
+                ensure!(
+                    valid_perp_price(price, sz)
+                        && nautilus_model::types::Price::from_decimal_dp(price, 6 - sz).is_ok(),
+                    "invalid funding oracle precision for {id}"
+                );
+                settlement.oracle_price = Some(price);
+                mark_price = mark;
                 settlement.evidence["oracle"] =
                     json!({"table_sha256":hash,"index":row,"receipt":receipt});
             }
@@ -332,6 +363,43 @@ impl Catalog {
 #[cfg(test)]
 mod single_file_tests {
     use super::*;
+
+    #[test]
+    fn mark_text_requires_plain_decimal_digits_and_exact_perpetual_prices() {
+        let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        for raw in [
+            "",
+            "+1",
+            "-1",
+            "0",
+            "0.0",
+            ".1",
+            "1.",
+            "1.0.0",
+            " 1",
+            "1 ",
+            "５",
+            "1e2",
+            "_1",
+            "1_0",
+            "1_",
+            "1.0_0",
+            "5__2_0_0_0_",
+            "0.01",
+            "51000.1",
+            "1.00000000000000000000000000001",
+            "7000000000000000000000000000",
+        ] {
+            assert!(mark_price(raw, id, 5).is_err(), "accepted {raw:?}");
+        }
+        for (raw, expected) in [
+            ("9999.90", Decimal::new(99999, 1)),
+            ("0.1", Decimal::new(1, 1)),
+            ("51000.00000000000000000000000000000", Decimal::from(51000)),
+        ] {
+            assert_eq!(mark_price(raw, id, 5).unwrap(), expected);
+        }
+    }
 
     #[test]
     fn single_file_clock_uses_the_decoder_market_and_only_verified_funding_shards() {
