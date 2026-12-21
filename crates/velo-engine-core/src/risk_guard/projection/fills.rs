@@ -36,9 +36,9 @@ impl VeloRiskGuard {
         let cid = &fill.client_order_id;
         let mut inner = self.inner.lock().unwrap();
         let verify_fill = live && !inner.recovering() && !fill.reconciliation;
-        let check_recovery = inner.reconcile_blocking
-            && !inner.strategy_state.is_empty()
-            && inner.ledger.day_utc_index == Some(fill.ts_event.as_millis() / 1000 / SECS_PER_DAY);
+        // Reconciliation may project a close before the account advances
+        // its UTC day. This can be the last time the old owner is visible.
+        let check_recovery = inner.reconcile_blocking && !inner.strategy_state.is_empty();
         let mut unverified = Vec::new();
         let view = &mut inner.ledger;
         let mut net = Decimal::ZERO;
@@ -85,6 +85,7 @@ impl VeloRiskGuard {
                 return true;
             }
         }
+        let mut next_day_top = None;
         let px = if let Some(&mark) = view.position_mark_px.get(&id) {
             mark
         } else if verify_fill
@@ -98,8 +99,18 @@ impl VeloRiskGuard {
                 .get(&id)
                 .is_none_or(|&ts| q.ts_event.as_u64() >= ts)
         {
-            view.last_price_ns.insert(id, q.ts_event.as_u64());
-            (q.bid_price.as_decimal() + q.ask_price.as_decimal()) / Decimal::TWO
+            let mid = (q.bid_price.as_decimal() + q.ask_price.as_decimal()) / Decimal::TWO;
+            if q.ts_event.as_millis() / 1000 / SECS_PER_DAY
+                > fill.ts_event.as_millis() / 1000 / SECS_PER_DAY
+            {
+                // The opening trade and its fee belong to the earlier day.
+                // Reprice after the account and strategy both book the fill.
+                next_day_top = Some((mid, q.ts_event.as_u64()));
+                fill.last_px.as_decimal()
+            } else {
+                view.last_price_ns.insert(id, q.ts_event.as_u64());
+                mid
+            }
         } else {
             fill.last_px.as_decimal()
         };
@@ -108,16 +119,24 @@ impl VeloRiskGuard {
             for sid in old {
                 // Nautilus can project an inferred fill before we receive
                 // the final image. Do not lose the previous owner silently.
-                if check_recovery
-                    && owned.get(&sid) != view.strategy_pos_qty.get(&(sid, id))
-                    && (fill.reconciliation
-                        || sid != fill.strategy_id
-                        || (net - previous_net).abs() != fill.last_qty.as_decimal()
-                        || cache.order(cid).is_none_or(|o| {
-                            o.init_event().reconciliation || o.strategy_id() != sid
-                        }))
-                {
-                    unverified.push(sid);
+                if check_recovery {
+                    let old_qty = view.strategy_pos_qty[&(sid, id)];
+                    let new_qty = owned.get(&sid).copied().unwrap_or_default();
+                    if new_qty != old_qty
+                        && (fill.reconciliation
+                            || sid != fill.strategy_id
+                            || new_qty - old_qty != change
+                            || change.abs() != fill.last_qty.as_decimal()
+                            || (change > Decimal::ZERO) != (fill.order_side == OrderSide::Buy)
+                            || cache.order(cid).is_none_or(|o| {
+                                o.init_event().reconciliation
+                                    || o.strategy_id() != sid
+                                    || o.instrument_id() != id
+                                    || o.account_id() != Some(fill.account_id)
+                            }))
+                    {
+                        unverified.push(sid);
+                    }
                 }
                 view.update_strategy_position_qty(sid, id, Decimal::ZERO, px);
             }
@@ -141,22 +160,27 @@ impl VeloRiskGuard {
                 cache.instrument(&id),
                 Some(InstrumentAny::CryptoPerpetual(_))
             );
-        let halted =
-            live && perpetual && self.revalue_live_fill(&mut inner, fill, net - previous_net, px);
-        let Some(order) = cache.order(cid) else {
+        let mut halted = live && perpetual && self.revalue_live_fill(&mut inner, fill, change, px);
+        let order = cache.order(cid).filter(|order| {
+            order.account_id() == Some(fill.account_id) && order.instrument_id() == id
+        });
+        if let Some(order) = &order {
+            self.record_decision(&mut inner, cid, false);
+            if perpetual
+                && !inner.strategy_state.is_empty()
+                && order.strategy_id() == fill.strategy_id
+                && !order.init_event().reconciliation
+            {
+                self.strategy_fill(&mut inner, fill, change, px);
+            }
+        }
+        // Account exposure also changes for fills without a local order.
+        if perpetual && let Some((mid, ts)) = next_day_top {
+            halted |= self.apply_price(&mut inner, id, mid, ts, false);
+        }
+        let Some(order) = order else {
             return halted;
         };
-        if order.account_id() != Some(fill.account_id) || order.instrument_id() != id {
-            return halted;
-        }
-        self.record_decision(&mut inner, cid, false);
-        if perpetual
-            && !inner.strategy_state.is_empty()
-            && order.strategy_id() == fill.strategy_id
-            && !order.init_event().reconciliation
-        {
-            self.strategy_fill(&mut inner, fill, net - previous_net, px);
-        }
         let leaves = order.leaves_qty().as_decimal();
         let previous = inner
             .ledger

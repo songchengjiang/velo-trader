@@ -75,6 +75,8 @@ pub(super) struct ExposureView {
     strategy_pos_notional: HashMap<(StrategyId, InstrumentId), Decimal>,
     strategy_total_pos_notional: HashMap<StrategyId, Decimal>,
     pub(super) account_sample_ms: u64,
+    // A portfolio valuation or full rebuild fences even net-flat markets.
+    pub(super) portfolio_sample_ms: u64,
     // Unlike a market tick, a later execution changes the cash/position basis.
     pub(super) last_fill_ms: u64,
     pub(super) last_valuation_ms: u64,
@@ -302,6 +304,7 @@ impl ExposureView {
     fn clear_orders_and_positions(&mut self) {
         *self = Self {
             account_sample_ms: self.account_sample_ms,
+            portfolio_sample_ms: self.account_sample_ms,
             day_start_equity: self.day_start_equity,
             day_utc_index: self.day_utc_index,
             peak_equity: self.peak_equity,

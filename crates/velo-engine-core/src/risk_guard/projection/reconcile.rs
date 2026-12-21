@@ -262,6 +262,23 @@ impl VeloRiskGuard {
             // A net-only snapshot cannot establish any new owner.
             known = std::mem::take(&mut inner.ledger.strategy_pos_qty);
         }
+        // A verified image can omit prices for offsetting positions. Keep
+        // the same proven basis for both settlement and the rebuilt view.
+        let mut priced = std::borrow::Cow::Borrowed(positions);
+        if sample.is_some()
+            && positions
+                .iter()
+                .any(|(_, qty, px)| qty.is_zero() && *px <= Decimal::ZERO)
+        {
+            for (id, qty, px) in priced.to_mut() {
+                if qty.is_zero() && *px <= Decimal::ZERO {
+                    *px = *inner.ledger.position_mark_px.get(id).ok_or_else(|| {
+                        format!("Missing valuation basis for offsetting positions in {id}")
+                    })?;
+                }
+            }
+        }
+        let positions = priced.as_ref();
         if account.is_some()
             && inner.reconcile_blocking
             && !inner.strategy_state.is_empty()
@@ -463,20 +480,21 @@ impl VeloRiskGuard {
                 PositionSide::Short => -p.quantity.as_decimal().abs(),
                 _ => continue,
             };
-            let px = basis
-                .as_ref()
-                .and_then(|m| m.get(&p.instrument_id).copied())
-                .or_else(|| {
-                    cache
-                        .mark_price(&p.instrument_id)
-                        .map(|m| m.value.as_decimal())
-                })
-                .or_else(|| {
-                    cache.quote(&p.instrument_id).map(|q| {
-                        (q.bid_price.as_decimal() + q.ask_price.as_decimal()) / Decimal::TWO
+            let px = if let Some(basis) = &basis {
+                // Preserve the absence of a venue price. Cache and entry
+                // prices are not observations from this account image.
+                basis.get(&p.instrument_id).copied().unwrap_or_default()
+            } else {
+                cache
+                    .mark_price(&p.instrument_id)
+                    .map(|m| m.value.as_decimal())
+                    .or_else(|| {
+                        cache.quote(&p.instrument_id).map(|q| {
+                            (q.bid_price.as_decimal() + q.ask_price.as_decimal()) / Decimal::TWO
+                        })
                     })
-                })
-                .unwrap_or(p.avg_px_open);
+                    .unwrap_or(p.avg_px_open)
+            };
             totals
                 .entry(p.instrument_id)
                 .or_insert((Decimal::ZERO, px))
@@ -489,10 +507,10 @@ impl VeloRiskGuard {
             .filter_map(|order| OpenOrderSnapshot::from_order(&order))
             .collect();
         if account.is_some() {
-            if positions.iter().any(|(id, q, p)| {
-                !q.is_zero()
-                    && (*p <= Decimal::ZERO || basis.as_ref().is_some_and(|m| !m.contains_key(id)))
-            }) {
+            if positions
+                .iter()
+                .any(|(_, q, p)| !q.is_zero() && *p <= Decimal::ZERO)
+            {
                 return Err("Missing price for non-flat position".into());
             }
             if open_orders

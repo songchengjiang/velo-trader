@@ -54,12 +54,27 @@ impl VeloRiskGuard {
             return false;
         }
         let mut inner = self.inner.lock().unwrap();
+        self.apply_price(&mut inner, id, price, ts_ns, venue_mark)
+    }
+
+    pub(super) fn apply_price(
+        &self,
+        inner: &mut GateInner,
+        id: InstrumentId,
+        price: Decimal,
+        ts_ns: u64,
+        venue_mark: bool,
+    ) -> bool {
         let event_ms = ts_ns / 1_000_000;
         let day = event_ms / 1000 / SECS_PER_DAY;
-        if inner.recovering()
-            || event_ms < inner.ledger.account_sample_ms
-            || inner.ledger.day_utc_index.is_some_and(|d| d > day)
-        {
+        // A net-flat market need not have a price in the account report.
+        // Its holders still use the market clock (accepts_mark below), but
+        // must not consume prices before a rebuild, fill or previous UTC day.
+        let view = &inner.ledger;
+        let before_sample = event_ms < view.account_sample_ms
+            && (view.net_position_qty.contains_key(&id)
+                || event_ms < view.portfolio_sample_ms.max(view.last_fill_ms));
+        if inner.recovering() || before_sample || view.day_utc_index.is_some_and(|d| d > day) {
             return false;
         }
         if venue_mark {
@@ -83,7 +98,7 @@ impl VeloRiskGuard {
         } else {
             None
         };
-        self.apply_valuation_step(&mut inner, day, next, |inner| {
+        self.apply_valuation_step(inner, day, next, |inner| {
             if let Some(delta) = movement {
                 self.mark_strategies(inner, id, day, delta);
             }
@@ -106,24 +121,36 @@ impl VeloRiskGuard {
         mark: Decimal,
     ) -> bool {
         let ts = fill.ts_event.as_millis();
+        let day = ts / 1000 / SECS_PER_DAY;
         let Some(equity) = inner.ledger.current_equity else {
             return false;
         };
-        if inner.reconcile_blocking || ts < inner.ledger.account_sample_ms {
+        if inner.recovering() || inner.ledger.day_utc_index.is_some_and(|d| d > day) {
             return false;
         }
         let Some(delta) = fill_pnl(fill, change, mark) else {
             return false;
         };
-        self.apply_valuation_step(
-            inner,
-            ts / 1000 / SECS_PER_DAY,
-            Some(equity + delta),
-            |inner| {
-                inner.ledger.last_fill_ms = inner.ledger.last_fill_ms.max(ts);
-                inner.ledger.last_valuation_ms = inner.ledger.last_valuation_ms.max(ts);
-            },
-        )
+        if ts < inner.ledger.account_sample_ms {
+            // A late reduction can be catching up with a position repair.
+            // A new opening from flat contradicts the matched flat image.
+            // Verify any P&L on that opening instead of charging it twice.
+            if fill.reconciliation
+                || delta.is_zero()
+                || inner.ledger.net_position_qty.get(&fill.instrument_id) != Some(&change)
+            {
+                return false;
+            }
+            inner.reconcile_blocking = true;
+            inner.invalidate_openings();
+            inner.close_opening_gates();
+            self.publish_change();
+            return true;
+        }
+        self.apply_valuation_step(inner, day, Some(equity + delta), |inner| {
+            inner.ledger.last_fill_ms = inner.ledger.last_fill_ms.max(ts);
+            inner.ledger.last_valuation_ms = inner.ledger.last_valuation_ms.max(ts);
+        })
     }
 
     pub fn on_equity_update(&self, equity: Decimal) {
@@ -216,6 +243,7 @@ impl VeloRiskGuard {
             event_ms / 1000 / SECS_PER_DAY,
             Some(equity),
             |inner| {
+                inner.ledger.portfolio_sample_ms = event_ms;
                 inner.ledger.record_sample_time(event_ms);
             },
         );
