@@ -6,6 +6,7 @@ use std::{
         Bound::{Excluded, Unbounded},
         RangeInclusive,
     },
+    rc::Rc,
     time::Duration,
 };
 
@@ -60,7 +61,15 @@ pub(super) struct TwapBook {
     // Local reservation keys never go on the wire. Keep the original key
     // through recovery, even when the first venue ID arrives via history.
     pending: Option<PendingTwap>,
+    // Earliest matching venue start per new ID during the serialized submit.
+    // Discarded on every reply, including a direct ACK or rejection.
+    pre_ack_starts: HashMap<u64, u64>,
     live: HashMap<u64, TwapHold>,
+    // This session's unknown submissions claimed after an emergency sweep.
+    // A cancel receipt cannot retire them. Only a committed terminal can.
+    recovery_cancels: HashMap<u64, RecoveryCancel>,
+    // Actual sweep targets of the one serialized, not-yet-bound attempt.
+    pending_sweeps: HashSet<(ClientOrderId, u64)>,
     // A terminal observation alone cannot retire a reservation.
     terminal: HashSet<u64>,
     // Keep provenance after a hold is retired. Later local submissions
@@ -289,6 +298,7 @@ enum HoldSource {
     Restored,
 }
 
+#[derive(Clone)]
 struct TwapHold {
     order: ProposedRiskOrder,
     coin: String,
@@ -331,6 +341,25 @@ impl TwapHold {
                 .is_none_or(|prev| prev.started_at_ms == row.started_at_ms)
     }
 
+    fn recovery_audit(&self, id: u64, action: &str) -> AuditRecord {
+        AuditRecord::now(AuditEvent::NativeTwap {
+            action: action.into(),
+            attempt_id: Some(self.order.client_order_id.to_string()),
+            twap_id: Some(id),
+            instrument_id: self.order.instrument_id.to_string(),
+            side: if self.order.side == OrderSide::Buy {
+                Side::Buy
+            } else {
+                Side::Sell
+            }
+            .to_string(),
+            qty: self.order.quantity.to_string(),
+            minutes: self.minutes,
+            randomize: self.randomize,
+            reduce_only: self.order.reduce_only,
+        })
+    }
+
     fn matches_snapshot(&self, row: &VenueTwap) -> bool {
         self.matches_as_of(row, row.updated_at_ms)
     }
@@ -342,6 +371,14 @@ impl TwapHold {
                     && prev.executed_quantity <= row.executed_quantity
             })
     }
+}
+
+// Only a queued send needs the original dispatch window and pre-submit IDs.
+// Every state continues to count as unconfirmed until terminal commit.
+enum RecoveryCancel {
+    Queued(Rc<PendingTwap>),
+    Withheld,
+    Attempted,
 }
 
 struct PendingTwap {
@@ -356,16 +393,25 @@ struct PendingTwap {
 
 impl PendingTwap {
     fn remember_conflict(&mut self, id: u64) {
-        if self.unknown_ms.is_none() && id != 0 && !self.before.contains(&id) {
+        // An external identity conflict can clear on a matching reread.
+        // Keep disputes about a candidate even after the ACK timed out.
+        if (self.unknown_ms.is_none() || self.candidates.contains(&id))
+            && id != 0
+            && !self.before.contains(&id)
+        {
             self.pre_ack_conflicts.insert(id);
         }
     }
 
-    fn candidate(&self, row: &VenueTwap, until: u64) -> bool {
+    fn matches_submission(&self, row: &VenueTwap) -> bool {
         row.twap_id != 0
             && !self.before.contains(&row.twap_id)
-            && (self.submitted_ms..=until).contains(&row.started_at_ms)
+            && row.started_at_ms >= self.submitted_ms
             && self.hold.matches(row)
+    }
+
+    fn candidate(&self, row: &VenueTwap, until: u64) -> bool {
+        row.started_at_ms <= until && self.matches_submission(row)
     }
 }
 
@@ -426,6 +472,19 @@ fn merge_slices(prev: &mut VenueTwap, row: &VenueTwap) -> bool {
 }
 
 impl TwapBook {
+    fn finish_submission(&mut self, unknown_ms: Option<u64>) {
+        let starts = std::mem::take(&mut self.pre_ack_starts);
+        if let Some(until) = unknown_ms {
+            let pending = self.pending.as_mut().expect("serialized TWAP");
+            pending.unknown_ms = Some(until);
+            for (id, start) in starts {
+                if start <= until {
+                    pending.candidates.insert(id);
+                }
+            }
+        }
+    }
+
     fn bind_ack(&mut self, id: u64, pending: PendingTwap, ack_ms: u64) {
         // History can carry seconds as well as milliseconds. Allow one
         // coarse tick of rounding/clock skew at either end of the actual
@@ -508,15 +567,35 @@ impl TwapBook {
                 self.observation += 1;
                 continue;
             }
-            if let Some(p) = &mut self.pending
-                && p.candidate(
-                    row,
-                    p.unknown_ms
-                        .unwrap_or_else(|| get_atomic_clock_realtime().get_time_ms()),
-                )
-                && p.candidates.insert(row.twap_id)
-            {
-                self.observation += 1;
+            if let Some(p) = &mut self.pending {
+                if let Some(until) = p.unknown_ms {
+                    if p.candidate(row, until) && p.candidates.insert(row.twap_id) {
+                        self.observation += 1;
+                    }
+                } else if p.matches_submission(row)
+                    && self
+                        .pre_ack_starts
+                        .get(&row.twap_id)
+                        .is_none_or(|&start| row.started_at_ms < start)
+                {
+                    // The venue clock can lead this read. With the lower
+                    // bound already checked, the earliest matching start
+                    // decides whether any observation fits the final window.
+                    self.pre_ack_starts.insert(row.twap_id, row.started_at_ms);
+                    self.observation += 1;
+                }
+            }
+            // A queued cancel is still deciding ownership. Inspect the row
+            // before rejecting a changed identity: the old external plan
+            // can be restored later, but this send cannot be reauthorized.
+            for (&id, state) in &mut self.recovery_cancels {
+                if let RecoveryCancel::Queued(pending) = state
+                    && id != row.twap_id
+                    && let Some(until) = pending.unknown_ms
+                    && pending.candidate(row, until)
+                {
+                    *state = RecoveryCancel::Withheld;
+                }
             }
             // An ACK binds the local reservation before the venue supplies
             // its first timestamp. Never seed progress with a different plan.
@@ -604,13 +683,18 @@ impl TwapBook {
     }
 
     pub(super) fn unconfirmed_count(&self) -> u32 {
-        self.pending.is_some().into()
+        u32::try_from(self.recovery_cancels.len())
+            .unwrap_or(u32::MAX)
+            .saturating_add(self.pending.is_some().into())
     }
 
     fn mark_for_cancel(&mut self, scope: Option<InstrumentId>) -> bool {
         if let Some(pending) = &mut self.pending
             && scope.is_none_or(|id| id == pending.hold.order.instrument_id)
         {
+            if !pending.cancel_on_ack {
+                self.pending_sweeps.clear();
+            }
             pending.cancel_on_ack = true;
             return true;
         }
@@ -626,6 +710,7 @@ impl TwapBook {
         let mut candidates = history.iter().filter(|row| {
             !self.possibly_evicted(row.twap_id)
                 && pending.candidate(row, until)
+                && !(pending.cancel_on_ack && pending.pre_ack_conflicts.contains(&row.twap_id))
                 && pending.candidates.iter().all(|&id| id == row.twap_id)
                 && !self.live.contains_key(&row.twap_id)
                 && !self.terminal.contains(&row.twap_id)
@@ -1027,4 +1112,96 @@ impl TwapBook {
             }
         }
     }
+}
+
+#[test]
+fn hidden_candidate_uses_the_final_closed_window_in_either_observation_order() {
+    const FROM: u64 = 4_102_444_800_000;
+    const UNTIL: u64 = FROM + 100;
+    let row = |twap_id, start| VenueTwap {
+        twap_id,
+        coin: "BTC".into(),
+        side: OrderSide::Buy,
+        quantity: Decimal::new(2, 3),
+        executed_quantity: Decimal::ZERO,
+        executed_notional: Decimal::ZERO,
+        reduce_only: false,
+        minutes: 5,
+        randomize: false,
+        started_at_ms: start,
+        updated_at_ms: start,
+        status: "activated".into(),
+        slices: vec![],
+        slices_truncated: false,
+    };
+    let submit = || TwapBook {
+        pending: Some(PendingTwap {
+            hold: TwapHold {
+                order: ProposedRiskOrder {
+                    client_order_id: ClientOrderId::from("TWAP-window"),
+                    instrument_id: InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+                    strategy_id: None,
+                    side: OrderSide::Buy,
+                    price: nautilus_model::types::Price::from("50000"),
+                    quantity: Decimal::new(2, 3),
+                    reduce_only: false,
+                    notional: Some(Decimal::from(103)),
+                    is_resting_limit: false,
+                },
+                coin: "BTC".into(),
+                minutes: 5,
+                randomize: false,
+                start_window: None,
+                last: None,
+                source: HoldSource::Local,
+            },
+            before: HashSet::from([7]),
+            submitted_ms: FROM,
+            candidates: HashSet::new(),
+            pre_ack_conflicts: HashSet::new(),
+            unknown_ms: None,
+            cancel_on_ack: false,
+        }),
+        ..Default::default()
+    };
+
+    // Only the middle reads match. Neither the original identity nor a
+    // later omission should decide whether the submission was ambiguous.
+    for (starts, ambiguous) in [
+        ([FROM - 1, FROM - 1], false),
+        ([FROM, FROM], true),
+        ([UNTIL, UNTIL], true),
+        ([UNTIL + 1, UNTIL + 1], false),
+        ([FROM - 1, UNTIL + 1], false),
+        ([FROM - 1, UNTIL], true),
+        ([UNTIL, FROM - 1], true),
+        ([FROM, UNTIL + 1], true),
+        ([UNTIL + 1, FROM], true),
+    ] {
+        let mut book = submit();
+        let sell = VenueTwap {
+            side: OrderSide::Sell,
+            ..row(43, FROM)
+        };
+        book.observe(std::slice::from_ref(&sell));
+        for start in starts {
+            book.observe(&[row(43, start)]);
+        }
+        book.observe(&[sell, row(7, FROM)]);
+        assert!(book.conflicts.is_empty());
+        book.finish_submission(Some(UNTIL));
+        assert!(book.pre_ack_starts.is_empty());
+        assert!(book.mark_for_cancel(None));
+        let visible = [row(42, UNTIL)];
+        book.observe(&visible);
+        let binding = book.recovery_binding(&visible).map(|(_, id)| id);
+        assert_eq!(binding, (!ambiguous).then_some(42), "{starts:?}");
+    }
+    let mut book = submit();
+    book.observe(&[row(43, FROM)]);
+    book.finish_submission(None);
+    assert!(book.pre_ack_starts.is_empty());
+    let attempt = book.pending.take().unwrap();
+    book.bind_ack(42, attempt, UNTIL);
+    assert!(book.live.contains_key(&42) && book.conflicts.is_empty());
 }

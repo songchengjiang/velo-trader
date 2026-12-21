@@ -1314,31 +1314,29 @@ impl LiveNodeContext {
         let mut book = self.execution.twaps.borrow_mut();
         let can_prune =
             !snapshot.raced && snapshot.verified_revision.is_some() && book.pending.is_none();
+        let mut cancel = None;
         if let Some((cid, id)) = snapshot.binding
             && book.recovery_binding(&snapshot.history) == Some((cid, id))
             && let Some(pending) = book.pending.take()
         {
-            let hold = pending.hold;
             self.execution
                 .audit_log
-                .record(AuditRecord::now(AuditEvent::NativeTwap {
-                    action: "recovered".into(),
-                    attempt_id: Some(cid.to_string()),
-                    twap_id: Some(id),
-                    instrument_id: hold.order.instrument_id.to_string(),
-                    side: if hold.order.side == OrderSide::Buy {
-                        Side::Buy
-                    } else {
-                        Side::Sell
-                    }
-                    .to_string(),
-                    qty: hold.order.quantity.to_string(),
-                    minutes: hold.minutes,
-                    randomize: hold.randomize,
-                    reduce_only: hold.order.reduce_only,
-                }));
+                .record(pending.hold.recovery_audit(id, "recovered"));
             book.local_ids.insert(id);
-            book.live.insert(id, hold);
+            if pending.cancel_on_ack {
+                let pending = Rc::new(pending);
+                let state = if book.pending_sweeps.contains(&(cid, id)) {
+                    RecoveryCancel::Attempted
+                } else {
+                    RecoveryCancel::Queued(pending.clone())
+                };
+                book.pending_sweeps.clear();
+                book.live.insert(id, pending.hold.clone());
+                book.recovery_cancels.insert(id, state);
+                cancel = Some((id, pending));
+            } else {
+                book.live.insert(id, pending.hold);
+            }
         }
         for p in book.progress.values_mut() {
             if snapshot.settled.contains_key(&p.highest.coin) {
@@ -1368,6 +1366,7 @@ impl LiveNodeContext {
                         .risk_gate
                         .release(&hold.order.client_order_id);
                 }
+                book.recovery_cancels.remove(&id);
                 book.terminal.insert(id);
                 continue;
             }
@@ -1397,6 +1396,24 @@ impl LiveNodeContext {
             // overwrite a newly re-anchored cumulative after this commit.
             book.observation += 1;
             book.prune_certified(self, snapshot.certified, snapshot.window.as_ref());
+        }
+
+        // Only consuming the original pending attempt can schedule a send.
+        // A terminal in this same commit has already retired the intent.
+        if let Some((id, pending)) = cancel
+            && book.recovery_cancels.contains_key(&id)
+        {
+            drop(book);
+            self.execution
+                .audit_log
+                .record(pending.hold.recovery_audit(id, "recovery_cancel_pending"));
+            let ctx = self.clone();
+            tokio::task::spawn_local(async move {
+                let outcome = ctx.cancel_recovered_twap(id, &pending).await;
+                ctx.execution
+                    .audit_log
+                    .record(pending.hold.recovery_audit(id, outcome));
+            });
         }
     }
 }

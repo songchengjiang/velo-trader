@@ -630,9 +630,10 @@ async fn cancel_twaps(
         };
         result.map_err(|e| format!("TWAP slices unavailable: {e}"))?;
     } else {
-        let requests = targets
-            .iter()
-            .map(|(t, inst)| timeout_at(deadline, adapter.cancel_twap(inst, t.twap_id)));
+        let requests = targets.iter().map(|(t, inst)| async move {
+            ctx.record_twap_sweep_attempt(t, inst.id());
+            timeout_at(deadline, adapter.cancel_twap(inst, t.twap_id)).await
+        });
         for ((t, inst), result) in targets.iter().zip(join_all(requests).await) {
             let message = match result {
                 Ok(Ok(())) => None,
