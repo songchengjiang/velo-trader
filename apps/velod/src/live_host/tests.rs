@@ -920,6 +920,16 @@ mod account_burst {
     }
 
     fn publish_image(ctx: &LiveNodeContext, at: u64, price: &str, revoke: bool) {
+        publish_with_buffer(ctx, at, price, revoke, None);
+    }
+
+    fn publish_with_buffer(
+        ctx: &LiveNodeContext,
+        at: u64,
+        price: &str,
+        revoke: bool,
+        liquidation: Option<i64>,
+    ) {
         use nautilus_model::{data::MarkPriceUpdate, identifiers::ClientId};
         let handle = ctx
             .venue
@@ -934,11 +944,14 @@ mod account_burst {
         let id = order(false).instrument_id;
         let image = finish(handle.reconnect_snapshot(ClientId::from(id.venue.as_str()))).unwrap();
         let read = image.verification(generation, revision, image.account.ts_event);
-        let cache = ctx.node.cache.borrow();
+        let mut cache = ctx.node.cache.borrow_mut();
         handle.check_reconnect_cache(&cache, &image.mass).unwrap();
         gates.check_reconciled_account(&read, &cache).unwrap();
         let time = nautilus_core::UnixNanos::from(at);
         let mark = MarkPriceUpdate::new(id, Price::from(price), time, time);
+        if liquidation.is_some() {
+            cache.add_mark_price(mark).unwrap();
+        }
         let risk = ctx.risk_gate();
         let receipt = gates.commit_reconciled_account(&read, &cache, || {
             risk.sync_verified_account(
@@ -949,6 +962,9 @@ mod account_burst {
                 image.equity,
                 &[mark],
             )?;
+            if let Some(px) = liquidation {
+                risk.set_liquidation_prices(std::collections::HashMap::from([(id, px.into())]));
+            }
             if revoke {
                 gates.mark_disconnected();
             }
@@ -970,7 +986,85 @@ mod account_burst {
 
     #[test]
     fn revoked_marks_never_set_the_cost_of_a_recovery_sale() {
-        run_reset_cases(verify_recovery_sale);
+        run_reset_cases(|ctx, exchange, covered, loss| {
+            verify_recovery_sale(ctx, exchange, covered, loss, false);
+        });
+    }
+
+    #[test]
+    fn recovery_drawdown_is_measured_from_the_committed_peak() {
+        run_reset_cases(|ctx, exchange, covered, revoke| {
+            verify_recovery_sale(ctx, exchange, covered, revoke, true);
+        });
+    }
+
+    #[test]
+    fn verified_liquidations_and_later_private_updates_drive_both_opening_gates() {
+        run_reset_cases(|ctx, exchange, covered, inside| {
+            use std::collections::HashMap;
+            const MS: u64 = 1_000_000;
+            const DAY: u64 = 86_400_000 * MS;
+            let t = (get_atomic_clock_realtime().get_time_ns().as_u64() / DAY + 1) * DAY;
+            let risk = ctx.risk_gate();
+            let id = order(false).instrument_id;
+            let handle = ctx
+                .venue
+                .adapter
+                .as_ref()
+                .unwrap()
+                .execution_handle()
+                .unwrap();
+            let lease = handle.gates.acquire_order_guard(true).unwrap();
+            risk.on_mark(id, 50_000.into(), t - 60 * MS);
+            let buy = pending_trade(ctx, (t - 40 * MS).into(), 1, OrderSide::Buy, 40_000., false);
+            let sell = pending_trade(
+                ctx,
+                (t - 39 * MS).into(),
+                1,
+                OrderSide::Sell,
+                41_000.,
+                false,
+            );
+            exchange
+                .http_equity
+                .store(if covered { 99 } else { 100 }, Ordering::SeqCst);
+            risk.set_reconcile_blocking(true);
+            commit_after_midnight(ctx, t, "50000");
+            risk.reset_drawdown_watermarks().unwrap();
+            ctx.node.exec_engine.borrow_mut().process(&buy);
+            ctx.node.exec_engine.borrow_mut().process(&sell);
+            risk.set_reconcile_blocking(true);
+            risk.set_price_freshness_budget(None);
+            risk.configure(
+                RiskLimitUpdate {
+                    min_liquidation_buffer_bps: Some(500),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+            exchange.http_equity.store(99, Ordering::SeqCst);
+            let at = t + 4 * MS;
+            let (confirmed, incoming) = if inside {
+                (49_500, 40_000)
+            } else {
+                (40_000, 49_500)
+            };
+            publish_with_buffer(ctx, at, "50000", false, Some(confirmed));
+            risk.confirm_reset_publication(at / MS, at / MS);
+            risk.set_reconcile_blocking(false);
+            for (ns, blocked) in [(t + 2 * MS, inside), (t + 6 * MS, !inside)] {
+                risk.update_liquidation_snapshot(
+                    HashMap::from([(id, incoming.into())]),
+                    HashMap::from([(id, 50_000.into())]),
+                    ns,
+                );
+                risk.sync_to_risk_engine(&ctx.node.risk_engine);
+                check_openings(ctx, blocked.then_some("liquidation_buffer_breached"));
+                assert!(handle.gates.acquire_order_guard(false).is_ok());
+                assert!(lease.check().is_err());
+            }
+        });
     }
 
     fn run_reset_cases(check: fn(&LiveNodeContext, &Exchange, bool, bool)) {
@@ -1005,21 +1099,35 @@ mod account_burst {
         });
     }
 
-    fn verify_recovery_sale(ctx: &LiveNodeContext, exchange: &Exchange, covered: bool, loss: bool) {
+    fn verify_recovery_sale(
+        ctx: &LiveNodeContext,
+        exchange: &Exchange,
+        covered: bool,
+        adverse: bool,
+        drawdown: bool,
+    ) {
         const MS: u64 = 1_000_000;
         const DAY: u64 = 86_400_000 * MS;
         let t = (get_atomic_clock_realtime().get_time_ns().as_u64() / DAY + 1) * DAY;
         let risk = ctx.risk_gate();
         risk.configure(
             RiskLimitUpdate {
-                max_daily_loss: Some(10.into()),
+                max_daily_loss: (!drawdown).then_some(10.into()),
+                max_drawdown_pct: drawdown.then_some(10.into()),
                 ..Default::default()
             },
             None,
         )
         .unwrap();
         risk.on_mark(order(false).instrument_id, 50_000.into(), t - 60 * MS);
-        let sell = if loss { 40_000. } else { 51_000. };
+        let loss = if drawdown { !covered } else { adverse };
+        let sell = if drawdown {
+            41_000.
+        } else if loss {
+            40_000.
+        } else {
+            51_000.
+        };
         let old_buy = pending_trade(
             ctx,
             (t - 40 * MS).into(),
@@ -1035,7 +1143,7 @@ mod account_burst {
             (t + 4 * MS).into(),
             0,
             OrderSide::Buy,
-            sell - 1000.,
+            sell - if drawdown { 2000. } else { 1000. },
             true,
         );
         let handle = ctx
@@ -1057,16 +1165,19 @@ mod account_burst {
         }
         let (balance, mark) = if loss { (90, "41000") } else { (110, "61000") };
         risk.set_reconcile_blocking(true);
-        exchange.http_equity.store(balance, Ordering::SeqCst);
-        publish_image(ctx, t + MS, mark, true);
-        risk.set_reconcile_blocking(true);
-        gates.mark_connected();
-        gates.mark_recovery_ready();
+        if !drawdown || adverse {
+            exchange.http_equity.store(balance, Ordering::SeqCst);
+            publish_image(ctx, t + MS, mark, true);
+            risk.set_reconcile_blocking(true);
+            gates.mark_connected();
+            gates.mark_recovery_ready();
+        }
         assert_eq!(risk.status().current_equity, Some(initial.into()));
         ctx.node.exec_engine.borrow_mut().process(&close);
         assert_eq!(risk.status().halt_reason.is_some(), loss);
         ctx.node.exec_engine.borrow_mut().process(&reopen);
-        exchange.http_equity.store(100, Ordering::SeqCst);
+        let end = if drawdown { 101 } else { 100 };
+        exchange.http_equity.store(end, Ordering::SeqCst);
         for at in [t + 5 * MS, t + 6 * MS] {
             risk.set_reconcile_blocking(true);
             publish_image(ctx, at, "50000", false);
@@ -1075,7 +1186,8 @@ mod account_burst {
             risk.sync_to_risk_engine(&ctx.node.risk_engine);
             let status = risk.status();
             assert_eq!(status.day_start_equity, Some(99.into()));
-            assert_eq!(status.current_equity, Some(100.into()));
+            assert_eq!(status.current_equity, Some(end.into()));
+            assert_eq!(status.peak_equity, Some(end.into()));
             assert!(!status.recovering);
             check_openings(ctx, loss.then_some("risk_breach_halted"));
             assert!(gates.acquire_order_guard(false).is_ok());

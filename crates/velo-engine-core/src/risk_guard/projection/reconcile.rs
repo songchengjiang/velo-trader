@@ -315,6 +315,7 @@ impl VeloRiskGuard {
                 epoch: inner.signals.recovery_epoch.load(Ordering::Acquire),
                 positions: positions.to_vec(),
                 ownership,
+                liquidation: Default::default(),
             });
         } else {
             let day = if account.is_some() && inner.reconcile_blocking {

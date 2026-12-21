@@ -105,6 +105,47 @@ impl ResetBasis {
             round_trips: Vec::new(),
         }
     }
+
+    // Derive the expected cash independently of the next report. A signed
+    // inventory change was absent from the matched reset. A complete round
+    // trip, on the other hand, may already have settled in its balance.
+    pub(super) fn adjustment(&self) -> Option<ResetAdjustment> {
+        let mut change = ResetAdjustment {
+            cash: self.cash,
+            opening: Decimal::ZERO,
+            overnight: Decimal::ZERO,
+        };
+        for group in self.pending.values() {
+            change.cash += group.cash;
+            change.opening += group.pnl;
+            change.overnight += group.overnight;
+        }
+        if !self.round_trips.is_empty() {
+            let before = self.unexplained?;
+            let trips = &self.round_trips;
+            let after = trips.iter().map(|t| t.cash).sum::<Decimal>() - before;
+            change.cash += after;
+            if before.is_zero() {
+                change.opening += trips.iter().map(|t| t.pnl).sum::<Decimal>();
+            } else if !after.is_zero() {
+                // Partial coverage needs a complete group on one side and
+                // the same PnL for every possible allocation.
+                if trips.iter().any(|t| t.cash != t.pnl)
+                    || !trips.iter().any(|t| t.cash == before || t.cash == after)
+                {
+                    return None;
+                }
+                change.opening += after;
+            }
+        }
+        Some(change)
+    }
+}
+
+pub(super) struct ResetAdjustment {
+    pub(super) cash: Decimal,
+    pub(super) opening: Decimal,
+    pub(super) overnight: Decimal,
 }
 
 #[derive(Default)]
@@ -112,11 +153,15 @@ pub(super) struct LateExecutions {
     pub(super) quantity: Decimal,
     pub(super) cash: Decimal,
     pub(super) pnl: Decimal,
+    pub(super) overnight: Decimal,
 }
 
 pub(super) struct StrategyClose {
     pub(super) pnl: Decimal,
     pub(super) max_daily_loss: Option<Decimal>,
+    // A later crossing today can replace the displayed reason. It cannot
+    // change which close the operator acknowledges when resuming.
+    pub(super) tripped: bool,
 }
 
 impl DayClose {
@@ -149,6 +194,92 @@ impl DayClose {
 pub(super) struct RecoveryEquity {
     pub(super) latest: Decimal,
     pub(super) peak: Decimal,
+    path: Option<ResetPath>,
+}
+
+// Only the unsettled suffix moves with the missing cash. Keep its endpoints
+// in execution order, never pair a low with a high that happened later.
+#[derive(Clone, Copy)]
+struct ResetPath {
+    high: Decimal,
+    low: Decimal,
+    drawdown: Option<(Decimal, Decimal)>,
+}
+
+impl ResetPath {
+    fn record(&mut self, current: Decimal, limit: Option<Decimal>) {
+        self.low = self.low.min(current);
+        self.high = self.high.max(current);
+        if let Some(limit) = limit {
+            // Adding the same cash correction to both points subtracts the
+            // same constant from every margin. Retain just the worst ordered
+            // pair for the policy check, independent of the eventual shift.
+            let margin =
+                |high: Decimal, low: Decimal| (high - low) * Decimal::from(100) - high * limit;
+            if self
+                .drawdown
+                .is_none_or(|(high, low)| margin(self.high, current) > margin(high, low))
+            {
+                self.drawdown = Some((self.high, current));
+            }
+        }
+    }
+
+    fn breach(
+        &self,
+        config: &PersistedRiskConfig,
+        start: Option<Decimal>,
+        previous_peak: Decimal,
+        shift: Decimal,
+    ) -> Option<(&'static str, String)> {
+        let check = |peak, current| {
+            policy::check_drawdown_breach(
+                config,
+                &ExposureView {
+                    current_equity: Some(current),
+                    peak_equity: Some(peak),
+                    day_start_equity: start,
+                    ..ExposureView::default()
+                },
+            )
+        };
+        // The published peak precedes this whole suffix. Internal peaks
+        // only apply to subsequent lows.
+        check(previous_peak, self.low + shift).or_else(|| {
+            let (high, low) = self.drawdown?;
+            check(high + shift, low + shift)
+        })
+    }
+}
+
+impl RecoveryEquity {
+    pub(super) fn new(latest: Decimal, peak: Option<Decimal>) -> Self {
+        Self {
+            latest,
+            peak: peak.unwrap_or(latest),
+            path: None,
+        }
+    }
+
+    pub(super) fn confirm_reset(
+        &mut self,
+        config: &PersistedRiskConfig,
+        start: Option<Decimal>,
+        change: &ResetAdjustment,
+    ) -> Option<(&'static str, String)> {
+        // Even without a subsequent fill, the original reset mark is a
+        // proven observation on the newly confirmed signed increment.
+        let path = self.path.take().unwrap_or(ResetPath {
+            high: self.latest,
+            low: self.latest,
+            drawdown: None,
+        });
+        let shift = change.opening + change.overnight;
+        let peak = self.peak.max(start.unwrap_or(self.peak));
+        self.latest += shift;
+        self.peak = peak.max(path.high + shift);
+        path.breach(config, start, peak, shift)
+    }
 }
 
 // The venue can still revoke an image after the risk callback returns.
@@ -160,6 +291,7 @@ pub(super) struct ResetCandidate {
     pub(super) cash: Decimal,
     pub(super) positions: Vec<(InstrumentId, Decimal, Decimal)>,
     pub(super) ownership: PositionOwnership,
+    pub(super) liquidation: liquidation::LiquidationGuard,
 }
 
 // Valuation and attribution belong to the same image. Neither can be
@@ -259,16 +391,39 @@ impl ExposureView {
         pnl: Decimal,
     ) -> Option<(&'static str, String)> {
         let equity = self.current_equity?;
-        let pending = self.recovery_equity.get_or_insert(RecoveryEquity {
-            latest: equity,
-            peak: self.peak_equity.unwrap_or(equity),
-        });
+        let reset = self
+            .prior_close
+            .as_ref()
+            .and_then(|close| close.reset.as_ref())
+            .filter(|basis| !basis.pending.is_empty());
+        let pending = self
+            .recovery_equity
+            .get_or_insert_with(|| RecoveryEquity::new(equity, self.peak_equity));
+        let before = pending.latest;
         pending.latest += pnl;
+        self.last_valuation_ms = self.last_valuation_ms.max(ts);
+        if let Some(reset) = reset {
+            let path = pending.path.get_or_insert(ResetPath {
+                high: before,
+                low: before,
+                drawdown: None,
+            });
+            path.record(pending.latest, config.max_drawdown_pct);
+            // Prove a crossing without consuming the projection or raising
+            // a published watermark. A later receipt rechecks the same path.
+            let change = reset.adjustment()?;
+            let start = self.day_start_equity.map(|v| v + change.opening);
+            return path.breach(
+                config,
+                start,
+                pending.peak.max(start.unwrap_or(pending.peak)),
+                change.opening + change.overnight,
+            );
+        }
         pending.peak = pending
             .peak
             .max(self.peak_equity.unwrap_or(equity))
             .max(pending.latest);
-        self.last_valuation_ms = self.last_valuation_ms.max(ts);
         // Apply the normal policy to proven fills without publishing an
         // intermediate balance or releasing the recovery gate.
         let proposed = Self {

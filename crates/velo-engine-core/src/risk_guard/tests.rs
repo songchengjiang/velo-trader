@@ -4517,6 +4517,405 @@ mod close_limits {
     }
 
     #[test]
+    fn later_same_day_breach_does_not_hide_the_close_being_acknowledged() {
+        for prior_cross in [true, false] {
+            let mut s = Session::new(None, Some(10));
+            let old = s.pair(SID, "101.00");
+            let queued = s.order("PENDING", SID);
+            let epoch = s.gate.dispatch_epoch();
+            s.mark(91, DAY_NS);
+            if prior_cross {
+                s.mark(81, DAY_NS + MS);
+            }
+            s.mark(82, DAY_NS + 2 * MS);
+            let t = 2 * DAY_NS;
+            s.mark(82, t);
+            s.mark(72, t + MS);
+            assert!(s.gate.set_strategy_paused(SID, false).is_err());
+            s.mark(82, t + 2 * MS);
+            s.gate.set_strategy_paused(SID, false).unwrap();
+            assert_eq!(opening_result(&s.gate), None);
+            s.replay_pair(&old, t - 2 * MS, 1);
+            for ms in [3, 4] {
+                s.verify_at(t + ms * MS, 981, 82);
+                assert_eq!(
+                    opening_result(&s.gate).as_deref(),
+                    (!prior_cross).then_some("strategy_halted")
+                );
+                assert_eq!(opening_for(&s.gate, BTC, OTHER), None);
+                assert!(!s.gate.can_dispatch(&queued.client_order_id, epoch));
+                let inner = s.gate.inner.lock().unwrap();
+                let close = &inner.ledger.prior_close.as_ref().unwrap().strategies[SID];
+                assert_eq!(close.pnl, Decimal::from(-10));
+                assert_eq!(close.max_daily_loss, (!prior_cross).then_some(10.into()));
+            }
+        }
+    }
+
+    impl Session {
+        fn cached_btc(&mut self, order: &ProposedRiskOrder, ns: u64) {
+            let instrument = crate::test_support::test_perp_instrument(BTC, Currency::USDC());
+            let pid = self.btc.position_id.unwrap();
+            let fill = cache_order_fill(
+                &mut self.cache,
+                &instrument,
+                self.btc.account_id,
+                order,
+                Quantity::from("1.0000"),
+                ns.into(),
+                pid,
+            );
+            self.cache.update_position_from_fill(pid, &fill).unwrap();
+            for _ in 0..2 {
+                self.gate.on_cached_fill(&self.cache, &fill);
+            }
+        }
+
+        fn venue_mark(&mut self, id: InstrumentId, mark: i64, ns: u64) {
+            let time = UnixNanos::from(ns);
+            self.cache
+                .add_mark_price(MarkPriceUpdate::new(
+                    id,
+                    Price::new(mark as f64, 2),
+                    time,
+                    time,
+                ))
+                .unwrap();
+        }
+
+        fn reset_with_late_cash(&mut self, initial: i64) {
+            let old = self.pair(SID, "101.00");
+            self.verify(DAY_NS, initial);
+            self.gate.reset_drawdown_watermarks().unwrap();
+            self.replay_pair(&old, DAY_NS - 2 * MS, 1);
+            self.gate.set_reconcile_blocking(true);
+        }
+    }
+
+    #[test]
+    fn delayed_increment_only_moves_today_by_its_overnight_change() {
+        for (px, sold, loss) in [(90, "80.00", 11), (92, "81.00", 10), (91, "80.00", 11)] {
+            let mut s = Session::new(Some(11), None);
+            let add = prop(
+                "ADD",
+                BTC,
+                Some(SID),
+                OrderSide::Buy,
+                "91.00",
+                "1.0000",
+                false,
+            );
+            s.gate.admit(std::slice::from_ref(&add)).unwrap();
+            let profit = s.pair(OTHER, "102.00");
+            let reset = 900 + px;
+            s.verify_at(DAY_NS, reset, px);
+            s.gate.reset_drawdown_watermarks().unwrap();
+            s.gate.set_reconcile_blocking(true);
+            s.cached_btc(&add, DAY_NS - MS);
+            let sale = prop(
+                "SELL",
+                BTC,
+                Some(SID),
+                OrderSide::Sell,
+                sold,
+                "1.0000",
+                true,
+            );
+            s.gate.admit(std::slice::from_ref(&sale)).unwrap();
+            s.cached_btc(&sale, DAY_NS + MS);
+            assert_eq!(s.gate.status().halt_reason.is_some(), loss == 11);
+            s.replay_pair(&profit, DAY_NS + 2 * MS, 0);
+            for i in [4, 5] {
+                s.verify_at(DAY_NS + i * MS, reset - loss + 2, px);
+                let state = s.gate.status();
+                assert_eq!(state.day_start_equity, Some(reset.into()));
+                assert_eq!(state.peak_equity, Some((reset + (px - 91).max(0)).into()));
+                assert_eq!(state.current_equity, Some((reset - loss + 2).into()));
+                assert_eq!(
+                    opening_result(&s.gate).as_deref(),
+                    (loss == 11).then_some("risk_breach_halted")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_first_reset_mark_on_a_late_increment_precedes_the_new_image() {
+        for price in [90, 92] {
+            let mut s = Session::new(None, None);
+            let add = prop(
+                "ADD",
+                BTC,
+                Some(SID),
+                OrderSide::Buy,
+                "91.00",
+                "1.0000",
+                false,
+            );
+            s.gate.admit(std::slice::from_ref(&add)).unwrap();
+            let reset = 900 + price;
+            s.verify_at(DAY_NS, reset, price);
+            s.gate.reset_drawdown_watermarks().unwrap();
+            edit(&s.gate, None, if price == 90 { 1 } else { 2 });
+            s.gate.set_reconcile_blocking(true);
+            s.cached_btc(&add, DAY_NS - MS);
+            // Repricing both lots to 91 must not erase the older confirmed
+            // observation made at the reset mark, even without a sale.
+            s.verify_at(DAY_NS + MS, 991, 91);
+            let st = s.gate.status();
+            assert_eq!(st.day_start_equity, Some(reset.into()));
+            assert_eq!(st.current_equity, Some(991.into()));
+            assert_eq!(
+                st.peak_equity,
+                Some(if price == 90 { 991 } else { 993 }.into())
+            );
+            assert_eq!(
+                opening_result(&s.gate).as_deref(),
+                (price == 90).then_some("risk_breach_halted")
+            );
+        }
+    }
+
+    #[test]
+    fn drawdown_uses_only_preceding_highs_and_only_uncovered_cash() {
+        for (initial, price, profit, gain_first, halt) in [
+            (991, 82, 2, false, true),
+            (990, 82, 2, false, false),
+            (991, 84, 16, false, false),
+            (990, 80, 12, true, true),
+        ] {
+            let mut s = Session::new(None, None);
+            let gain = s.pair(OTHER, &format!("{}.00", 100 + profit));
+            let sale = prop(
+                "SELL",
+                BTC,
+                Some(SID),
+                OrderSide::Sell,
+                &format!("{price}.00"),
+                "1.0000",
+                true,
+            );
+            s.gate.admit(std::slice::from_ref(&sale)).unwrap();
+            s.reset_with_late_cash(initial);
+            s.gate
+                .configure(
+                    RiskLimitUpdate {
+                        max_drawdown_pct: Some(1.into()),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .unwrap();
+            if gain_first {
+                s.replay_pair(&gain, DAY_NS + MS, 0);
+            }
+            s.cached_btc(&sale, DAY_NS + 3 * MS);
+            if !gain_first {
+                s.replay_pair(&gain, DAY_NS + 4 * MS, 0);
+            }
+            let end = 990 + price - 91 + profit;
+            let high = initial.max(if gain_first { 990 + profit } else { end });
+            for i in [6, 7] {
+                s.verify(DAY_NS + i * MS, end);
+                let state = s.gate.status();
+                assert_eq!(state.day_start_equity, Some(990.into()));
+                assert_eq!(state.peak_equity, Some(high.into()));
+                assert_eq!(state.current_equity, Some(end.into()));
+                assert_eq!(
+                    opening_for(&s.gate, BTC, OTHER).as_deref(),
+                    halt.then_some("risk_breach_halted")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn published_liquidations_fence_older_private_updates_in_both_directions() {
+        for (published, later) in [(90, 70), (70, 90)] {
+            let mut s = Session::new(None, None);
+            s.reset_with_late_cash(991);
+            let id = s.btc.instrument_id;
+            s.gate
+                .configure(
+                    RiskLimitUpdate {
+                        min_liquidation_buffer_bps: Some(500),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .unwrap();
+            let t = DAY_NS + 4 * MS;
+            s.venue_mark(id, 91, t);
+            s.stage_image(t, 990, 91);
+            s.gate
+                .set_liquidation_prices(HashMap::from([(id, published.into())]));
+            s.gate.confirm_reset_publication(t / MS, t / MS);
+            s.gate.set_reconcile_blocking(false);
+            for (ns, danger) in [(t - MS, published == 90), (t + MS, later == 90)] {
+                s.gate.update_liquidation_snapshot(
+                    HashMap::from([(id, later.into())]),
+                    HashMap::from([(id, 91.into())]),
+                    ns,
+                );
+                assert_eq!(
+                    opening_for(&s.gate, ETH, OTHER).as_deref(),
+                    danger.then_some("liquidation_buffer_breached")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn candidate_liquidations_are_isolated_and_keep_newer_market_evidence() {
+        let mut s = Session::new(None, None);
+        let hold = s.order("HOLD", OTHER);
+        s.fill(&hold, 0, false);
+        let btc = s.btc.instrument_id;
+        let eth = s.eth.id();
+        for (id, mark) in [(btc, 91), (eth, 100)] {
+            s.venue_mark(id, mark, DAY_NS);
+        }
+        let old = s.pair(SID, "101.00");
+        s.verify(DAY_NS, 991);
+        let safe = HashMap::from([(btc, 70.into()), (eth, 70.into())]);
+        s.gate.set_liquidation_prices(safe.clone());
+        s.gate.reset_drawdown_watermarks().unwrap();
+        s.replay_pair(&old, DAY_NS - 2 * MS, 1);
+        s.gate.set_reconcile_blocking(true);
+        // The genuine ETH size changes retired its previous private price.
+        s.gate.update_liquidation_snapshot(
+            HashMap::from([(eth, 70.into())]),
+            HashMap::from([(eth, 100.into())]),
+            DAY_NS,
+        );
+        s.gate
+            .configure(
+                RiskLimitUpdate {
+                    min_liquidation_buffer_bps: Some(500),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+
+        assert!(s.gate.inner.lock().unwrap().liquidation.clear());
+        for i in 1..=3 {
+            let t = DAY_NS + i * MS;
+            s.submit_image(t, if i == 3 { 988 } else { 990 }, 91, 100);
+            s.gate
+                .set_liquidation_prices(HashMap::from([(btc, 90.into())]));
+            if i == 1 {
+                s.gate.confirm_reset_publication(t / MS - 1, t / MS);
+            }
+            s.gate.set_reconcile_blocking(true);
+            let state = s.gate.inner.lock().unwrap();
+            assert!(state.ledger.reset_candidate.is_none());
+            assert!(state.liquidation.clear());
+            assert!(state.recovering());
+            assert_eq!(state.ledger.account_sample_ms, DAY_NS / MS);
+        }
+        // A newer public mark survives an earlier private update. An
+        // independent partial update on ETH survives the full price setter.
+        let t = DAY_NS + 4 * MS;
+        s.venue_mark(btc, 100, t + 3 * MS);
+        let update = |id, price: i64, price_at, mark: i64| {
+            s.gate.update_liquidation_snapshot(
+                HashMap::from([(id, price.into())]),
+                HashMap::from([(id, mark.into())]),
+                price_at,
+            );
+        };
+        update(btc, 90, t + MS, 91);
+        s.submit_image(t, 990, 91, 100);
+        update(eth, 99, t + MS, 100);
+        s.gate.set_liquidation_prices(safe);
+        s.gate.confirm_reset_publication(t / MS, t / MS + 4);
+        s.gate.set_reconcile_blocking(false);
+        let opening = || opening_for(&s.gate, BTC, OTHER);
+        assert_eq!(opening().as_deref(), Some("liquidation_buffer_breached"));
+        update(eth, 70, t, 100);
+        assert_eq!(opening().as_deref(), Some("liquidation_buffer_breached"));
+        update(eth, 70, t + 2 * MS, 100);
+        assert_eq!(opening(), None);
+        // The newer private price on BTC was retained, even though its own
+        // mark was older. A partial update of ETH must not have reset it.
+        s.mark(91, t + 4 * MS);
+        assert_eq!(opening().as_deref(), Some("liquidation_buffer_breached"));
+        update(btc, 0, t + 5 * MS, 91);
+        assert_eq!(opening().as_deref(), Some("liquidation_price_unavailable"));
+        update(btc, 70, t + 6 * MS, 91);
+        assert_eq!(opening(), None);
+    }
+
+    #[test]
+    fn liquidation_floor_covers_positions_discovered_only_in_the_new_image() {
+        let mut s = Session::new(None, None);
+        let buy = s.order("NEW", OTHER);
+        s.reset_with_late_cash(991);
+        let btc = s.btc.instrument_id;
+        let eth = s.eth.id();
+        let t = DAY_NS + 4 * MS;
+        s.venue_mark(btc, 91, t);
+        s.venue_mark(eth, 100, t);
+        let fill = cache_order_fill(
+            &mut s.cache,
+            &s.eth,
+            s.btc.account_id,
+            &buy,
+            Quantity::from("1.0000"),
+            (t - MS).into(),
+            PositionId::from("NEW"),
+        );
+        s.cache
+            .add_position(&Position::new(&s.eth, fill), OmsType::Netting)
+            .unwrap();
+        s.gate
+            .configure(
+                RiskLimitUpdate {
+                    min_liquidation_buffer_bps: Some(500),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        // The new image adds 100 of marked inventory without changing cash.
+        s.submit_image(t, 1090, 91, 100);
+        assert!(
+            !s.gate
+                .inner
+                .lock()
+                .unwrap()
+                .ledger
+                .net_position_qty
+                .contains_key(&eth)
+        );
+        s.gate
+            .set_liquidation_prices(HashMap::from([(btc, 70.into())]));
+        s.gate.confirm_reset_publication(t / MS, t / MS);
+        s.gate.set_reconcile_blocking(false);
+        assert!(
+            s.gate
+                .inner
+                .lock()
+                .unwrap()
+                .ledger
+                .net_position_qty
+                .contains_key(&eth)
+        );
+        for (at, expected) in [
+            (t - MS, Some("liquidation_price_unavailable")),
+            (t + MS, None),
+        ] {
+            s.gate.update_liquidation_snapshot(
+                HashMap::from([(eth, 70.into())]),
+                HashMap::from([(eth, 100.into())]),
+                at,
+            );
+            assert_eq!(opening_result(&s.gate).as_deref(), expected);
+        }
+    }
+
+    #[test]
     fn an_intervening_fill_or_a_different_receipt_invalidates_a_reset_candidate() {
         let d2 = 2 * DAY_NS;
         for fill in [false, true] {

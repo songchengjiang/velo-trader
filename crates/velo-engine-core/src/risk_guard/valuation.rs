@@ -74,41 +74,15 @@ impl ExposureView {
 
     // A single fill cannot establish coverage. Wait for the verified
     // position image, and never net quantities across instruments.
-    fn settle_reset(&mut self, cash: Decimal, publish: bool) -> Option<Decimal> {
+    fn settle_reset(
+        &mut self,
+        cash: Decimal,
+        publish: bool,
+    ) -> Option<projection::ResetAdjustment> {
         let basis = self.prior_close.as_mut()?.reset.as_mut()?;
-        let mut missing = Decimal::ZERO;
-        let mut expected = basis.cash;
-        for fills in basis.pending.values() {
-            // A signed size change was absent from the matched reset.
-            expected += fills.cash;
-            missing += fills.pnl;
-        }
-        // Check both sides of the reset. An equal debit in a later balance
-        // could belong to today's round trip, even on the same instrument.
-        // Keep the evidence until confirmed executions reconcile both images.
-        let after = cash - expected;
-        if basis.round_trips.is_empty() {
-            if !after.is_zero() {
-                return None;
-            }
-        } else {
-            let before = basis.unexplained?;
-            let trips = &basis.round_trips;
-            if before + after != trips.iter().map(|t| t.cash).sum::<Decimal>() {
-                return None;
-            }
-            if before.is_zero() {
-                missing += trips.iter().map(|t| t.pnl).sum::<Decimal>();
-            } else if !after.is_zero() {
-                // Partial coverage is identifiable if a complete group
-                // explains one side and every allocation gives the same PnL.
-                if trips.iter().any(|t| t.cash != t.pnl)
-                    || !trips.iter().any(|t| t.cash == before || t.cash == after)
-                {
-                    return None;
-                }
-                missing += after;
-            }
+        let change = basis.adjustment()?;
+        if cash != change.cash {
+            return None;
         }
         if publish {
             if !basis.round_trips.is_empty() {
@@ -118,7 +92,7 @@ impl ExposureView {
             basis.cash = cash;
             basis.pending.clear();
         }
-        Some(missing)
+        Some(change)
     }
 
     fn adjust_start(&mut self, pnl: Decimal) {
@@ -330,6 +304,7 @@ impl VeloRiskGuard {
                 pending.quantity += value.quantity;
                 pending.cash += value.cash;
                 pending.pnl += value.closing_pnl;
+                pending.overnight += value.daily_pnl;
                 if pending.quantity.is_zero() {
                     reset.round_trips.push(std::mem::take(pending));
                 }
@@ -510,7 +485,7 @@ impl VeloRiskGuard {
             return false;
         }
         view.observe_reset_day(event_ms / 1000 / SECS_PER_DAY);
-        if let Some(missing) = cash.and_then(|cash| view.settle_reset(cash, publish)) {
+        if let Some(change) = cash.and_then(|cash| view.settle_reset(cash, publish)) {
             if !publish {
                 return true;
             }
@@ -519,9 +494,25 @@ impl VeloRiskGuard {
                 .as_ref()
                 .and_then(|c| c.reset.as_ref())
                 .is_some_and(|b| b.observed_day > b.account_ms / 1000 / SECS_PER_DAY);
-            if !missing.is_zero() {
-                view.adjust_start(missing);
+            if !change.opening.is_zero() {
+                view.adjust_start(change.opening);
                 self.checkpoint_changed(inner);
+            }
+            let view = &mut inner.ledger;
+            if !crossed_midnight
+                && let Some(latest) = view.current_equity
+                && let Some((rule, detail)) = view
+                    .recovery_equity
+                    .get_or_insert_with(|| {
+                        projection::RecoveryEquity::new(latest, view.peak_equity)
+                    })
+                    .confirm_reset(&inner.config, view.day_start_equity, &change)
+            {
+                let day = view.day_utc_index.filter(|_| rule == "max_daily_loss");
+                if self.latch_account_loss(inner, day, detail) {
+                    self.checkpoint_changed(inner);
+                    self.publish_change();
+                }
             }
             if crossed_midnight {
                 // The verified balance can end recovery, but it cannot prove
@@ -603,7 +594,7 @@ impl VeloRiskGuard {
                 .ownership
                 .install(self, inner, &candidate.positions, Some(day));
             self.signals.refresh_positions(&inner.ledger);
-            inner.refresh_liquidation_buffer();
+            inner.install_liquidation_snapshot(candidate.liquidation);
             self.replace_equity_sample(inner, candidate.equity, candidate.sample_ms);
         }
     }

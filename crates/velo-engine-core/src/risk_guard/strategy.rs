@@ -25,6 +25,15 @@ impl ExposureView {
     }
 
     pub(super) fn resume_loss_day(&self, sid: &str, close: u64) -> Option<u64> {
+        if self
+            .prior_close
+            .as_ref()
+            .filter(|last| last.day == close)
+            .and_then(|last| last.strategies.get(sid))
+            .is_some_and(|loss| loss.tripped && loss.max_daily_loss.is_some())
+        {
+            return Some(close);
+        }
         self.outstanding_losses
             .get(sid)
             .or_else(|| self.strategy_loss_days.get(sid))
@@ -153,6 +162,7 @@ impl GateInner {
                         projection::StrategyClose {
                             pnl: state.daily_pnl,
                             max_daily_loss: Some(max),
+                            tripped: self.ledger.strategy_loss_days.get(sid) == Some(&close.day),
                         },
                     );
                     if self.ledger.strategy_loss_days.get(sid) == Some(&close.day)
@@ -493,6 +503,7 @@ impl VeloRiskGuard {
                     && previous.pnl <= -max
                     && before > -max
                 {
+                    previous.tripped = true;
                     // The policy may already have been removed by a Clear
                     // whose final receipt failed. Preserve the circuit only,
                     // without installing a new policy or tracking today's PnL.
