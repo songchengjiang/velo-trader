@@ -987,14 +987,21 @@ mod account_burst {
     #[test]
     fn revoked_marks_never_set_the_cost_of_a_recovery_sale() {
         run_reset_cases(|ctx, exchange, covered, loss| {
-            verify_recovery_sale(ctx, exchange, covered, loss, false);
+            verify_recovery_sale(ctx, exchange, covered, loss, false, false);
         });
     }
 
     #[test]
     fn recovery_drawdown_is_measured_from_the_committed_peak() {
         run_reset_cases(|ctx, exchange, covered, revoke| {
-            verify_recovery_sale(ctx, exchange, covered, revoke, true);
+            verify_recovery_sale(ctx, exchange, covered, revoke, true, false);
+        });
+    }
+
+    #[test]
+    fn yesterday_fees_after_the_rebound_preserve_both_drawdown_gates() {
+        run_reset_cases(|ctx, exchange, covered, split| {
+            verify_recovery_sale(ctx, exchange, covered, split, true, true);
         });
     }
 
@@ -1105,6 +1112,7 @@ mod account_burst {
         covered: bool,
         adverse: bool,
         drawdown: bool,
+        late: bool,
     ) {
         const MS: u64 = 1_000_000;
         const DAY: u64 = 86_400_000 * MS;
@@ -1160,12 +1168,14 @@ mod account_burst {
         risk.set_reconcile_blocking(true);
         commit_after_midnight(ctx, t, "50000");
         risk.reset_drawdown_watermarks().unwrap();
-        for leg in [&old_buy, &old_sell] {
-            ctx.node.exec_engine.borrow_mut().process(leg);
+        if !late {
+            for leg in [&old_buy, &old_sell] {
+                ctx.node.exec_engine.borrow_mut().process(leg);
+            }
         }
         let (balance, mark) = if loss { (90, "41000") } else { (110, "61000") };
         risk.set_reconcile_blocking(true);
-        if !drawdown || adverse {
+        if !late && (!drawdown || adverse) {
             exchange.http_equity.store(balance, Ordering::SeqCst);
             publish_image(ctx, t + MS, mark, true);
             risk.set_reconcile_blocking(true);
@@ -1173,9 +1183,20 @@ mod account_burst {
             gates.mark_recovery_ready();
         }
         assert_eq!(risk.status().current_equity, Some(initial.into()));
+        if late && adverse {
+            ctx.node.exec_engine.borrow_mut().process(&old_buy);
+        }
         ctx.node.exec_engine.borrow_mut().process(&close);
-        assert_eq!(risk.status().halt_reason.is_some(), loss);
+        if !late || !loss {
+            assert_eq!(risk.status().halt_reason.is_some(), loss);
+        }
         ctx.node.exec_engine.borrow_mut().process(&reopen);
+        if late {
+            if !adverse {
+                ctx.node.exec_engine.borrow_mut().process(&old_buy);
+            }
+            ctx.node.exec_engine.borrow_mut().process(&old_sell);
+        }
         let end = if drawdown { 101 } else { 100 };
         exchange.http_equity.store(end, Ordering::SeqCst);
         for at in [t + 5 * MS, t + 6 * MS] {

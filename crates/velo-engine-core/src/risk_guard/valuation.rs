@@ -45,9 +45,8 @@ impl ExposureView {
     }
 
     pub(super) fn remember_reset_basis(&mut self) {
-        if let Some(cash) = self
-            .current_equity
-            .and_then(|v| self.cash_at(v, &self.position_mark_px))
+        if let Some(equity) = self.current_equity
+            && let Some(cash) = self.cash_at(equity, &self.position_mark_px)
             && let Some(close) = self.prior_close.as_mut()
             && self.account_sample_ms / 1000 / SECS_PER_DAY > close.day
         {
@@ -55,6 +54,8 @@ impl ExposureView {
                 self.account_sample_ms,
                 cash,
                 close.execution_cash,
+                equity,
+                &self.position_mark_px,
             ));
         }
     }
@@ -85,12 +86,8 @@ impl ExposureView {
             return None;
         }
         if publish {
-            if !basis.round_trips.is_empty() {
-                basis.unexplained = Some(Decimal::ZERO);
-                basis.round_trips.clear();
-            }
             basis.cash = cash;
-            basis.pending.clear();
+            basis.confirmed();
         }
         Some(change)
     }
@@ -734,6 +731,14 @@ impl VeloRiskGuard {
         let new_peak = view.peak_equity.is_none_or(|prev| peak > prev);
         if new_peak {
             view.peak_equity = Some(peak);
+        }
+        if let Some(reset) = view.prior_close.as_mut().and_then(|c| c.reset.as_mut()) {
+            reset.record(
+                equity,
+                &view.position_mark_px,
+                view.peak_equity,
+                inner.config.max_drawdown_pct,
+            );
         }
         if new_day || new_peak {
             self.checkpoint_changed(inner);
