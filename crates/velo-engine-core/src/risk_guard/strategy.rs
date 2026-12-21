@@ -91,9 +91,15 @@ impl GateInner {
                 // Rejection tracking alone does not establish a daily PnL.
                 if let Some(close) = &mut self.ledger.prior_close
                     && state.day_utc_index == Some(close.day)
-                    && self.config.per_strategy[sid].max_daily_loss.is_some()
+                    && let Some(max) = self.config.per_strategy[sid].max_daily_loss
                 {
-                    close.strategy_pnl.insert(sid.clone(), state.daily_pnl);
+                    close.strategies.insert(
+                        sid.clone(),
+                        projection::StrategyClose {
+                            pnl: state.daily_pnl,
+                            max_daily_loss: Some(max),
+                        },
+                    );
                 }
                 state.day_utc_index = Some(day);
                 state.daily_pnl = Decimal::ZERO;
@@ -115,6 +121,7 @@ impl VeloRiskGuard {
         &self,
         sid: &str,
         state: &mut StrategyRiskState,
+        loss_days: &mut HashMap<String, u64>,
         limit: &StrategyRiskLimit,
         previous: Option<&StrategyRiskLimit>,
     ) -> bool {
@@ -124,6 +131,9 @@ impl VeloRiskGuard {
         let reason = if let Some(max) = breached_loss(state.daily_pnl, limit)
             && (first || previous.is_some_and(|old| breached_loss(state.daily_pnl, old).is_none()))
         {
+            if let Some(day) = state.day_utc_index {
+                loss_days.insert(sid.to_owned(), day);
+            }
             format!(
                 "Strategy {sid} daily PnL {} breached loss limit {max}",
                 state.daily_pnl
@@ -134,6 +144,7 @@ impl VeloRiskGuard {
                     breached_rejections(state.consecutive_rejections, old).is_none()
                 }))
         {
+            loss_days.remove(sid);
             format!("Strategy {sid} reached {max} consecutive order rejections")
         } else {
             return false;
@@ -151,6 +162,10 @@ impl VeloRiskGuard {
         inner
             .strategy_state
             .retain(|sid, _| inner.config.per_strategy.contains_key(sid));
+        inner
+            .ledger
+            .strategy_loss_days
+            .retain(|sid, _| inner.strategy_state.contains_key(sid));
         let mut halted = Vec::new();
         let unlimited = StrategyRiskLimit::default();
         for (sid, limit) in &inner.config.per_strategy {
@@ -164,11 +179,18 @@ impl VeloRiskGuard {
                 state.day_utc_index = state.day_utc_index.or(inner.ledger.day_utc_index);
             }
             if resume == Some(sid.as_str()) {
+                inner.ledger.strategy_loss_days.remove(sid);
                 state.breach = None;
                 state.consecutive_rejections = 0;
             }
             let old = previous.map(|config| config.per_strategy.get(sid).unwrap_or(&unlimited));
-            if self.check_strategy_circuit(sid, state, limit, old) {
+            if self.check_strategy_circuit(
+                sid,
+                state,
+                &mut inner.ledger.strategy_loss_days,
+                limit,
+                old,
+            ) {
                 halted.push(sid.clone());
             }
         }
@@ -180,6 +202,7 @@ impl VeloRiskGuard {
     fn add_strategy_pnl(
         &self,
         state: &mut StrategyRiskState,
+        loss_days: &mut HashMap<String, u64>,
         sid: StrategyId,
         limit: &StrategyRiskLimit,
         day: u64,
@@ -204,6 +227,7 @@ impl VeloRiskGuard {
                 "Strategy {sid} daily PnL {} breached loss limit {max}",
                 state.daily_pnl
             );
+            loss_days.insert(sid.to_string(), day);
             self.latch_strategy_breach(sid.as_str(), state, reason);
             PnlChange::CrossedLimit
         } else {
@@ -230,7 +254,14 @@ impl VeloRiskGuard {
             if let Some(state) = inner.strategy_state.get_mut(sid.as_str()) {
                 let qty = inner.ledger.strategy_pos_qty[&(sid, id)];
                 let limit = &inner.config.per_strategy[sid.as_str()];
-                let change = self.add_strategy_pnl(state, sid, limit, day, qty * movement);
+                let change = self.add_strategy_pnl(
+                    state,
+                    &mut inner.ledger.strategy_loss_days,
+                    sid,
+                    limit,
+                    day,
+                    qty * movement,
+                );
                 changed |= change != PnlChange::Unchanged;
                 if change == PnlChange::CrossedLimit {
                     halted.push(sid);
@@ -260,6 +291,7 @@ impl VeloRiskGuard {
         let reason = format!("Strategy {sid} PnL cannot be verified after recovery");
         // The caller compares ownership proofs before replacing the old
         // projection. A repeated read of the same image has no lost owner.
+        inner.ledger.strategy_loss_days.remove(sid.as_str());
         self.latch_strategy_breach(sid.as_str(), state, reason);
         inner.bump_strategy_halt(sid.as_str());
         inner.sync_strategy_gate(sid.as_str());
@@ -327,7 +359,14 @@ impl VeloRiskGuard {
                 continue;
             };
             let limit = &inner.config.per_strategy[sid.as_str()];
-            let change = self.add_strategy_pnl(state, sid, limit, day, delta);
+            let change = self.add_strategy_pnl(
+                state,
+                &mut inner.ledger.strategy_loss_days,
+                sid,
+                limit,
+                day,
+                delta,
+            );
             changed |= change != PnlChange::Unchanged;
             if change == PnlChange::CrossedLimit {
                 inner.bump_strategy_halt(sid.as_str());
@@ -362,20 +401,37 @@ impl VeloRiskGuard {
             let mut crossed = false;
             if !value.closing_pnl.is_zero()
                 && let Some(close) = &mut inner.ledger.prior_close
-                && let Some(previous) = close.strategy_pnl.get_mut(sid.as_str())
+                && let Some(previous) = close.strategies.get_mut(sid.as_str())
             {
-                let before = *previous;
-                *previous += value.closing_pnl;
-                if let Some(max) = breached_loss(*previous, limit)
-                    && breached_loss(before, limit).is_none()
+                let before = previous.pnl;
+                previous.pnl += value.closing_pnl;
+                if let Some(max) = previous.max_daily_loss
+                    && previous.pnl <= -max
+                    && before > -max
                 {
-                    self.latch_strategy_breach(sid.as_str(), state, format!(
-                        "Strategy {sid} previous UTC daily PnL {previous} breached loss limit {max}"
-                    ));
+                    inner
+                        .ledger
+                        .strategy_loss_days
+                        .insert(sid.to_string(), close.day);
+                    self.latch_strategy_breach(
+                        sid.as_str(),
+                        state,
+                        format!(
+                            "Strategy {sid} previous UTC daily PnL {} breached loss limit {max}",
+                            previous.pnl
+                        ),
+                    );
                     crossed = true;
                 }
             }
-            let pnl = self.add_strategy_pnl(state, sid, limit, value.day, value.daily_pnl);
+            let pnl = self.add_strategy_pnl(
+                state,
+                &mut inner.ledger.strategy_loss_days,
+                sid,
+                limit,
+                value.day,
+                value.daily_pnl,
+            );
             if crossed || pnl != PnlChange::Unchanged {
                 if crossed || pnl == PnlChange::CrossedLimit {
                     inner.bump_strategy_halt(sid.as_str());
@@ -416,7 +472,13 @@ impl VeloRiskGuard {
         if rejected {
             state.consecutive_rejections = state.consecutive_rejections.saturating_add(1);
             let limit = &inner.config.per_strategy[sid.as_str()];
-            let triggered = self.check_strategy_circuit(sid.as_str(), state, limit, None);
+            let triggered = self.check_strategy_circuit(
+                sid.as_str(),
+                state,
+                &mut inner.ledger.strategy_loss_days,
+                limit,
+                None,
+            );
             if state.breach.is_some() {
                 // Each distinct rejection over the threshold is new evidence,
                 // even when an earlier one has already latched the circuit.

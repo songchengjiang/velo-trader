@@ -70,7 +70,29 @@ pub(super) struct DayClose {
     pub(super) start: Option<Decimal>,
     pub(super) account_sample_ms: u64,
     pub(super) prices: HashMap<InstrumentId, Decimal>,
-    pub(super) strategy_pnl: HashMap<String, Decimal>,
+    pub(super) max_daily_loss: Option<Decimal>,
+    pub(super) strategies: HashMap<String, StrategyClose>,
+}
+
+pub(super) struct StrategyClose {
+    pub(super) pnl: Decimal,
+    pub(super) max_daily_loss: Option<Decimal>,
+}
+
+impl DayClose {
+    // A successful clear retires policy, never the basis for a late trade.
+    pub(super) fn clear_limits(&mut self, strategy: Option<&str>) {
+        if let Some(sid) = strategy {
+            if let Some(state) = self.strategies.get_mut(sid) {
+                state.max_daily_loss = None;
+            }
+        } else {
+            self.max_daily_loss = None;
+            for state in self.strategies.values_mut() {
+                state.max_daily_loss = None;
+            }
+        }
+    }
 }
 
 // During recovery only a matched account can replace published equity.
@@ -99,6 +121,10 @@ pub(super) struct ExposureView {
     // Only the last observed close can be amended by a late execution.
     // Keep its prices separate from the continuously repriced projection.
     pub(super) prior_close: Option<DayClose>,
+    // Identify the loss actually being acknowledged, even after a rebound.
+    // Like the amendable close these records only exist within a session.
+    pub(super) account_loss_day: Option<u64>,
+    pub(super) strategy_loss_days: HashMap<String, u64>,
     position_notional: HashMap<InstrumentId, Decimal>,
     total_position_notional: Decimal,
     pub(super) strategy_pos_qty: HashMap<(StrategyId, InstrumentId), Decimal>,
@@ -124,7 +150,7 @@ impl ExposureView {
         config: &PersistedRiskConfig,
         ts: u64,
         pnl: Decimal,
-    ) -> Option<String> {
+    ) -> Option<(&'static str, String)> {
         let equity = self.current_equity?;
         let pending = self.recovery_equity.get_or_insert(RecoveryEquity {
             latest: equity,
@@ -144,7 +170,7 @@ impl ExposureView {
             day_start_equity: self.day_start_equity,
             ..Self::default()
         };
-        policy::check_drawdown_breach(config, &proposed).map(|(_, detail)| detail)
+        policy::check_drawdown_breach(config, &proposed)
     }
 
     // Nautilus publishes the whole order fill after replacing a NETTING
@@ -280,7 +306,10 @@ impl ExposureView {
                 start: self.day_start_equity,
                 account_sample_ms: self.account_sample_ms,
                 prices: self.position_mark_px.clone(),
-                strategy_pnl: HashMap::new(),
+                // The shared day transition captures the limits together
+                // with the PnL, even if a fill saved the prices earlier.
+                max_daily_loss: None,
+                strategies: HashMap::new(),
             });
         }
     }
@@ -518,6 +547,8 @@ impl ExposureView {
     fn clear_orders_and_positions(&mut self) {
         *self = Self {
             prior_close: self.prior_close.take(),
+            account_loss_day: self.account_loss_day,
+            strategy_loss_days: std::mem::take(&mut self.strategy_loss_days),
             account_sample_ms: self.account_sample_ms,
             portfolio_sample_ms: self.account_sample_ms,
             day_start_equity: self.day_start_equity,

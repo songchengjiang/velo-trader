@@ -3080,6 +3080,470 @@ fn a_newer_account_replaces_cash_but_not_the_proven_previous_close() {
     }
 }
 
+mod close_limits {
+    use super::*;
+    use nautilus_model::{
+        enums::OmsType,
+        types::{Currency, Money},
+    };
+
+    const MS: u64 = 1_000_000;
+    const OTHER: &str = "OTHER-2";
+
+    // All orders are approved before midnight. Write the fee into both
+    // native events only when the delayed execution actually arrives.
+    struct Session {
+        gate: VeloRiskGuard,
+        cache: Cache,
+        btc: OrderFilled,
+        eth: InstrumentAny,
+    }
+
+    impl Session {
+        fn new(account: Option<i64>, strategy: Option<i64>) -> Self {
+            let gate = VeloRiskGuard::in_memory();
+            gate.on_equity_at(1000.into(), 500);
+            for (scope, limit) in [(None, account), (Some(SID), strategy)] {
+                if let Some(n) = limit {
+                    edit(&gate, scope, n);
+                }
+            }
+            let mut cache = Cache::default();
+            let btc = open_long(&gate, &mut cache, BTC);
+            let eth = crate::test_support::test_perp_instrument(ETH, Currency::USDC());
+            cache.add_instrument(eth.clone()).unwrap();
+            gate.on_mark(btc.instrument_id, 91.into(), DAY_NS - 4 * MS);
+            Self {
+                gate,
+                cache,
+                btc,
+                eth,
+            }
+        }
+
+        fn order(&self, id: &str, sid: &str) -> ProposedRiskOrder {
+            let order = prop(
+                id,
+                ETH,
+                Some(sid),
+                OrderSide::Buy,
+                "100.00",
+                "1.0000",
+                false,
+            );
+            self.gate.admit(std::slice::from_ref(&order)).unwrap();
+            order
+        }
+
+        fn mark(&self, price: i64, ns: u64) {
+            self.gate.on_mark(self.btc.instrument_id, price.into(), ns);
+        }
+
+        fn fill(&mut self, order: &ProposedRiskOrder, fee: i64, cached: bool) -> OrderFilled {
+            let fill = cache_trade(
+                &mut self.cache,
+                &self.eth,
+                self.btc.account_id,
+                order,
+                (
+                    Quantity::from("1.0000"),
+                    Some(Money::new(fee as f64, Currency::USDC())),
+                ),
+                UnixNanos::from(DAY_NS - MS),
+                PositionId::from(order.client_order_id.as_str()),
+            );
+            self.cache
+                .add_position(&Position::new(&self.eth, fill.clone()), OmsType::Netting)
+                .unwrap();
+            if cached {
+                self.gate.set_reconcile_blocking(true);
+                self.gate.on_cached_fill(&self.cache, &fill);
+            } else {
+                self.gate.on_live_fill(&self.cache, &fill);
+            }
+            fill
+        }
+
+        fn verify(&self, ns: u64, equity: i64) {
+            let t = UnixNanos::from(ns);
+            let id = self.btc.instrument_id;
+            let marks = [
+                MarkPriceUpdate::new(id, Price::from("91.00"), t, t),
+                MarkPriceUpdate::new(self.eth.id(), Price::from("100.00"), t, t),
+            ];
+            self.gate.set_reconcile_blocking(true);
+            self.gate
+                .sync_verified_account(
+                    &self.cache,
+                    &id.venue,
+                    &self.btc.account_id,
+                    t.as_millis(),
+                    equity.into(),
+                    &marks,
+                )
+                .unwrap();
+            self.gate.set_reconcile_blocking(false);
+        }
+
+        fn check(&self, start: i64, account: bool, strategy: bool) {
+            let status = self.gate.status();
+            assert_eq!(status.day_start_equity, Some(start.into()));
+            assert_eq!(status.current_equity, Some(start.into()));
+            assert_eq!(status.paused, account);
+            assert!(!status.recovering);
+            if let Some(s) = status.per_strategy.get(SID) {
+                assert_eq!(s.daily_pnl, Decimal::ZERO);
+                assert_eq!(s.paused, strategy);
+            } else {
+                assert!(!strategy);
+            }
+            let global = account.then_some("risk_breach_halted");
+            assert_eq!(
+                opening_result(&self.gate).as_deref(),
+                global.or(strategy.then_some("strategy_halted"))
+            );
+            assert_eq!(opening_for(&self.gate, BTC, OTHER).as_deref(), global);
+        }
+    }
+
+    fn edit(g: &VeloRiskGuard, sid: Option<&str>, limit: i64) {
+        let commit = g
+            .clone()
+            .prepare_configuration(
+                RiskLimitUpdate {
+                    strategy: sid.map(str::to_owned),
+                    max_daily_loss: Some(limit.into()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        commit().unwrap();
+    }
+
+    #[test]
+    fn late_fills_use_the_limits_at_close_across_edits_and_rebuilds() {
+        for (old, new) in [(Some(10), 19), (Some(19), 10), (None, 10)] {
+            for account in [false, true] {
+                for cached in [false, true] {
+                    for entry in ["mark", "account", "rebuild"] {
+                        let mut s = if account {
+                            Session::new(old, None)
+                        } else {
+                            Session::new(None, old)
+                        };
+                        let order = s.order("ADD", SID);
+                        match entry {
+                            "mark" => s.mark(91, DAY_NS),
+                            "account" => assert!(s.gate.on_account_valuation(
+                                991.into(),
+                                DAY_NS,
+                                &HashMap::from([(s.btc.instrument_id, 91.into())])
+                            )),
+                            _ => s.verify(DAY_NS, 991),
+                        }
+                        let scope = (!account).then_some(SID);
+                        edit(&s.gate, scope, 15);
+                        edit(&s.gate, scope, new);
+                        let fill = s.fill(&order, 1, cached);
+                        let hit = old == Some(10);
+                        if !cached && entry == "mark" {
+                            s.check(990, account && hit, !account && hit);
+                        } else {
+                            assert!(s.gate.reconcile_blocking());
+                            assert!(opening_result(&s.gate).is_some());
+                        }
+                        for ms in [1, 2] {
+                            s.verify(DAY_NS + ms * MS, 990);
+                            assert!(!s.gate.on_live_fill(&s.cache, &fill));
+                            s.check(990, account && hit, !account && hit);
+                        }
+                        edit(&s.gate, scope, 20);
+                        s.check(990, account && hit, !account && hit);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn today_uses_the_new_limit_and_an_edit_cannot_resume_a_real_halt() {
+        for (old, new) in [(10, 19), (19, 10)] {
+            let mut s = Session::new(Some(old), Some(old));
+            let order = s.order("ZERO", SID);
+            s.mark(91, DAY_NS);
+            edit(&s.gate, None, new);
+            edit(&s.gate, Some(SID), new);
+            s.fill(&order, 0, false);
+            s.mark(81, DAY_NS + MS);
+            let hit = new == 10;
+            assert_valuation(&s.gate, 991, 10, -10, hit, hit);
+            edit(&s.gate, None, 25);
+            edit(&s.gate, Some(SID), 25);
+            s.mark(91, DAY_NS + 2 * MS);
+            s.check(991, hit, hit);
+        }
+    }
+
+    #[test]
+    fn clear_only_retires_the_selected_limits_after_commit() {
+        for scope in [None, Some(SID), Some(OTHER)] {
+            for committed in [true, false] {
+                let mut s = Session::new(Some(10), Some(10));
+                edit(&s.gate, Some(OTHER), 10);
+                let order = s.order("ADD", SID);
+                s.mark(91, DAY_NS);
+                let epoch = s.gate.resume_epoch_for(scope).unwrap();
+                if !committed {
+                    s.gate.set_reconcile_blocking(true);
+                    s.gate.set_reconcile_blocking(false);
+                }
+                assert_eq!(s.gate.clear_at(scope, epoch).is_ok(), committed);
+                edit(&s.gate, None, 10);
+                edit(&s.gate, Some(SID), 10);
+                s.fill(&order, 1, false);
+                s.check(
+                    990,
+                    !committed || scope.is_some(),
+                    !committed || scope == Some(OTHER),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_an_acknowledged_previous_loss_can_suppress_another_late_crossing() {
+        for account in [false, true] {
+            for action in ["resume", "drop", "failed", "other", "edit"] {
+                let mut s = if account {
+                    Session::new(Some(10), None)
+                } else {
+                    Session::new(None, Some(10))
+                };
+                let order = s.order("MORE", SID);
+                // A real breach followed by a rebound before midnight.
+                s.mark(90, DAY_NS - 3 * MS);
+                s.mark(91, DAY_NS - 2 * MS);
+                s.mark(91, DAY_NS);
+                s.check(991, account, !account);
+                let g = &s.gate;
+                match action {
+                    "resume" if account => {
+                        g.set_paused(false, None).unwrap();
+                    }
+                    "resume" => {
+                        g.set_strategy_paused(SID, false).unwrap();
+                    }
+                    "other" if account => {
+                        g.set_strategy_paused(SID, false).unwrap();
+                    }
+                    "other" => {
+                        g.set_paused(false, None).unwrap();
+                    }
+                    "edit" => edit(g, (!account).then_some(SID), 19),
+                    _ if account => {
+                        let mut pending = g.prepare_resume(g.resume_epoch().unwrap()).unwrap();
+                        if action == "failed" {
+                            pending.commit().unwrap();
+                            pending.publish().unwrap();
+                            assert!(pending.finish_if_ready(false).is_err());
+                        }
+                    }
+                    _ => {
+                        let commit = g
+                            .clone()
+                            .prepare_configuration(
+                                RiskLimitUpdate {
+                                    strategy: Some(SID.into()),
+                                    ..Default::default()
+                                },
+                                Some(false),
+                            )
+                            .unwrap();
+                        if action == "failed" {
+                            g.set_reconcile_blocking(true);
+                            g.set_reconcile_blocking(false);
+                            assert!(commit().is_err());
+                        }
+                    }
+                }
+                let released = action == "resume";
+                s.fill(&order, 2, false);
+                s.check(989, account && !released, !account && !released);
+                if released {
+                    s.mark(81, DAY_NS + MS);
+                    assert_eq!(s.gate.is_paused(), account);
+                    assert!(opening_result(&s.gate).is_some());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resume_keeps_settling_fees_but_retires_only_the_acknowledged_close() {
+        for (cached, late) in [(false, true), (true, true), (true, false)] {
+            let mut s = Session::new(Some(10), Some(10));
+            let first = s.order("FIRST", SID);
+            let rebate = s.order("REBATE", SID);
+            let last = s.order("LAST", SID);
+            if late {
+                s.mark(91, DAY_NS);
+            }
+            let f = s.fill(&first, 1, cached);
+            s.verify(DAY_NS + MS, 990);
+            s.check(990, true, true);
+            s.gate.set_paused(false, None).unwrap();
+            s.check(990, false, true);
+            s.gate.set_strategy_paused(SID, false).unwrap();
+            s.check(990, false, false);
+            // Back above the threshold, then below again. Neither old
+            // execution can debit the verified balance a second time.
+            s.fill(&rebate, -1, cached);
+            s.verify(DAY_NS + 2 * MS, 991);
+            s.check(991, false, false);
+            let last = s.fill(&last, 2, cached);
+            s.verify(DAY_NS + 3 * MS, 989);
+            assert!(!s.gate.on_live_fill(&s.cache, &f));
+            assert!(!s.gate.on_live_fill(&s.cache, &last));
+            s.check(989, false, false);
+            {
+                let inner = s.gate.inner.lock().unwrap();
+                let close = inner.ledger.prior_close.as_ref().unwrap();
+                assert_eq!(close.strategies[SID].pnl, Decimal::from(-11));
+                assert_eq!(close.strategies[SID].max_daily_loss, None);
+                assert_eq!(close.max_daily_loss, None);
+            }
+            s.mark(81, DAY_NS + 4 * MS);
+            assert_valuation(&s.gate, 989, 10, -10, true, true);
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn superseded_strategy_receipt_does_not_retire_the_close() {
+        for clear in [true, false] {
+            let mut s = Session::new(None, Some(10));
+            let order = s.order("LATE", SID);
+            s.mark(90, DAY_NS - 3 * MS);
+            s.mark(91, DAY_NS - 2 * MS);
+            s.mark(91, DAY_NS);
+            let once = Mutex::new(Some(s.gate.clone()));
+            s.gate.on_persistence_for_test(move |point| {
+                if point == "strategy-after" {
+                    let g = once.lock().unwrap().take().unwrap();
+                    g.set_reconcile_blocking(true);
+                    g.set_reconcile_blocking(false);
+                }
+            });
+            let result = if clear {
+                s.gate.clear_strategy_limits(SID)
+            } else {
+                s.gate.set_strategy_paused(SID, false)
+            };
+            assert!(result.is_err());
+            edit(&s.gate, Some(SID), 19);
+            s.check(991, false, false);
+            s.fill(&order, 1, false);
+            s.check(990, false, true);
+        }
+    }
+
+    #[test]
+    fn recovering_from_a_different_halt_does_not_forgive_yesterdays_loss() {
+        for cause in ["none", "operator", "drawdown", "today", "rejection"] {
+            let mut s = Session::new(Some(10), Some(10));
+            let order = s.order("LATE", SID);
+            s.mark(91, DAY_NS);
+            match cause {
+                "operator" => {
+                    s.gate.set_paused(true, None).unwrap();
+                    s.gate.set_strategy_paused(SID, true).unwrap();
+                }
+                "drawdown" => {
+                    s.gate
+                        .configure(
+                            RiskLimitUpdate {
+                                max_drawdown_pct: Some(Decimal::ONE),
+                                ..Default::default()
+                            },
+                            None,
+                        )
+                        .unwrap();
+                    s.mark(90, DAY_NS + MS);
+                    assert!(s.gate.is_paused());
+                    s.mark(91, DAY_NS + 2 * MS);
+                }
+                "today" => {
+                    s.mark(81, DAY_NS + MS);
+                    assert!(s.gate.set_paused(false, None).is_err());
+                    assert!(s.gate.set_strategy_paused(SID, false).is_err());
+                    s.mark(91, DAY_NS + 2 * MS);
+                }
+                "rejection" => {
+                    s.gate
+                        .configure(
+                            RiskLimitUpdate {
+                                strategy: Some(SID.into()),
+                                max_consecutive_rejections: Some(1),
+                                ..Default::default()
+                            },
+                            None,
+                        )
+                        .unwrap();
+                    let rejected = s.order("REJECTED", SID);
+                    s.gate.record_rejection(&rejected.client_order_id);
+                    assert!(s.gate.status().per_strategy[SID].paused);
+                }
+                _ => {}
+            }
+            s.gate.set_paused(false, None).unwrap();
+            s.gate.set_strategy_paused(SID, false).unwrap();
+            if cause == "drawdown" {
+                s.gate
+                    .configure(
+                        RiskLimitUpdate {
+                            max_drawdown_pct: Some(20.into()),
+                            ..Default::default()
+                        },
+                        None,
+                    )
+                    .unwrap();
+            }
+            s.check(991, false, false);
+            s.fill(&order, 1, false);
+            s.check(990, true, true);
+        }
+    }
+
+    #[test]
+    fn independent_strategy_limits_follow_their_own_executions() {
+        for clear_first in [false, true] {
+            let mut s = Session::new(None, Some(10));
+            edit(&s.gate, Some(OTHER), 1);
+            let a = s.order("A", SID);
+            let b = s.order("B", OTHER);
+            s.mark(91, DAY_NS);
+            if clear_first {
+                s.gate.clear_strategy_limits(SID).unwrap();
+            }
+            edit(&s.gate, Some(SID), 19);
+            edit(&s.gate, Some(OTHER), 19);
+            s.fill(&a, 1, false);
+            s.check(990, false, !clear_first);
+            s.fill(&b, 1, false);
+            let status = s.gate.status();
+            assert_eq!(status.day_start_equity, Some(989.into()));
+            assert_eq!(status.current_equity, Some(989.into()));
+            assert_eq!(status.per_strategy[SID].paused, !clear_first);
+            assert!(status.per_strategy[OTHER].paused);
+            assert_eq!(
+                opening_for(&s.gate, BTC, OTHER).as_deref(),
+                Some("strategy_halted")
+            );
+        }
+    }
+}
+
 #[test]
 fn rollover_new_strategy_limit_only_counts_days_when_loss_tracking_was_enabled() {
     use nautilus_model::{

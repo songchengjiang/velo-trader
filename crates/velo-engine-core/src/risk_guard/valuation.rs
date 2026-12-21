@@ -205,11 +205,13 @@ impl VeloRiskGuard {
         *start += pnl;
         view.peak_equity = Some(view.peak_equity.unwrap_or(*start).max(*start));
         let loss = close.start.map(|previous| previous - *start);
-        let halted = if let (Some(loss), Some(limit)) = (loss, inner.config.max_daily_loss)
+        let halted = if let (Some(loss), Some(limit)) = (loss, close.max_daily_loss)
             && loss >= limit
         {
+            let day = close.day;
             self.latch_account_loss(
                 inner,
+                Some(day),
                 format!("Previous UTC daily loss {loss} breached max_daily_loss {limit}"),
             )
         } else {
@@ -220,7 +222,12 @@ impl VeloRiskGuard {
         halted
     }
 
-    fn latch_account_loss(&self, inner: &mut GateInner, detail: String) -> bool {
+    fn latch_account_loss(
+        &self,
+        inner: &mut GateInner,
+        loss_day: Option<u64>,
+        detail: String,
+    ) -> bool {
         if inner.breach.is_some() {
             return false;
         }
@@ -228,6 +235,7 @@ impl VeloRiskGuard {
         inner.close_opening_gates();
         inner.invalidate_openings();
         self.audit_breach(&err, None);
+        inner.ledger.account_loss_day = loss_day;
         inner.breach = Some(err);
         true
     }
@@ -246,12 +254,15 @@ impl VeloRiskGuard {
             return prior_halt;
         }
         self.apply_valuation_step(inner, value.day, None, |_| {});
-        if let Some(detail) = inner.ledger.record_recovery_fill(
+        if let Some((rule, detail)) = inner.ledger.record_recovery_fill(
             &inner.config,
             ts,
             value.closing_pnl + value.daily_pnl,
-        ) && self.latch_account_loss(inner, detail)
-        {
+        ) && self.latch_account_loss(
+            inner,
+            (rule == "max_daily_loss").then_some(value.day),
+            detail,
+        ) {
             self.checkpoint_changed(inner);
             self.publish_change();
             return true;
@@ -461,6 +472,12 @@ impl GateInner {
             .or(view.current_equity)
             .or(sample);
         self.ledger.remember_close_before(day);
+        if let Some(close) = &mut self.ledger.prior_close
+            && Some(close.day) == self.ledger.day_utc_index
+            && close.day < day
+        {
+            close.max_daily_loss = self.config.max_daily_loss;
+        }
         self.roll_strategy_day(day);
         if start.is_none() && self.awaiting_equity {
             // Keep restored watermarks intact until a fresh account arrives.
