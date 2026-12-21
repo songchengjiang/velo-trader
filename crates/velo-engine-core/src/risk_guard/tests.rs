@@ -2404,6 +2404,10 @@ fn offset_recovery_keeps_the_last_observed_basis_when_the_venue_omits_it() {
 }
 
 fn offsetting_btc() -> (VeloRiskGuard, Cache, OrderFilled) {
+    offsetting_btc_at(1_000_000_000)
+}
+
+fn offsetting_btc_at(short_ns: u64) -> (VeloRiskGuard, Cache, OrderFilled) {
     let mut config = rollover_config(None);
     config
         .per_strategy
@@ -2424,12 +2428,13 @@ fn offsetting_btc() -> (VeloRiskGuard, Cache, OrderFilled) {
         false,
     );
     gate.admit(std::slice::from_ref(&sell)).unwrap();
-    let fill = cache_opening_fill(
+    let fill = cache_opening_fill_at(
         &mut cache,
         &inst,
         long.account_id,
         &sell,
         Quantity::from("1.0000"),
+        UnixNanos::from(short_ns),
     );
     assert!(!gate.on_live_fill(&cache, &fill));
     (gate, cache, fill)
@@ -2588,6 +2593,527 @@ fn opening_top_settles_on_its_own_day_even_without_another_quote() {
             }
         }
     }
+}
+
+fn add_execution(
+    cache: &mut Cache,
+    inst: &InstrumentAny,
+    order: &ProposedRiskOrder,
+    prior: Option<&OrderFilled>,
+    ts: u64,
+) -> OrderFilled {
+    use nautilus_model::events::OrderEventAny;
+    let time = UnixNanos::from(ts);
+    let account = AccountId::from("HYPERLIQUID-001");
+    let qty = Quantity::from("1.0000");
+    let Some(first) = prior else {
+        return cache_opening_fill_at(cache, inst, account, order, qty, time);
+    };
+    let position = first.position_id.unwrap();
+    let fill = if first.client_order_id == order.client_order_id {
+        let fill = OrderFilled {
+            trade_id: TradeId::from("SECOND-PART"),
+            event_id: UUID4::new(),
+            ts_event: time,
+            ts_init: time,
+            ..first.clone()
+        };
+        cache
+            .update_order(&OrderEventAny::Filled(fill.clone()))
+            .unwrap();
+        fill
+    } else {
+        cache_order_fill(cache, inst, account, order, qty, time, position)
+    };
+    cache.update_position_from_fill(position, &fill).unwrap();
+    fill
+}
+
+#[test]
+fn every_overnight_execution_settles_once_on_either_side_of_the_first_quote() {
+    use nautilus_model::types::{Currency, Money};
+    for side in [OrderSide::Buy, OrderSide::Sell] {
+        let sign = if side == OrderSide::Buy { 1 } else { -1 };
+        // The first two rows have identical fills and different order identities.
+        for (partial, external, prices, gap) in [
+            (true, false, &[100, 100][..], 6),
+            (false, false, &[100, 100][..], 6),
+            (false, true, &[100, 100][..], 6),
+            (false, false, &[100, 102, 101][..], 2),
+        ] {
+            for fee in [0, 1] {
+                for before in 0..=prices.len() {
+                    let gate = rollover_guard(external.then_some(Decimal::TEN));
+                    gate.on_equity_at(1_000.into(), 500);
+                    let mut cache = Cache::default();
+                    let inst = crate::test_support::test_perp_instrument(ETH, Currency::USDC());
+                    let mut outside = Cache::default();
+                    cache.add_instrument(inst.clone()).unwrap();
+                    outside.add_instrument(inst.clone()).unwrap();
+                    let mid = 100 - sign * gap;
+                    let mut quote = test_book(
+                        inst.id(),
+                        &format!("{}.00", mid - 1),
+                        &format!("{}.00", mid + 1),
+                    )
+                    .quote
+                    .unwrap();
+                    quote.ts_event = UnixNanos::from(DAY_NS + 1_000_000);
+                    quote.ts_init = quote.ts_event;
+                    let orders: Vec<_> = prices
+                        .iter()
+                        .enumerate()
+                        .map(|(i, px)| {
+                            prop(
+                                &format!("EXEC-{i}"),
+                                ETH,
+                                Some(SID),
+                                side,
+                                &format!("{px}.00"),
+                                if partial { "2.0000" } else { "1.0000" },
+                                false,
+                            )
+                        })
+                        .collect();
+                    if !external {
+                        gate.admit(if partial { &orders[..1] } else { &orders })
+                            .unwrap();
+                    }
+                    let mut fills = Vec::new();
+                    for (i, order) in orders.iter().enumerate() {
+                        if i == before {
+                            gate.on_quote(&quote);
+                        }
+                        let mut fill = add_execution(
+                            &mut cache,
+                            &inst,
+                            if partial { &orders[0] } else { order },
+                            fills.first(),
+                            DAY_NS - (prices.len() - i) as u64 * 1_000_000,
+                        );
+                        fill.commission = Some(Money::new(fee as f64, Currency::USDC()));
+                        if i >= before {
+                            fill.ts_init = UnixNanos::from(DAY_NS + 2_000_000 + i as u64);
+                        }
+                        if external {
+                            fill.strategy_id = StrategyId::from("EXTERNAL");
+                            if i == 0 {
+                                outside
+                                    .add_position_without_order(
+                                        &Position::new(&inst, fill.clone()),
+                                        nautilus_model::enums::OmsType::Hedging,
+                                    )
+                                    .unwrap();
+                            } else {
+                                outside
+                                    .update_position_from_fill(fill.position_id.unwrap(), &fill)
+                                    .unwrap();
+                            }
+                        }
+                        let top = (i >= before).then_some(&quote);
+                        let source = if external { &outside } else { &cache };
+                        gate.on_live_fill_with_quote(source, &fill, top);
+                        assert!(!gate.on_live_fill_with_quote(source, &fill, top));
+                        fills.push(fill);
+                    }
+                    if before == prices.len() {
+                        gate.on_quote(&quote);
+                    }
+                    let start = 1_000
+                        + prices
+                            .iter()
+                            .map(|price| sign * (100 - price) - fee)
+                            .sum::<i64>();
+                    let loss = gap * prices.len() as i64;
+                    let check = || {
+                        assert!(!gate.reconcile_blocking());
+                        assert_eq!(gate.inner.lock().unwrap().ledger.day_utc_index, Some(1));
+                        assert_valuation(
+                            &gate,
+                            start,
+                            loss,
+                            if external { 0 } else { -loss },
+                            external && loss >= 10,
+                            !external && loss >= 10,
+                        );
+                    };
+                    check();
+                    let marks = HashMap::from([(inst.id(), mid.into())]);
+                    for _ in 0..2 {
+                        assert!(gate.on_account_valuation(
+                            (start - loss).into(),
+                            DAY_NS + 4_000_000,
+                            &marks
+                        ));
+                        for fill in fills.iter().rev() {
+                            let source = if external { &outside } else { &cache };
+                            assert!(!gate.on_live_fill_with_quote(source, fill, Some(&quote)));
+                        }
+                        check();
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_unrelated_rollover_never_charges_yesterdays_fee_to_today() {
+    use nautilus_model::types::{Currency, Money};
+    for early in [false, true] {
+        let gate = rollover_guard(Some(Decimal::TEN));
+        gate.on_equity_at(1_000.into(), 500);
+        let mut cache = Cache::default();
+        let btc = open_long(&gate, &mut cache, BTC).instrument_id;
+        gate.on_mark(btc, 110.into(), DAY_NS - 2_000_000);
+        let inst = crate::test_support::test_perp_instrument(ETH, Currency::USDC());
+        cache.add_instrument(inst.clone()).unwrap();
+        let entry = prop(
+            "ADD",
+            ETH,
+            Some(SID),
+            OrderSide::Buy,
+            "100.00",
+            "1.0000",
+            false,
+        );
+        gate.admit(std::slice::from_ref(&entry)).unwrap();
+        if early {
+            gate.on_mark(btc, 110.into(), DAY_NS);
+        }
+        let mut fill = add_execution(&mut cache, &inst, &entry, None, DAY_NS - 1_000_000);
+        fill.commission = Some(Money::new(1.0, Currency::USDC()));
+        let mut quote = test_book(inst.id(), "90.00", "92.00").quote.unwrap();
+        quote.ts_event = UnixNanos::from(DAY_NS + 1_000_000);
+        quote.ts_init = quote.ts_event;
+        gate.on_quote(&quote);
+        assert!(!gate.on_live_fill_with_quote(&cache, &fill, Some(&quote)));
+        assert_valuation(&gate, 1_009, 9, -9, false, false);
+        let marks = HashMap::from([(btc, 110.into()), (inst.id(), 91.into())]);
+        assert!(gate.on_account_valuation(1_000.into(), DAY_NS + 2_000_000, &marks));
+        assert!(!gate.on_live_fill(&cache, &fill));
+        assert_valuation(&gate, 1_009, 9, -9, false, false);
+    }
+}
+
+#[test]
+fn unpriced_offsetting_holders_use_their_own_execution_clock() {
+    for own_fill in [false, true] {
+        let fill_at = DAY_NS + 2_000_000;
+        let (gate, mut cache, short) =
+            offsetting_btc_at(if own_fill { fill_at } else { 1_000_000_000 });
+        let btc = short.instrument_id;
+        let mut marks = HashMap::from([(btc, Decimal::ZERO)]);
+        if !own_fill {
+            let inst = crate::test_support::test_perp_instrument(
+                ETH,
+                nautilus_model::types::Currency::USDC(),
+            );
+            cache.add_instrument(inst.clone()).unwrap();
+            let entry = prop(
+                "ETH-ADD",
+                ETH,
+                Some(SID),
+                OrderSide::Buy,
+                "100.00",
+                "1.0000",
+                false,
+            );
+            gate.admit(std::slice::from_ref(&entry)).unwrap();
+            let fill = add_execution(&mut cache, &inst, &entry, None, fill_at);
+            assert!(!gate.on_live_fill(&cache, &fill));
+            marks.insert(inst.id(), 100.into());
+        }
+        assert!(!gate.on_account_valuation(990.into(), fill_at - 1_000_000, &marks));
+        assert!(gate.on_account_valuation(1_000.into(), fill_at + 1_000_000, &marks));
+        gate.on_mark(btc, 50.into(), DAY_NS - 1);
+        gate.on_mark(btc, 111.into(), fill_at - 1_000_000);
+        let expected = if own_fill { 0 } else { 11 };
+        assert_valuation(&gate, 1_000, 0, expected, false, false);
+        assert_eq!(
+            gate.status().per_strategy["SHORT-2"].daily_pnl,
+            (-expected).into()
+        );
+        assert_eq!(
+            opening_for(&gate, BTC, "SHORT-2").as_deref(),
+            (!own_fill).then_some("strategy_halted")
+        );
+        gate.on_mark(btc, 111.into(), fill_at);
+        gate.on_mark(btc, 80.into(), fill_at - 1);
+        assert_valuation(&gate, 1_000, 0, 11, false, false);
+        assert_eq!(
+            opening_for(&gate, BTC, "SHORT-2").as_deref(),
+            Some("strategy_halted")
+        );
+    }
+}
+
+#[test]
+fn late_increases_require_matching_quantities_and_preserve_strategy_evidence() {
+    use nautilus_model::types::{Currency, Money};
+    for (price, fee, overnight) in [
+        ("100.00", 1, false),
+        ("101.00", 0, false),
+        ("100.00", 1, true),
+    ] {
+        for lag in [0, 1_000_000] {
+            let gate = rollover_guard((!overnight).then_some(9.into()));
+            gate.on_equity_at(1_000.into(), 500);
+            let mut cache = Cache::default();
+            let entry = open_long(&gate, &mut cache, BTC);
+            let id = entry.instrument_id;
+            let inst = crate::test_support::test_perp_instrument(BTC, Currency::USDC());
+            let add = prop(
+                "ADD",
+                BTC,
+                Some(SID),
+                OrderSide::Buy,
+                price,
+                "1.0000",
+                false,
+            );
+            gate.admit(std::slice::from_ref(&add)).unwrap();
+            let (base, mark) = if overnight { (994, 94) } else { (1_000, 100) };
+            assert!(gate.on_account_valuation(
+                base.into(),
+                DAY_NS + lag,
+                &HashMap::from([(id, mark.into())])
+            ));
+            let fill_time = if overnight {
+                DAY_NS - 1_000_000
+            } else {
+                DAY_NS
+            };
+            let mut fill = add_execution(&mut cache, &inst, &add, Some(&entry), fill_time);
+            fill.commission = Some(Money::new(fee as f64, Currency::USDC()));
+            let blocked = overnight || lag != 0;
+            assert_eq!(gate.on_live_fill(&cache, &fill), blocked);
+            assert!(!gate.on_live_fill(&cache, &fill));
+            let (equity, px) = if overnight { (987, 94) } else { (991, 96) };
+            let t = UnixNanos::from(DAY_NS + 3_000_000);
+            gate.on_mark(id, px.into(), t.as_u64() - 1_000_000);
+            if blocked {
+                assert_eq!(
+                    opening_for(&gate, ETH, SID).as_deref(),
+                    Some("recovery_in_progress")
+                );
+                assert_eq!(gate.status().current_equity, Some(base.into()));
+                assert_eq!(
+                    gate.status().per_strategy[SID].daily_pnl,
+                    if overnight { -12 } else { -1 }.into()
+                );
+                assert!(!gate.on_account_valuation(
+                    equity.into(),
+                    t.as_u64(),
+                    &HashMap::from([(id, px.into())])
+                ));
+                assert!(gate.reconcile_blocking());
+                let mark = MarkPriceUpdate::new(id, Price::new(f64::from(px), 2), t, t);
+                for _ in 0..2 {
+                    gate.sync_verified_account(
+                        &cache,
+                        &id.venue,
+                        &fill.account_id,
+                        t.as_millis(),
+                        equity.into(),
+                        &[mark],
+                    )
+                    .unwrap();
+                }
+                gate.set_reconcile_blocking(false);
+            }
+            assert!(!gate.on_live_fill(&cache, &fill));
+            assert!(!gate.reconcile_blocking());
+            if overnight {
+                // A private sample already covered the first lot. A later
+                // contradictory change must not rewrite the verified basis.
+                assert_valuation(&gate, 1_000, 13, -12, false, true);
+                assert_eq!(
+                    opening_for(&gate, ETH, SID).as_deref(),
+                    Some("strategy_halted")
+                );
+            } else {
+                assert_valuation(&gate, 1_000, 9, -9, true, false);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_late_overnight_reduction_uses_the_close_and_only_reprices_the_remainder() {
+    use nautilus_model::types::{Currency, Money};
+    for quoted in [false, true] {
+        let gate = rollover_guard(Some(Decimal::TEN));
+        gate.on_equity_at(1_000.into(), 500);
+        let mut cache = Cache::default();
+        let entry = open_long(&gate, &mut cache, BTC);
+        let inst = crate::test_support::test_perp_instrument(BTC, Currency::USDC());
+        let id = inst.id();
+        gate.on_mark(id, 102.into(), DAY_NS - 2_000_000);
+        let mut q = test_book(id, "97.00", "99.00").quote.unwrap();
+        q.ts_event = UnixNanos::from(DAY_NS + 1_000_000);
+        q.ts_init = q.ts_event;
+        if quoted {
+            gate.on_quote(&q);
+        }
+        let order = prop(
+            "TRIM",
+            BTC,
+            Some(SID),
+            OrderSide::Sell,
+            "100.00",
+            "0.5000",
+            true,
+        );
+        let pos = entry.position_id.unwrap();
+        let mut fill = cache_order_fill(
+            &mut cache,
+            &inst,
+            entry.account_id,
+            &order,
+            Quantity::from("0.5000"),
+            UnixNanos::from(DAY_NS - 1_000_000),
+            pos,
+        );
+        fill.commission = Some(Money::new(1.0, Currency::USDC()));
+        cache.update_position_from_fill(pos, &fill).unwrap();
+        for _ in 0..2 {
+            assert!(!gate.on_live_fill_with_quote(&cache, &fill, Some(&q)));
+            assert!(!gate.reconcile_blocking());
+            // Yesterday sold half two below the mark and paid 1.
+            // Today the remaining half moved 102 -> 98.
+            assert_valuation(&gate, 1_000, 2, -2, false, false);
+            assert_eq!(gate.status().peak_equity, Some(1_002.into()));
+        }
+    }
+}
+
+#[test]
+fn a_late_execution_and_rebound_do_not_erase_a_real_intermediate_breach() {
+    let gate = rollover_guard(Some(Decimal::TEN));
+    gate.on_equity_at(1_000.into(), 500);
+    let mut cache = Cache::default();
+    let entry = open_long(&gate, &mut cache, BTC);
+    let inst =
+        crate::test_support::test_perp_instrument(BTC, nautilus_model::types::Currency::USDC());
+    let add = prop(
+        "MORE",
+        BTC,
+        Some(SID),
+        OrderSide::Buy,
+        "100.00",
+        "1.0000",
+        false,
+    );
+    gate.admit(std::slice::from_ref(&add)).unwrap();
+    assert!(gate.on_mark(inst.id(), 89.into(), DAY_NS));
+    assert_valuation(&gate, 1_000, 11, -11, true, true);
+    let fill = add_execution(&mut cache, &inst, &add, Some(&entry), DAY_NS - 1_000_000);
+    assert!(!gate.on_live_fill(&cache, &fill));
+    assert_valuation(&gate, 1_000, 22, -22, true, true);
+    gate.on_mark(inst.id(), 99.into(), DAY_NS + 1_000_000);
+    assert!(!gate.on_live_fill(&cache, &fill));
+    assert_valuation(&gate, 1_000, 2, -2, true, true);
+}
+
+#[test]
+fn newer_account_before_overnight_projection_is_never_debited_twice() {
+    use nautilus_model::types::{Currency, Money};
+    for fee in [0, 1] {
+        let gate = rollover_guard(Some(Decimal::TEN));
+        gate.on_equity_at(1_000.into(), 500);
+        let mut cache = Cache::default();
+        let inst = crate::test_support::test_perp_instrument(ETH, Currency::USDC());
+        cache.add_instrument(inst.clone()).unwrap();
+        let id = inst.id();
+        let order = prop(
+            "LATE",
+            ETH,
+            Some(SID),
+            OrderSide::Buy,
+            "100.00",
+            "1.0000",
+            false,
+        );
+        gate.admit(std::slice::from_ref(&order)).unwrap();
+        let mut fill = add_execution(&mut cache, &inst, &order, None, DAY_NS - 1_000_000);
+        fill.commission = Some(Money::new(fee as f64, Currency::USDC()));
+        let equity = (994 - fee).into();
+        // Cache includes the trade but the gate has yet to see the callback.
+        assert!(gate.on_account_valuation(equity, DAY_NS, &HashMap::from([(id, 94.into())])));
+        let mut quote = test_book(id, "93.00", "95.00").quote.unwrap();
+        quote.ts_event = UnixNanos::from(DAY_NS + 1_000_000);
+        quote.ts_init = quote.ts_event;
+        assert!(gate.on_live_fill_with_quote(&cache, &fill, Some(&quote)));
+        assert_eq!(
+            opening_result(&gate).as_deref(),
+            Some("recovery_in_progress")
+        );
+        assert_eq!(gate.status().current_equity, Some(equity));
+        let t = UnixNanos::from(DAY_NS + 2_000_000);
+        let mark = MarkPriceUpdate::new(id, Price::from("94.00"), t, t);
+        gate.sync_verified_account(
+            &cache,
+            &id.venue,
+            &fill.account_id,
+            t.as_millis(),
+            equity,
+            &[mark],
+        )
+        .unwrap();
+        gate.set_reconcile_blocking(false);
+        assert!(!gate.on_live_fill_with_quote(&cache, &fill, Some(&quote)));
+        assert_valuation(&gate, 1_000, 6 + fee, -6, false, false);
+    }
+}
+
+#[test]
+fn a_replayed_trade_cannot_claim_another_overnight_lot_of_the_same_size() {
+    let gate = rollover_guard(None);
+    gate.on_equity_at(1_000.into(), 500);
+    let mut cache = Cache::default();
+    let inst =
+        crate::test_support::test_perp_instrument(ETH, nautilus_model::types::Currency::USDC());
+    cache.add_instrument(inst.clone()).unwrap();
+    let id = inst.id();
+    let order = prop(
+        "PARTS",
+        ETH,
+        Some(SID),
+        OrderSide::Buy,
+        "100.00",
+        "2.0000",
+        false,
+    );
+    gate.admit(std::slice::from_ref(&order)).unwrap();
+    let first = add_execution(&mut cache, &inst, &order, None, DAY_NS - 2_000_000);
+    assert!(!gate.on_live_fill(&cache, &first));
+    gate.on_mark(id, 94.into(), DAY_NS);
+    let second = add_execution(&mut cache, &inst, &order, Some(&first), DAY_NS - 1_000_000);
+    assert_ne!(first.trade_id, second.trade_id);
+    // A positive delta is visible but belongs to the second trade.
+    assert!(gate.on_live_fill(&cache, &first));
+    assert!(gate.reconcile_blocking());
+    assert_eq!(
+        opening_result(&gate).as_deref(),
+        Some("recovery_in_progress")
+    );
+    assert!(!gate.on_live_fill(&cache, &second));
+    let t = UnixNanos::from(DAY_NS + 2_000_000);
+    let mark = MarkPriceUpdate::new(id, Price::from("94.00"), t, t);
+    gate.sync_verified_account(
+        &cache,
+        &id.venue,
+        &first.account_id,
+        t.as_millis(),
+        988.into(),
+        &[mark],
+    )
+    .unwrap();
+    gate.set_reconcile_blocking(false);
+    assert_eq!(gate.status().current_equity, Some(988.into()));
+    assert!(gate.status().per_strategy[SID].paused);
+    assert_eq!(opening_result(&gate).as_deref(), Some("strategy_halted"));
 }
 
 #[test]

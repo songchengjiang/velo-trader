@@ -69,6 +69,9 @@ pub(super) struct ExposureView {
     last_exposure_price_ns: HashMap<InstrumentId, u64>,
     admission_px: HashMap<InstrumentId, Decimal>,
     pub(super) position_mark_px: HashMap<InstrumentId, Decimal>,
+    // Only the last observed close can be amended by a late execution.
+    // Keep its prices separate from the continuously repriced projection.
+    pub(super) prior_close: Option<(u64, HashMap<InstrumentId, Decimal>)>,
     position_notional: HashMap<InstrumentId, Decimal>,
     total_position_notional: Decimal,
     pub(super) strategy_pos_qty: HashMap<(StrategyId, InstrumentId), Decimal>,
@@ -79,6 +82,7 @@ pub(super) struct ExposureView {
     pub(super) portfolio_sample_ms: u64,
     // Unlike a market tick, a later execution changes the cash/position basis.
     pub(super) last_fill_ms: u64,
+    pub(super) market_fill_ms: HashMap<InstrumentId, u64>,
     pub(super) last_valuation_ms: u64,
     pub(super) day_start_equity: Option<Decimal>,
     pub(super) day_utc_index: Option<u64>,
@@ -87,6 +91,56 @@ pub(super) struct ExposureView {
 }
 
 impl ExposureView {
+    // A repeated callback can coincide with another execution of the same
+    // size. The position must identify the execution whose P&L we split.
+    fn confirms_execution(
+        &self,
+        cache: &Cache,
+        fill: &OrderFilled,
+        change: Decimal,
+        owned: &HashMap<StrategyId, Decimal>,
+    ) -> bool {
+        let id = fill.instrument_id;
+        let sid = fill.strategy_id;
+        let prev = self
+            .strategy_pos_qty
+            .get(&(sid, id))
+            .copied()
+            .unwrap_or_default();
+        if !sid.is_external() && owned.get(&sid).copied().unwrap_or_default() - prev != change {
+            return false;
+        }
+        let Some(pos) = fill
+            .position_id
+            .as_ref()
+            .and_then(|pos| cache.position(pos))
+            .or_else(|| cache.position_for_order_ref(&fill.client_order_id))
+        else {
+            return false;
+        };
+        pos.events.last().is_some_and(|event| {
+            event.trade_id == fill.trade_id
+                && event.client_order_id == fill.client_order_id
+                && event.instrument_id == id
+                && event.account_id == fill.account_id
+                && event.strategy_id == sid
+                && event.order_side == fill.order_side
+                && event.last_qty == fill.last_qty
+                && event.last_px == fill.last_px
+                && event.ts_event == fill.ts_event
+        })
+    }
+
+    pub(super) fn remember_close_before(&mut self, day: u64) {
+        if let Some(prev) = self.day_utc_index
+            && prev < day
+            && self.current_equity.is_some()
+            && self.prior_close.as_ref().is_none_or(|(d, _)| *d != prev)
+        {
+            self.prior_close = Some((prev, self.position_mark_px.clone()));
+        }
+    }
+
     pub(super) fn for_simulation(initial_equity: Decimal, day: u64) -> Self {
         Self {
             day_start_equity: Some(initial_equity),
@@ -303,6 +357,7 @@ impl ExposureView {
     }
     fn clear_orders_and_positions(&mut self) {
         *self = Self {
+            prior_close: self.prior_close.take(),
             account_sample_ms: self.account_sample_ms,
             portfolio_sample_ms: self.account_sample_ms,
             day_start_equity: self.day_start_equity,

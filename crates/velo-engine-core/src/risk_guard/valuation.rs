@@ -3,9 +3,16 @@
 //! samples, using position quantities projected from Cache.
 use super::*;
 
+#[derive(Clone, Copy)]
+pub(super) struct FillValuation {
+    pub(super) day: u64,
+    pub(super) daily_pnl: Decimal,
+    closing_pnl: Decimal,
+}
+
 // A nonzero, exact Cache delta proves the fill was not in the previous
 // projection, even at the same millisecond as a matched account image.
-pub(super) fn fill_pnl(fill: &OrderFilled, change: Decimal, mark: Decimal) -> Option<Decimal> {
+fn fill_pnl(fill: &OrderFilled, change: Decimal, mark: Decimal) -> Option<Decimal> {
     if change.is_zero()
         || change.abs() != fill.last_qty.as_decimal()
         || (change > Decimal::ZERO) != (fill.order_side == OrderSide::Buy)
@@ -17,6 +24,43 @@ pub(super) fn fill_pnl(fill: &OrderFilled, change: Decimal, mark: Decimal) -> Op
         .filter(|f| f.currency == nautilus_model::types::Currency::USDC())
         .map_or(Decimal::ZERO, |f| f.as_decimal());
     Some(change * (mark - fill.last_px.as_decimal()) - fee)
+}
+
+impl ExposureView {
+    pub(super) fn value_fill(
+        &mut self,
+        fill: &OrderFilled,
+        change: Decimal,
+        mark: Decimal,
+    ) -> Option<FillValuation> {
+        let total = fill_pnl(fill, change, mark)?;
+        let day = fill.ts_event.as_millis() / 1000 / SECS_PER_DAY;
+        if let Some(today) = self.day_utc_index
+            && day < today
+        {
+            let (closed, prices) = self.prior_close.as_mut()?;
+            if day != *closed || fill.reconciliation {
+                return None;
+            }
+            // The old size already participated in each new-day mark. Only
+            // settle the additional signed size, against the SAME close. A
+            // previously flat market starts at its first execution price.
+            let basis = *prices
+                .entry(fill.instrument_id)
+                .or_insert_with(|| fill.last_px.as_decimal());
+            let overnight = change * (mark - basis);
+            return Some(FillValuation {
+                day: today,
+                daily_pnl: overnight,
+                closing_pnl: total - overnight,
+            });
+        }
+        Some(FillValuation {
+            day,
+            daily_pnl: total,
+            closing_pnl: Decimal::ZERO,
+        })
+    }
 }
 
 impl VeloRiskGuard {
@@ -71,9 +115,15 @@ impl VeloRiskGuard {
         // Its holders still use the market clock (accepts_mark below), but
         // must not consume prices before a rebuild, fill or previous UTC day.
         let view = &inner.ledger;
-        let before_sample = event_ms < view.account_sample_ms
-            && (view.net_position_qty.contains_key(&id)
-                || event_ms < view.portfolio_sample_ms.max(view.last_fill_ms));
+        let before_sample = if view.net_position_qty.contains_key(&id) {
+            event_ms < view.account_sample_ms
+        } else {
+            event_ms < view.portfolio_sample_ms
+                || view
+                    .market_fill_ms
+                    .get(&id)
+                    .is_some_and(|&ts| event_ms < ts)
+        };
         if inner.recovering() || before_sample || view.day_utc_index.is_some_and(|d| d > day) {
             return false;
         }
@@ -110,6 +160,14 @@ impl VeloRiskGuard {
         })
     }
 
+    pub(super) fn require_fill_verification(&self, inner: &mut GateInner) -> bool {
+        inner.reconcile_blocking = true;
+        inner.invalidate_openings();
+        inner.close_opening_gates();
+        self.publish_change();
+        true
+    }
+
     // On linear perpetuals a fill changes marked equity by the executed
     // signed quantity times (mark - fill), less the settlement-currency fee.
     // A repeated callback or a snapshot that already includes it is a no-op.
@@ -118,38 +176,46 @@ impl VeloRiskGuard {
         inner: &mut GateInner,
         fill: &OrderFilled,
         change: Decimal,
-        mark: Decimal,
+        value: FillValuation,
     ) -> bool {
         let ts = fill.ts_event.as_millis();
-        let day = ts / 1000 / SECS_PER_DAY;
         let Some(equity) = inner.ledger.current_equity else {
             return false;
         };
-        if inner.recovering() || inner.ledger.day_utc_index.is_some_and(|d| d > day) {
+        if inner.recovering() {
             return false;
         }
-        let Some(delta) = fill_pnl(fill, change, mark) else {
-            return false;
-        };
-        if ts < inner.ledger.account_sample_ms {
+        let view = &mut inner.ledger;
+        let market_ts = view.market_fill_ms.entry(fill.instrument_id).or_default();
+        *market_ts = (*market_ts).max(ts);
+        if ts < view.account_sample_ms {
             // A late reduction can be catching up with a position repair.
-            // A new opening from flat contradicts the matched flat image.
-            // Verify any P&L on that opening instead of charging it twice.
-            if fill.reconciliation
-                || delta.is_zero()
-                || inner.ledger.net_position_qty.get(&fill.instrument_id) != Some(&change)
-            {
+            // Opening or adding in the direction of the resulting position
+            // contradicts the matched image. Never debit that image twice.
+            let increases = view
+                .net_position_qty
+                .get(&fill.instrument_id)
+                .is_some_and(|&net| (net > Decimal::ZERO) == (change > Decimal::ZERO));
+            // Even a zero-fee opening can have its first overnight move
+            // included in the newer balance before the fill callback.
+            let overnight = value.day > ts / 1000 / SECS_PER_DAY;
+            if fill.reconciliation || !increases || (!overnight && value.daily_pnl.is_zero()) {
                 return false;
             }
-            inner.reconcile_blocking = true;
-            inner.invalidate_openings();
-            inner.close_opening_gates();
-            self.publish_change();
-            return true;
+            return self.require_fill_verification(inner);
         }
-        self.apply_valuation_step(inner, day, Some(equity + delta), |inner| {
-            inner.ledger.last_fill_ms = inner.ledger.last_fill_ms.max(ts);
-            inner.ledger.last_valuation_ms = inner.ledger.last_valuation_ms.max(ts);
+        let next = equity + value.closing_pnl + value.daily_pnl;
+        self.apply_valuation_step(inner, value.day, Some(next), |inner| {
+            let view = &mut inner.ledger;
+            view.last_fill_ms = view.last_fill_ms.max(ts);
+            view.last_valuation_ms = view.last_valuation_ms.max(ts);
+            if !value.closing_pnl.is_zero()
+                && let Some(start) = &mut view.day_start_equity
+            {
+                *start += value.closing_pnl;
+                view.peak_equity = Some(view.peak_equity.unwrap_or(*start).max(*start));
+                self.checkpoint_changed(inner);
+            }
         })
     }
 
@@ -300,6 +366,7 @@ impl GateInner {
         // A restart has no current equity. Never substitute the previous
         // day's opening balance or peak for a missing closing observation.
         let start = view.current_equity.or(sample);
+        self.ledger.remember_close_before(day);
         self.roll_strategy_day(day);
         if start.is_none() && self.awaiting_equity {
             // Keep restored watermarks intact until a fresh account arrives.

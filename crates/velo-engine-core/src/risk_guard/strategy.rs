@@ -328,30 +328,23 @@ impl VeloRiskGuard {
         }
     }
 
-    // On a confirmed linear fill, signed size * (mark - execution price)
-    // settles the gap to the current mark. The size change test filters
-    // notifications already included in the cache projection.
+    // Account and strategy share the same split at the UTC boundary.
     pub(super) fn strategy_fill(
         &self,
         inner: &mut GateInner,
         fill: &OrderFilled,
-        change: Decimal,
-        mark: Decimal,
+        value: valuation::FillValuation,
     ) {
         let sid = fill.strategy_id;
-        let day = fill.ts_event.as_millis() / 1000 / SECS_PER_DAY;
         if fill.reconciliation || sid.is_external() {
             return;
         }
-        let Some(delta) = valuation::fill_pnl(fill, change, mark) else {
-            return;
-        };
-        self.apply_valuation_step(inner, day, None, |inner| {
+        self.apply_valuation_step(inner, value.day, None, |inner| {
             let Some(state) = inner.strategy_state.get_mut(sid.as_str()) else {
                 return;
             };
             let limit = &inner.config.per_strategy[sid.as_str()];
-            let pnl = self.add_strategy_pnl(state, sid, limit, day, delta);
+            let pnl = self.add_strategy_pnl(state, sid, limit, value.day, value.daily_pnl);
             if pnl != PnlChange::Unchanged {
                 if pnl == PnlChange::CrossedLimit {
                     inner.bump_strategy_halt(sid.as_str());
