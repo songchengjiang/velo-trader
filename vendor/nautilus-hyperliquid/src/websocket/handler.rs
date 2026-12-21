@@ -148,10 +148,26 @@ pub enum HandlerCommand {
 
 #[derive(Default)]
 struct AssetContextCaches {
+    price_epoch: Option<u64>,
     mark_price: AHashMap<Ustr, Decimal>,
     index_price: AHashMap<Ustr, Decimal>,
     funding_rate: AHashMap<Ustr, Decimal>,
     open_interest: AHashMap<Ustr, Decimal>,
+}
+
+// The first asset context can precede RECONNECTED. Reset the three baselines
+// once per socket, even when the notification is late or repeated.
+fn accept_price_epoch(caches: &mut AssetContextCaches, epoch: u64) -> bool {
+    if let Some(current) = caches.price_epoch
+        && epoch <= current
+    {
+        return epoch == current;
+    }
+    caches.price_epoch = Some(epoch);
+    caches.mark_price.clear();
+    caches.index_price.clear();
+    caches.funding_rate.clear();
+    true
 }
 
 impl AssetContextCaches {
@@ -592,9 +608,7 @@ impl FeedHandler {
                         Message::Text(text) => {
                             if text == RECONNECTED {
                                 self.compact_books.clear();
-                                // The new feed must publish its first mark even if the price
-                                // is unchanged from the previous connection.
-                                self.asset_context_caches.mark_price.clear();
+                                accept_price_epoch(&mut self.asset_context_caches, epoch);
                                 self.candle_expiry = None;
                                 self.candles.discard_pending();
                                 log::info!("Received RECONNECTED sentinel");
@@ -643,13 +657,17 @@ impl FeedHandler {
                                     // A raw frame can wait behind other work until a replacement
                                     // socket is active. Never restamp it as new market data.
                                     // Private executions and post replies must still drain.
-                                    let market_frame = matches!(&msg, HyperliquidWsMessage::Bbo { .. }
+                                    let asset_context = matches!(&msg, HyperliquidWsMessage::ActiveAssetCtx { .. }
+                                        | HyperliquidWsMessage::ActiveSpotAssetCtx { .. });
+                                    let market_frame = asset_context || matches!(&msg, HyperliquidWsMessage::Bbo { .. }
                                         | HyperliquidWsMessage::Trades { .. }
                                         | HyperliquidWsMessage::Candle { .. }
                                         | HyperliquidWsMessage::L2 { .. }
                                         | HyperliquidWsMessage::L2Book { .. });
-                                    if market_frame
-                                        && self.client.as_ref().is_some_and(|client| client.connection_epoch() != epoch)
+                                    let stale = market_frame
+                                        && self.client.as_ref().is_some_and(|client| client.connection_epoch() != epoch);
+                                    if stale || (asset_context
+                                        && !accept_price_epoch(&mut self.asset_context_caches, epoch))
                                     {
                                         continue;
                                     }
@@ -4171,6 +4189,186 @@ pub(super) mod tests {
             .unwrap();
         assert!(matches!(next, Some(NautilusWsMessage::Reconnected)));
         assert!(handler.asset_context_caches.mark_price.is_empty());
+    }
+
+    fn subscribed_context_handler() -> FeedHandler {
+        let mut handler = compact_handler();
+        handler.asset_context_subs.insert(
+            Ustr::from("BTC"),
+            [
+                AssetContextDataType::MarkPrice,
+                AssetContextDataType::IndexPrice,
+                AssetContextDataType::FundingRate,
+            ]
+            .into_iter()
+            .collect(),
+        );
+        handler
+    }
+
+    fn context_frame(spot: bool, mark: &str, index: &str, rate: &str) -> Message {
+        let mut ctx = json!({"dayNtlVlm":"500000","prevDayPx":"50000","markPx":mark,"midPx":mark});
+        let channel = if spot {
+            ctx["circulatingSupply"] = json!("1000");
+            "activeSpotAssetCtx"
+        } else {
+            ctx["oraclePx"] = json!(index);
+            ctx["funding"] = json!(rate);
+            ctx["openInterest"] = json!("1000");
+            "activeAssetCtx"
+        };
+        let frame = json!({"channel":channel,"data":{"coin":"BTC","ctx":ctx}});
+        Message::Text(frame.to_string().into())
+    }
+
+    #[tokio::test]
+    async fn queued_asset_contexts_are_rejected_before_the_reconnect_notification() {
+        use futures_util::SinkExt;
+        use nautilus_network::websocket::{WebSocketClient, WebSocketConfig};
+        use tokio::{net::TcpListener, sync::mpsc::unbounded_channel, time::timeout};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let accept = || async {
+            let (stream, _) = listener.accept().await.unwrap();
+            tokio_tungstenite::accept_async(stream).await.unwrap()
+        };
+        let config = WebSocketConfig::builder()
+            .url(format!("ws://{}", listener.local_addr().unwrap()))
+            .reconnect_delay_initial_ms(10)
+            .reconnect_jitter_ms(0)
+            .build()
+            .unwrap();
+        let (tx, rx) = unbounded_channel();
+        let (queued, mut epochs) = unbounded_channel();
+        let connect = WebSocketClient::epoch_builder()
+            .config(config)
+            .epoch_handler(Arc::new(move |epoch, msg| {
+                if let Ok(frame @ Message::Text(_)) = Message::try_from(msg) {
+                    tx.send((epoch, 123.into(), frame)).unwrap();
+                    queued.send(epoch).unwrap();
+                }
+            }))
+            .connect();
+        let (client, mut peer) = tokio::join!(connect, accept());
+        let client = Arc::new(client.unwrap());
+        let mut handler = subscribed_context_handler();
+        handler.client = Some(client.clone());
+        handler.raw_rx = rx;
+        let old = client.connection_epoch();
+        let limit = Duration::from_secs(5);
+        for spot in [false, true] {
+            peer.send(context_frame(spot, "51001", "51002", "0.0009"))
+                .await
+                .unwrap();
+            assert_eq!(timeout(limit, epochs.recv()).await.unwrap(), Some(old));
+        }
+        // Resume parsing only once the socket has actually been replaced.
+        drop(peer);
+        let mut replacement = timeout(limit, accept()).await.unwrap();
+        let current = timeout(limit, epochs.recv()).await.unwrap().unwrap();
+        assert!(current > old);
+        assert_eq!(client.connection_epoch(), current);
+        assert!(matches!(
+            timeout(limit, handler.next()).await.unwrap(),
+            Some(NautilusWsMessage::Reconnected)
+        ));
+        replacement
+            .send(context_frame(false, "52001", "52002", "0.0004"))
+            .await
+            .unwrap();
+        let Some(NautilusWsMessage::MarkPrice(mark)) =
+            timeout(limit, handler.next()).await.unwrap()
+        else {
+            panic!("expected the replacement socket's mark")
+        };
+        assert_eq!(mark.value, Price::from("52001"));
+        assert_eq!((mark.ts_init, mark.ts_event), (123.into(), 123.into()));
+        client.disconnect().await;
+    }
+
+    #[rstest]
+    #[case::perp_notice_first(false, true)]
+    #[case::perp_data_first(false, false)]
+    #[case::spot_notice_first(true, true)]
+    #[case::spot_data_first(true, false)]
+    #[tokio::test]
+    async fn asset_context_rehydrates_once_per_socket_epoch(
+        #[case] spot: bool,
+        #[case] notice_first: bool,
+    ) {
+        let mut handler = subscribed_context_handler();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        handler.raw_rx = rx;
+        let unchanged = context_frame(spot, "50001", "50002", "0.0003");
+        let notice = Message::Text(RECONNECTED.into());
+        tx.send((0, 101.into(), unchanged.clone())).unwrap();
+        tx.send((0, 102.into(), unchanged.clone())).unwrap();
+        if notice_first {
+            tx.send((1, 200.into(), notice.clone())).unwrap();
+        }
+        tx.send((1, 201.into(), unchanged.clone())).unwrap();
+        // An old frame and a delayed notification must not poison or reset
+        // the prices just published by the new socket.
+        tx.send((
+            0,
+            103.into(),
+            context_frame(spot, "51001", "51002", "0.0009"),
+        ))
+        .unwrap();
+        tx.send((1, 202.into(), notice)).unwrap();
+        tx.send((1, 203.into(), unchanged)).unwrap();
+        tx.send((
+            1,
+            204.into(),
+            context_frame(spot, "53001", "50002", "0.0003"),
+        ))
+        .unwrap();
+        drop(tx);
+
+        for received in [101_u64, 201] {
+            if received == 201 && notice_first {
+                assert!(matches!(
+                    handler.next().await,
+                    Some(NautilusWsMessage::Reconnected)
+                ));
+            }
+            let ts = UnixNanos::from(received);
+            let Some(NautilusWsMessage::MarkPrice(mark)) = handler.next().await else {
+                panic!("missing first mark")
+            };
+            assert_eq!(
+                (mark.value, mark.ts_init, mark.ts_event),
+                (Price::from("50001"), ts, ts)
+            );
+            if !spot {
+                let Some(NautilusWsMessage::IndexPrice(index)) = handler.next().await else {
+                    panic!("missing first index")
+                };
+                assert_eq!(
+                    (index.value, index.ts_init, index.ts_event),
+                    (Price::from("50002"), ts, ts)
+                );
+                let Some(NautilusWsMessage::FundingRate(rate)) = handler.next().await else {
+                    panic!("missing first funding rate")
+                };
+                assert_eq!(
+                    (rate.rate, rate.ts_init, rate.ts_event),
+                    (dec!(0.0003), ts, ts)
+                );
+            }
+        }
+        assert!(matches!(
+            handler.next().await,
+            Some(NautilusWsMessage::Reconnected)
+        ));
+        let Some(NautilusWsMessage::MarkPrice(mark)) = handler.next().await else {
+            panic!("missing changed mark")
+        };
+        assert_eq!(
+            (mark.value, mark.ts_init),
+            (Price::from("53001"), 204.into())
+        );
+        assert!(handler.next().await.is_none());
     }
 
     #[rstest]

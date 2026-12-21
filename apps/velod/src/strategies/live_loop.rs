@@ -37,11 +37,18 @@ use velo_engine_core::{
         BridgeMarketEvent, BridgeTelemetry, CompiledSession, MailboxDriver, MarketMailbox,
         SessionConfig, SessionDelivery, VeloStrategyBridge,
     },
-    role_gate::PendingProgress,
+    role_gate::{PendingProgress, RoleGate},
     strategy_staging::StagedStrategy,
     strategy_status::{bounded_message, publish_strategy_status, synthetic_order_denied},
 };
 use velod::paper_sim::{offline_paper_fixture_ticks, parse_candle_bar_type_with_source};
+
+fn market_clock(gate: velo_venues::OrderGate) -> impl Fn() -> (bool, u64, u64) {
+    move || {
+        let state = gate.state();
+        (state.ready, state.generation, state.opened_ns)
+    }
+}
 
 fn indicator_bar(
     id: InstrumentId,
@@ -166,10 +173,7 @@ pub(super) async fn supervise_async(
                             .live_slot()
                             .map_err(|e| io::Error::other(e.message))?;
                         if let Some(mg) = slot.ctx.venue.market_gate.clone() {
-                            gate.live_with_clock(move || {
-                                let s = mg.state();
-                                (s.ready, s.generation, s.opened_ns)
-                            });
+                            gate.live_with_clock(market_clock(mg));
                         } else {
                             gate.live_with_clock(|| (true, 1, 0));
                         }
@@ -249,13 +253,16 @@ pub(super) async fn supervise_async(
                                 }),
                             )?;
                         }
-                        let bridge = VeloStrategyBridge::new(
+                        let mut bridge = VeloStrategyBridge::new(
                             strategy_id,
                             live_subs.with_quote_depth(),
                             MailboxDriver::new(Arc::clone(&mailbox)),
                             slot.ctx.risk_gate(),
                             telemetry.clone(),
                         );
+                        if let Some(gate) = slot.ctx.venue.market_gate.clone() {
+                            bridge.bind_mark_funding_feed(market_clock(gate));
+                        }
                         if check_run_epoch(run_epoch, &epoch_gate).is_err() {
                             return Ok(None);
                         }
@@ -498,6 +505,13 @@ fn filter_single_feed(
     });
 }
 
+fn filter_role_feed(batch: &mut StepBatch, gate: &RoleGate) {
+    let reconn = gate.reconnect();
+    let drop_ephemeral = !reconn.is_empty() || !gate.is_live_connected();
+    batch.gaps.extend(reconn);
+    retain_current_feed(batch, drop_ephemeral, |ts| gate.accept_live(ts));
+}
+
 fn retain_current_feed(batch: &mut StepBatch, reset: bool, accept: impl Fn(u64) -> bool) {
     let before = batch.quotes.len() + batch.book_deltas.len();
     batch.quotes.retain(|q| accept(q.ts_init.as_u64()));
@@ -514,9 +528,13 @@ fn retain_current_feed(batch: &mut StepBatch, reset: bool, accept: impl Fn(u64) 
             .book_snapshots
             .retain(|book| accept(book.ts_ms.saturating_mul(1_000_000)));
     }
-    if reset {
-        batch.mark_funding.clear();
-    }
+    batch.mark_funding.retain(|m| {
+        accept(if m.ts_init_ns != 0 {
+            m.ts_init_ns
+        } else {
+            m.ts_event_ns
+        })
+    });
 }
 
 // Only the live mailbox carries socket timestamps. Count one sample per input
@@ -730,10 +748,7 @@ impl LiveLoop<'_> {
             .execution_events
             .extend(self.pending_denials.drain(..));
         if let Some(gate) = &self.host.role_gate {
-            let reconn = gate.reconnect();
-            let drop_ephemeral = !reconn.is_empty() || !gate.is_live_connected();
-            batch.gaps.extend(reconn);
-            retain_current_feed(&mut batch, drop_ephemeral, |ts| gate.accept_live(ts));
+            filter_role_feed(&mut batch, gate);
         } else if let Some((gate, frame)) = &mut self.host.single_feed {
             filter_single_feed(
                 &mut batch,
@@ -903,7 +918,188 @@ impl MarketFeedStream {
 #[cfg(test)]
 mod market_tests {
     use super::*;
-    use velo_command::strategy_step::build_bar_type_table;
+    use velo_command::{
+        binding::{Permission, RolePlan, RoleSpec},
+        strategy::{MarkFundingEvent, StrategyIndicatorSubscriptions},
+        strategy_step::build_bar_type_table,
+    };
+    use velo_venues::{OrderDenial, OrderGate};
+
+    fn mark_role_gate(id: InstrumentId, market: &OrderGate) -> RoleGate {
+        let decl = StrategyIndicatorSubscriptions {
+            roles: vec![RoleSpec {
+                name: "primary".into(),
+                permission: Permission::Trade,
+                inputs: vec!["quote".into()],
+                depends_on: vec![],
+            }],
+            ..Default::default()
+        };
+        let plan = RolePlan::compile(&decl, &[("primary".into(), id)].into())
+            .unwrap()
+            .unwrap();
+        let mut gate = RoleGate::new(plan, vec![]);
+        gate.live_with_clock(market_clock(market.clone()));
+        gate
+    }
+
+    #[test]
+    fn audit_reconnect_barrier() {
+        let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let market = OrderGate::new(OrderDenial::MarketDisconnected);
+        market.open(0);
+        let mut frame = market.state();
+        let roles = mark_role_gate(id, &market);
+        let sample = |ts_event_ns, ts_init_ns| MarkFundingEvent {
+            instrument_id: id,
+            mark_price: 99.0,
+            index_price: 98.0,
+            funding_rate: 0.0002,
+            next_funding_ts_ms: 0,
+            ts_event_ns,
+            ts_init_ns,
+        };
+        let mut check = |mark_funding, expected: &[MarkFundingEvent]| {
+            let mut single = StepBatch {
+                mark_funding,
+                ..Default::default()
+            };
+            let mut multi = single.clone();
+            filter_single_feed(&mut single, id, &mut frame, market.state());
+            filter_role_feed(&mut multi, &roles);
+            assert_eq!(single.mark_funding, expected);
+            assert_eq!(multi.mark_funding, expected);
+        };
+        market.close();
+        market.open(1);
+        let open = market.state().opened_ns;
+        let fresh = sample(open + 1_000, 0);
+        let late = sample(open - 100_000_000, 0);
+        let boundary = sample(open - 1, open);
+        let stale = sample(open + 1, open - 1);
+        check(vec![late, fresh, stale, boundary], &[fresh, boundary]);
+        check(vec![late, stale], &[]);
+        market.close();
+        check(vec![fresh, boundary], &[]);
+    }
+
+    #[test]
+    fn reconnect_isolates_components_before_mailbox_delivery() {
+        use nautilus_common::actor::DataActor;
+        use nautilus_model::{
+            data::{FundingRateUpdate, IndexPriceUpdate, MarkPriceUpdate},
+            types::Price,
+        };
+        use rust_decimal::Decimal;
+        use std::sync::atomic::AtomicU64;
+        use velo_engine_core::{bridge::BridgeSubscriptions, risk_guard::VeloRiskGuard};
+
+        let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let mark =
+            |received: u64| MarkPriceUpdate::new(id, Price::from("99"), 1.into(), received.into());
+        let index = |value: &str, received: u64| {
+            IndexPriceUpdate::new(id, Price::from(value), u64::MAX.into(), received.into())
+        };
+        let rate = |value, received: u64| {
+            FundingRateUpdate::new(
+                id,
+                Decimal::new(value, 4),
+                Some(60),
+                Some(42_000_000.into()),
+                u64::MAX.into(),
+                received.into(),
+            )
+        };
+        for (use_roles, observe_close) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let market = OrderGate::new(OrderDenial::MarketDisconnected);
+            market.open(0);
+            let mut frame = market.state();
+            let old = frame.opened_ns;
+            let roles = use_roles.then(|| mark_role_gate(id, &market));
+            let subs = if let Some(gate) = &roles {
+                gate.bridge_subscriptions(true, None)
+            } else {
+                let mut subs = BridgeSubscriptions::single(id, false, false, false, vec![]);
+                subs.mark_funding = true;
+                subs
+            };
+            let mailbox = MarketMailbox::strict_ordered(
+                vec![id],
+                Arc::new(AtomicU64::new(1)),
+                1,
+                Arc::default(),
+                false,
+            );
+            let mut bridge = VeloStrategyBridge::new(
+                StrategyId::from("VELO-RECONNECT-1"),
+                subs.with_quote_depth(),
+                MailboxDriver::new(mailbox.clone()),
+                VeloRiskGuard::in_memory(),
+                BridgeTelemetry::default(),
+            );
+            bridge.bind_mark_funding_feed(market_clock(market.clone()));
+            let mut drain = || {
+                let mut batch = StepBatch::default();
+                assert!(mailbox.drain_into_batch(&mut batch));
+                if let Some(gate) = &roles {
+                    filter_role_feed(&mut batch, gate);
+                } else {
+                    filter_single_feed(&mut batch, id, &mut frame, market.state());
+                }
+                batch.mark_funding
+            };
+
+            bridge.on_index_price(&index("98", old)).unwrap();
+            assert_eq!(drain()[0].ts_init_ns, old);
+            bridge.on_funding_rate(&rate(2, old)).unwrap();
+            // Leave the old merged frame queued across the connection change.
+            market.close();
+            if observe_close {
+                assert!(drain().is_empty());
+                bridge.on_index_price(&index("97", u64::MAX)).unwrap();
+                assert_eq!(mailbox.depth(), 0);
+            }
+            market.open(1);
+            let open = market.state().opened_ns;
+            bridge.on_mark_price(&mark(open)).unwrap();
+            if !observe_close {
+                assert!(drain().is_empty());
+            }
+            let first = MarkFundingEvent {
+                instrument_id: id,
+                mark_price: 99.0,
+                index_price: 0.0,
+                funding_rate: 0.0,
+                next_funding_ts_ms: 0,
+                ts_event_ns: 1,
+                ts_init_ns: open,
+            };
+            assert_eq!(drain(), [first]);
+
+            bridge.on_index_price(&index("101", open + 1)).unwrap();
+            bridge.on_funding_rate(&rate(3, open + 2)).unwrap();
+            // Stale inputs after fresh ones must neither wake the worker nor
+            // overwrite the components carried by the next valid mark.
+            bridge.on_index_price(&index("95", open - 1)).unwrap();
+            bridge.on_funding_rate(&rate(9, open - 1)).unwrap();
+            bridge.on_mark_price(&mark(open + 3)).unwrap();
+            assert_eq!(drain()[0].ts_init_ns, open + 1);
+            assert_eq!(drain()[0].ts_init_ns, open + 2);
+            assert_eq!(
+                drain(),
+                [MarkFundingEvent {
+                    index_price: 101.0,
+                    funding_rate: 0.0003,
+                    next_funding_ts_ms: 42,
+                    ts_init_ns: open + 3,
+                    ..first
+                }]
+            );
+            assert_eq!(mailbox.depth(), 0);
+        }
+    }
 
     #[test]
     fn parameter_barrier_preserves_paused_bars_and_stop_preempts_backlog() {
