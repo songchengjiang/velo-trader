@@ -538,6 +538,154 @@ fn revise_btc(root: &Path, source: &str, change: impl FnOnce(&mut Value)) {
     });
 }
 
+fn revise_btc_receipt(root: &Path, at: i64, change: impl FnOnce(&mut Value)) {
+    let hash = revise(&root.join(format!("BTC-{at}.json")), change);
+    revise_btc(root, "settlement_oracle", |rows| {
+        let row = rows
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|r| r["event_ms"] == at)
+            .unwrap();
+        row["sha256"] = json!(hash);
+    });
+}
+
+#[test]
+fn independent_mark_changes_the_callback_but_not_the_single_oracle_debit() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fixture(
+        root,
+        &[H - 2000, H - 1000, T, T + 1],
+        T + 10,
+        &[(T, "0.001", "0")],
+    );
+    revise(&root.join("run.json"), |v| v["symbols"] = json!(["BTC"]));
+    revise_btc(root, "settlement_oracle", |v| {
+        v[0]["visible_ms"] = json!(T);
+        v[0]["rate_visible_ms"] = json!(T);
+    });
+    fs::write(
+        root.join("pair.ts"),
+        r#"
+        export default {
+            on_quote(ctx, q) {
+                if (q.ts_event === 3598000) ctx.trade.market({side:"BUY", amount:"0.01"});
+            },
+            on_mark_funding(ctx, e) {
+                ctx.log([e.ts_event, e.mark_price, e.index_price, e.funding_rate,
+                         ctx.query.balance().balances[0].total].join("/"));
+            }
+        };
+    "#,
+    )
+    .unwrap();
+    // V1 has neither a mark column in the index nor a mark field in the receipt.
+    let legacy = run(root, "1");
+    assert_eq!(legacy["manifest"]["mark_price_source"], "oracle_fallback");
+    assert_eq!(
+        strategy_logs(&legacy),
+        ["3600006/51000/51000/0.001/9999.23999500 USDC"]
+    );
+    revise_btc_receipt(root, T, |v| v["mark_price"] = json!("52000.0"));
+    let independent = run(root, "128");
+    assert_eq!(independent["manifest"]["mark_price_source"], "independent");
+    assert_eq!(
+        strategy_logs(&independent),
+        ["3600006/52000/51000/0.001/9999.23999500 USDC"]
+    );
+    for key in ["summary", "attribution", "return_stats"] {
+        assert_eq!(legacy[key], independent[key], "{key}");
+    }
+    for (report, mark) in [(&legacy, None), (&independent, Some(json!("52000.0")))] {
+        let mut flows = report["ledger"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["event"] == "Funding");
+        let flow = flows.next().unwrap();
+        assert!(flows.next().is_none());
+        assert_eq!(flow["time_ns"], T * 1_000_000);
+        assert_eq!(flow["signed_base_qty"], "0.01");
+        assert_eq!(flow["settlement"]["oracle_price"], "51000");
+        assert_eq!(flow["cashflow"], "-0.51");
+        assert_eq!(report["summary"]["funding_cashflow"], "-0.51");
+        let receipt = &flow["settlement"]["evidence"]["oracle"]["receipt"];
+        assert_eq!(receipt.get("mark_price"), mark.as_ref());
+    }
+}
+
+#[test]
+fn flat_windows_report_mixed_marks_and_refresh_both_prices_before_the_rate() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fixture(
+        root,
+        &[H - 2000, T + 1, T + H + 250],
+        T + H + 300,
+        &[(T, "0.001", "0"), (T + H, "0.002", "0")],
+    );
+    revise(&root.join("run.json"), |v| v["symbols"] = json!(["BTC"]));
+    revise_btc_receipt(root, T, |v| v["mark_price"] = json!("52000"));
+    revise_btc_receipt(root, T + H, |v| {
+        v["settlement_oracle_price"] = json!("49000")
+    });
+    fs::write(
+        root.join("pair.ts"),
+        r#"
+        export default {
+            params: { qty: {type:"decimal", default:"0.01", min:"0.001", max:"0.05"} },
+            on_mark_funding(ctx, e) {
+                ctx.log([e.ts_event, e.mark_price, e.index_price, e.funding_rate].join("/"));
+            }
+        };
+    "#,
+    )
+    .unwrap();
+    let report = run(root, "1");
+    assert_eq!(
+        strategy_logs(&report),
+        [
+            "3600106/52000/51000/0",
+            "3600206/52000/51000/0.001",
+            "7200106/49000/49000/0.001",
+            "7200206/49000/49000/0.002"
+        ]
+    );
+    assert_eq!(report["manifest"]["mark_price_source"], "mixed");
+    assert_eq!(report["ledger"], json!([]));
+    let output = opt(root, "1", &[]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let trials: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(trials["completed_trials"], 2);
+    for trial in trials["trials"].as_array().unwrap() {
+        assert_eq!(trial["train"]["manifest"]["mark_price_source"], "mixed");
+        assert_eq!(trial["train"]["ledger"], json!([]));
+    }
+
+    // The first period's delayed prices and the second period's rate
+    // are separate observations even when they arrive at the same time.
+    revise_btc(root, "settlement_oracle", |rows| {
+        rows[0]["visible_ms"] = json!(T + H + 100);
+        rows[1]["rate_visible_ms"] = json!(T + H + 100);
+        rows[1]["visible_ms"] = json!(T + H + 200);
+    });
+    assert_eq!(
+        strategy_logs(&run(root, "128")),
+        [
+            "3600206/0/0/0.001",
+            "7200106/52000/51000/0.001",
+            "7200106/52000/51000/0.002",
+            "7200206/49000/49000/0.002"
+        ]
+    );
+}
+
 fn reject(root: &Path, expected: &str) {
     let out = backtest_command()
         .args(["run", "--manifest"])
@@ -620,6 +768,11 @@ fn joins_by_evidence_not_proximity_or_row_order() {
         ("currency", json!("BTC"), "receipt identity"),
         ("settlement_oracle_price", json!("0"), "precision"),
         ("settlement_oracle_price", json!("50123.1"), "precision"),
+        ("mark_price", json!("0"), "invalid funding mark"),
+        ("mark_price", json!("-1"), "invalid funding mark"),
+        ("mark_price", json!("NaN"), "invalid funding mark"),
+        ("mark_price", json!("50123.1"), "invalid funding mark"),
+        ("mark_price", json!(51000), "invalid funding receipt"),
         ("mark_px", json!("51000"), "invalid funding receipt"),
     ] {
         reset();
@@ -762,6 +915,91 @@ fn parquet_command(dir: &Path, from: i64, to: i64, optimize: bool) -> Command {
 }
 
 #[test]
+fn present_invalid_marks_fail_before_ranking_in_all_four_entry_points() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let (from, to) = (H - 2000, T + 300);
+    fixture(dir, &[from, H - 1000, T, T + 250], to, &[(T, "0.001", "0")]);
+    revise(&dir.join("run.json"), |v| v["symbols"] = json!(["BTC"]));
+    for (mark, expected) in [
+        (Value::Null, "invalid funding receipt"),
+        (json!("5__2_0_0_0_"), "invalid funding mark"),
+    ] {
+        revise_btc_receipt(dir, T, |v| v["mark_price"] = mark);
+        for single in [false, true] {
+            for optimize in [false, true] {
+                let out = if single {
+                    parquet_command(dir, from, to, optimize)
+                        .arg("--funding-catalog")
+                        .arg(dir)
+                        .args(["--bars", "1m:mid"])
+                        .output()
+                        .unwrap()
+                } else if optimize {
+                    opt(dir, "1", &[])
+                } else {
+                    backtest_command()
+                        .args(["run", "--manifest"])
+                        .arg(dir.join("run.json"))
+                        .arg("--json")
+                        .output()
+                        .unwrap()
+                };
+                let err = String::from_utf8_lossy(&out.stderr);
+                assert!(
+                    !out.status.success() && err.contains(expected),
+                    "single={single} opt={optimize}: {err}"
+                );
+                if optimize && !out.stdout.is_empty() {
+                    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+                    assert_eq!(report["completed_trials"], 0);
+                    assert_eq!(report["top_trials"], json!([]));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn single_file_with_bars_reports_explicit_seed_and_independent_equal_mark() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let (from, to) = (H - 2000, T + 300);
+    fixture(dir, &[from, H - 1000, T, T + 250], to, &[(T, "0.001", "0")]);
+    revise_btc_receipt(dir, T, |v| v["mark_price"] = json!("51000.00"));
+    for seed in [0, 42] {
+        for optimize in [false, true] {
+            let out = parquet_command(dir, from, to, optimize)
+                .arg("--funding-catalog")
+                .arg(dir)
+                .args(["--bars", "1m:mid", "--seed", &seed.to_string()])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+            let check = |manifest: &Value| {
+                assert_eq!(manifest["seed"], seed);
+                assert_eq!(manifest["mark_price_source"], "independent");
+            };
+            if optimize {
+                assert_eq!(report["completed_trials"], 2);
+                for trial in report["trials"].as_array().unwrap() {
+                    check(&trial["train"]["manifest"]);
+                }
+            } else {
+                check(&report["manifest"]);
+                check(&report["summary"]["funding_catalog"]["manifest"]);
+                assert_eq!(report["summary"]["funding_cashflow"], "-0.51");
+            }
+        }
+    }
+}
+
+#[test]
 fn parquet_funding_is_explicit_and_matches_the_same_market_in_the_catalog() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
@@ -818,6 +1056,8 @@ fn parquet_funding_is_explicit_and_matches_the_same_market_in_the_catalog() {
             reference["manifest"]["catalog_sha256"]
         );
         assert_eq!(window["manifest"]["instrument"], "BTC-USD-PERP.HYPERLIQUID");
+        assert_eq!(window["manifest"]["seed"], 0);
+        assert_eq!(window["manifest"]["mark_price_source"], "oracle_fallback");
         let flows = |v: &Value| {
             v["ledger"]
                 .as_array()

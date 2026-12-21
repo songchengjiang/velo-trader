@@ -14,7 +14,7 @@ use nautilus_common::{cache::Cache, msgbus};
 use nautilus_core::UnixNanos;
 use nautilus_model::{
     accounts::{Account, AccountAny},
-    data::{Data, FundingRateUpdate, HasTsInit, MarkPriceUpdate},
+    data::{Data, FundingRateUpdate, HasTsInit, IndexPriceUpdate, MarkPriceUpdate},
     events::AccountState,
     identifiers::{AccountId, InstrumentId, Venue},
     instruments::{Instrument, InstrumentAny},
@@ -44,11 +44,38 @@ pub struct FundingPlan {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PlannedSettlement {
     row: Settlement,
+    // Observation only. Keep the public accounting input source-compatible.
+    mark_price: Option<Decimal>,
     visible_ms: u64,
     rate_visible_ms: u64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarkPriceSource {
+    Independent,
+    OracleFallback,
+    Mixed,
+}
+
 impl FundingPlan {
+    /// Describe verified prices even when no position generated a journal entry.
+    #[must_use]
+    pub fn mark_price_source(&self) -> Option<MarkPriceSource> {
+        let mut prices = self
+            .periods
+            .values()
+            .filter(|p| p.row.oracle_price.is_some());
+        let independent = prices.next()?.mark_price.is_some();
+        Some(if prices.any(|p| p.mark_price.is_some() != independent) {
+            MarkPriceSource::Mixed
+        } else if independent {
+            MarkPriceSource::Independent
+        } else {
+            MarkPriceSource::OracleFallback
+        })
+    }
+
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.times.is_empty() && self.periods.is_empty()
@@ -82,6 +109,17 @@ impl FundingPlan {
         visible_ms: u64,
         rate_visible_ms: u64,
     ) -> Result<()> {
+        self.insert_with_mark(id, row, None, visible_ms, rate_visible_ms)
+    }
+
+    pub fn insert_with_mark(
+        &mut self,
+        id: InstrumentId,
+        row: Settlement,
+        mark_price: Option<Decimal>,
+        visible_ms: u64,
+        rate_visible_ms: u64,
+    ) -> Result<()> {
         ensure!(
             visible_ms.min(rate_visible_ms) >= row.event_ms
                 && visible_ms.max(rate_visible_ms) <= u64::MAX / 1_000_000,
@@ -96,9 +134,14 @@ impl FundingPlan {
             row.oracle_price.is_none_or(|p| p > Decimal::ZERO),
             "invalid settlement price"
         );
+        ensure!(
+            mark_price.is_none_or(|p| p > Decimal::ZERO && row.oracle_price.is_some()),
+            "invalid funding mark price or missing oracle"
+        );
         self.record_time(id.venue, row.event_ms)?;
         let row = PlannedSettlement {
             row,
+            mark_price,
             visible_ms,
             rate_visible_ms,
         };
@@ -194,8 +237,15 @@ pub struct FundingWindow {
 
 #[derive(Clone, Copy)]
 enum FundingNotice {
-    Mark(Decimal),
-    Rate { rate: Decimal, event_ms: u64 },
+    Prices {
+        index: Decimal,
+        mark: Decimal,
+        paired_rate: bool,
+    },
+    Rate {
+        rate: Decimal,
+        event_ms: u64,
+    },
 }
 type FundingEntry = (InstrumentId, Option<String>, Decimal, Value);
 struct PendingFunding {
@@ -282,13 +332,25 @@ impl FundingClock {
         let plan = plan.unwrap_or_default();
         let mut notifications = Vec::new();
         for (&(_, id), entry) in &plan.periods {
-            if account.is_some() || id.venue != venue {
+            // The venue clock can be shared by a larger plan. Observations
+            // belong only to the instruments selected for this replay.
+            if account.is_some() || id.venue != venue || instruments.binary_search(&id).is_err() {
                 continue;
             }
-            if let Some(px) = entry.row.oracle_price
+            if let Some(index) = entry.row.oracle_price
                 && (from_ms..to_ms).contains(&entry.visible_ms)
             {
-                notifications.push((entry.visible_ms, id, FundingNotice::Mark(px)));
+                notifications.push((
+                    entry.visible_ms,
+                    id,
+                    FundingNotice::Prices {
+                        index,
+                        mark: entry.mark_price.unwrap_or(index),
+                        // A delayed rate from another period may share this timestamp.
+                        paired_rate: entry.row.hourly_rate.is_some()
+                            && entry.rate_visible_ms == entry.visible_ms,
+                    },
+                ));
             }
             if let Some(rate) = entry.row.hourly_rate
                 && (from_ms..to_ms).contains(&entry.rate_visible_ms)
@@ -338,8 +400,8 @@ impl FundingClock {
             .collect()
     }
 
-    /// Synchronous publication only. A bridge merges an adjacent mark/rate
-    /// pair into one callback but must never defer a standalone mark.
+    /// Suppress intermediate callbacks while the bridge updates both prices
+    /// and, when simultaneously visible, the rate.
     pub fn paired_mark(&self) -> Rc<Cell<bool>> {
         self.paired_mark.clone()
     }
@@ -369,34 +431,59 @@ impl FundingClock {
     }
 
     // Index once. Publishing mark/rate notifications does not touch balances.
-    fn emit_mark_funding_through(&self, through_ms: u64) {
+    fn emit_mark_funding_through(&self, through_ms: u64) -> Result<()> {
         while let Some(&(visible_ms, id, notice)) = self.notifications.get(self.emitted.get()) {
             if visible_ms > through_ms {
                 break;
             }
-            self.emitted.set(self.emitted.get() + 1);
+            let (sz, dp) = {
+                let cache = self.cache.borrow();
+                let instrument = cache
+                    .instrument(&id)
+                    .context("unknown funding instrument")?;
+                (instrument.size_precision(), instrument.price_precision())
+            };
 
             // The strategy bridge uses ts_event for decision time. Neither
             // timestamp may backdate a decision to the exchange settlement.
             let ts = UnixNanos::from(visible_ms * 1_000_000);
             match notice {
-                FundingNotice::Mark(px) => {
-                    let dp = self
-                        .cache
-                        .borrow()
-                        .instrument(&id)
-                        .map(Instrument::price_precision);
-                    if let Some(dp) = dp
-                        && let Ok(price) = Price::from_decimal_dp(px, dp)
-                    {
-                        let topic = msgbus::switchboard::get_mark_price_topic(id);
-                        self.paired_mark.set(matches!(self.notifications.get(self.emitted.get()),
-                            Some((t, instrument, FundingNotice::Rate { .. })) if *t == visible_ms && *instrument == id));
-                        msgbus::publish_mark_price(topic, &MarkPriceUpdate::new(id, price, ts, ts));
-                        self.paired_mark.set(false);
-                    }
+                FundingNotice::Prices {
+                    index,
+                    mark,
+                    paired_rate,
+                } => {
+                    // Direct plans bypass the catalog. Price conversion can
+                    // round, so validate the entire pair before publishing.
+                    let exact = |value, field| -> Result<Price> {
+                        ensure!(
+                            crate::valid_perp_price(value, sz),
+                            "invalid funding {field} price for {id}"
+                        );
+                        let price = Price::from_decimal_dp(value, dp)?;
+                        ensure!(
+                            price.as_decimal() == value,
+                            "inexact funding {field} price for {id}"
+                        );
+                        Ok(price)
+                    };
+                    let index = exact(index, "oracle")?;
+                    let mark = exact(mark, "mark")?;
+                    self.emitted.set(self.emitted.get() + 1);
+                    self.paired_mark.set(true);
+                    msgbus::publish_index_price(
+                        msgbus::switchboard::get_index_price_topic(id),
+                        &IndexPriceUpdate::new(id, index, ts, ts),
+                    );
+                    self.paired_mark.set(paired_rate);
+                    msgbus::publish_mark_price(
+                        msgbus::switchboard::get_mark_price_topic(id),
+                        &MarkPriceUpdate::new(id, mark, ts, ts),
+                    );
+                    self.paired_mark.set(false);
                 }
                 FundingNotice::Rate { rate, event_ms } => {
+                    self.emitted.set(self.emitted.get() + 1);
                     let next_ns = i64::try_from(event_ms.saturating_add(HOUR_MS))
                         .ok()
                         .and_then(UnixNanos::from_millis_checked);
@@ -408,6 +495,7 @@ impl FundingClock {
                 }
             }
         }
+        Ok(())
     }
 
     /// Each call drains whole timestamp groups and retains a cursor across
@@ -415,8 +503,7 @@ impl FundingClock {
     pub fn advance_backtest(&self, through_ms: u64, before: impl FnMut(UnixNanos)) -> Result<()> {
         ensure!(self.account.is_none(), "Expected a backtest funding clock");
         self.settle_through(through_ms, before)?;
-        self.emit_mark_funding_through(through_ms);
-        Ok(())
+        self.emit_mark_funding_through(through_ms)
     }
 
     // Nautilus processes venue modules after matching. A funding boundary
@@ -427,7 +514,7 @@ impl FundingClock {
             // In a market gap publish earlier observations before posting a
             // later period. Equal-time observations see the settled account.
             if self.account.is_none() && group.ts.as_millis() > 0 {
-                self.emit_mark_funding_through(group.ts.as_millis() - 1);
+                self.emit_mark_funding_through(group.ts.as_millis() - 1)?;
             }
             before(group.ts);
             let ts = group.ts;
@@ -721,7 +808,212 @@ fn cashflow(qty: Decimal, price: Decimal, rate: Decimal) -> Result<Decimal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{HistoricalDataDecoder, HyperliquidL2ParquetDecoder};
     use nautilus_backtest::modules::AccountAdjustmentError;
+    use nautilus_common::msgbus::TypedHandler;
+
+    const T: u64 = HOUR_MS + 6;
+    type Observations = Rc<RefCell<Vec<(InstrumentId, u64, &'static str, Decimal)>>>;
+
+    fn observe(ids: &[InstrumentId]) -> Observations {
+        let events = Observations::default();
+        for &id in ids {
+            let index = events.clone();
+            let mark = events.clone();
+            let rate = events.clone();
+            msgbus::subscribe_index_prices(
+                msgbus::switchboard::get_index_price_topic(id).into(),
+                TypedHandler::from(move |e: &IndexPriceUpdate| {
+                    index.borrow_mut().push((
+                        id,
+                        e.ts_event.as_millis(),
+                        "index",
+                        e.value.as_decimal(),
+                    ));
+                }),
+                None,
+            );
+            msgbus::subscribe_mark_prices(
+                msgbus::switchboard::get_mark_price_topic(id).into(),
+                TypedHandler::from(move |e: &MarkPriceUpdate| {
+                    mark.borrow_mut().push((
+                        id,
+                        e.ts_event.as_millis(),
+                        "mark",
+                        e.value.as_decimal(),
+                    ));
+                }),
+                None,
+            );
+            msgbus::subscribe_funding_rates(
+                msgbus::switchboard::get_funding_rate_topic(id).into(),
+                TypedHandler::from(move |e: &FundingRateUpdate| {
+                    rate.borrow_mut()
+                        .push((id, e.ts_event.as_millis(), "rate", e.rate));
+                }),
+                None,
+            );
+        }
+        events
+    }
+
+    fn settlement(oracle: Decimal) -> Settlement {
+        Settlement {
+            event_ms: T,
+            hourly_rate: Some(Decimal::new(1, 3)),
+            oracle_price: Some(oracle),
+            evidence: json!({}),
+        }
+    }
+
+    fn register(cache: &RefCell<Cache>, id: InstrumentId, sz: u8) {
+        let decoder = HyperliquidL2ParquetDecoder::perpetual(id, sz).unwrap();
+        cache
+            .borrow_mut()
+            .add_instrument(decoder.instrument().clone())
+            .unwrap();
+    }
+
+    #[test]
+    fn off_grid_native_prices_publish_neither_leg_nor_the_paired_rate() {
+        let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        register(&cache, id, 5);
+        let seen = observe(&[id]);
+        let valid = Decimal::from(51000);
+        for bad in [
+            Decimal::new(1, 2),
+            Decimal::new(123, 2),
+            Decimal::new(510001, 1),
+        ] {
+            for (oracle, mark) in [(valid, bad), (bad, valid)] {
+                let mut plan = FundingPlan::default();
+                plan.insert_with_mark(id, settlement(oracle), Some(mark), T, T)
+                    .unwrap();
+                let clock = FundingClock::backtest(
+                    cache.clone(),
+                    id.venue,
+                    vec![id],
+                    T - 1,
+                    T + 2,
+                    Some(plan),
+                );
+                // Retrying the same boundary must not skip the rejected pair.
+                for _ in 0..2 {
+                    assert!(clock.advance_backtest(T, |_| {}).is_err());
+                    assert!(seen.borrow().is_empty());
+                    assert!(clock.journal().borrow().events.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_selected_instruments_publish_and_require_cache_entries() {
+        let btc = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let eth = InstrumentId::from("ETH-USD-PERP.HYPERLIQUID");
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        register(&cache, btc, 5);
+        let seen = observe(&[btc, eth]);
+        let mut plan = FundingPlan::default();
+        plan.insert(btc, settlement(51000.into())).unwrap();
+        plan.insert(eth, settlement(3100.into())).unwrap();
+        let clock = |ids| {
+            FundingClock::backtest(
+                cache.clone(),
+                btc.venue,
+                ids,
+                T - 1,
+                T + 2,
+                Some(plan.clone()),
+            )
+        };
+        let rate = Decimal::new(1, 3);
+        for cached in [false, true] {
+            if cached {
+                register(&cache, eth, 4);
+            }
+            let only_btc = clock(vec![btc]);
+            only_btc.advance_backtest(T, |_| {}).unwrap();
+            assert!(only_btc.journal().borrow().events.is_empty());
+            assert_eq!(
+                seen.take(),
+                [
+                    (btc, T, "index", 51000.into()),
+                    (btc, T, "mark", 51000.into()),
+                    (btc, T, "rate", rate),
+                ]
+            );
+            if !cached {
+                let err = clock(vec![eth]).advance_backtest(T, |_| {}).unwrap_err();
+                assert!(err.to_string().contains("unknown funding instrument"));
+                assert!(seen.borrow().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn two_selected_instruments_keep_their_own_visibility_and_price_precision() {
+        let btc = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let eth = InstrumentId::from("ETH-USD-PERP.HYPERLIQUID");
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        register(&cache, btc, 5);
+        register(&cache, eth, 4);
+        let seen = observe(&[btc, eth]);
+        let mut plan = FundingPlan::default();
+        let mark = Decimal::new(999990, 2);
+        let rate = Decimal::new(1, 3);
+        plan.insert_with_mark(btc, settlement(51000.into()), Some(mark), T, T + 2)
+            .unwrap();
+        plan.insert_with_visibility(eth, settlement(3100.into()), T + 3, T + 1)
+            .unwrap();
+        let clock =
+            FundingClock::backtest(cache, btc.venue, vec![eth, btc], T - 1, T + 4, Some(plan));
+        for ms in [T - 1, T, T + 1, T + 2, T + 3, T + 3] {
+            clock.advance_backtest(ms, |_| {}).unwrap();
+            assert!(seen.borrow().iter().all(|(_, ts, _, _)| *ts <= ms));
+        }
+        assert_eq!(
+            seen.take(),
+            [
+                (btc, T, "index", 51000.into()),
+                (btc, T, "mark", mark),
+                (eth, T + 1, "rate", rate),
+                (btc, T + 2, "rate", rate),
+                (eth, T + 3, "index", 3100.into()),
+                (eth, T + 3, "mark", 3100.into()),
+            ]
+        );
+        assert!(clock.journal().borrow().events.is_empty());
+    }
+
+    #[test]
+    fn mark_provenance_depends_on_presence_and_is_part_of_duplicate_identity() {
+        let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let mut plan = FundingPlan::default();
+        let price = Decimal::from(51000);
+        let row = Settlement {
+            event_ms: HOUR_MS,
+            hourly_rate: Some(Decimal::ZERO),
+            oracle_price: Some(price),
+            evidence: json!({}),
+        };
+        for mark in [Decimal::ZERO, -price] {
+            assert!(
+                plan.insert_with_mark(id, row.clone(), Some(mark), HOUR_MS, HOUR_MS)
+                    .is_err()
+            );
+        }
+        assert!(plan.is_empty());
+        assert_eq!(plan.mark_price_source(), None);
+        plan.insert_with_mark(id, row.clone(), Some(price), HOUR_MS, HOUR_MS)
+            .unwrap();
+        assert_eq!(plan.mark_price_source(), Some(MarkPriceSource::Independent));
+        assert!(plan.insert(id, row.clone()).is_err());
+        plan.insert(InstrumentId::from("ETH-USD-PERP.HYPERLIQUID"), row)
+            .unwrap();
+        assert_eq!(plan.mark_price_source(), Some(MarkPriceSource::Mixed));
+    }
 
     #[test]
     fn paper_expiry_cannot_be_bypassed_by_advancing_as_a_backtest() {

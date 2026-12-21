@@ -1211,7 +1211,7 @@ fn run_in_memory_window(
             "execution_data": ds.execution_data(ctx.sim_params.trade_execution),
             "bar_source": ctx.market.bar_source, "bar_plan": ds.bar_plan(),
             "funding": FundingMode::Required, "from": decoded.window.from_ms, "to": decoded.window.to_ms,
-            "warmup_ms": ds.warmup_ms, "latency_ms": ctx.latency_ms, "queue_position": ctx.sim_params.queue_position, "clock": "event/visible-ms", "seed": ctx.seed,
+            "warmup_ms": ds.warmup_ms, "latency_ms": ctx.latency_ms, "queue_position": ctx.sim_params.queue_position, "clock": "event/visible-ms",
             "balance": ctx.balance.normalize(), "max_order_notional": ctx.max_order_notional, "max_market_exposure": ctx.max_market_exposure, "bindings": bindings
         }));
     } else {
@@ -1221,6 +1221,15 @@ fn run_in_memory_window(
         &mut metrics.manifest,
         &snapshot.bar_subscriptions,
         ctx.market.bar_source,
+    );
+    crate::backtest_cli::record_simulation_inputs(
+        &mut metrics.manifest,
+        ctx.seed,
+        decoded
+            .source
+            .funding
+            .as_ref()
+            .and_then(FundingPlan::mark_price_source),
     );
     if decoded.source.record_ledger {
         metrics.ledger = Some(snapshot.ledger);

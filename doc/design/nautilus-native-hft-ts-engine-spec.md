@@ -273,6 +273,7 @@ flowchart LR
 1. **共享配置与模块工厂，分别驱动内核**：
    - `crates/velo-venues-core/src/simulation.rs` 定义唯一 `SimExecutionParams` 与共享 `build_simulated_venue_config()` / 模块工厂；
    - **Backtest / Opt**：将共享 `SimulatedVenueConfig` 交给 `BacktestEngine::add_venue`（由其内部构建 `SimulatedExchange`）；
+   - **W1 历史随机种子**。`bt run` 和 `bt opt` 共用同一个 `u64` 种子。省略 `--seed`、显式 `--seed 0` 和 v1 输入清单缺省或指定 `seed: 0` 均使用 0。每次运行及每个寻优窗口都以 `Some(seed)` 初始化 `DefaultFillModel`，以同一数值初始化历史策略的 `Math.random`，输出清单的 `seed` 记录实际值。复放时使用相同的 v1 `--manifest` 配置，并再次传入相同的 `--prob-fill-on-limit`、`--prob-slippage` 等清单外仿真参数。在其他输入、事件顺序和配置固定时，逐笔成交、净值和报告应可重复。
    - **Paper** 使用 [VeloPaperExecClientFactory](../../apps/velod/src/paper_sim.rs)、kernel Cache 与独立虚拟时钟。工厂构造时要求 `latency_insert_ms == 0`，正插入延迟直接报错。当前工厂选择 `InsertDelay::Exchange`。开放正插入延迟前须接入可撤回预占缓冲和到期复核，并切换到 [`InsertDelay::Buffered`](../../crates/velo-venues-core/src/simulation.rs)，防止重复计时或失去故障撤回能力。Backtest 已使用 Buffered。
    - **必须 100% 对齐的配置与驱动项**：`use_message_queue = true`、Maker/Taker 费率（含负 Rebate）、随机种子、`FillModel`、各动作净延迟、`book_type`、`bar_execution`、`trade_execution`、`liquidity_consumption`、`queue_position`（明确后两项与 `trade_execution` 独立，不可互相替代）。
    - **Paper 驱动补齐与调度等价证明**：补齐 Paper 对 `TradeTick`、资金费结算与**无行情时段定时到期唤醒**的驱动（因 `StaticLatencyModel` 仅计算到达时刻，不负责唤醒）；Paper 同刻先排空命令与回报再调用一次 `process_modules` 并正确处理账户调整回报与错误。鉴于原生回测在普通行情步按品种处理到期命令而 Paper 公共 `process` 按全场结算，**必须新增“标的 A 于 `t0` 发单在 `t5` 到期、仅标的 B 在 `t6` 有行情”的跨品种差分用例，证明调度等价后再删除旧 Paper/Backtest 驱动**。
@@ -284,6 +285,10 @@ flowchart LR
 3. **资金费单一入账者（杜绝重复扣账）**：
    - 严格区分**行情通知**（`on_mark_funding` 给策略看）与**资金费账务结算**（修改账户余额），禁用或隔离原生 `FundingRate` 路径自动按 mark/mid 扣账的行为，确保全系统仅由单一模块入账；
    - 延续 [funding.rs](../../crates/velo-venues-core/src/funding.rs) 契约：使用交易所实际结算时点、逐品种官方小时费率与独立结算预言机价（不假设恰好整点、不用 mark 替代预言机价）；按 `(account, venue, period, instrument)` 幂等，同刻全组校验通过后合成单笔账户调整，仅在 `SimulationModule` 的 `acknowledge` 确认成功后记录归因与残差；
+   - **W5 历史价格来源**。Catalog v1 的结算索引无需新列。经哈希校验的结算收据仅在缺少 `mark_price` 键时用 `settlement_oracle_price` 代理标记价。显式值必须是符合 `[0-9]+(\.[0-9]+)?` 的正十进制字符串，须能按合约价格精度无损表示。允许小数尾零，拒绝 `null`、符号、分隔符、空白和指数记法。输出清单的可选 `mark_price_source` 按该窗口已验证的价格收据汇总，独立提供记为 `independent`，全为代理记为 `oracle_fallback`，两者都有记为 `mixed`。来源与是否持仓及两价是否相等无关，无价格证据时省略该字段。
+   - 同一场所共享结算时钟，价格和费率通知仅发给本次回放选中的标的。已选标的缺少缓存定义时明确报错。原生计划和目录输入都须在发布价格对之前确认两价为正、符合标的精度并可精确表示，任一价格不合格时两条价格消息均不发布。
+   - 价格在 `visible_ms` 依次发布 `IndexPriceUpdate(oracle_price)` 与 `MarkPriceUpdate(mark_price 或 oracle_price)`，费率在 `rate_visible_ms` 发布 `FundingRateUpdate`。策略 `on_mark_funding` 一次看到本次完整价格对，同刻可见的对应费率并入该回调，分时可见的更新按各自可见时间回调，禁止提前暴露后续值。
+   - 唯一入账模块在实际结算时点按同刻开平仓前的有符号净持仓计算 `-qty × oracle_price × hourly_rate`，只按 USDC 账务精度量化一次。预热期不结算，同刻策略和订单准入读取结算后的可用余额。价格与费率通知均不触发额外入账。
    - 必测无行情跨小时、重复事件、缺价、错时与尾窗；缺证时禁止宣称全成本或进入 Opt 正式排名；Paper 缺结算源时必须明确阻断或显式标为未结算。
 
 4. **绩效统计与 `Opt` 排名口径**：
