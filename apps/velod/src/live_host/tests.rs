@@ -50,6 +50,7 @@ mod account_burst {
         LateLoss(usize),
         LatePosition,
         Matching,
+        RoundTrip { fee: u32, late: bool, reset: bool },
         DeferredAlerts { if_needed: bool },
         Fill(Gap, FillTiming),
     }
@@ -217,6 +218,20 @@ mod account_burst {
                         if matches!(case, Case::LatePosition) && count == 1 {
                             state["assetPositions"][0]["position"]["szi"] = json!("0.002");
                             state["assetPositions"][0]["position"]["positionValue"] = json!("100");
+                        }
+                        if let Case::RoundTrip { fee, .. } = case {
+                            let day = 86_400_000;
+                            let midnight = (get_atomic_clock_realtime().get_time_ms() / day + 1) * day;
+                            let cash = 101 - 2 * fee;
+                            let value = 50 + equity - cash;
+                            state["time"] = json!(midnight + if equity == cash { 0 } else { 4 });
+                            let p = &mut state["assetPositions"][0]["position"];
+                            p["positionValue"] = json!(value.to_string());
+                            p["unrealizedPnl"] = json!((i64::from(value) - 50).to_string());
+                            for key in ["marginSummary", "crossMarginSummary"] {
+                                state[key]["totalNtlPos"] = json!(value.to_string());
+                                state[key]["totalRawUsd"] = json!(cash.to_string());
+                            }
                         }
                         let msg = json!({"channel":"clearinghouseState","data":{
                             "user":user,"dex":"","clearinghouseState":state}});
@@ -556,6 +571,9 @@ mod account_burst {
                 assert_eq!(risk.status().current_equity, Some(100.into()));
                 assert!(risk.has_positions());
                 assert!(gates.acquire_order_guard(true).is_ok());
+                if let Case::RoundTrip { fee, late, reset } = case {
+                    return round_trip(ctx, exchange, feed, fee, late, reset).await;
+                }
                 if let Case::Fill(gap, timing) = case {
                     return fill_at_snapshot_gap(ctx, exchange, feed, gap, timing, path).await;
                 }
@@ -791,37 +809,54 @@ mod account_burst {
         ts: nautilus_core::UnixNanos,
         fee: u32,
     ) -> OrderEventAny {
+        pending_leg(ctx, ts, fee, OrderSide::Buy, 45_000.)
+    }
+
+    fn pending_leg(
+        ctx: &LiveNodeContext,
+        ts: nautilus_core::UnixNanos,
+        fee: u32,
+        side: OrderSide,
+        price: f64,
+    ) -> OrderEventAny {
         use nautilus_model::{
             enums::{LiquiditySide, OmsType, OrderType},
             events::OrderFilled,
             identifiers::{TradeId, VenueOrderId},
             types::Currency,
         };
-        let mut buy = order(false);
+        let mut leg = order(false);
         let sid = StrategyId::from("BUYER-1");
-        let id = buy.instrument_id;
+        let id = leg.instrument_id;
         let inst = ctx.node.cache.borrow().instrument(&id).unwrap().clone();
         let qty = Quantity::new(0.001, inst.size_precision());
-        buy.strategy_id = Some(sid);
-        buy.price = Price::new(45_000., inst.price_precision());
-        ctx.risk_gate().admit(std::slice::from_ref(&buy)).unwrap();
+        leg.strategy_id = Some(sid);
+        leg.price = Price::new(price, inst.price_precision());
+        leg.side = side;
+        let (venue, trade) = if side == OrderSide::Sell {
+            leg.client_order_id = ClientOrderId::from("BURST-002");
+            ("703", "SELL-703")
+        } else {
+            ("702", "BUY-702")
+        };
+        ctx.risk_gate().admit(std::slice::from_ref(&leg)).unwrap();
         ctx.node
             .exec_engine
             .borrow_mut()
             .register_oms_type(sid, OmsType::Netting);
-        submit_pending_buy(ctx, &inst, sid, buy.client_order_id, qty, buy.price);
+        submit_pending_limit(ctx, &inst, sid, leg.client_order_id, qty, leg.price, side);
         OrderEventAny::Filled(OrderFilled::new(
             ctx.trader_id,
             sid,
             id,
-            buy.client_order_id,
-            VenueOrderId::from("702"),
+            leg.client_order_id,
+            VenueOrderId::from(venue),
             ctx.account_id,
-            TradeId::from("BUY-702"),
-            OrderSide::Buy,
+            TradeId::from(trade),
+            side,
             OrderType::Limit,
             qty,
-            buy.price,
+            leg.price,
             Currency::USDC(),
             LiquiditySide::Maker,
             nautilus_core::UUID4::new(),
@@ -857,7 +892,7 @@ mod account_burst {
 
     // Only the risk timestamp is synthetic. Verify and commit the real
     // loopback account image while the LocalSet is still holding callbacks.
-    fn commit_after_midnight(ctx: &LiveNodeContext, at: u64) {
+    fn commit_after_midnight(ctx: &LiveNodeContext, at: u64, price: &str) {
         use nautilus_model::{data::MarkPriceUpdate, identifiers::ClientId};
         let handle = ctx
             .venue
@@ -876,7 +911,7 @@ mod account_burst {
         handle.check_reconnect_cache(&cache, &image.mass).unwrap();
         gates.check_reconciled_account(&read, &cache).unwrap();
         let time = nautilus_core::UnixNanos::from(at);
-        let mark = MarkPriceUpdate::new(id, Price::from("44000"), time, time);
+        let mark = MarkPriceUpdate::new(id, Price::from(price), time, time);
         let risk = ctx.risk_gate();
         gates
             .commit_reconciled_account(&read, &cache, || {
@@ -891,6 +926,82 @@ mod account_burst {
             })
             .unwrap();
         risk.set_reconcile_blocking(false);
+    }
+
+    // The account can match the original BTC size before either native
+    // execution reaches the subscriber. Its balance already includes both.
+    async fn round_trip(
+        ctx: LiveNodeContext,
+        exchange: Arc<Exchange>,
+        feed: broadcast::Sender<(usize, u32)>,
+        fee: u32,
+        late: bool,
+        reset: bool,
+    ) -> anyhow::Result<()> {
+        const MS: u64 = 1_000_000;
+        const DAY: u64 = 86_400_000 * MS;
+        let t = (get_atomic_clock_realtime().get_time_ns().as_u64() / DAY + 1) * DAY;
+        let risk = ctx.risk_gate();
+        risk.configure(
+            RiskLimitUpdate {
+                max_daily_loss: Some(10.into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        risk.on_mark(order(false).instrument_id, 50_000.into(), t - 40 * MS);
+        let buy = pending_leg(&ctx, (t - 30 * MS).into(), fee, OrderSide::Buy, 50_000.);
+        let sell = pending_leg(&ctx, (t - 10 * MS).into(), fee, OrderSide::Sell, 51_000.);
+        let execute = || {
+            ctx.node.exec_engine.borrow_mut().process(&buy);
+            assert_eq!(risk.reconcile_blocking(), late);
+            ctx.node.exec_engine.borrow_mut().process(&sell);
+        };
+        if !late {
+            execute();
+        }
+        let balance = 101 - 2 * fee;
+        exchange.http_equity.store(balance, Ordering::SeqCst);
+        feed.send((1, balance)).unwrap();
+        until(|| {
+            risk.status().current_equity == Some(balance.into())
+                && risk.status().day_start_equity
+                    == Some(if late { 100.into() } else { balance.into() })
+        })
+        .await;
+        ctx.require_current_account().unwrap();
+        if reset {
+            risk.reset_drawdown_watermarks().unwrap();
+        }
+        if late {
+            execute();
+        }
+        for ms in [2, 3] {
+            risk.set_reconcile_blocking(true);
+            commit_after_midnight(&ctx, t + ms * MS, "50000");
+            ctx.require_current_account().unwrap();
+            let status = risk.status();
+            assert_eq!(status.current_equity, Some(balance.into()));
+            assert_eq!(status.day_start_equity, Some(balance.into()));
+            assert!(!status.paused);
+        }
+        let next = if fee == 1 { 89 } else { 92 };
+        feed.send((1, next)).unwrap();
+        until(|| risk.status().current_equity == Some(next.into())).await;
+        assert_eq!(risk.status().paused, fee == 1);
+        check_openings(&ctx, (fee == 1).then_some("risk_breach_halted"));
+        assert_eq!(exchange.buys.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn verified_round_trip_cash_survives_late_execution_and_reset() {
+        for fee in [0, 1] {
+            for (late, reset) in [(false, true), (true, false), (true, true)] {
+                run(Case::RoundTrip { fee, late, reset });
+            }
+        }
     }
 
     async fn fill_at_snapshot_gap(
@@ -1007,7 +1118,7 @@ mod account_burst {
         }
         if overnight {
             ctx.observe_valuation_overflow();
-            commit_after_midnight(&ctx, boundary + 2 * MS);
+            commit_after_midnight(&ctx, boundary + 2 * MS, "44000");
         } else {
             if gap == Gap::Disconnected {
                 gates.mark_connected();
@@ -1025,7 +1136,7 @@ mod account_burst {
             if repeat {
                 if overnight {
                     risk.set_reconcile_blocking(true);
-                    commit_after_midnight(&ctx, boundary + 3 * MS);
+                    commit_after_midnight(&ctx, boundary + 3 * MS, "44000");
                 } else {
                     // Revoke again and let the replay wake the watcher. This
                     // time the verified account already contains the trade.
@@ -1715,23 +1826,25 @@ fn submit_pending_fixture(
     strategy_id: StrategyId,
     cid: ClientOrderId,
 ) {
-    submit_pending_buy(
+    submit_pending_limit(
         ctx,
         inst,
         strategy_id,
         cid,
         Quantity::from("0.01"),
         Price::from("50000.0"),
+        OrderSide::Buy,
     );
 }
 
-fn submit_pending_buy(
+fn submit_pending_limit(
     ctx: &LiveNodeContext,
     inst: &InstrumentAny,
     strategy_id: StrategyId,
     cid: ClientOrderId,
     quantity: Quantity,
     price: Price,
+    side: OrderSide,
 ) {
     use nautilus_model::events::{OrderEventAny, OrderSubmitted};
     let existing = OrderAny::Limit(LimitOrder::new(
@@ -1739,7 +1852,7 @@ fn submit_pending_buy(
         strategy_id,
         inst.id(),
         cid,
-        OrderSide::Buy,
+        side,
         quantity,
         price,
         TimeInForce::Gtc,

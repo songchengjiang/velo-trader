@@ -70,10 +70,27 @@ pub(super) struct DayClose {
     pub(super) start: Option<Decimal>,
     // Today's watermarks can be reset independently of yesterday's result.
     pub(super) end: Decimal,
+    pub(super) reset: Option<ResetBasis>,
     pub(super) account_sample_ms: u64,
     pub(super) prices: HashMap<InstrumentId, Decimal>,
     pub(super) max_daily_loss: Option<Decimal>,
     pub(super) strategies: HashMap<String, StrategyClose>,
+}
+
+// A matched report can already include the cash of two late executions
+// whose signed sizes cancel. Keep the reset's cash component independent of
+// subsequent price moves until a fresh image confirms the whole change.
+pub(super) struct ResetBasis {
+    pub(super) account_ms: u64,
+    pub(super) cash: Decimal,
+    pub(super) pending: HashMap<InstrumentId, LateExecutions>,
+}
+
+#[derive(Default)]
+pub(super) struct LateExecutions {
+    pub(super) quantity: Decimal,
+    pub(super) cash: Decimal,
+    pub(super) pnl: Decimal,
 }
 
 pub(super) struct StrategyClose {
@@ -82,6 +99,14 @@ pub(super) struct StrategyClose {
 }
 
 impl DayClose {
+    pub(super) fn still_breached(&self, sid: &str, day: u64) -> bool {
+        self.day == day
+            && self
+                .strategies
+                .get(sid)
+                .is_some_and(|s| s.max_daily_loss.is_some_and(|max| s.pnl <= -max))
+    }
+
     // A successful clear retires policy, never the basis for a late trade.
     pub(super) fn clear_limits(&mut self, strategy: Option<&str>) {
         if let Some(sid) = strategy {
@@ -309,6 +334,7 @@ impl ExposureView {
                 end: self
                     .recovery_equity
                     .map_or(equity, |pending| pending.latest),
+                reset: None,
                 account_sample_ms: self.account_sample_ms,
                 prices: self.position_mark_px.clone(),
                 // The shared day transition captures the limits together

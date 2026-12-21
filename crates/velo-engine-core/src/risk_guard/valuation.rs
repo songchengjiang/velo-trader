@@ -8,6 +8,9 @@ pub(super) struct FillValuation {
     pub(super) day: u64,
     pub(super) daily_pnl: Decimal,
     pub(super) closing_pnl: Decimal,
+    market: InstrumentId,
+    quantity: Decimal,
+    cash: Decimal,
 }
 
 // A nonzero, exact Cache delta proves the fill was not in the previous
@@ -27,6 +30,74 @@ fn fill_pnl(fill: &OrderFilled, change: Decimal, mark: Decimal) -> Option<Decima
 }
 
 impl ExposureView {
+    // For a linear perpetual, subtracting signed inventory at the marks
+    // of this image removes price changes from the cash comparison.
+    fn cash_at(&self, equity: Decimal, marks: &HashMap<InstrumentId, Decimal>) -> Option<Decimal> {
+        self.net_position_qty
+            .iter()
+            .try_fold(equity, |cash, (id, qty)| {
+                Some(cash - *qty * *marks.get(id)?)
+            })
+    }
+
+    pub(super) fn remember_reset_basis(&mut self) {
+        if let Some(cash) = self
+            .current_equity
+            .and_then(|v| self.cash_at(v, &self.position_mark_px))
+            && let Some(close) = self.prior_close.as_mut()
+            && self.account_sample_ms / 1000 / SECS_PER_DAY > close.day
+        {
+            close.reset = Some(projection::ResetBasis {
+                account_ms: self.account_sample_ms,
+                cash,
+                pending: HashMap::new(),
+            });
+        }
+    }
+
+    fn pending_reset(&self) -> bool {
+        self.prior_close
+            .as_ref()
+            .and_then(|c| c.reset.as_ref())
+            .is_some_and(|b| !b.pending.is_empty())
+    }
+
+    // A single fill cannot establish coverage. Wait for the verified
+    // position image, and never net quantities across instruments.
+    fn settle_reset(&mut self, cash: Decimal) -> Option<Decimal> {
+        let basis = self.prior_close.as_mut()?.reset.as_mut()?;
+        let mut missing = Decimal::ZERO;
+        let mut expected = basis.cash;
+        let mut flat_cash = Decimal::ZERO;
+        let mut flat_pnl = Decimal::ZERO;
+        for fills in basis.pending.values() {
+            if fills.quantity.is_zero() {
+                flat_cash += fills.cash;
+                flat_pnl += fills.pnl;
+            } else {
+                // A signed size change was absent from the matched reset.
+                expected += fills.cash;
+                missing += fills.pnl;
+            }
+        }
+        if cash != expected {
+            if cash != expected + flat_cash {
+                return None;
+            }
+            missing += flat_pnl;
+        }
+        basis.cash = cash;
+        basis.pending.clear();
+        Some(missing)
+    }
+
+    fn adjust_start(&mut self, pnl: Decimal) {
+        if let Some(start) = &mut self.day_start_equity {
+            *start += pnl;
+            self.peak_equity = Some(self.peak_equity.unwrap_or(*start).max(*start));
+        }
+    }
+
     pub(super) fn value_fill(
         &mut self,
         cache: &Cache,
@@ -74,12 +145,18 @@ impl ExposureView {
                 day: today,
                 daily_pnl: overnight,
                 closing_pnl,
+                market: fill.instrument_id,
+                quantity: change,
+                cash: closing_pnl - change * basis,
             });
         }
         Some(FillValuation {
             day,
             daily_pnl: total,
             closing_pnl: Decimal::ZERO,
+            market: fill.instrument_id,
+            quantity: change,
+            cash: total - change * mark,
         })
     }
 }
@@ -191,27 +268,47 @@ impl VeloRiskGuard {
 
     // Amend only the last observed close. A later account report can
     // supersede the cash projection without covering this earlier basis.
-    pub(super) fn amend_close(&self, inner: &mut GateInner, ts: u64, pnl: Decimal) -> bool {
+    fn amend_close(&self, inner: &mut GateInner, ts: u64, value: FillValuation) -> bool {
         let view = &mut inner.ledger;
         let Some(close) = view.prior_close.as_mut() else {
             return false;
         };
-        let Some(start) = &mut view.day_start_equity else {
-            return false;
-        };
-        if pnl.is_zero() || ts < close.account_sample_ms {
+        if view.day_start_equity.is_none() || ts < close.account_sample_ms {
             return false;
         }
-        // Apply the same proven cash adjustment to both bases without
-        // importing today's pre-reset price movement into yesterday.
+        // Keep both legs, even one with zero marked PnL. Executions after
+        // the reset image change the cash expected at the next verification.
+        let deferred = if let Some(reset) = &mut close.reset {
+            if ts >= reset.account_ms {
+                reset.cash += value.cash;
+                false
+            } else if ts / 1000 / SECS_PER_DAY == close.day {
+                let pending = reset.pending.entry(value.market).or_default();
+                pending.quantity += value.quantity;
+                pending.cash += value.cash;
+                pending.pnl += value.closing_pnl;
+                inner.awaiting_equity = true;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let pnl = value.closing_pnl;
+        if pnl.is_zero() {
+            return false;
+        }
         close.end += pnl;
-        *start += pnl;
-        view.peak_equity = Some(view.peak_equity.unwrap_or(*start).max(*start));
         let loss = close.start.map(|previous| previous - close.end);
-        let halted = if let (Some(loss), Some(limit)) = (loss, close.max_daily_loss)
+        let day = close.day;
+        let limit = close.max_daily_loss;
+        if !deferred {
+            view.adjust_start(pnl);
+        }
+        let halted = if let (Some(loss), Some(limit)) = (loss, limit)
             && loss >= limit
         {
-            let day = close.day;
             self.latch_account_loss(
                 inner,
                 Some(day),
@@ -252,7 +349,7 @@ impl VeloRiskGuard {
         ts: u64,
         value: FillValuation,
     ) -> bool {
-        let prior_halt = self.amend_close(inner, ts, value.closing_pnl);
+        let prior_halt = self.amend_close(inner, ts, value);
         if ts < inner.ledger.account_sample_ms || inner.ledger.current_equity.is_none() {
             return prior_halt;
         }
@@ -290,7 +387,7 @@ impl VeloRiskGuard {
         if inner.recovering() {
             return false;
         }
-        let prior_halt = self.amend_close(inner, ts, value.closing_pnl);
+        let prior_halt = self.amend_close(inner, ts, value);
         let view = &mut inner.ledger;
         let market_ts = view.market_fill_ms.entry(fill.instrument_id).or_default();
         *market_ts = (*market_ts).max(ts);
@@ -319,12 +416,37 @@ impl VeloRiskGuard {
     }
 
     pub fn on_equity_update(&self, equity: Decimal) {
-        self.apply_valuation_step(
-            &mut self.inner.lock().unwrap(),
-            utc_day_index(),
-            Some(equity),
-            |_| {},
-        );
+        let mut inner = self.inner.lock().unwrap();
+        if !inner.ledger.pending_reset() {
+            self.apply_valuation_step(&mut inner, utc_day_index(), Some(equity), |_| {});
+        }
+    }
+
+    fn verify_reset(
+        &self,
+        inner: &mut GateInner,
+        equity: Decimal,
+        event_ms: u64,
+        marks: Option<&HashMap<InstrumentId, Decimal>>,
+    ) -> bool {
+        let view = &mut inner.ledger;
+        if !view.pending_reset() {
+            return true;
+        }
+        let cash = view.cash_at(equity, marks.unwrap_or(&view.position_mark_px));
+        if let Some(missing) = cash.and_then(|cash| view.settle_reset(cash)) {
+            if !missing.is_zero() {
+                view.adjust_start(missing);
+                self.checkpoint_changed(inner);
+            }
+            return true;
+        }
+        // Keep the recovery veto until a fresh matched account confirms
+        // the pending cash. Do not publish or later accept an older image.
+        view.record_sample_time(event_ms);
+        inner.awaiting_equity = true;
+        inner.close_opening_gates();
+        false
     }
 
     /// The adapter has verified these quantities against Cache. A later
@@ -340,7 +462,9 @@ impl VeloRiskGuard {
         let event_ms = event_ns / 1_000_000;
         let day = event_ms / 1000 / SECS_PER_DAY;
         let view = &inner.ledger;
-        if inner.recovering()
+        if inner.reconcile_blocking
+            || inner.shutting_down
+            || (inner.awaiting_equity && !view.pending_reset())
             || event_ms < view.account_sample_ms.max(view.last_fill_ms)
             || view.day_utc_index.is_some_and(|d| d > day)
         {
@@ -370,6 +494,9 @@ impl VeloRiskGuard {
                 .current_equity
                 .is_some_and(|current| adjusted >= current)
         {
+            return false;
+        }
+        if !self.verify_reset(&mut inner, equity, event_ms, Some(marks)) {
             return false;
         }
         self.apply_valuation_step(&mut inner, day, Some(adjusted), |inner| {
@@ -403,6 +530,9 @@ impl VeloRiskGuard {
         equity: Decimal,
         event_ms: u64,
     ) {
+        if !self.verify_reset(inner, equity, event_ms, None) {
+            return;
+        }
         self.apply_valuation_step(
             inner,
             event_ms / 1000 / SECS_PER_DAY,

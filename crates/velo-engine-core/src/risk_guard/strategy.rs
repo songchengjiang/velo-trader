@@ -19,6 +19,16 @@ fn breached_rejections(count: u32, limit: &StrategyRiskLimit) -> Option<u32> {
     limit.max_consecutive_rejections.filter(|max| count >= *max)
 }
 
+impl ExposureView {
+    pub(super) fn continuing_loss(&self, sid: &str) -> bool {
+        self.strategy_loss_days.get(sid).is_some_and(|&day| {
+            self.prior_close
+                .as_ref()
+                .is_some_and(|close| close.still_breached(sid, day))
+        })
+    }
+}
+
 impl GateInner {
     pub(super) fn strategy_counter(&mut self, strategy: Option<&str>) -> &Arc<AtomicU64> {
         match strategy {
@@ -61,6 +71,9 @@ impl GateInner {
 
     pub(super) fn strategy_paused(&self, sid: &str) -> bool {
         self.config.per_strategy.get(sid).is_some_and(|s| s.paused)
+            // A committed Clear or Resume can have removed the configured
+            // circuit while its receipt still owes the previous day's veto.
+            || self.ledger.strategy_loss_days.contains_key(sid)
             || self
                 .strategy_state
                 .get(sid)
@@ -190,10 +203,12 @@ impl VeloRiskGuard {
                 || (state.breach.is_some()
                     && previous.is_some_and(|old| !old.per_strategy.contains_key(sid)))
         });
-        inner
-            .ledger
-            .strategy_loss_days
-            .retain(|sid, _| inner.strategy_state.contains_key(sid));
+        let close = inner.ledger.prior_close.as_ref();
+        inner.ledger.strategy_loss_days.retain(|sid, day| {
+            inner.strategy_state.contains_key(sid)
+                || previous.is_some_and(|old| !old.per_strategy.contains_key(sid))
+                || close.is_some_and(|c| c.still_breached(sid, *day))
+        });
         let mut halted = Vec::new();
         let unlimited = StrategyRiskLimit::default();
         for (sid, limit) in &inner.config.per_strategy {
@@ -210,7 +225,9 @@ impl VeloRiskGuard {
                 state.day_utc_index = state.day_utc_index.or(inner.ledger.day_utc_index);
             }
             if resume == Some(sid.as_str()) {
-                inner.ledger.strategy_loss_days.remove(sid);
+                if !inner.ledger.continuing_loss(sid) {
+                    inner.ledger.strategy_loss_days.remove(sid);
+                }
                 state.breach = None;
                 state.consecutive_rejections = 0;
             }

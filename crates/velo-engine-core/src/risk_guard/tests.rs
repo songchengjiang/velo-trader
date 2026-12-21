@@ -3733,19 +3733,22 @@ mod close_limits {
     }
 
     #[cfg(debug_assertions)]
-    #[test]
-    fn a_retried_clear_releases_only_the_acknowledged_strategy_in_the_gap() {
-        #[derive(Debug, Default)]
-        struct Opening(AtomicBool);
-        impl OpeningGate for Opening {
-            fn close(&self) {}
-            fn open(&self) {}
-            fn set_strategy_paused(&self, sid: &str, paused: bool) {
-                if sid == SID {
-                    self.0.store(paused, Ordering::SeqCst);
-                }
+    #[derive(Debug, Default)]
+    struct Opening(AtomicBool);
+    #[cfg(debug_assertions)]
+    impl OpeningGate for Opening {
+        fn close(&self) {}
+        fn open(&self) {}
+        fn set_strategy_paused(&self, sid: &str, paused: bool) {
+            if sid == SID {
+                self.0.store(paused, Ordering::SeqCst);
             }
         }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_retried_clear_releases_only_the_acknowledged_strategy_in_the_gap() {
         for scope in [Some(SID), None] {
             let mut s = Session::new(None, Some(10));
             let opening = Arc::new(Opening::default());
@@ -3840,6 +3843,166 @@ mod close_limits {
         let old = &inner.ledger.prior_close.as_ref().unwrap().strategies[SID];
         assert_eq!(old.pnl, Decimal::from(-11));
         assert_eq!(old.max_daily_loss, None);
+    }
+
+    #[test]
+    fn reset_counts_only_missing_cash_after_a_late_round_trip() {
+        for covered in [true, false] {
+            for cached in [false, true] {
+                for fee in [0, 1, 2] {
+                    let mut s = Session::new(Some(10), None);
+                    let buy = s.order("BUY", SID);
+                    let sell = prop(
+                        "SELL",
+                        ETH,
+                        Some(SID),
+                        OrderSide::Sell,
+                        "101.00",
+                        "1.0000",
+                        false,
+                    );
+                    s.gate.admit(std::slice::from_ref(&sell)).unwrap();
+                    s.mark(92, DAY_NS - 2 * MS);
+                    let balance = 993 - 2 * fee;
+                    let initial = if covered { balance } else { 992 };
+                    s.verify_at(DAY_NS, initial, 92);
+                    for _ in 0..2 {
+                        let status = s.gate.reset_drawdown_watermarks().unwrap();
+                        assert_eq!(status.peak_equity, Some(initial.into()));
+                    }
+                    let a = s.fill(&buy, fee, cached);
+                    assert!(s.gate.status().recovering);
+                    let b = s.execute(&sell, fee, true, Some(&a));
+                    // A new BTC mark must not look like cash from the ETH legs.
+                    for ms in [1, 2] {
+                        s.verify_at(DAY_NS + ms * MS, balance - 1, 91);
+                        assert!(!s.gate.on_live_fill(&s.cache, &b));
+                        let status = s.gate.status();
+                        assert!(!status.recovering);
+                        assert_eq!(status.day_start_equity, Some(balance.into()));
+                        assert_eq!(status.current_equity, Some((balance - 1).into()));
+                        assert_eq!(status.peak_equity, Some(initial.max(balance).into()));
+                        assert_eq!(status.paused, fee == 2);
+                        let inner = s.gate.inner.lock().unwrap();
+                        assert_eq!(
+                            inner.ledger.prior_close.as_ref().unwrap().end,
+                            Decimal::from(balance)
+                        );
+                    }
+                    let loss = if fee == 1 { 10 } else { 9 };
+                    s.mark(92 - loss, DAY_NS + 3 * MS);
+                    assert_eq!(
+                        opening_for(&s.gate, BTC, OTHER).as_deref(),
+                        (fee != 0).then_some("risk_breach_halted")
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn conflicting_cash_after_reset_needs_a_matching_account() {
+        let mut s = Session::new(Some(11), None);
+        let a = s.order("BUY", SID);
+        let b = prop(
+            "SELL",
+            ETH,
+            Some(SID),
+            OrderSide::Sell,
+            "101.00",
+            "1.0000",
+            false,
+        );
+        s.gate.admit(std::slice::from_ref(&b)).unwrap();
+        s.verify(DAY_NS, 990);
+        s.gate.reset_drawdown_watermarks().unwrap();
+        let first = s.fill(&a, 1, false);
+        s.execute(&b, 1, true, Some(&first));
+        s.verify(DAY_NS + MS, 988);
+        assert_eq!(
+            opening_for(&s.gate, BTC, OTHER).as_deref(),
+            Some("recovery_in_progress")
+        );
+        assert!(s.gate.status().recovering);
+        let marks = HashMap::from([(s.btc.instrument_id, 91.into())]);
+        s.gate.on_equity_update(990.into());
+        assert!(!s.gate.on_account_valuation(990.into(), DAY_NS, &marks));
+        assert!(s.gate.status().recovering);
+        assert!(
+            s.gate
+                .on_account_valuation(990.into(), DAY_NS + 2 * MS, &marks)
+        );
+        s.verify(DAY_NS + 3 * MS, 990);
+        s.check(990, false, false);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn only_a_confirmed_receipt_releases_a_continuing_previous_loss() {
+        for scope in [Some(SID), None] {
+            for reconfigure in [false, true] {
+                for resume in [false, true] {
+                    let mut s = Session::new(None, Some(10));
+                    let opening = Arc::new(Opening::default());
+                    s.gate.register_opening_gate(opening.clone());
+                    let a = s.order("A", SID);
+                    let b = s.order("B", SID);
+                    s.mark(91, DAY_NS);
+                    supersede_clear(&s.gate, scope, 2);
+                    let queued = s.order("UNSENT", SID);
+                    let sibling = s.order("SIBLING", OTHER);
+                    let exit = prop(
+                        "EXIT",
+                        BTC,
+                        Some(SID),
+                        OrderSide::Sell,
+                        "110.00",
+                        "1.0000",
+                        true,
+                    );
+                    s.gate.admit(std::slice::from_ref(&exit)).unwrap();
+                    let epoch = s.gate.dispatch_epoch();
+                    let first = s.fill(&a, 1, false);
+                    if reconfigure {
+                        edit(&s.gate, Some(SID), 19);
+                    }
+                    let acknowledge = |gate: &VeloRiskGuard| {
+                        if resume {
+                            gate.set_strategy_paused(SID, false)
+                        } else {
+                            gate.clear_at(scope, gate.resume_epoch_for(scope).unwrap())
+                        }
+                    };
+                    assert_eq!(
+                        acknowledge(&s.gate).unwrap_err().code,
+                        "risk_committed_superseded"
+                    );
+                    assert_eq!(s.gate.config().per_strategy.contains_key(SID), resume);
+                    assert!(opening.0.load(Ordering::SeqCst));
+                    assert!(!s.gate.can_dispatch(&queued.client_order_id, epoch));
+                    assert!(s.gate.can_dispatch(&sibling.client_order_id, epoch));
+                    assert!(s.gate.can_dispatch(&exit.client_order_id, epoch));
+                    for equity in [990, 989] {
+                        if equity == 989 {
+                            s.execute(&b, 1, true, Some(&first));
+                        }
+                        s.verify(DAY_NS + (991 - equity) as u64 * MS, equity);
+                        assert!(opening.0.load(Ordering::SeqCst));
+                        assert_eq!(opening_result(&s.gate).as_deref(), Some("strategy_halted"));
+                        assert_eq!(opening_for(&s.gate, BTC, OTHER), None);
+                        let inner = s.gate.inner.lock().unwrap();
+                        let close = &inner.ledger.prior_close.as_ref().unwrap().strategies[SID];
+                        assert_eq!(close.pnl, Decimal::from(equity - 1000));
+                        assert_eq!(close.max_daily_loss, Some(10.into()));
+                    }
+                    let status = acknowledge(&s.gate).unwrap();
+                    assert!(!status.per_strategy.get(SID).is_some_and(|st| st.paused));
+                    assert!(!opening.0.load(Ordering::SeqCst));
+                    assert!(!s.gate.can_dispatch(&queued.client_order_id, epoch));
+                    s.check(989, false, false);
+                }
+            }
+        }
     }
 
     #[test]

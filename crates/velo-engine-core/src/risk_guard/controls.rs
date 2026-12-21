@@ -822,7 +822,10 @@ impl VeloRiskGuard {
             // Removed limits also release the run, but cannot resurrect leases
             // issued before the pause.
             for sid in inner.config.per_strategy.keys() {
-                if !candidate.per_strategy.contains_key(sid) && inner.strategy_paused(sid) {
+                if !candidate.per_strategy.contains_key(sid)
+                    && inner.strategy_paused(sid)
+                    && !inner.ledger.continuing_loss(sid)
+                {
                     for gate in &inner.opening_gates {
                         gate.set_strategy_paused(sid, false);
                     }
@@ -840,11 +843,7 @@ impl VeloRiskGuard {
                 .and_then(|close| match change {
                     ConfigChange::ClearStrategy(..) | ConfigChange::ClearAll(_) => Some(close.day),
                     ConfigChange::Resume(sid, _)
-                        if inner
-                            .strategy_state
-                            .get(sid)
-                            .is_some_and(|s| s.breach.is_some())
-                            && inner.ledger.strategy_loss_days.get(sid) == Some(&close.day) =>
+                        if inner.ledger.strategy_loss_days.get(sid) == Some(&close.day) =>
                     {
                         Some(close.day)
                     }
@@ -907,7 +906,16 @@ impl VeloRiskGuard {
             {
                 close.clear_limits(strategy);
             }
-            if resume_strategy.is_none() {
+            if let Some(sid) = resume_strategy {
+                if retire_day.is_some()
+                    && inner.ledger.strategy_loss_days.get(sid) == retire_day.as_ref()
+                {
+                    inner.ledger.strategy_loss_days.remove(sid);
+                    inner.sync_strategy_gate(sid);
+                    self.publish_change();
+                    return Ok(build_status(&inner, self.audit.as_deref()));
+                }
+            } else {
                 inner.clear_unconfigured_losses(strategy);
             }
         } else {
@@ -1108,6 +1116,7 @@ impl VeloRiskGuard {
             ));
         }
         let ledger = &mut inner.ledger;
+        ledger.remember_reset_basis();
         ledger.day_start_equity = ledger.current_equity;
         ledger.peak_equity = ledger.current_equity;
         self.publish_change();
