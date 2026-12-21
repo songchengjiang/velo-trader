@@ -61,6 +61,9 @@ pub(super) struct TwapBook {
     // through recovery, even when the first venue ID arrives via history.
     pending: Option<PendingTwap>,
     live: HashMap<u64, TwapHold>,
+    // This session's unknown submissions claimed after an emergency sweep.
+    // A cancel receipt cannot retire them. Only a committed terminal can.
+    recovery_cancels: HashSet<u64>,
     // A terminal observation alone cannot retire a reservation.
     terminal: HashSet<u64>,
     // Keep provenance after a hold is retired. Later local submissions
@@ -289,6 +292,7 @@ enum HoldSource {
     Restored,
 }
 
+#[derive(Clone)]
 struct TwapHold {
     order: ProposedRiskOrder,
     coin: String,
@@ -331,6 +335,25 @@ impl TwapHold {
                 .is_none_or(|prev| prev.started_at_ms == row.started_at_ms)
     }
 
+    fn recovery_audit(&self, id: u64, action: &str) -> AuditRecord {
+        AuditRecord::now(AuditEvent::NativeTwap {
+            action: action.into(),
+            attempt_id: Some(self.order.client_order_id.to_string()),
+            twap_id: Some(id),
+            instrument_id: self.order.instrument_id.to_string(),
+            side: if self.order.side == OrderSide::Buy {
+                Side::Buy
+            } else {
+                Side::Sell
+            }
+            .to_string(),
+            qty: self.order.quantity.to_string(),
+            minutes: self.minutes,
+            randomize: self.randomize,
+            reduce_only: self.order.reduce_only,
+        })
+    }
+
     fn matches_snapshot(&self, row: &VenueTwap) -> bool {
         self.matches_as_of(row, row.updated_at_ms)
     }
@@ -356,7 +379,12 @@ struct PendingTwap {
 
 impl PendingTwap {
     fn remember_conflict(&mut self, id: u64) {
-        if self.unknown_ms.is_none() && id != 0 && !self.before.contains(&id) {
+        // An external identity conflict can clear on a matching reread.
+        // Keep disputes about a candidate even after the ACK timed out.
+        if (self.unknown_ms.is_none() || self.candidates.contains(&id))
+            && id != 0
+            && !self.before.contains(&id)
+        {
             self.pre_ack_conflicts.insert(id);
         }
     }
@@ -604,7 +632,9 @@ impl TwapBook {
     }
 
     pub(super) fn unconfirmed_count(&self) -> u32 {
-        self.pending.is_some().into()
+        u32::try_from(self.recovery_cancels.len())
+            .unwrap_or(u32::MAX)
+            .saturating_add(self.pending.is_some().into())
     }
 
     fn mark_for_cancel(&mut self, scope: Option<InstrumentId>) -> bool {
@@ -626,6 +656,7 @@ impl TwapBook {
         let mut candidates = history.iter().filter(|row| {
             !self.possibly_evicted(row.twap_id)
                 && pending.candidate(row, until)
+                && !(pending.cancel_on_ack && pending.pre_ack_conflicts.contains(&row.twap_id))
                 && pending.candidates.iter().all(|&id| id == row.twap_id)
                 && !self.live.contains_key(&row.twap_id)
                 && !self.terminal.contains(&row.twap_id)

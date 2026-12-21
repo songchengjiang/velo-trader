@@ -293,7 +293,7 @@ impl LiveNodeContext {
     }
 
     pub(crate) fn twap_in_flight(&self) -> bool {
-        self.execution.twaps.borrow().pending.is_some()
+        self.execution.twaps.borrow().unconfirmed_count() != 0
     }
 
     pub(crate) fn cancel_pending_twap(&self, scope: Option<InstrumentId>) -> bool {
@@ -765,6 +765,68 @@ impl LiveNodeContext {
             randomize: args.randomize,
             reduce_only: args.reduce_only,
         }))
+    }
+
+    // The sweep may already have halted before recovery sees this ID. Cross
+    // the commit barrier and recheck ownership and evidence at dispatch, but
+    // never hold the account permit, cache or book across the venue request.
+    pub(super) async fn cancel_recovered_twap(
+        &self,
+        id: u64,
+        pending: &PendingTwap,
+    ) -> &'static str {
+        let instrument = {
+            let _guard = self.execution.reconcile_lock.lock().await;
+            let book = self.execution.twaps.borrow();
+            if !book.recovery_cancels.contains(&id) {
+                return "recovery_cancel_retired";
+            }
+            let (Some(hold), Some(until)) = (book.live.get(&id), pending.unknown_ms) else {
+                return "recovery_cancel_withheld";
+            };
+            // Another reader may have discovered a second candidate since
+            // the commit. A later omission cannot make that evidence unique.
+            if hold.source != HoldSource::Local
+                || hold.order.client_order_id != pending.hold.order.client_order_id
+                || book
+                    .progress
+                    .iter()
+                    .any(|(&other, plan)| other != id && pending.candidate(&plan.highest, until))
+                || book.invalid_window.is_some()
+                || !book.conflicts.is_empty()
+                || !book.progress.get(&id).is_some_and(|plan| {
+                    !plan.contradictory && plan.highest.is_active() && hold.matches(&plan.highest)
+                })
+            {
+                return "recovery_cancel_withheld";
+            }
+            self.node
+                .cache
+                .borrow()
+                .instrument(&hold.order.instrument_id)
+                .filter(|inst| inst.raw_symbol().as_str() == hold.coin)
+                .cloned()
+        };
+        let (Some(inst), Some(adapter)) = (instrument, &self.venue.adapter) else {
+            return "recovery_cancel_unavailable";
+        };
+        let result = tokio::time::timeout(
+            crate::live_host::VENUE_QUERY_TIMEOUT,
+            adapter.cancel_twap(&inst, id),
+        )
+        .await;
+        // Late ACKs cannot recreate a retired hold or certify a cancellation.
+        if self.execution.twaps.borrow().recovery_cancels.contains(&id)
+            && !self.is_nuke_in_progress()
+        {
+            self.request_twap_sync();
+        }
+        match result {
+            Ok(Ok(())) => "recovery_cancel_acknowledged",
+            Ok(Err(VenueError::OutcomeUnknown { .. })) => "recovery_cancel_unconfirmed",
+            Ok(Err(_)) => "recovery_cancel_failed",
+            Err(_) => "recovery_cancel_timeout",
+        }
     }
 
     async fn cancel_twap(
