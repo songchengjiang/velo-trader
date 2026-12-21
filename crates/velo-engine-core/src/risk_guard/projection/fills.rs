@@ -38,7 +38,7 @@ impl VeloRiskGuard {
         let verify_fill = live && !inner.recovering() && !fill.reconciliation;
         // Reconciliation may project a close before the account advances
         // its UTC day. This can be the last time the old owner is visible.
-        let check_recovery = inner.reconcile_blocking && !inner.strategy_state.is_empty();
+        let check_recovery = inner.reconcile_blocking;
         let mut unverified = Vec::new();
         let view = &mut inner.ledger;
         let mut net = Decimal::ZERO;
@@ -87,19 +87,50 @@ impl VeloRiskGuard {
         }
         let day = fill.ts_event.as_millis() / 1000 / SECS_PER_DAY;
         let incremental = verify_fill && !change.is_zero();
-        // A new-day execution can remove the last holder before the
-        // valuation step advances the day. Capture the old price first.
-        if incremental
-            && view.day_utc_index.is_some_and(|d| day > d)
+        let check_execution = (verify_fill || check_recovery)
+            && !fill.reconciliation
+            && !change.is_zero()
             && matches!(
                 cache.instrument(&id),
                 Some(InstrumentAny::CryptoPerpetual(_))
-            )
+            );
+        // Equal signed quantities do not identify a trade. In particular a
+        // replay during recovery can precede the real owner's callback.
+        if check_execution && !view.confirms_execution(cache, fill, change, &owned, &proof) {
+            for (&sid, qty) in &owned {
+                if view.strategy_pos_qty.get(&(sid, id)) != Some(qty) {
+                    unverified.push(sid);
+                }
+            }
+            if let Some(old) = view.holders.get(&id) {
+                unverified.extend(old.iter().filter(|sid| !owned.contains_key(sid)).copied());
+            }
+            view.defer_change(id, proof);
+            for sid in unverified {
+                if self.unverified_strategy_pnl(&mut inner, sid) {
+                    self.checkpoint_changed(&mut inner);
+                }
+            }
+            return self.require_fill_verification(&mut inner);
+        }
+        // A proven manual execution releases its own order reservation,
+        // but cannot establish the strategy basis of an inherited position.
+        if check_execution
+            && !fill.strategy_id.is_external()
+            && view.unattributed.contains(&id)
+            && !view.strategy_pos_qty.contains_key(&(fill.strategy_id, id))
+            && !owned.contains_key(&fill.strategy_id)
         {
+            unverified.push(fill.strategy_id);
+        }
+        // A new-day execution can remove the last holder before the
+        // valuation step advances the day. Capture the old price first.
+        if check_execution && view.day_utc_index.is_some_and(|d| day > d) {
             view.remember_close_before(day);
         }
         let mut next_day_top = None;
-        let mut px = view.position_mark_px.get(&id).copied();
+        let mut opening_price = fill.last_px.as_decimal();
+        let px = view.position_mark_px.get(&id).copied();
         if incremental
             && let Some(q) = quote
             && q.instrument_id == id
@@ -119,31 +150,16 @@ impl VeloRiskGuard {
                 }
             } else if px.is_none() {
                 view.last_price_ns.insert(id, q.ts_event.as_u64());
-                px = Some(mid);
+                opening_price = mid;
             }
         }
-        let px = px.unwrap_or_else(|| fill.last_px.as_decimal());
-        let split = if view.day_utc_index.is_some_and(|d| day < d) {
-            view.prior_close.as_ref().is_some_and(|(d, _)| day == *d)
-        } else {
-            next_day_top.is_some()
-        };
-        let ambiguous = incremental
-            && split
-            && matches!(
-                cache.instrument(&id),
-                Some(InstrumentAny::CryptoPerpetual(_))
-            )
-            && !view.confirms_execution(cache, fill, change, &owned);
-        if ambiguous {
-            unverified.push(fill.strategy_id);
-        }
+        let px = px.unwrap_or(opening_price);
         view.update_position_qty(id, net, px);
         if let Some(old) = view.holders.remove(&id) {
             for sid in old {
                 // Nautilus can project an inferred fill before we receive
                 // the final image. Do not lose the previous owner silently.
-                if check_recovery || (ambiguous && sid != fill.strategy_id) {
+                if check_recovery {
                     let old_qty = view.strategy_pos_qty[&(sid, id)];
                     let new_qty = owned.get(&sid).copied().unwrap_or_default();
                     if new_qty != old_qty
@@ -179,18 +195,24 @@ impl VeloRiskGuard {
         if net != previous_net {
             inner.liquidation_quantity_changed(id, net);
         }
-        let perpetual = (live || !inner.strategy_state.is_empty())
+        let perpetual = (live || check_recovery || !inner.strategy_state.is_empty())
             && matches!(
                 cache.instrument(&id),
                 Some(InstrumentAny::CryptoPerpetual(_))
             );
-        let value = if perpetual && !ambiguous {
-            inner.ledger.value_fill(fill, change, px)
+        let value = if perpetual {
+            inner
+                .ledger
+                .value_fill(cache, fill, change, px, opening_price)
         } else {
             None
         };
-        let mut halted = if perpetual && ambiguous {
-            self.require_fill_verification(&mut inner)
+        let mut halted = if check_recovery && check_execution {
+            // Current cash is frozen until the verified rebuild. A proven
+            // previous-day change still belongs to the opening watermark.
+            value.is_some_and(|v| {
+                self.amend_close(&mut inner, fill.ts_event.as_millis(), v.closing_pnl)
+            })
         } else {
             live && value.is_some_and(|v| self.revalue_live_fill(&mut inner, fill, change, v))
         };

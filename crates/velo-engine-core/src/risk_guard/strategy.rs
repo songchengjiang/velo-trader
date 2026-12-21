@@ -86,8 +86,13 @@ impl GateInner {
     }
 
     pub(super) fn roll_strategy_day(&mut self, day: u64) {
-        for state in self.strategy_state.values_mut() {
+        for (sid, state) in &mut self.strategy_state {
             if state.day_utc_index.is_none_or(|d| d < day) {
+                if let Some(close) = &mut self.ledger.prior_close
+                    && state.day_utc_index == Some(close.day)
+                {
+                    close.strategy_pnl.insert(sid.clone(), state.daily_pnl);
+                }
                 state.day_utc_index = Some(day);
                 state.daily_pnl = Decimal::ZERO;
             }
@@ -344,9 +349,28 @@ impl VeloRiskGuard {
                 return;
             };
             let limit = &inner.config.per_strategy[sid.as_str()];
+            // A late fee can be the first proof that yesterday's loss
+            // crossed the limit. Keep the latch, never carry the fee into
+            // today's P&L or roll the published day backwards.
+            let mut crossed = false;
+            if !value.closing_pnl.is_zero()
+                && let Some(close) = &mut inner.ledger.prior_close
+                && let Some(previous) = close.strategy_pnl.get_mut(sid.as_str())
+            {
+                let before = *previous;
+                *previous += value.closing_pnl;
+                if let Some(max) = breached_loss(*previous, limit)
+                    && breached_loss(before, limit).is_none()
+                {
+                    self.latch_strategy_breach(sid.as_str(), state, format!(
+                        "Strategy {sid} previous UTC daily PnL {previous} breached loss limit {max}"
+                    ));
+                    crossed = true;
+                }
+            }
             let pnl = self.add_strategy_pnl(state, sid, limit, value.day, value.daily_pnl);
-            if pnl != PnlChange::Unchanged {
-                if pnl == PnlChange::CrossedLimit {
+            if crossed || pnl != PnlChange::Unchanged {
+                if crossed || pnl == PnlChange::CrossedLimit {
                     inner.bump_strategy_halt(sid.as_str());
                     inner.sync_strategy_gate(sid.as_str());
                 }

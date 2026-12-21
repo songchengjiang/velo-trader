@@ -12,9 +12,16 @@ pub use reconcile::OpenOrderSnapshot;
 #[derive(Default)]
 struct OwnerProof {
     prefix: Option<(ClientOrderId, usize, TradeId, bool)>,
+    quantity: Decimal,
+    change: Decimal,
 }
 impl OwnerProof {
     fn verify(&mut self, cache: &Cache, p: &Position) -> bool {
+        // External positions also need a quantity witness. A replay on a
+        // different position can match the aggregate market delta exactly.
+        let qty = p.signed_decimal_qty();
+        self.change = qty - self.quantity;
+        self.quantity = qty;
         let Some(first) = p.events.first() else {
             return false;
         };
@@ -54,6 +61,15 @@ pub fn verified_position_owner(cache: &Cache, p: &Position) -> bool {
     OwnerProof::default().verify(cache, p)
 }
 
+/// The last observed UTC close, kept only for the running session.
+pub(super) struct DayClose {
+    pub(super) day: u64,
+    pub(super) start: Option<Decimal>,
+    pub(super) account_sample_ms: u64,
+    pub(super) prices: HashMap<InstrumentId, Decimal>,
+    pub(super) strategy_pnl: HashMap<String, Decimal>,
+}
+
 /// Rebuildable projection of Cache, plus the session's equity watermarks.
 #[derive(Default)]
 pub(super) struct ExposureView {
@@ -71,7 +87,7 @@ pub(super) struct ExposureView {
     pub(super) position_mark_px: HashMap<InstrumentId, Decimal>,
     // Only the last observed close can be amended by a late execution.
     // Keep its prices separate from the continuously repriced projection.
-    pub(super) prior_close: Option<(u64, HashMap<InstrumentId, Decimal>)>,
+    pub(super) prior_close: Option<DayClose>,
     position_notional: HashMap<InstrumentId, Decimal>,
     total_position_notional: Decimal,
     pub(super) strategy_pos_qty: HashMap<(StrategyId, InstrumentId), Decimal>,
@@ -99,6 +115,7 @@ impl ExposureView {
         fill: &OrderFilled,
         change: Decimal,
         owned: &HashMap<StrategyId, Decimal>,
+        removed: &HashMap<PositionId, OwnerProof>,
     ) -> bool {
         let id = fill.instrument_id;
         let sid = fill.strategy_id;
@@ -107,7 +124,22 @@ impl ExposureView {
             .get(&(sid, id))
             .copied()
             .unwrap_or_default();
-        if !sid.is_external() && owned.get(&sid).copied().unwrap_or_default() - prev != change {
+        // A manual trade can extend a reconciled position whose earlier
+        // fills have no local order. Its ownership stays unknown, but the
+        // native position and trade still prove the execution and leaves.
+        let unowned = self.unattributed.contains(&id)
+            && prev.is_zero()
+            && !owned.contains_key(&sid)
+            && cache.order(&fill.client_order_id).is_some_and(|o| {
+                !o.init_event().reconciliation
+                    && o.account_id() == Some(fill.account_id)
+                    && o.instrument_id() == id
+                    && o.strategy_id() == sid
+            });
+        if !sid.is_external()
+            && !unowned
+            && owned.get(&sid).copied().unwrap_or_default() - prev != change
+        {
             return false;
         }
         let Some(pos) = fill
@@ -118,27 +150,76 @@ impl ExposureView {
         else {
             return false;
         };
-        pos.events.last().is_some_and(|event| {
-            event.trade_id == fill.trade_id
-                && event.client_order_id == fill.client_order_id
-                && event.instrument_id == id
-                && event.account_id == fill.account_id
-                && event.strategy_id == sid
-                && event.order_side == fill.order_side
-                && event.last_qty == fill.last_qty
-                && event.last_px == fill.last_px
-                && event.ts_event == fill.ts_event
-        })
+        let position_change = self
+            .owners
+            .get(&id)
+            .and_then(|positions| positions.get(&pos.id))
+            .map(|proof| proof.change)
+            .or_else(|| removed.get(&pos.id).map(|proof| -proof.quantity));
+        position_change == Some(change)
+            && pos.events.last().is_some_and(|event| {
+                event.trade_id == fill.trade_id
+                    && event.client_order_id == fill.client_order_id
+                    && event.instrument_id == id
+                    && event.account_id == fill.account_id
+                    && event.strategy_id == sid
+                    && event.order_side == fill.order_side
+                    && event.last_qty == fill.last_qty
+                    && event.last_px == fill.last_px
+                    && event.ts_event == fill.ts_event
+            })
+    }
+
+    // The Cache scan has already refreshed ownership proofs. Defer the
+    // quantity change to its own callback or the verified rebuild. Reusing
+    // the verified event prefix is safe, but it cannot advance quantity.
+    fn defer_change(&mut self, id: InstrumentId, mut removed: HashMap<PositionId, OwnerProof>) {
+        if let Some(current) = self.owners.remove(&id) {
+            for (position, mut owner) in current {
+                owner.quantity -= owner.change;
+                if !owner.quantity.is_zero() {
+                    removed.insert(position, owner);
+                }
+            }
+        }
+        if !removed.is_empty() {
+            self.owners.insert(id, removed);
+        }
     }
 
     pub(super) fn remember_close_before(&mut self, day: u64) {
         if let Some(prev) = self.day_utc_index
             && prev < day
             && self.current_equity.is_some()
-            && self.prior_close.as_ref().is_none_or(|(d, _)| *d != prev)
+            && self
+                .prior_close
+                .as_ref()
+                .is_none_or(|close| close.day != prev)
         {
-            self.prior_close = Some((prev, self.position_mark_px.clone()));
+            self.prior_close = Some(DayClose {
+                day: prev,
+                start: self.day_start_equity,
+                account_sample_ms: self.account_sample_ms,
+                prices: self.position_mark_px.clone(),
+                strategy_pnl: HashMap::new(),
+            });
         }
+    }
+
+    pub(super) fn closing_price(
+        &mut self,
+        day: u64,
+        id: InstrumentId,
+        opening_price: Decimal,
+    ) -> Option<Decimal> {
+        let close = self.prior_close.as_mut().filter(|c| c.day == day)?;
+        let basis = *close.prices.entry(id).or_insert(opening_price);
+        // Use the old basis for this close, then retire it. A net of zero
+        // can still have open positions, including external hedge legs.
+        if !self.owners.contains_key(&id) {
+            close.prices.remove(&id);
+        }
+        Some(basis)
     }
 
     pub(super) fn for_simulation(initial_equity: Decimal, day: u64) -> Self {

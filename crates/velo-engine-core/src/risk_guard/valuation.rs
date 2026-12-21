@@ -7,7 +7,7 @@ use super::*;
 pub(super) struct FillValuation {
     pub(super) day: u64,
     pub(super) daily_pnl: Decimal,
-    closing_pnl: Decimal,
+    pub(super) closing_pnl: Decimal,
 }
 
 // A nonzero, exact Cache delta proves the fill was not in the previous
@@ -29,30 +29,49 @@ fn fill_pnl(fill: &OrderFilled, change: Decimal, mark: Decimal) -> Option<Decima
 impl ExposureView {
     pub(super) fn value_fill(
         &mut self,
+        cache: &Cache,
         fill: &OrderFilled,
         change: Decimal,
         mark: Decimal,
+        opening_price: Decimal,
     ) -> Option<FillValuation> {
         let total = fill_pnl(fill, change, mark)?;
         let day = fill.ts_event.as_millis() / 1000 / SECS_PER_DAY;
         if let Some(today) = self.day_utc_index
             && day < today
         {
-            let (closed, prices) = self.prior_close.as_mut()?;
-            if day != *closed || fill.reconciliation {
+            if fill.reconciliation {
                 return None;
             }
             // The old size already participated in each new-day mark. Only
-            // settle the additional signed size, against the SAME close. A
-            // previously flat market starts at its first execution price.
-            let basis = *prices
-                .entry(fill.instrument_id)
-                .or_insert_with(|| fill.last_px.as_decimal());
+            // settle the additional signed size against that same close.
+            // A flat market starts at its accepted execution-day top (or
+            // execution price). The current mark may already be today's.
+            let basis = self.closing_price(day, fill.instrument_id, opening_price)?;
             let overnight = change * (mark - basis);
+            // Behind a matched balance the price delta is proven by the
+            // position. A callback-only fee must not lower the verified
+            // basis unless the same native trade corroborates the fee.
+            let closing_pnl = if fill.ts_event.as_millis() < self.account_sample_ms
+                && fill.commission.is_some()
+                && !fill
+                    .position_id
+                    .as_ref()
+                    .and_then(|id| cache.position(id))
+                    .or_else(|| cache.position_for_order_ref(&fill.client_order_id))
+                    .is_some_and(|p| {
+                        p.events.last().is_some_and(|e| {
+                            e.trade_id == fill.trade_id && e.commission == fill.commission
+                        })
+                    }) {
+                change * (basis - fill.last_px.as_decimal())
+            } else {
+                total - overnight
+            };
             return Some(FillValuation {
                 day: today,
                 daily_pnl: overnight,
-                closing_pnl: total - overnight,
+                closing_pnl,
             });
         }
         Some(FillValuation {
@@ -168,6 +187,43 @@ impl VeloRiskGuard {
         true
     }
 
+    // Amend only the last observed close. A later account report can
+    // supersede the cash projection without covering this earlier basis.
+    pub(super) fn amend_close(&self, inner: &mut GateInner, ts: u64, pnl: Decimal) -> bool {
+        let view = &mut inner.ledger;
+        let Some(close) = view.prior_close.as_ref() else {
+            return false;
+        };
+        let Some(start) = &mut view.day_start_equity else {
+            return false;
+        };
+        if pnl.is_zero() || ts < close.account_sample_ms {
+            return false;
+        }
+        *start += pnl;
+        view.peak_equity = Some(view.peak_equity.unwrap_or(*start).max(*start));
+        let loss = close.start.map(|previous| previous - *start);
+        let halted = if inner.breach.is_none()
+            && let (Some(loss), Some(limit)) = (loss, inner.config.max_daily_loss)
+            && loss >= limit
+        {
+            let err = rerr(
+                "risk_breach_halted",
+                format!("Previous UTC daily loss {loss} breached max_daily_loss {limit}"),
+            );
+            inner.close_opening_gates();
+            inner.invalidate_openings();
+            self.audit_breach(&err, None);
+            inner.breach = Some(err);
+            true
+        } else {
+            false
+        };
+        self.checkpoint_changed(inner);
+        self.publish_change();
+        halted
+    }
+
     // On linear perpetuals a fill changes marked equity by the executed
     // signed quantity times (mark - fill), less the settlement-currency fee.
     // A repeated callback or a snapshot that already includes it is a no-op.
@@ -185,6 +241,7 @@ impl VeloRiskGuard {
         if inner.recovering() {
             return false;
         }
+        let prior_halt = self.amend_close(inner, ts, value.closing_pnl);
         let view = &mut inner.ledger;
         let market_ts = view.market_fill_ms.entry(fill.instrument_id).or_default();
         *market_ts = (*market_ts).max(ts);
@@ -199,8 +256,8 @@ impl VeloRiskGuard {
             // Even a zero-fee opening can have its first overnight move
             // included in the newer balance before the fill callback.
             let overnight = value.day > ts / 1000 / SECS_PER_DAY;
-            if fill.reconciliation || !increases || (!overnight && value.daily_pnl.is_zero()) {
-                return false;
+            if fill.reconciliation || (!overnight && (!increases || value.daily_pnl.is_zero())) {
+                return prior_halt;
             }
             return self.require_fill_verification(inner);
         }
@@ -209,14 +266,7 @@ impl VeloRiskGuard {
             let view = &mut inner.ledger;
             view.last_fill_ms = view.last_fill_ms.max(ts);
             view.last_valuation_ms = view.last_valuation_ms.max(ts);
-            if !value.closing_pnl.is_zero()
-                && let Some(start) = &mut view.day_start_equity
-            {
-                *start += value.closing_pnl;
-                view.peak_equity = Some(view.peak_equity.unwrap_or(*start).max(*start));
-                self.checkpoint_changed(inner);
-            }
-        })
+        }) || prior_halt
     }
 
     pub fn on_equity_update(&self, equity: Decimal) {
