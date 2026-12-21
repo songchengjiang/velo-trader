@@ -79,9 +79,10 @@ impl ExposureView {
         &mut self,
         cash: Decimal,
         publish: bool,
+        config: &PersistedRiskConfig,
     ) -> Option<projection::ResetAdjustment> {
         let basis = self.prior_close.as_mut()?.reset.as_mut()?;
-        let change = basis.adjustment()?;
+        let change = basis.adjustment(config, self.day_start_equity)?;
         if cash != change.cash {
             return None;
         }
@@ -379,6 +380,8 @@ impl VeloRiskGuard {
             &inner.config,
             ts,
             value.closing_pnl + value.daily_pnl,
+            value.market,
+            value.quantity,
         ) && self.latch_account_loss(
             inner,
             (rule == "max_daily_loss").then_some(value.day),
@@ -482,7 +485,8 @@ impl VeloRiskGuard {
             return false;
         }
         view.observe_reset_day(event_ms / 1000 / SECS_PER_DAY);
-        if let Some(change) = cash.and_then(|cash| view.settle_reset(cash, publish)) {
+        if let Some(change) = cash.and_then(|cash| view.settle_reset(cash, publish, &inner.config))
+        {
             if !publish {
                 return true;
             }
@@ -495,6 +499,7 @@ impl VeloRiskGuard {
                 view.adjust_start(change.opening);
                 self.checkpoint_changed(inner);
             }
+            let needs_review = change.path.review;
             let view = &mut inner.ledger;
             if !crossed_midnight
                 && let Some(latest) = view.current_equity
@@ -503,7 +508,7 @@ impl VeloRiskGuard {
                     .get_or_insert_with(|| {
                         projection::RecoveryEquity::new(latest, view.peak_equity)
                     })
-                    .confirm_reset(&inner.config, view.day_start_equity, &change)
+                    .confirm_reset(change)
             {
                 let day = view.day_utc_index.filter(|_| rule == "max_daily_loss");
                 if self.latch_account_loss(inner, day, detail) {
@@ -511,18 +516,22 @@ impl VeloRiskGuard {
                     self.publish_change();
                 }
             }
-            if crossed_midnight {
-                // The verified balance can end recovery, but it cannot prove
-                // a daily split. Close both gates before publishing the image.
-                const REVIEW: &str = "Unverified reset cash crossed a UTC day boundary. Verify equity and explicitly resume trading.";
+            if crossed_midnight || needs_review {
+                // A valid balance ends recovery. It cannot reconstruct a UTC
+                // split or reprice a discarded, varying inventory path.
+                let review = if crossed_midnight {
+                    "Unverified reset cash crossed a UTC day boundary. Verify equity and explicitly resume trading."
+                } else {
+                    "Late position correction exceeded reset history. Verify equity and explicitly resume trading."
+                };
                 if let Some(breach) = &mut inner.breach {
                     // Preserve the existing breach and its acknowledgement scope.
                     breach.message.push(' ');
-                    breach.message.push_str(REVIEW);
+                    breach.message.push_str(review);
                     self.audit_breach(breach, None);
                     inner.invalidate_openings();
                 } else {
-                    self.latch_account_loss(inner, None, REVIEW.to_owned());
+                    self.latch_account_loss(inner, None, review.to_owned());
                 }
                 self.checkpoint_changed(inner);
                 self.publish_change();

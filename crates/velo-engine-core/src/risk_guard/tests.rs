@@ -4599,6 +4599,283 @@ mod close_limits {
         }
     }
 
+    impl Session {
+        fn yesterday_add(&self) -> ProposedRiskOrder {
+            let add = prop(
+                "YESTERDAY",
+                BTC,
+                Some(SID),
+                OrderSide::Buy,
+                "91.00",
+                "1.0000",
+                false,
+            );
+            self.gate.admit(std::slice::from_ref(&add)).unwrap();
+            add
+        }
+
+        fn reset_with_drawdown(&self, initial: i64) {
+            self.verify(DAY_NS, initial);
+            self.gate.reset_drawdown_watermarks().unwrap();
+            self.gate
+                .configure(
+                    RiskLimitUpdate {
+                        max_drawdown_pct: Some(1.into()),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn late_size_reprices_each_mark_and_preserves_the_earlier_peak() {
+        for dip in [90, 91] {
+            let mut s = Session::new(None, None);
+            let add = s.yesterday_add();
+            let bounce = s.pair(OTHER, "106.00");
+            s.reset_with_drawdown(991);
+            s.mark(96, DAY_NS + MS);
+            s.mark(dip, DAY_NS + 2 * MS);
+            s.gate.set_reconcile_blocking(true);
+            s.replay_pair(&bounce, DAY_NS + 3 * MS, 0);
+            s.cached_btc(&add, DAY_NS - MS);
+            let end = 997 + 2 * (dip - 91);
+            s.verify_at(DAY_NS + 5 * MS, end, dip);
+            assert_eq!(s.gate.status().peak_equity, Some(1001.into()));
+            assert_eq!(
+                opening_result(&s.gate).as_deref(),
+                (dip == 90).then_some("risk_breach_halted")
+            );
+            s.mark(87, DAY_NS + 6 * MS);
+            assert_eq!(s.gate.status().current_equity, Some(989.into()));
+            assert_eq!(
+                opening_result(&s.gate).as_deref(),
+                Some("risk_breach_halted")
+            );
+        }
+    }
+
+    #[test]
+    fn a_temporary_flat_keeps_the_last_mark_for_the_missing_lot() {
+        for dip in [94, 95] {
+            for sell_first in [false, true] {
+                let mut s = Session::new(None, None);
+                let add = s.yesterday_add();
+                let sell = prop(
+                    "REDUCE",
+                    BTC,
+                    Some(SID),
+                    OrderSide::Sell,
+                    "93.00",
+                    "1.0000",
+                    true,
+                );
+                s.gate.admit(std::slice::from_ref(&sell)).unwrap();
+                s.reset_with_drawdown(991);
+                for (i, price) in [100, dip, 100].into_iter().enumerate() {
+                    s.mark(price, DAY_NS + (i as u64 + 1) * MS);
+                }
+                s.gate.set_reconcile_blocking(true);
+                if !sell_first {
+                    s.cached_btc(&add, DAY_NS - MS);
+                }
+                s.cached_btc(&sell, DAY_NS + 4 * MS);
+                if sell_first {
+                    s.cached_btc(&add, DAY_NS - MS);
+                }
+                assert_eq!(
+                    s.gate.inner.lock().unwrap().ledger.position_mark_px[&s.btc.instrument_id],
+                    Decimal::from(100)
+                );
+                for i in [5, 6] {
+                    s.verify_at(DAY_NS + i * MS, 1002, 100);
+                    assert_eq!(s.gate.status().peak_equity, Some(1009.into()));
+                    assert_eq!(
+                        opening_result(&s.gate).as_deref(),
+                        (dip == 94).then_some("risk_breach_halted")
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_an_evicted_price_needed_by_a_changed_quantity_requires_review() {
+        // The reset itself counts. Equal samples do not consume another slot.
+        for (moves, size, cash, review) in [
+            (127, true, false, false),
+            (128, true, false, true),
+            (260, false, false, false),
+            (260, false, true, false),
+        ] {
+            let mut s = Session::new(None, None);
+            let add = size.then(|| s.yesterday_add());
+            let fee = cash.then(|| s.pair(SID, "101.00"));
+            s.reset_with_drawdown(991);
+            for i in 1..=moves {
+                let price = 91 + (i % 2) as i64;
+                for j in [0, 1] {
+                    s.mark(price, DAY_NS + (2 * i + j) * MS);
+                }
+            }
+            assert_eq!(opening_result(&s.gate), None);
+            s.gate.set_reconcile_blocking(true);
+            if let Some(add) = add {
+                s.cached_btc(&add, DAY_NS - MS);
+            }
+            if let Some(pair) = fee {
+                s.replay_pair(&pair, DAY_NS - 2 * MS, 1);
+            }
+            assert!(opening_result(&s.gate).is_some());
+            let value = if cash { 990 } else { 991 };
+            for i in [600, 601] {
+                s.verify(DAY_NS + i * MS, value);
+                let st = s.gate.status();
+                assert!(!st.recovering);
+                assert_eq!(st.current_equity, Some(value.into()));
+                assert_eq!(st.day_start_equity, Some(value.into()));
+                assert_eq!(
+                    opening_result(&s.gate).as_deref(),
+                    review.then_some("risk_breach_halted")
+                );
+                if review {
+                    assert!(st.halt_reason.unwrap().contains("reset history"));
+                }
+            }
+            if review {
+                s.gate.set_paused(false, None).unwrap();
+                assert_eq!(opening_result(&s.gate), None);
+                s.mark(84, DAY_NS + 602 * MS);
+                assert_eq!(
+                    opening_result(&s.gate).as_deref(),
+                    Some("risk_breach_halted")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn equal_equity_can_hide_a_loss_on_a_single_market() {
+        let mut s = Session::new(None, None);
+        let hold = s.order("HOLD", OTHER);
+        s.fill(&hold, 0, false);
+        let add = s.yesterday_add();
+        s.verify(DAY_NS, 991);
+        s.gate.reset_drawdown_watermarks().unwrap();
+        edit(&s.gate, None, 6);
+        // ETH offsets the first BTC before the second BTC is known.
+        let marks = HashMap::from([(s.btc.instrument_id, 85.into()), (s.eth.id(), 106.into())]);
+        assert!(s.gate.on_account_valuation(991.into(), DAY_NS + MS, &marks));
+        s.verify(DAY_NS + 2 * MS, 991);
+        assert!(!s.gate.is_paused());
+        s.gate.set_reconcile_blocking(true);
+        s.cached_btc(&add, DAY_NS - MS);
+        s.verify(DAY_NS + 3 * MS, 991);
+        assert_eq!(
+            opening_result(&s.gate).as_deref(),
+            Some("risk_breach_halted")
+        );
+    }
+
+    #[test]
+    fn unrelated_loss_cannot_prove_an_unmatched_overnight_leg() {
+        let mut s = Session::new(None, None);
+        let add = s.yesterday_add();
+        let close = prop(
+            "OLD-EXIT",
+            BTC,
+            Some(SID),
+            OrderSide::Sell,
+            "92.00",
+            "1.0000",
+            true,
+        );
+        s.gate.admit(std::slice::from_ref(&close)).unwrap();
+        let loss = s.pair(OTHER, "101.00");
+        s.verify_at(DAY_NS, 990, 90);
+        s.gate.reset_drawdown_watermarks().unwrap();
+        edit(&s.gate, None, 10);
+        s.gate.set_reconcile_blocking(true);
+        s.cached_btc(&add, DAY_NS - 2 * MS);
+        s.replay_pair(&loss, DAY_NS + MS, 5);
+        assert!(s.gate.status().halt_reason.is_none());
+        assert_eq!(
+            opening_result(&s.gate).as_deref(),
+            Some("recovery_in_progress")
+        );
+        s.cached_btc(&close, DAY_NS - MS);
+        s.verify_at(DAY_NS + 4 * MS, 982, 90);
+        assert_eq!(s.gate.status().day_start_equity, Some(991.into()));
+        assert_eq!(opening_result(&s.gate), None);
+    }
+
+    #[test]
+    fn a_receipt_does_not_retire_a_newly_proven_crossing() {
+        for after in [true, false] {
+            let mut s = Session::new(None, None);
+            let add = s.yesterday_add();
+            s.verify(DAY_NS, 991);
+            s.gate.reset_drawdown_watermarks().unwrap();
+            edit(&s.gate, None, 10);
+            let (first, second) = if after { (81, 86) } else { (86, 81) };
+            for (i, p) in [first, 91, second, 91].into_iter().enumerate() {
+                s.mark(p, DAY_NS + (i as u64 + 1) * MS);
+                if p == 91 && s.gate.is_paused() {
+                    s.gate.set_paused(false, None).unwrap();
+                }
+            }
+            assert_eq!(opening_result(&s.gate), None);
+            s.gate.set_reconcile_blocking(true);
+            s.cached_btc(&add, DAY_NS - MS);
+            s.verify(DAY_NS + 5 * MS, 991);
+            // The old 81 was acknowledged. 86 now proves a different crossing.
+            assert_eq!(
+                opening_result(&s.gate).as_deref(),
+                Some("risk_breach_halted")
+            );
+        }
+    }
+
+    #[test]
+    fn acknowledged_losses_do_not_repeat_on_covered_fees() {
+        for daily in [true, false] {
+            for success in [true, false] {
+                let mut s = Session::new(None, None);
+                let fee = s.pair(SID, "101.00");
+                if daily {
+                    s.verify(DAY_NS, 990);
+                    s.gate.reset_drawdown_watermarks().unwrap();
+                    edit(&s.gate, None, 10);
+                } else {
+                    s.reset_with_drawdown(990);
+                }
+                s.mark(81, DAY_NS + MS);
+                s.mark(91, DAY_NS + 2 * MS);
+                assert!(s.gate.is_paused());
+                let mut pending = s
+                    .gate
+                    .prepare_resume(s.gate.resume_epoch().unwrap())
+                    .unwrap();
+                pending.commit().unwrap();
+                pending.publish().unwrap();
+                assert_eq!(pending.finish_if_ready(success).is_ok(), success);
+                s.replay_pair(&fee, DAY_NS - 2 * MS, 1);
+                for i in [3, 4] {
+                    s.verify(DAY_NS + i * MS, 990);
+                    assert_eq!(s.gate.status().peak_equity, Some(990.into()));
+                    assert_eq!(
+                        opening_result(&s.gate).as_deref(),
+                        (!success).then_some("risk_breach_halted")
+                    );
+                }
+                s.mark(81, DAY_NS + 5 * MS);
+                assert!(s.gate.is_paused());
+            }
+        }
+    }
+
     #[test]
     fn delayed_increment_only_moves_today_by_its_overnight_change() {
         for (px, sold, loss) in [(90, "80.00", 11), (92, "81.00", 10), (91, "80.00", 11)] {

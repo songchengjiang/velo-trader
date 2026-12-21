@@ -980,6 +980,76 @@ mod account_burst {
     }
 
     #[test]
+    fn delayed_lot_rechecks_ordered_marks_before_opening_either_gate() {
+        run_reset_cases(|ctx, exchange, overflow, adverse| {
+            const MS: u64 = 1_000_000;
+            const DAY: u64 = 86_400_000 * MS;
+            let t = (get_atomic_clock_realtime().get_time_ns().as_u64() / DAY + 1) * DAY;
+            let risk = ctx.risk_gate();
+            let id = order(false).instrument_id;
+            risk.on_mark(id, 50_000.into(), t - 60 * MS);
+            let add = pending_leg(ctx, (t - MS).into(), 0, OrderSide::Buy, 50_000.);
+            let sale = pending_leg(ctx, (t + 200 * MS).into(), 0, OrderSide::Sell, 58_000.);
+            let handle = ctx
+                .venue
+                .adapter
+                .as_ref()
+                .unwrap()
+                .execution_handle()
+                .unwrap();
+            let gates = &handle.gates;
+            risk.set_reconcile_blocking(true);
+            commit_after_midnight(ctx, t, "50000");
+            risk.reset_drawdown_watermarks().unwrap();
+            risk.configure(
+                RiskLimitUpdate {
+                    max_drawdown_pct: Some(10.into()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+            if overflow {
+                for i in 1..=130 {
+                    risk.on_mark(id, (50_000 + (i % 2) * 100).into(), t + i * MS);
+                }
+            }
+            let dip = if adverse { 59000 } else { 60000 };
+            for (i, p) in [66000, dip, 66000].into_iter().enumerate() {
+                risk.on_mark(id, p.into(), t + (150 + i as u64) * MS);
+            }
+            risk.set_reconcile_blocking(true);
+            for event in [&sale, &add] {
+                ctx.node.exec_engine.borrow_mut().process(event);
+            }
+            assert!(gates.acquire_order_guard(true).is_err());
+            exchange.http_equity.store(124, Ordering::SeqCst);
+            for step in [201, 202] {
+                let at = t + step * MS;
+                publish_image(ctx, at, "66000", false);
+                risk.confirm_reset_publication(at / MS, at / MS);
+                risk.set_reconcile_blocking(false);
+                risk.sync_to_risk_engine(&ctx.node.risk_engine);
+                let st = risk.status();
+                assert!(!st.recovering);
+                assert_eq!(st.current_equity, Some(124.into()));
+                assert_eq!(st.peak_equity, Some(132.into()));
+                check_openings(ctx, (overflow || adverse).then_some("risk_breach_halted"));
+                assert!(gates.acquire_order_guard(false).is_ok());
+                if overflow {
+                    assert!(st.halt_reason.unwrap().contains("reset history"));
+                }
+                risk.set_reconcile_blocking(true);
+            }
+            risk.set_reconcile_blocking(false);
+            if overflow || adverse {
+                risk.set_paused(false, Some(&ctx.node.risk_engine)).unwrap();
+            }
+            check_openings(ctx, None);
+        });
+    }
+
+    #[test]
     fn reset_receipt_uses_publication_day_even_when_the_request_predates_midnight() {
         run_reset_cases(verify_reset_receipt);
     }

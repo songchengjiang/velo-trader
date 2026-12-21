@@ -397,6 +397,19 @@ impl PreparedResume {
         // Staging can still roll back. Only the final receipt acknowledges
         // the specific daily loss removed by this account resume.
         if self.previous_breach.is_some()
+            && inner
+                .ledger
+                .account_loss_day
+                .is_none_or(|d| Some(d) == inner.ledger.day_utc_index)
+            && let Some(reset) = inner
+                .ledger
+                .prior_close
+                .as_mut()
+                .and_then(|c| c.reset.as_mut())
+        {
+            reset.acknowledge();
+        }
+        if self.previous_breach.is_some()
             && let Some(day) = inner.ledger.account_loss_day.take()
             && let Some(close) = &mut inner.ledger.prior_close
             && close.day == day
