@@ -6,7 +6,7 @@ impl VeloRiskGuard {
     /// OrderFilled. Refresh this instrument only, including zero after a close.
     /// A duplicate notification therefore cannot add the fill a second time.
     pub fn on_cached_fill(&self, cache: &Cache, fill: &OrderFilled) {
-        self.project_fill(cache, fill, false, None);
+        self.project_fill(cache, fill, false, None, false);
     }
 
     /// True if a new halt or an unprojected execution needs host attention.
@@ -22,7 +22,25 @@ impl VeloRiskGuard {
         fill: &OrderFilled,
         quote: Option<&QuoteTick>,
     ) -> bool {
-        self.project_fill(cache, fill, true, quote)
+        self.project_fill(cache, fill, true, quote, false)
+    }
+
+    /// The execution host can prove which reconciliation fills were
+    /// inferred. Callers without that proof retain the conservative path.
+    pub fn on_fill_with_reports(
+        &self,
+        cache: &Cache,
+        fill: &OrderFilled,
+        live: bool,
+        quote: Option<&QuoteTick>,
+        inferred_ids: fn(&OrderAny) -> anyhow::Result<Vec<TradeId>>,
+    ) -> bool {
+        let reported = fill.reconciliation
+            && cache.order(&fill.client_order_id).is_some_and(|order| {
+                ExposureView::order_confirms(&order, fill)
+                    && inferred_ids(&order).is_ok_and(|ids| !ids.contains(&fill.trade_id))
+            });
+        self.project_fill(cache, fill, live, quote, reported)
     }
 
     fn project_fill(
@@ -31,15 +49,26 @@ impl VeloRiskGuard {
         fill: &OrderFilled,
         live: bool,
         quote: Option<&QuoteTick>,
+        reported: bool,
     ) -> bool {
         let id = fill.instrument_id;
         let cid = &fill.client_order_id;
         let mut inner = self.inner.lock().unwrap();
         let verify_fill = live && !inner.recovering() && !fill.reconciliation;
-        // Reconciliation may project a close before the account advances
-        // its UTC day. This can be the last time the old owner is visible.
-        let late = inner.ledger.late_reset_execution(cache, fill);
+        // Record each proven identity before any early return. Several
+        // executions may already be in Cache at the first notification.
+        let first = inner.ledger.observe_execution(cache, fill, reported);
+        let late = first
+            && inner
+                .ledger
+                .before_reset(fill.ts_event.as_millis() / 1000 / SECS_PER_DAY);
         if late {
+            let tracked = inner
+                .config
+                .per_strategy
+                .get(fill.strategy_id.as_str())
+                .is_some_and(|l| l.max_daily_loss.is_some());
+            inner.ledger.begin_review(cache, fill, tracked);
             inner.awaiting_equity = true;
             self.require_fill_verification(&mut inner);
         }
@@ -81,7 +110,14 @@ impl VeloRiskGuard {
                     .is_some_and(|p| {
                         p.account_id == fill.account_id
                             && p.instrument_id == id
-                            && p.trade_ids.contains(&fill.trade_id)
+                            && (p.trade_ids.contains(&fill.trade_id)
+                                || (!first
+                                    && view.before_reset(
+                                        fill.ts_event.as_millis() / 1000 / SECS_PER_DAY,
+                                    )
+                                    && cache
+                                        .order(cid)
+                                        .is_some_and(|o| ExposureView::order_confirms(&o, fill))))
                     });
             if !already_applied {
                 inner.reconcile_blocking = true;
@@ -111,6 +147,7 @@ impl VeloRiskGuard {
             if let Some(old) = view.holders.get(&id) {
                 unverified.extend(old.iter().filter(|sid| !owned.contains_key(sid)).copied());
             }
+            unverified.retain(|&sid| !view.pending_owner(cache, sid, fill));
             view.defer_change(id, proof);
             for sid in unverified {
                 if self.unverified_strategy_pnl(&mut inner, sid) {
@@ -138,16 +175,7 @@ impl VeloRiskGuard {
         let mut opening_price = fill.last_px.as_decimal();
         // Cache-only fills may have been projected before the reset, even
         // without a live valuation or strategy policy.
-        if !check_execution
-            && !fill.reconciliation
-            && (if change.is_zero() {
-                ExposureView::confirms_native_trade(cache, fill)
-            } else {
-                view.confirms_execution(cache, fill, change, &owned, &proof)
-            })
-        {
-            view.first_reset_execution(fill);
-        }
+        let value_execution = !check_execution || first || view.reset.is_none();
         let px = view.position_mark_px.get(&id).copied();
         let unpriced = px.is_none() && view.pending_reset() && view.before_reset(day);
         if incremental
@@ -182,6 +210,8 @@ impl VeloRiskGuard {
                     let old_qty = view.strategy_pos_qty[&(sid, id)];
                     let new_qty = owned.get(&sid).copied().unwrap_or_default();
                     if new_qty != old_qty
+                        && !((!fill.reconciliation || reported)
+                            && view.pending_owner(cache, sid, fill))
                         && (fill.reconciliation
                             || sid != fill.strategy_id
                             || new_qty - old_qty != change
@@ -224,7 +254,7 @@ impl VeloRiskGuard {
         if unpriced {
             inner.ledger.position_mark_px.remove(&id);
         }
-        let value = if perpetual && (!check_execution || inner.ledger.first_reset_execution(fill)) {
+        let value = if perpetual && value_execution {
             inner
                 .ledger
                 .value_fill(cache, fill, change, px, opening_price)

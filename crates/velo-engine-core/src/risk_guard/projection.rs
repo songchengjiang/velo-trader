@@ -82,6 +82,16 @@ pub(super) struct ResetBasis {
     pub(super) reset_day: u64,
     pub(super) pending: bool,
     pub(super) crossed_midnight: bool,
+    pub(super) strategies: HashMap<(StrategyId, InstrumentId), StrategyBasis>,
+}
+
+// Until the image commits, keep today's marked trades separate from
+// the strategy's last confirmed mark. Never reuse this as a market quote.
+pub(super) struct StrategyBasis {
+    pub(super) reference: Option<Decimal>,
+    pub(super) expected: Decimal,
+    pub(super) today_qty: Decimal,
+    pub(super) today_marked: Decimal,
 }
 
 pub(super) struct StrategyClose {
@@ -389,13 +399,16 @@ impl ExposureView {
         }
     }
 
-    fn first_reset_execution(&mut self, fill: &OrderFilled) -> bool {
-        self.executions.insert((
-            fill.account_id,
-            fill.instrument_id,
-            fill.client_order_id,
-            fill.trade_id,
-        )) || self.reset.is_none()
+    // Delay only uncertainty about a proven local execution until
+    // publication can compare its expected quantity with full ownership.
+    fn pending_owner(&self, cache: &Cache, sid: StrategyId, fill: &OrderFilled) -> bool {
+        sid == fill.strategy_id
+            && self.reset.as_ref().is_some_and(|reset| {
+                reset.pending && reset.strategies.contains_key(&(sid, fill.instrument_id))
+            })
+            && cache.order(&fill.client_order_id).is_some_and(|order| {
+                !order.init_event().reconciliation && Self::order_confirms(&order, fill)
+            })
     }
 
     // Cache can already contain the whole batch (including a flat round
@@ -428,17 +441,67 @@ impl ExposureView {
             .is_some_and(|reset| day < reset.reset_day)
     }
 
-    fn late_reset_execution(&mut self, cache: &Cache, fill: &OrderFilled) -> bool {
-        if fill.reconciliation
-            || !self.before_reset(fill.ts_event.as_millis() / 1000 / SECS_PER_DAY)
-            || !Self::confirms_native_trade(cache, fill)
-            || !self.first_reset_execution(fill)
-        {
-            return false;
-        }
-        self.reset.as_mut().unwrap().pending = true;
+    // A NETTING reopen can discard the former position's events. The
+    // original order still identifies the execution, but cannot by itself
+    // prove that this one fill explains the entire position change.
+    fn order_confirms(order: &OrderAny, fill: &OrderFilled) -> bool {
+        order.trade_ids().contains(&&fill.trade_id)
+            && order
+                .events()
+                .into_iter()
+                .rev()
+                .any(|event| matches!(event, OrderEventAny::Filled(e) if e == fill))
+    }
+
+    fn observe_execution(&mut self, cache: &Cache, fill: &OrderFilled, reported: bool) -> bool {
+        let confirmed = if fill.reconciliation {
+            reported
+        } else {
+            Self::confirms_native_trade(cache, fill)
+                || cache
+                    .order(&fill.client_order_id)
+                    .is_some_and(|o| Self::order_confirms(&o, fill))
+        };
+        confirmed
+            && self.executions.insert((
+                fill.account_id,
+                fill.instrument_id,
+                fill.client_order_id,
+                fill.trade_id,
+            ))
+    }
+
+    fn begin_review(&mut self, cache: &Cache, fill: &OrderFilled, tracked: bool) {
+        let reset = self.reset.as_mut().expect("late execution in reset window");
+        reset.pending = true;
         self.reset_candidate = None;
-        true
+        if !tracked
+            || fill.strategy_id.is_external()
+            || !cache
+                .order(&fill.client_order_id)
+                .is_some_and(|o| !o.init_event().reconciliation && Self::order_confirms(&o, fill))
+        {
+            return;
+        }
+        let key = (fill.strategy_id, fill.instrument_id);
+        let position = reset.strategies.entry(key).or_insert_with(|| {
+            let qty = self.strategy_pos_qty.get(&key).copied().unwrap_or_default();
+            StrategyBasis {
+                reference: self
+                    .position_mark_px
+                    .get(&fill.instrument_id)
+                    .copied()
+                    .filter(|_| !qty.is_zero()),
+                expected: qty,
+                today_qty: Decimal::ZERO,
+                today_marked: Decimal::ZERO,
+            }
+        });
+        position.expected += if fill.order_side == OrderSide::Buy {
+            fill.last_qty.as_decimal()
+        } else {
+            -fill.last_qty.as_decimal()
+        };
     }
 
     pub(super) fn remember_close_before(&mut self, day: u64) {

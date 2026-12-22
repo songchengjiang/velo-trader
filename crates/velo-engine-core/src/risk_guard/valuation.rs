@@ -32,6 +32,7 @@ impl ExposureView {
             reset_day,
             pending: false,
             crossed_midnight: false,
+            strategies: HashMap::new(),
         });
     }
 
@@ -69,6 +70,20 @@ impl ExposureView {
         // debit it or the prior close from provisional old execution legs.
         if self.before_reset(day) {
             return None;
+        }
+        // The fill PnL already settles execution-to-mark. At publication
+        // only the movement from that mark to the final price is due.
+        if !fill.reconciliation
+            && let Some(reset) = &mut self.reset
+            && reset.pending
+            && day == reset.reset_day
+            && let Some(position) = reset
+                .strategies
+                .get_mut(&(fill.strategy_id, fill.instrument_id))
+        {
+            position.today_qty += change;
+            position.today_marked += change * mark;
+            position.expected += change;
         }
         if let Some(today) = self.day_utc_index
             && day < today

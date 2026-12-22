@@ -408,7 +408,58 @@ impl VeloRiskGuard {
             return;
         }
         let mut movements = HashMap::new();
+        let settled = inner
+            .ledger
+            .reset
+            .as_mut()
+            .filter(|reset| !reset.pending && reset.reset_day == day)
+            .map(|reset| std::mem::take(&mut reset.strategies))
+            .unwrap_or_default();
+        for (&(sid, id), position) in &settled {
+            if !inner
+                .config
+                .per_strategy
+                .get(sid.as_str())
+                .is_some_and(|l| l.max_daily_loss.is_some())
+            {
+                continue;
+            }
+            let known = recovered.unwrap_or(&inner.ledger.strategy_pos_qty);
+            let total = movements.entry(sid).or_insert(Some(Decimal::ZERO));
+            let qty = known.get(&(sid, id)).copied().unwrap_or_default();
+            if qty != position.expected {
+                *total = None;
+                continue;
+            }
+            // Today's trades already received execution-to-mark PnL.
+            // Price the remaining verified size from the confirmed basis
+            // and today's changes only from their own marks. When flat,
+            // the endpoint price cancels out of the realized difference.
+            let endpoint = marks.get(&id).copied().filter(|&px| {
+                px > Decimal::ZERO
+                    && event_ns.is_none_or(|ts| inner.ledger.accepts_mark(id, px, ts))
+            });
+            if let Some(delta) = total {
+                if let Some(mark) = position.reference {
+                    *delta += position.today_qty * mark - position.today_marked;
+                    if !qty.is_zero() {
+                        if let Some(px) = endpoint {
+                            *delta += qty * (px - mark);
+                        } else {
+                            *total = None;
+                        }
+                    }
+                } else if let Some(px) = endpoint {
+                    *delta += position.today_qty * px - position.today_marked;
+                } else if position.today_qty.is_zero() {
+                    *delta -= position.today_marked;
+                }
+            }
+        }
         for (&(sid, id), &qty) in &inner.ledger.strategy_pos_qty {
+            if settled.contains_key(&(sid, id)) {
+                continue;
+            }
             if !inner
                 .config
                 .per_strategy

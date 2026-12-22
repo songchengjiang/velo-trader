@@ -200,7 +200,13 @@ fn subscribe_order_audit_and_equity(
                     let top = ctx_fill
                         .current_top(e.instrument_id)
                         .filter(|q| ctx_fill.fresh_for_valuation(q));
-                    if risk.on_live_fill_with_quote(&cache.borrow(), e, top.as_ref()) {
+                    if risk.on_fill_with_reports(
+                        &cache.borrow(),
+                        e,
+                        true,
+                        top.as_ref(),
+                        nautilus_execution::reconciliation::inferred_reconciliation_trade_ids,
+                    ) {
                         if risk.reconcile_blocking() {
                             *ctx_fill.execution.last_reconcile_error.borrow_mut() = Some(format!(
                                 "Fill {} for {} did not match the cached position change; verifying account",
@@ -237,7 +243,13 @@ fn subscribe_order_audit_and_equity(
                             handle.gates.account_activity.notify_one();
                         }
                     }
-                    risk.on_cached_fill(&cache.borrow(), e);
+                    risk.on_fill_with_reports(
+                        &cache.borrow(),
+                        e,
+                        false,
+                        None,
+                        nautilus_execution::reconciliation::inferred_reconciliation_trade_ids,
+                    );
                 }
                 audit.record(AuditRecord::now(AuditEvent::OrderFilled {
                     client_order_id: e.client_order_id.to_string(),

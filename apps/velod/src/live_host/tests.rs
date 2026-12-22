@@ -1369,6 +1369,83 @@ mod account_burst {
         });
     }
 
+    #[test]
+    fn native_fill_reports_require_the_same_reset_receipt_as_streamed_trades() {
+        use nautilus_model::reports::FillReport;
+        run_reset_cases(|ctx, exchange, report, blocked| {
+            const MS: u64 = 1_000_000;
+            const DAY: u64 = 86_400_000 * MS;
+            let t = (get_atomic_clock_realtime().get_time_ns().as_u64() / DAY + 1) * DAY;
+            let risk = ctx.risk_gate();
+            let id = order(false).instrument_id;
+            risk.on_mark(id, 50_000.into(), t - 60 * MS);
+            let legs = [
+                pending_trade(ctx, (t - 40 * MS).into(), 2, OrderSide::Buy, 48_000., false),
+                pending_trade(
+                    ctx,
+                    (t - 39 * MS).into(),
+                    2,
+                    OrderSide::Sell,
+                    51_000.,
+                    false,
+                ),
+            ];
+            exchange.http_equity.store(99, Ordering::SeqCst);
+            for stamp in [t - 10 * MS, t] {
+                risk.set_reconcile_blocking(true);
+                commit_after_midnight(ctx, stamp, "50000");
+            }
+            risk.reset_drawdown_watermarks().unwrap();
+            check_openings(ctx, None);
+            if blocked {
+                risk.set_reconcile_blocking(true);
+            }
+            for leg in &legs {
+                let OrderEventAny::Filled(f) = leg else {
+                    unreachable!()
+                };
+                if report {
+                    let fill = FillReport::new(
+                        f.account_id,
+                        f.instrument_id,
+                        f.venue_order_id,
+                        f.trade_id,
+                        f.order_side,
+                        f.last_qty,
+                        f.last_px,
+                        f.commission.unwrap(),
+                        f.liquidity_side,
+                        Some(f.client_order_id),
+                        None,
+                        f.ts_event,
+                        f.ts_init,
+                        None,
+                    );
+                    ctx.node
+                        .exec_engine
+                        .borrow_mut()
+                        .reconcile_fill_report(&fill);
+                } else {
+                    ctx.node.exec_engine.borrow_mut().process(leg);
+                }
+                assert!(ctx.node.cache.borrow().order(&f.client_order_id).unwrap().events().into_iter()
+                    .any(|event|matches!(event,OrderEventAny::Filled(e) if e.trade_id==f.trade_id
+                        && e.commission==f.commission && e.reconciliation==report)));
+                check_openings(ctx, Some("recovery_in_progress"));
+            }
+            for ms in [1, 2] {
+                risk.set_reconcile_blocking(true);
+                commit_after_midnight(ctx, t + ms * MS, "50000");
+                risk.sync_to_risk_engine(&ctx.node.risk_engine);
+                assert!(!risk.status().recovering);
+                assert_eq!(risk.status().current_equity, Some(99.into()));
+                check_openings(ctx, Some("risk_breach_halted"));
+            }
+            risk.set_paused(false, Some(&ctx.node.risk_engine)).unwrap();
+            check_openings(ctx, None);
+        });
+    }
+
     fn verify_recovery_sale(
         ctx: &LiveNodeContext,
         exchange: &Exchange,

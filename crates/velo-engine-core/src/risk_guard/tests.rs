@@ -5888,6 +5888,142 @@ mod close_limits {
     }
 
     #[test]
+    fn account_receipt_keeps_the_strategy_loss_on_confirmed_inventory_and_today_trades() {
+        for (buy, mark, loss) in [(None, 81, 10), (Some(85), 82, 12), (Some(100), 91, 9)] {
+            for sequence in ["SBC", "SCB", "CBS", "BSC"] {
+                let mut s = Session::new(None, None);
+                let order = |name, side, price, reduce| {
+                    let o = prop(
+                        name,
+                        BTC,
+                        Some(SID),
+                        side,
+                        &format!("{price}.00"),
+                        "1.0000",
+                        reduce,
+                    );
+                    s.gate.admit(std::slice::from_ref(&o)).unwrap();
+                    o
+                };
+                let old_buy = order("OLD-B", OrderSide::Buy, 80, false);
+                let old_sell = order("OLD-S", OrderSide::Sell, 110, true);
+                let today = buy.map(|p| order("NOW", OrderSide::Buy, p, false));
+                s.verify(DAY_NS, 1021);
+                s.gate.reset_drawdown_watermarks().unwrap();
+                edit(&s.gate, Some(SID), 10);
+                s.gate.set_reconcile_blocking(true);
+                for op in sequence.chars() {
+                    match op {
+                        'S' => s.cached_btc(&old_sell, DAY_NS - MS),
+                        'B' => s.cached_btc(&old_buy, DAY_NS - 2 * MS),
+                        _ => {
+                            if let Some(o) = &today {
+                                s.cached_btc(o, DAY_NS + MS);
+                            }
+                        }
+                    }
+                }
+                assert_eq!(
+                    opening_result(&s.gate).as_deref(),
+                    Some("recovery_in_progress")
+                );
+                for ms in [2, 3] {
+                    s.verify_at(DAY_NS + ms * MS, 1021 - loss, mark);
+                    s.assert_review();
+                    assert_eq!(
+                        s.gate.status().per_strategy[SID].daily_pnl,
+                        Decimal::from(-loss)
+                    );
+                }
+                s.resume_review();
+                assert_eq!(
+                    opening_result(&s.gate).as_deref(),
+                    (loss >= 10).then_some("strategy_halted")
+                );
+                assert_eq!(opening_for(&s.gate, BTC, OTHER), None);
+            }
+        }
+    }
+
+    #[test]
+    fn cache_ahead_executions_keep_identity_across_reset_and_netting_reopen() {
+        for early in [false, true] {
+            for reopen in [false, true] {
+                let mut s = Session::new(None, Some(10));
+                let pos = PositionId::from("BATCH");
+                let mut orders = if reopen {
+                    s.pair(SID, "101.00").to_vec()
+                } else {
+                    vec![s.order("A", SID), s.order("B", SID)]
+                };
+                if reopen {
+                    orders.push(s.order("NEW", SID));
+                }
+                s.verify(DAY_NS, 991);
+                if !early {
+                    s.gate.reset_drawdown_watermarks().unwrap();
+                }
+                let mut batch = Vec::new();
+                for (i, o) in orders.iter().enumerate() {
+                    let ns = if i == 2 {
+                        DAY_NS + MS
+                    } else {
+                        DAY_NS - (3 - i as u64) * MS
+                    };
+                    let f = cache_trade(
+                        &mut s.cache,
+                        &s.eth,
+                        s.btc.account_id,
+                        o,
+                        (
+                            Quantity::from("1.0000"),
+                            Some(Money::new(0., Currency::USDC())),
+                        ),
+                        ns.into(),
+                        pos,
+                    );
+                    if s.cache.position(&pos).is_some() {
+                        s.cache.update_position_from_fill(pos, &f).unwrap();
+                    } else {
+                        s.cache
+                            .add_position(&Position::new(&s.eth, f.clone()), OmsType::Netting)
+                            .unwrap();
+                    }
+                    batch.push(f);
+                }
+                if reopen {
+                    assert_eq!(s.cache.position(&pos).unwrap().events.len(), 1);
+                }
+                for f in &batch {
+                    s.gate.on_cached_fill(&s.cache, f);
+                }
+                if !early {
+                    assert_eq!(
+                        opening_result(&s.gate).as_deref(),
+                        Some("recovery_in_progress")
+                    );
+                }
+                s.verify(DAY_NS + 2 * MS, 991);
+                if early {
+                    assert_eq!(opening_result(&s.gate), None);
+                    s.gate.reset_drawdown_watermarks().unwrap();
+                } else {
+                    s.assert_review();
+                    s.resume_review();
+                }
+                for f in &batch {
+                    s.gate.on_live_fill(&s.cache, f);
+                    assert_eq!(opening_result(&s.gate), None);
+                }
+                s.verify(DAY_NS + 3 * MS, 991);
+                assert_eq!(s.gate.status().per_strategy[SID].daily_pnl, Decimal::ZERO);
+                assert_eq!(opening_result(&s.gate), None);
+                assert_eq!(opening_for(&s.gate, BTC, OTHER), None);
+            }
+        }
+    }
+
+    #[test]
     fn only_first_seen_pre_reset_day_executions_require_review() {
         for mode in [
             "live",
