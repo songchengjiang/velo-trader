@@ -431,17 +431,15 @@ impl VeloRiskGuard {
                 *total = None;
                 continue;
             }
-            // Today's trades already received execution-to-mark PnL.
-            // Price the remaining verified size from the confirmed basis
-            // and today's changes only from their own marks. When flat,
-            // the endpoint price cancels out of the realized difference.
+            // Realized PnL and fees were posted per execution. Only the
+            // remaining cost and any verified overnight movement are due.
             let endpoint = marks.get(&id).copied().filter(|&px| {
                 px > Decimal::ZERO
                     && event_ns.is_none_or(|ts| inner.ledger.accepts_mark(id, px, ts))
             });
             if let Some(delta) = total {
                 if let Some(mark) = position.reference {
-                    *delta += position.today_qty * mark - position.today_marked;
+                    *delta += position.quantity * mark - position.cost;
                     if !qty.is_zero() {
                         if let Some(px) = endpoint {
                             *delta += qty * (px - mark);
@@ -450,9 +448,7 @@ impl VeloRiskGuard {
                         }
                     }
                 } else if let Some(px) = endpoint {
-                    *delta += position.today_qty * px - position.today_marked;
-                } else if position.today_qty.is_zero() {
-                    *delta -= position.today_marked;
+                    *delta += position.quantity * px - position.cost;
                 }
             }
         }
@@ -520,9 +516,10 @@ impl VeloRiskGuard {
         inner: &mut GateInner,
         fill: &OrderFilled,
         value: valuation::FillValuation,
+        reported: bool,
     ) {
         let sid = fill.strategy_id;
-        if fill.reconciliation || sid.is_external() {
+        if (fill.reconciliation && !reported) || sid.is_external() {
             return;
         }
         self.apply_valuation_step(inner, value.day, None, |inner| {

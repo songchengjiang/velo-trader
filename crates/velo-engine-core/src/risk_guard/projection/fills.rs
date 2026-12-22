@@ -58,22 +58,38 @@ impl VeloRiskGuard {
         // Record each proven identity before any early return. Several
         // executions may already be in Cache at the first notification.
         let first = inner.ledger.observe_execution(cache, fill, reported);
-        let late = first
-            && inner
-                .ledger
-                .before_reset(fill.ts_event.as_millis() / 1000 / SECS_PER_DAY);
+        let day = fill.ts_event.as_millis() / 1000 / SECS_PER_DAY;
+        let late = first && inner.ledger.before_reset(day);
+        let tracked = inner
+            .config
+            .per_strategy
+            .get(fill.strategy_id.as_str())
+            .is_some_and(|l| l.max_daily_loss.is_some());
         if late {
-            let tracked = inner
-                .config
-                .per_strategy
-                .get(fill.strategy_id.as_str())
-                .is_some_and(|l| l.max_daily_loss.is_some());
             inner.ledger.begin_review(cache, fill, tracked);
             inner.awaiting_equity = true;
             self.require_fill_verification(&mut inner);
         }
         let check_recovery =
             inner.reconcile_blocking || (inner.awaiting_equity && inner.ledger.pending_reset());
+        // Strategy execution and account projection have different proofs.
+        // A native round trip is real even when Cache has no net change.
+        let separate = tracked
+            && check_recovery
+            && inner
+                .ledger
+                .reset
+                .as_ref()
+                .is_some_and(|r| day == r.reset_day)
+            && (!fill.reconciliation || reported)
+            && ExposureView::local_execution(cache, fill)
+            && matches!(
+                cache.instrument(&id),
+                Some(InstrumentAny::CryptoPerpetual(_))
+            );
+        if first && separate {
+            self.recovery_strategy_trade(&mut inner, cache, fill, day, reported);
+        }
         let mut unverified = Vec::new();
         let view = &mut inner.ledger;
         let mut net = Decimal::ZERO;
@@ -112,9 +128,7 @@ impl VeloRiskGuard {
                             && p.instrument_id == id
                             && (p.trade_ids.contains(&fill.trade_id)
                                 || (!first
-                                    && view.before_reset(
-                                        fill.ts_event.as_millis() / 1000 / SECS_PER_DAY,
-                                    )
+                                    && view.before_reset(day)
                                     && cache
                                         .order(cid)
                                         .is_some_and(|o| ExposureView::order_confirms(&o, fill))))
@@ -127,7 +141,6 @@ impl VeloRiskGuard {
                 return true;
             }
         }
-        let day = fill.ts_event.as_millis() / 1000 / SECS_PER_DAY;
         let incremental = verify_fill && !change.is_zero();
         let check_execution = (verify_fill || check_recovery)
             && !fill.reconciliation
@@ -147,7 +160,11 @@ impl VeloRiskGuard {
             if let Some(old) = view.holders.get(&id) {
                 unverified.extend(old.iter().filter(|sid| !owned.contains_key(sid)).copied());
             }
-            unverified.retain(|&sid| !view.pending_owner(cache, sid, fill));
+            unverified.retain(|&sid| {
+                !view.pending_owner(cache, sid, fill)
+                    && !(sid == fill.strategy_id
+                        && view.proven_opening_batch(cache, fill, &owned, change))
+            });
             view.defer_change(id, proof);
             for sid in unverified {
                 if self.unverified_strategy_pnl(&mut inner, sid) {
@@ -275,12 +292,13 @@ impl VeloRiskGuard {
         });
         if let Some(order) = &order {
             self.record_decision(&mut inner, cid, false);
-            if let Some(value) = value
+            if !separate
+                && let Some(value) = value
                 && (!value.closing_pnl.is_zero() || !inner.strategy_state.is_empty())
                 && order.strategy_id() == fill.strategy_id
                 && !order.init_event().reconciliation
             {
-                self.strategy_fill(&mut inner, fill, value);
+                self.strategy_fill(&mut inner, fill, value, reported && first);
             }
         }
         // Account exposure also changes for fills without a local order.

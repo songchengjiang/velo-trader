@@ -19,11 +19,45 @@ fn fill_pnl(fill: &OrderFilled, change: Decimal, mark: Decimal) -> Option<Decima
     {
         return None;
     }
-    let fee = fill
-        .commission
+    Some(change * (mark - fill.last_px.as_decimal()) - execution_fee(fill))
+}
+
+fn execution_fee(fill: &OrderFilled) -> Decimal {
+    fill.commission
         .filter(|f| f.currency == nautilus_model::types::Currency::USDC())
-        .map_or(Decimal::ZERO, |f| f.as_decimal());
-    Some(change * (mark - fill.last_px.as_decimal()) - fee)
+        .map_or(Decimal::ZERO, |f| f.as_decimal())
+}
+
+impl projection::StrategyBasis {
+    // Use the strategy's confirmed basis, never the cache's provisional
+    // mark. Reductions realize their share of cost immediately. A new lot
+    // starts at its own price and is marked only on publication.
+    pub(super) fn execute(&mut self, fill: &OrderFilled, day: u64) -> FillValuation {
+        let change = ExposureView::signed_size(fill);
+        let price = fill.last_px.as_decimal();
+        let mut realized = Decimal::ZERO;
+        if !self.quantity.is_zero() && (self.quantity > Decimal::ZERO) != (change > Decimal::ZERO) {
+            let closing = if change.abs() >= self.quantity.abs() {
+                self.quantity
+            } else {
+                -change
+            };
+            let basis = if closing == self.quantity {
+                self.cost
+            } else {
+                self.cost * closing / self.quantity
+            };
+            realized = closing * price - basis;
+        }
+        self.quantity += change;
+        self.expected += change;
+        self.cost += change * price + realized;
+        FillValuation {
+            day,
+            daily_pnl: realized - execution_fee(fill),
+            closing_pnl: Decimal::ZERO,
+        }
+    }
 }
 
 impl ExposureView {
@@ -70,20 +104,6 @@ impl ExposureView {
         // debit it or the prior close from provisional old execution legs.
         if self.before_reset(day) {
             return None;
-        }
-        // The fill PnL already settles execution-to-mark. At publication
-        // only the movement from that mark to the final price is due.
-        if !fill.reconciliation
-            && let Some(reset) = &mut self.reset
-            && reset.pending
-            && day == reset.reset_day
-            && let Some(position) = reset
-                .strategies
-                .get_mut(&(fill.strategy_id, fill.instrument_id))
-        {
-            position.today_qty += change;
-            position.today_marked += change * mark;
-            position.expected += change;
         }
         if let Some(today) = self.day_utc_index
             && day < today

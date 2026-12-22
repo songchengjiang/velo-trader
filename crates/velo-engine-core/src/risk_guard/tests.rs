@@ -5888,6 +5888,213 @@ mod close_limits {
     }
 
     #[test]
+    fn a_real_close_trips_before_reopening_even_if_late_inventory_went_flat() {
+        for live in [false, true] {
+            for seq in ["BSXC", "SBXC", "SXBC"] {
+                for sold in [82, 81, 79] {
+                    let mut s = Session::new(None, None);
+                    let trade = |name, side, px| {
+                        let o = prop(
+                            name,
+                            BTC,
+                            Some(SID),
+                            side,
+                            &format!("{px}.00"),
+                            "1.0000",
+                            false,
+                        );
+                        s.gate.admit(std::slice::from_ref(&o)).unwrap();
+                        o
+                    };
+                    let buy = trade("OLD-B", OrderSide::Buy, 75);
+                    let sell = trade("OLD-S", OrderSide::Sell, 105);
+                    let close = trade("CLOSE", OrderSide::Sell, sold);
+                    let reopen = trade("NEW", OrderSide::Buy, 78);
+                    s.verify(DAY_NS, 1021);
+                    s.gate.reset_drawdown_watermarks().unwrap();
+                    edit(&s.gate, Some(SID), 10);
+                    s.gate.set_reconcile_blocking(true);
+                    for op in seq.chars() {
+                        match op {
+                            'B' => s.btc_execution(&buy, DAY_NS - 2 * MS, live),
+                            'S' => s.btc_execution(&sell, DAY_NS - MS, live),
+                            'X' => {
+                                s.btc_execution(&close, DAY_NS + MS, live);
+                                let sid = &s.gate.status().per_strategy[SID];
+                                assert_eq!(sid.daily_pnl, Decimal::from(sold - 91));
+                                assert_eq!(sid.paused, sold <= 81);
+                            }
+                            _ => s.btc_execution(&reopen, DAY_NS + 2 * MS, live),
+                        }
+                    }
+                    assert_eq!(
+                        opening_result(&s.gate).as_deref(),
+                        Some("recovery_in_progress")
+                    );
+                    for ms in [4, 5] {
+                        s.verify(DAY_NS + ms * MS, 1021 + sold - 78);
+                        s.assert_review();
+                        let sid = &s.gate.status().per_strategy[SID];
+                        assert_eq!(sid.daily_pnl, Decimal::from(sold - 78));
+                        assert_eq!(sid.paused, sold <= 81);
+                    }
+                    s.resume_review();
+                    assert_eq!(
+                        opening_result(&s.gate).as_deref(),
+                        (sold <= 81).then_some("strategy_halted")
+                    );
+                    assert_eq!(opening_for(&s.gate, BTC, OTHER), None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_quotes_cannot_mark_an_unpublished_increase_at_the_old_price() {
+        for price in [101, 102] {
+            let mut s = Session::new(None, None);
+            let buy = s.yesterday_add();
+            let sell = prop(
+                "Y-EXIT",
+                BTC,
+                Some(SID),
+                OrderSide::Sell,
+                "110.00",
+                "1.0000",
+                false,
+            );
+            let today = prop(
+                "ADD",
+                BTC,
+                Some(SID),
+                OrderSide::Buy,
+                &format!("{price}.00"),
+                "1.0000",
+                false,
+            );
+            for o in [&sell, &today] {
+                s.gate.admit(std::slice::from_ref(o)).unwrap();
+            }
+            s.verify(DAY_NS, 1021);
+            s.gate.reset_drawdown_watermarks().unwrap();
+            edit(&s.gate, Some(SID), 10);
+            s.gate.set_reconcile_blocking(true);
+            s.cached_btc(&buy, DAY_NS - 2 * MS);
+            s.cached_btc(&sell, DAY_NS - MS);
+            s.mark(price, DAY_NS + MS);
+            s.cached_btc(&today, DAY_NS + 2 * MS);
+            s.mark(price, DAY_NS + 3 * MS);
+            assert!(!s.gate.status().per_strategy[SID].paused);
+            s.verify_at(DAY_NS + 4 * MS, 1021 + price - 91, price);
+            s.resume_review();
+            assert_eq!(
+                s.gate.status().per_strategy[SID].daily_pnl,
+                Decimal::from(price - 91)
+            );
+            assert_eq!(opening_result(&s.gate), None);
+            s.mark(90, DAY_NS + 5 * MS);
+            assert_eq!(opening_result(&s.gate).as_deref(), Some("strategy_halted"));
+            assert_eq!(opening_for(&s.gate, BTC, OTHER), None);
+        }
+    }
+
+    #[test]
+    fn complete_cache_evidence_distinguishes_batch_fees_from_ownership_loss() {
+        for (reset, blocked, fee) in [
+            (false, false, None),
+            (false, true, None),
+            (true, true, None),
+            (true, true, Some(10)),
+            (true, true, Some(11)),
+            (true, true, Some(13)),
+        ] {
+            for reverse in [false, true] {
+                let mut s = Session::new(None, Some(10));
+                let old = s.order("OLD", SID);
+                let [buy, sell] = s.pair(SID, "101.00");
+                s.verify(DAY_NS, 991);
+                if reset {
+                    s.gate.reset_drawdown_watermarks().unwrap();
+                }
+                s.gate.set_reconcile_blocking(blocked);
+                let pos = PositionId::from("AHEAD");
+                let mut batch = Vec::new();
+                for (i, o) in [&old, &buy, &sell]
+                    .into_iter()
+                    .take(if fee.is_some() { 3 } else { 2 })
+                    .enumerate()
+                {
+                    let ns = if reset {
+                        [DAY_NS - MS, DAY_NS + MS, DAY_NS + 2 * MS][i]
+                    } else {
+                        DAY_NS - (2 - i as u64) * MS
+                    };
+                    let cost = if i == 2 { fee.unwrap_or_default() } else { 0 };
+                    let f = cache_trade(
+                        &mut s.cache,
+                        &s.eth,
+                        s.btc.account_id,
+                        o,
+                        (
+                            Quantity::from("1.0000"),
+                            Some(Money::new(f64::from(cost), Currency::USDC())),
+                        ),
+                        ns.into(),
+                        pos,
+                    );
+                    if i == 0 {
+                        s.cache
+                            .add_position(&Position::new(&s.eth, f.clone()), OmsType::Netting)
+                            .unwrap();
+                    } else {
+                        s.cache.update_position_from_fill(pos, &f).unwrap();
+                    }
+                    batch.push(f);
+                }
+                if reverse {
+                    batch.reverse();
+                }
+                for f in &batch {
+                    s.gate.on_cached_fill(&s.cache, f);
+                }
+                let pnl = fee.map_or(0, |v| 1 - v);
+                if reset {
+                    assert_eq!(
+                        opening_result(&s.gate).as_deref(),
+                        Some("recovery_in_progress")
+                    );
+                    assert_eq!(
+                        s.gate.status().per_strategy[SID].daily_pnl,
+                        Decimal::from(pnl)
+                    );
+                    for f in &batch {
+                        s.gate.on_live_fill(&s.cache, f);
+                    }
+                }
+                for ms in [3, 4] {
+                    s.verify(DAY_NS + ms * MS, 991 + i64::from(pnl));
+                    assert!(!s.gate.status().recovering);
+                    assert_eq!(
+                        s.gate.status().per_strategy[SID].daily_pnl,
+                        Decimal::from(pnl)
+                    );
+                    if reset {
+                        s.assert_review();
+                    }
+                }
+                if reset {
+                    s.resume_review();
+                }
+                assert_eq!(
+                    opening_result(&s.gate).as_deref(),
+                    (pnl <= -10).then_some("strategy_halted")
+                );
+                assert_eq!(opening_for(&s.gate, BTC, OTHER), None);
+            }
+        }
+    }
+
+    #[test]
     fn account_receipt_keeps_the_strategy_loss_on_confirmed_inventory_and_today_trades() {
         for (buy, mark, loss) in [(None, 81, 10), (Some(85), 82, 12), (Some(100), 91, 9)] {
             for sequence in ["SBC", "SCB", "CBS", "BSC"] {

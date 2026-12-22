@@ -835,6 +835,19 @@ mod account_burst {
         price: f64,
         second: bool,
     ) -> OrderEventAny {
+        let sid = StrategyId::from(if second { "SECOND-2" } else { "BUYER-1" });
+        pending_trade_for(ctx, ts, fee, side, price, second, sid)
+    }
+
+    fn pending_trade_for(
+        ctx: &LiveNodeContext,
+        ts: nautilus_core::UnixNanos,
+        fee: u32,
+        side: OrderSide,
+        price: f64,
+        second: bool,
+        sid: StrategyId,
+    ) -> OrderEventAny {
         use nautilus_model::{
             enums::{LiquiditySide, OmsType, OrderType},
             events::OrderFilled,
@@ -842,7 +855,6 @@ mod account_burst {
             types::Currency,
         };
         let mut leg = order(false);
-        let sid = StrategyId::from(if second { "SECOND-2" } else { "BUYER-1" });
         let id = leg.instrument_id;
         let inst = ctx.node.cache.borrow().instrument(&id).unwrap().clone();
         let qty = Quantity::new(0.001, inst.size_precision());
@@ -1367,6 +1379,149 @@ mod account_burst {
                 .unwrap();
             }
         });
+    }
+
+    #[test]
+    fn reported_strategy_fees_survive_an_account_only_resume() {
+        for fee in [4, 6, 7] {
+            match fee {
+                4 => run_reset_cases(check_strategy_receipt::<4>),
+                6 => run_reset_cases(check_strategy_receipt::<6>),
+                _ => run_reset_cases(check_strategy_receipt::<7>),
+            }
+        }
+    }
+
+    fn check_strategy_receipt<const F: u32>(
+        ctx: &LiveNodeContext,
+        exchange: &Exchange,
+        old_report: bool,
+        new_report: bool,
+    ) {
+        use nautilus_model::reports::FillReport;
+        const MS: u64 = 1_000_000;
+        const DAY: u64 = 86_400_000 * MS;
+        let t = (get_atomic_clock_realtime().get_time_ns().as_u64() / DAY + 1) * DAY;
+        let risk = ctx.risk_gate();
+        let sid = StrategyId::from("BUYER-1");
+        risk.on_mark(order(false).instrument_id, 50_000.into(), t - 60 * MS);
+        let legs = [
+            pending_trade(ctx, (t - 40 * MS).into(), 2, OrderSide::Buy, 48_000., false),
+            pending_trade(
+                ctx,
+                (t - 39 * MS).into(),
+                2,
+                OrderSide::Sell,
+                51_000.,
+                false,
+            ),
+            pending_trade_for(ctx, (t + MS).into(), F, OrderSide::Buy, 48_000., true, sid),
+            pending_trade_for(
+                ctx,
+                (t + 2 * MS).into(),
+                F,
+                OrderSide::Sell,
+                51_000.,
+                true,
+                sid,
+            ),
+        ];
+        exchange.http_equity.store(99, Ordering::SeqCst);
+        for at in [t - 10 * MS, t] {
+            risk.set_reconcile_blocking(true);
+            commit_after_midnight(ctx, at, "50000");
+        }
+        risk.reset_drawdown_watermarks().unwrap();
+        risk.configure(
+            RiskLimitUpdate {
+                strategy: Some("BUYER-1".into()),
+                max_daily_loss: Some(10.into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        risk.set_reconcile_blocking(true);
+        let expected = 3 - 2 * i64::from(F);
+        let handle = ctx
+            .venue
+            .adapter
+            .as_ref()
+            .unwrap()
+            .execution_handle()
+            .unwrap();
+        for (i, leg) in legs.iter().enumerate() {
+            let OrderEventAny::Filled(f) = leg else {
+                unreachable!()
+            };
+            let reported = if i < 2 { old_report } else { new_report };
+            if reported {
+                let r = FillReport::new(
+                    f.account_id,
+                    f.instrument_id,
+                    f.venue_order_id,
+                    f.trade_id,
+                    f.order_side,
+                    f.last_qty,
+                    f.last_px,
+                    f.commission.unwrap(),
+                    f.liquidity_side,
+                    Some(f.client_order_id),
+                    None,
+                    f.ts_event,
+                    f.ts_init,
+                    None,
+                );
+                for _ in 0..2 {
+                    ctx.node.exec_engine.borrow_mut().reconcile_fill_report(&r);
+                }
+            } else {
+                ctx.node.exec_engine.borrow_mut().process(leg);
+            }
+            check_openings(ctx, Some("recovery_in_progress"));
+            assert!(handle.gates.acquire_order_guard(false).is_ok());
+            let state = &risk.status().per_strategy["BUYER-1"];
+            assert_eq!(
+                state.daily_pnl,
+                match i {
+                    0 | 1 => 0,
+                    2 => -i64::from(F),
+                    _ => expected,
+                }
+                .into()
+            );
+            assert_eq!(state.paused, i == 3 && expected <= -10);
+        }
+        exchange
+            .http_equity
+            .store((99 + expected) as _, Ordering::SeqCst);
+        for ms in [4, 5] {
+            risk.set_reconcile_blocking(true);
+            commit_after_midnight(ctx, t + ms * MS, "50000");
+            risk.sync_to_risk_engine(&ctx.node.risk_engine);
+            let st = risk.status();
+            assert!(!st.recovering);
+            assert_eq!(st.current_equity, Some((99 + expected).into()));
+            assert_eq!(st.per_strategy["BUYER-1"].daily_pnl, expected.into());
+            check_openings(ctx, Some("risk_breach_halted"));
+            assert!(handle.gates.acquire_order_guard(false).is_ok());
+        }
+        risk.set_paused(false, Some(&ctx.node.risk_engine)).unwrap();
+        check_openings(ctx, None);
+        // The fixture also has external BTC. Use another market so that
+        // unassigned BTC cannot mask an independent strategy circuit.
+        let mut trade = order(false);
+        trade.strategy_id = Some(sid);
+        trade.instrument_id = InstrumentId::from("ETH-USD-PERP.HYPERLIQUID");
+        trade.client_order_id = ClientOrderId::from("FOLLOW-2");
+        let reason = risk
+            .admit(std::slice::from_ref(&trade))
+            .err()
+            .map(|e| e.code);
+        assert_eq!(
+            reason.as_deref(),
+            (expected <= -10).then_some("strategy_halted")
+        );
     }
 
     #[test]
