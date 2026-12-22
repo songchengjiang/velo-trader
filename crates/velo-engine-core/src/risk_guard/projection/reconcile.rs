@@ -285,14 +285,11 @@ impl VeloRiskGuard {
         let mut staged = None;
         if let Some((ms, equity)) = sample {
             if inner.ledger.pending_reset() {
-                let cash = positions
-                    .iter()
-                    .fold(equity, |v, (_, qty, px)| v - *qty * *px);
-                if !self.verify_reset_cash(&mut inner, Some(cash), ms) {
+                if !self.verify_reset(&mut inner, ms) {
                     return Ok(());
                 }
                 if inner.reconcile_blocking {
-                    staged = Some((ms, equity, cash));
+                    staged = Some((ms, equity));
                 }
             }
             inner.ledger.remember_close_before(ms / 1000 / SECS_PER_DAY);
@@ -304,14 +301,13 @@ impl VeloRiskGuard {
         };
         // Rebuild reservations immediately, independently of publication.
         inner.ledger.reserve = OpenOrderReserve::default();
-        if let Some((sample_ms, equity, cash)) = staged {
+        if let Some((sample_ms, equity)) = staged {
             // Fence older reads without treating intervening fills as
             // already covered by a balance which can still be revoked.
             inner.ledger.last_valuation_ms = sample_ms;
             inner.ledger.reset_candidate = Some(ResetCandidate {
                 sample_ms,
                 equity,
-                cash,
                 epoch: inner.signals.recovery_epoch.load(Ordering::Acquire),
                 positions: positions.to_vec(),
                 ownership,

@@ -38,6 +38,11 @@ impl VeloRiskGuard {
         let verify_fill = live && !inner.recovering() && !fill.reconciliation;
         // Reconciliation may project a close before the account advances
         // its UTC day. This can be the last time the old owner is visible.
+        let late = inner.ledger.late_reset_execution(cache, fill);
+        if late {
+            inner.awaiting_equity = true;
+            self.require_fill_verification(&mut inner);
+        }
         let check_recovery =
             inner.reconcile_blocking || (inner.awaiting_equity && inner.ledger.pending_reset());
         let mut unverified = Vec::new();
@@ -135,20 +140,16 @@ impl VeloRiskGuard {
         // without a live valuation or strategy policy.
         if !check_execution
             && !fill.reconciliation
-            && !change.is_zero()
-            && view.confirms_execution(cache, fill, change, &owned, &proof)
+            && (if change.is_zero() {
+                ExposureView::confirms_native_trade(cache, fill)
+            } else {
+                view.confirms_execution(cache, fill, change, &owned, &proof)
+            })
         {
             view.first_reset_execution(fill);
         }
-        let mut px = view.position_mark_px.get(&id).copied();
-        // Only a continuation of the original temporarily flat position
-        // may inherit its verified prices. A new opening consumes the hint.
-        if check_execution
-            && let Some((mark, basis)) = view.take_continuation(cache, fill, day, &proof)
-        {
-            px = Some(mark);
-            opening_price = basis;
-        }
+        let px = view.position_mark_px.get(&id).copied();
+        let unpriced = px.is_none() && view.pending_reset() && view.before_reset(day);
         if incremental
             && let Some(q) = quote
             && q.instrument_id == id
@@ -218,6 +219,11 @@ impl VeloRiskGuard {
                 cache.instrument(&id),
                 Some(InstrumentAny::CryptoPerpetual(_))
             );
+        // An old opening price is not today's mark. Keep the exposure,
+        // but wait for a verified price before measuring any movement.
+        if unpriced {
+            inner.ledger.position_mark_px.remove(&id);
+        }
         let value = if perpetual && (!check_execution || inner.ledger.first_reset_execution(fill)) {
             inner
                 .ledger
@@ -225,7 +231,9 @@ impl VeloRiskGuard {
         } else {
             None
         };
-        let mut halted = if check_recovery && check_execution {
+        let mut halted = if late {
+            true
+        } else if check_recovery && check_execution {
             value.is_some_and(|v| {
                 self.revalue_recovery_fill(&mut inner, fill.ts_event.as_millis(), v)
             })

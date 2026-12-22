@@ -20,28 +20,6 @@ fn breached_rejections(count: u32, limit: &StrategyRiskLimit) -> Option<u32> {
 }
 
 impl ExposureView {
-    pub(super) fn has_confirmed_overnight(&self, day: u64) -> bool {
-        self.day_utc_index == Some(day)
-            && self
-                .prior_close
-                .as_ref()
-                .and_then(|c| c.reset.as_ref())
-                .is_some_and(|r| r.pending.is_empty() && !r.overnight.is_empty())
-    }
-
-    fn confirmed_overnight(&mut self, day: u64) -> HashMap<StrategyId, Option<Decimal>> {
-        if self.has_confirmed_overnight(day)
-            && let Some(reset) = self.prior_close.as_mut().and_then(|c| c.reset.as_mut())
-        {
-            return reset
-                .overnight
-                .drain()
-                .map(|(sid, pnl)| (sid, Some(pnl)))
-                .collect();
-        }
-        HashMap::new()
-    }
-
     pub(super) fn continuing_loss(&self, sid: &str) -> bool {
         self.outstanding_losses.contains_key(sid) || self.older_losses.contains(sid)
     }
@@ -429,9 +407,7 @@ impl VeloRiskGuard {
         if inner.strategy_state.is_empty() {
             return;
         }
-        // Price movement and any newly confirmed overnight quantity
-        // belong to one valuation. Check the limit on their sum.
-        let mut movements = inner.ledger.confirmed_overnight(day);
+        let mut movements = HashMap::new();
         for (&(sid, id), &qty) in &inner.ledger.strategy_pos_qty {
             if !inner
                 .config
@@ -566,27 +542,14 @@ impl VeloRiskGuard {
             let pnl = if let Some(state) = inner.strategy_state.get_mut(sid.as_str())
                 && let Some(limit) = inner.config.per_strategy.get(sid.as_str())
             {
-                if fill.ts_event.as_millis() / 1000 / SECS_PER_DAY < value.day
-                    && limit.max_daily_loss.is_some()
-                    && let Some(reset) = inner
-                        .ledger
-                        .prior_close
-                        .as_mut()
-                        .and_then(|c| c.reset.as_mut())
-                    && reset.pending.contains_key(&fill.instrument_id)
-                {
-                    *reset.overnight.entry(sid).or_default() += value.daily_pnl;
-                    PnlChange::Unchanged
-                } else {
-                    self.add_strategy_pnl(
-                        state,
-                        &mut inner.ledger.strategy_loss_days,
-                        sid,
-                        limit,
-                        value.day,
-                        value.daily_pnl,
-                    )
-                }
+                self.add_strategy_pnl(
+                    state,
+                    &mut inner.ledger.strategy_loss_days,
+                    sid,
+                    limit,
+                    value.day,
+                    value.daily_pnl,
+                )
             } else {
                 PnlChange::Unchanged
             };

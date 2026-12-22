@@ -8,13 +8,6 @@ pub(super) struct FillValuation {
     pub(super) day: u64,
     pub(super) daily_pnl: Decimal,
     pub(super) closing_pnl: Decimal,
-    market: InstrumentId,
-    owner: (StrategyId, Option<PositionId>),
-    execution: projection::ExecutionOrder,
-    mark: Decimal,
-    basis: Decimal,
-    quantity: Decimal,
-    cash: Decimal,
 }
 
 // A nonzero, exact Cache delta proves the fill was not in the previous
@@ -34,64 +27,25 @@ fn fill_pnl(fill: &OrderFilled, change: Decimal, mark: Decimal) -> Option<Decima
 }
 
 impl ExposureView {
-    // For a linear perpetual, subtracting signed inventory at the marks
-    // of this image removes price changes from the cash comparison.
-    pub(super) fn cash_at(
-        &self,
-        equity: Decimal,
-        marks: &HashMap<InstrumentId, Decimal>,
-    ) -> Option<Decimal> {
-        self.net_position_qty
-            .iter()
-            .try_fold(equity, |cash, (id, qty)| {
-                Some(cash - *qty * *marks.get(id)?)
-            })
-    }
-
     pub(super) fn remember_reset_basis(&mut self) {
-        if let Some(equity) = self.current_equity
-            && let Some(cash) = self.cash_at(equity, &self.position_mark_px)
-            && let Some(close) = self.prior_close.as_mut()
-            && let Some(day) = self.day_utc_index
-            && day > close.day
-        {
-            close.reset = Some(projection::ResetBasis::new(
-                // A mark can advance the day before the next balance.
-                self.account_sample_ms.max(day * SECS_PER_DAY * 1000),
-                cash,
-                close.execution_cash,
-            ));
-            self.reset_positions();
-        }
+        self.reset = self.day_utc_index.map(|reset_day| projection::ResetBasis {
+            reset_day,
+            pending: false,
+            crossed_midnight: false,
+        });
     }
 
     pub(super) fn pending_reset(&self) -> bool {
-        self.prior_close
-            .as_ref()
-            .and_then(|c| c.reset.as_ref())
-            .is_some_and(|b| !b.pending.is_empty())
+        self.reset.as_ref().is_some_and(|reset| reset.pending)
     }
 
     fn observe_reset_day(&mut self, day: u64) {
-        if let Some(basis) = self.prior_close.as_mut().and_then(|c| c.reset.as_mut()) {
-            basis.observed_day = basis.observed_day.max(day);
+        if let Some(reset) = &mut self.reset
+            && reset.pending
+            && day > reset.reset_day
+        {
+            reset.crossed_midnight = true;
         }
-    }
-
-    // A single fill cannot establish coverage. Wait for the verified
-    // position image, and never net quantities across instruments.
-    fn settle_reset(
-        &mut self,
-        cash: Decimal,
-        publish: bool,
-    ) -> Option<projection::ResetAdjustment> {
-        let basis = self.prior_close.as_mut()?.reset.as_mut()?;
-        let change = basis.adjustment(cash)?;
-        if publish {
-            basis.cash = cash;
-            basis.confirmed(&change);
-        }
-        Some(change)
     }
 
     fn adjust_start(&mut self, pnl: Decimal) {
@@ -110,12 +64,12 @@ impl ExposureView {
         opening_price: Decimal,
     ) -> Option<FillValuation> {
         let total = fill_pnl(fill, change, mark)?;
-        let execution = (
-            fill.ts_event.as_u64(),
-            std::cmp::Reverse(fill.trade_id),
-            fill.client_order_id,
-        );
         let day = fill.ts_event.as_millis() / 1000 / SECS_PER_DAY;
+        // The verified account will replace the whole reset image. Never
+        // debit it or the prior close from provisional old execution legs.
+        if self.before_reset(day) {
+            return None;
+        }
         if let Some(today) = self.day_utc_index
             && day < today
         {
@@ -153,33 +107,12 @@ impl ExposureView {
                 day: today,
                 daily_pnl: overnight,
                 closing_pnl,
-                market: fill.instrument_id,
-                execution,
-                owner: (
-                    fill.strategy_id,
-                    fill.position_id.or_else(|| {
-                        cache
-                            .position_for_order_ref(&fill.client_order_id)
-                            .map(|p| p.id)
-                    }),
-                ),
-                mark,
-                basis,
-                quantity: change,
-                cash: closing_pnl - change * basis,
             });
         }
         Some(FillValuation {
             day,
             daily_pnl: total,
             closing_pnl: Decimal::ZERO,
-            market: fill.instrument_id,
-            execution,
-            owner: (fill.strategy_id, fill.position_id),
-            mark,
-            basis: mark,
-            quantity: change,
-            cash: total - change * mark,
         })
     }
 }
@@ -303,71 +236,13 @@ impl VeloRiskGuard {
         // An intervening execution requires a new matching image.
         view.reset_candidate = None;
         view.observe_reset_day(ts / 1000 / SECS_PER_DAY);
-        if ts >= view.account_sample_ms
-            && let Some(expected) = &mut view.projected_cash
-        {
-            *expected += value.cash;
-        }
         let Some(close) = view.prior_close.as_mut() else {
             return false;
         };
-        // A prior account timestamp fences ordinary corrections. It
-        // cannot establish that a newly proven native fill was in the
-        // reset image. Its execution identity was checked separately.
-        let late_reset = close.reset.is_some() && ts / 1000 / SECS_PER_DAY == close.day;
-        if view.day_start_equity.is_none() || (ts < close.account_sample_ms && !late_reset) {
+        if view.day_start_equity.is_none() || ts < close.account_sample_ms {
             return false;
         }
-        // Move an already observed balance change back to the reset's
-        // coverage evidence exactly once. The native fills still have to
-        // prove the amount at settlement, including both sides and fees.
-        let mut included = Decimal::ZERO;
-        let deferred = if let Some(reset) = &mut close.reset {
-            if ts >= reset.account_ms {
-                reset.cash += value.cash;
-                false
-            } else if late_reset {
-                if let Some(movement) = close.movement
-                    && (movement.from_ms..movement.to_ms).contains(&ts)
-                    && let Some(before) = &mut reset.unexplained
-                {
-                    included = movement.amount;
-                    *before += included;
-                    close.movement = None;
-                }
-                let pending = reset.pending.entry(value.market).or_default();
-                pending.quantity += value.quantity;
-                pending.cash += value.cash;
-                pending.pnl += value.closing_pnl;
-                pending.continuation = value
-                    .owner
-                    .1
-                    .filter(|id| {
-                        reset.original.contains(&(value.market, *id))
-                            && !pending.quantity.is_zero()
-                            && !view.position_mark_px.contains_key(&value.market)
-                    })
-                    .map(|id| (value.owner.0, id, value.mark, value.basis));
-                let position = pending.positions.entry(value.owner).or_default();
-                position
-                    .legs
-                    .insert(value.execution, (value.quantity, value.cash));
-                inner.awaiting_equity = true;
-                true
-            } else {
-                if let Some(unexplained) = &mut reset.unexplained {
-                    *unexplained -= value.cash;
-                    reset.same_day_cash += value.cash;
-                }
-                false
-            }
-        } else {
-            false
-        };
-        if let Some(cash) = &mut close.execution_cash {
-            *cash += value.cash - included;
-        }
-        let pnl = value.closing_pnl - included;
+        let pnl = value.closing_pnl;
         if pnl.is_zero() {
             return false;
         }
@@ -375,9 +250,7 @@ impl VeloRiskGuard {
         let loss = close.start.map(|previous| previous - close.end);
         let day = close.day;
         let limit = close.max_daily_loss;
-        if !deferred {
-            view.adjust_start(pnl);
-        }
+        view.adjust_start(pnl);
         let halted = if let (Some(loss), Some(limit)) = (loss, limit)
             && loss >= limit
         {
@@ -497,92 +370,49 @@ impl VeloRiskGuard {
         }
     }
 
-    fn verify_reset(
-        &self,
-        inner: &mut GateInner,
-        equity: Decimal,
-        event_ms: u64,
-        marks: Option<&HashMap<InstrumentId, Decimal>>,
-    ) -> bool {
-        let view = &mut inner.ledger;
-        if !view.pending_reset() {
+    pub(super) fn verify_reset(&self, inner: &mut GateInner, event_ms: u64) -> bool {
+        if !inner.ledger.pending_reset() {
             return true;
         }
-        let cash = view.cash_at(equity, marks.unwrap_or(&view.position_mark_px));
-        self.verify_reset_cash(inner, cash, event_ms)
+        if inner.reconcile_blocking {
+            // Validation alone must not acknowledge the batch.
+            return event_ms >= inner.ledger.last_valuation_ms;
+        }
+        self.publish_reset(inner, event_ms)
     }
 
-    pub(super) fn verify_reset_cash(
-        &self,
-        inner: &mut GateInner,
-        cash: Option<Decimal>,
-        event_ms: u64,
-    ) -> bool {
-        self.check_reset_cash(inner, cash, event_ms, !inner.reconcile_blocking)
-    }
-
-    fn check_reset_cash(
-        &self,
-        inner: &mut GateInner,
-        cash: Option<Decimal>,
-        event_ms: u64,
-        publish: bool,
-    ) -> bool {
+    fn publish_reset(&self, inner: &mut GateInner, event_ms: u64) -> bool {
         let view = &mut inner.ledger;
-        view.reset_candidate = None;
-        // A balance predating a projected execution cannot settle the reset,
-        // even if the cash amounts happen to be equal.
         if event_ms < view.last_valuation_ms {
             return false;
         }
         view.observe_reset_day(event_ms / 1000 / SECS_PER_DAY);
-        if let Some(change) = cash.and_then(|cash| view.settle_reset(cash, publish)) {
-            if !publish {
-                return true;
+        let Some(reset) = view.reset.as_mut().filter(|reset| reset.pending) else {
+            return false;
+        };
+        reset.pending = false;
+        view.reset_candidate = None;
+        let review = if reset.crossed_midnight {
+            "Late executions after a manual reset crossed a UTC day boundary. Review reset cash and positions, then explicitly resume trading."
+        } else {
+            view.peak_equity = view.day_start_equity;
+            view.recovery_equity = None;
+            "Prior-day execution after a manual reset. Review equity and positions, then explicitly resume trading."
+        };
+        if let Some(breach) = &mut inner.breach {
+            // Preserve independently established limits and their receipts.
+            if !breach.message.contains(review) {
+                breach.message.push(' ');
+                breach.message.push_str(review);
             }
-            let crossed_midnight = view
-                .prior_close
-                .as_ref()
-                .and_then(|c| c.reset.as_ref())
-                .is_some_and(|b| b.observed_day > b.account_ms / 1000 / SECS_PER_DAY);
-            if !change.opening.is_zero() {
-                view.adjust_start(change.opening);
-            }
-            if crossed_midnight || change.review {
-                // The old inventory path cannot price this correction. Use
-                // the corrected opening and the incoming verified sample,
-                // never the provisional peak, as the new watermarks.
-                if !crossed_midnight {
-                    view.peak_equity = view.day_start_equity;
-                    view.recovery_equity = None;
-                }
-                let review = if crossed_midnight {
-                    "Unverified reset cash crossed a UTC day boundary. Verify equity and explicitly resume trading."
-                } else {
-                    "Late executions changed cash or positions after a manual reset. Review equity and positions, then explicitly resume trading."
-                };
-                if let Some(breach) = &mut inner.breach {
-                    // Preserve the existing breach and its acknowledgement scope.
-                    if !breach.message.contains(review) {
-                        breach.message.push(' ');
-                        breach.message.push_str(review);
-                    }
-                    self.audit_breach(breach, None);
-                    inner.invalidate_openings();
-                } else {
-                    self.latch_account_loss(inner, None, review.to_owned());
-                }
-                self.checkpoint_changed(inner);
-                self.publish_change();
-            }
-            return true;
+            self.audit_breach(breach, None);
+            inner.invalidate_openings();
+        } else {
+            self.latch_account_loss(inner, None, review.to_owned());
         }
-        // A conflicting read fences older images, but unlike a committed
-        // account it cannot cover fills delivered after the read.
-        view.last_valuation_ms = event_ms;
-        inner.awaiting_equity = true;
-        inner.close_opening_gates();
-        false
+        self.checkpoint_changed(inner);
+        self.publish_change();
+        true
     }
 
     /// Called only after the live venue has published the complete image.
@@ -633,8 +463,14 @@ impl VeloRiskGuard {
         if candidate.epoch != inner.signals.recovery_epoch.load(Ordering::Acquire) {
             return;
         }
-        if self.check_reset_cash(inner, Some(candidate.cash), candidate.sample_ms, true) {
+        if self.publish_reset(inner, candidate.sample_ms) {
             let day = candidate.sample_ms / 1000 / SECS_PER_DAY;
+            // A holding first seen in a late batch may have no current
+            // price. Establish its basis only at publication. Ownership
+            // and quantity must still match in the strategy check below.
+            for &(id, _, px) in &candidate.positions {
+                inner.ledger.position_mark_px.entry(id).or_insert(px);
+            }
             candidate
                 .ownership
                 .install(self, inner, &candidate.positions, Some(day));
@@ -691,7 +527,7 @@ impl VeloRiskGuard {
         {
             return false;
         }
-        if !self.verify_reset(&mut inner, equity, event_ms, Some(marks)) {
+        if !self.verify_reset(&mut inner, event_ms) {
             return false;
         }
         self.apply_valuation_step(&mut inner, day, Some(adjusted), |inner| {
@@ -704,7 +540,7 @@ impl VeloRiskGuard {
                     view.mark_market(id, price, event_ns);
                 }
             }
-            view.record_sample_time(event_ms, adjusted);
+            view.record_sample_time(event_ms);
         });
         true
     }
@@ -713,7 +549,7 @@ impl VeloRiskGuard {
     /// private report must use on_account_valuation.
     pub fn on_equity_at(&self, equity: Decimal, event_ms: u64) {
         let mut inner = self.inner.lock().unwrap();
-        if (inner.reconcile_blocking && inner.ledger.pending_reset())
+        if inner.ledger.pending_reset()
             || event_ms < inner.ledger.last_valuation_ms
             || event_ms < inner.ledger.account_sample_ms
         {
@@ -728,7 +564,7 @@ impl VeloRiskGuard {
         equity: Decimal,
         event_ms: u64,
     ) {
-        if !self.verify_reset(inner, equity, event_ms, None) {
+        if !self.verify_reset(inner, event_ms) {
             return;
         }
         self.apply_valuation_step(
@@ -737,7 +573,7 @@ impl VeloRiskGuard {
             Some(equity),
             |inner| {
                 inner.ledger.portfolio_sample_ms = event_ms;
-                inner.ledger.record_sample_time(event_ms, equity);
+                inner.ledger.record_sample_time(event_ms);
             },
         );
     }
@@ -761,11 +597,6 @@ impl VeloRiskGuard {
         }
         let new_day = inner.advance_utc_day(day, equity);
         update(inner);
-        // A priced callback settles overnight quantity and its new mark
-        // together. Only an equity-only report needs this fallback.
-        if equity.is_some() && inner.ledger.has_confirmed_overnight(day) {
-            self.mark_strategy_snapshot(inner, day, &HashMap::new(), None, None);
-        }
         let Some(equity) = equity else {
             if new_day {
                 self.checkpoint_changed(inner);
