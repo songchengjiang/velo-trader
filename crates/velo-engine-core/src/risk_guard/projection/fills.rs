@@ -141,14 +141,13 @@ impl VeloRiskGuard {
             view.first_reset_execution(fill);
         }
         let mut px = view.position_mark_px.get(&id).copied();
-        // A late close can temporarily remove the last holder. Keep the
-        // verified price only within this market's pending reset batch.
+        // Only a continuation of the original temporarily flat position
+        // may inherit its verified prices. A new opening consumes the hint.
         if check_execution
-            && view.day_utc_index.is_some_and(|today| day <= today)
-            && let Some(pending) = view.pending_market(id)
+            && let Some((mark, basis)) = view.take_continuation(cache, fill, day, &proof)
         {
-            px = px.or(Some(pending.mark));
-            opening_price = pending.basis;
+            px = Some(mark);
+            opening_price = basis;
         }
         if incremental
             && let Some(q) = quote

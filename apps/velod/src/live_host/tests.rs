@@ -1215,6 +1215,57 @@ mod account_burst {
     }
 
     #[test]
+    fn a_fee_already_in_yesterdays_balance_is_not_a_second_loss() {
+        run_reset_cases(|ctx, exchange, paid, wrong| {
+            const MS: u64 = 1_000_000;
+            const DAY: u64 = 86_400_000 * MS;
+            let t = (get_atomic_clock_realtime().get_time_ns().as_u64() / DAY + 1) * DAY;
+            let risk = ctx.risk_gate();
+            risk.on_mark(order(false).instrument_id, 50_000.into(), t - 60 * MS);
+            let buy = pending_trade(ctx, (t - 40 * MS).into(), 2, OrderSide::Buy, 48_000., false);
+            let sell = pending_trade(
+                ctx,
+                (t - 39 * MS).into(),
+                2,
+                OrderSide::Sell,
+                51_000.,
+                false,
+            );
+            let publish = |time, amount| {
+                exchange.http_equity.store(amount, Ordering::SeqCst);
+                risk.set_reconcile_blocking(true);
+                commit_after_midnight(ctx, time, "50000");
+                risk.sync_to_risk_engine(&ctx.node.risk_engine);
+            };
+            publish(t - 10 * MS, if paid { 99 } else { 100 });
+            publish(t, 99);
+            risk.reset_drawdown_watermarks().unwrap();
+            check_openings(ctx, None);
+            risk.set_reconcile_blocking(true);
+            for leg in [&buy, &sell] {
+                ctx.node.exec_engine.borrow_mut().process(leg);
+            }
+            let handle = ctx
+                .venue
+                .adapter
+                .as_ref()
+                .unwrap()
+                .execution_handle()
+                .unwrap();
+            for n in 1..=3 {
+                let conflict = wrong && n == 1;
+                publish(t + n * MS, if conflict { 98 } else { 99 });
+                let st = risk.status();
+                assert_eq!(st.current_equity, Some(99.into()));
+                assert_eq!(st.recovering, conflict);
+                assert!(!st.paused);
+                check_openings(ctx, conflict.then_some("recovery_in_progress"));
+                assert!(handle.gates.acquire_order_guard(false).is_ok());
+            }
+        });
+    }
+
+    #[test]
     fn a_late_native_lot_behind_yesterdays_sample_still_requires_review() {
         run_reset_cases(|ctx, exchange, buy_first, older| {
             const MS: u64 = 1_000_000;

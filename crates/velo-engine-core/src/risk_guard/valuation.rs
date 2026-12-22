@@ -10,6 +10,7 @@ pub(super) struct FillValuation {
     pub(super) closing_pnl: Decimal,
     market: InstrumentId,
     owner: (StrategyId, Option<PositionId>),
+    execution: projection::ExecutionOrder,
     mark: Decimal,
     basis: Decimal,
     quantity: Decimal,
@@ -60,6 +61,7 @@ impl ExposureView {
                 cash,
                 close.execution_cash,
             ));
+            self.reset_positions();
         }
     }
 
@@ -108,6 +110,11 @@ impl ExposureView {
         opening_price: Decimal,
     ) -> Option<FillValuation> {
         let total = fill_pnl(fill, change, mark)?;
+        let execution = (
+            fill.ts_event.as_u64(),
+            std::cmp::Reverse(fill.trade_id),
+            fill.client_order_id,
+        );
         let day = fill.ts_event.as_millis() / 1000 / SECS_PER_DAY;
         if let Some(today) = self.day_utc_index
             && day < today
@@ -147,6 +154,7 @@ impl ExposureView {
                 daily_pnl: overnight,
                 closing_pnl,
                 market: fill.instrument_id,
+                execution,
                 owner: (
                     fill.strategy_id,
                     fill.position_id.or_else(|| {
@@ -166,6 +174,7 @@ impl ExposureView {
             daily_pnl: total,
             closing_pnl: Decimal::ZERO,
             market: fill.instrument_id,
+            execution,
             owner: (fill.strategy_id, fill.position_id),
             mark,
             basis: mark,
@@ -294,6 +303,11 @@ impl VeloRiskGuard {
         // An intervening execution requires a new matching image.
         view.reset_candidate = None;
         view.observe_reset_day(ts / 1000 / SECS_PER_DAY);
+        if ts >= view.account_sample_ms
+            && let Some(expected) = &mut view.projected_cash
+        {
+            *expected += value.cash;
+        }
         let Some(close) = view.prior_close.as_mut() else {
             return false;
         };
@@ -304,38 +318,56 @@ impl VeloRiskGuard {
         if view.day_start_equity.is_none() || (ts < close.account_sample_ms && !late_reset) {
             return false;
         }
-        // Keep both legs, even one with zero marked PnL. Executions after
-        // the reset image change the cash expected at the next verification.
-        if let Some(cash) = &mut close.execution_cash {
-            *cash += value.cash;
-        }
+        // Move an already observed balance change back to the reset's
+        // coverage evidence exactly once. The native fills still have to
+        // prove the amount at settlement, including both sides and fees.
+        let mut included = Decimal::ZERO;
         let deferred = if let Some(reset) = &mut close.reset {
             if ts >= reset.account_ms {
                 reset.cash += value.cash;
                 false
-            } else if ts / 1000 / SECS_PER_DAY == close.day {
+            } else if late_reset {
+                if let Some(movement) = close.movement
+                    && (movement.from_ms..movement.to_ms).contains(&ts)
+                    && let Some(before) = &mut reset.unexplained
+                {
+                    included = movement.amount;
+                    *before += included;
+                    close.movement = None;
+                }
                 let pending = reset.pending.entry(value.market).or_default();
                 pending.quantity += value.quantity;
                 pending.cash += value.cash;
                 pending.pnl += value.closing_pnl;
-                pending.mark = value.mark;
-                pending.basis = value.basis;
+                pending.continuation = value
+                    .owner
+                    .1
+                    .filter(|id| {
+                        reset.original.contains(&(value.market, *id))
+                            && !pending.quantity.is_zero()
+                            && !view.position_mark_px.contains_key(&value.market)
+                    })
+                    .map(|id| (value.owner.0, id, value.mark, value.basis));
                 let position = pending.positions.entry(value.owner).or_default();
-                position.quantity += value.quantity;
-                position.cash += value.cash;
-                position.legs.insert((value.quantity, value.cash));
+                position
+                    .legs
+                    .insert(value.execution, (value.quantity, value.cash));
                 inner.awaiting_equity = true;
                 true
             } else {
                 if let Some(unexplained) = &mut reset.unexplained {
                     *unexplained -= value.cash;
+                    reset.same_day_cash += value.cash;
                 }
                 false
             }
         } else {
             false
         };
-        let pnl = value.closing_pnl;
+        if let Some(cash) = &mut close.execution_cash {
+            *cash += value.cash - included;
+        }
+        let pnl = value.closing_pnl - included;
         if pnl.is_zero() {
             return false;
         }
@@ -672,7 +704,7 @@ impl VeloRiskGuard {
                     view.mark_market(id, price, event_ns);
                 }
             }
-            view.record_sample_time(event_ms);
+            view.record_sample_time(event_ms, adjusted);
         });
         true
     }
@@ -705,7 +737,7 @@ impl VeloRiskGuard {
             Some(equity),
             |inner| {
                 inner.ledger.portfolio_sample_ms = event_ms;
-                inner.ledger.record_sample_time(event_ms);
+                inner.ledger.record_sample_time(event_ms, equity);
             },
         );
     }
@@ -727,12 +759,13 @@ impl VeloRiskGuard {
         {
             return false;
         }
-        // Equity-only verification has no ownership/price callback.
+        let new_day = inner.advance_utc_day(day, equity);
+        update(inner);
+        // A priced callback settles overnight quantity and its new mark
+        // together. Only an equity-only report needs this fallback.
         if equity.is_some() && inner.ledger.has_confirmed_overnight(day) {
             self.mark_strategy_snapshot(inner, day, &HashMap::new(), None, None);
         }
-        let new_day = inner.advance_utc_day(day, equity);
-        update(inner);
         let Some(equity) = equity else {
             if new_day {
                 self.checkpoint_changed(inner);

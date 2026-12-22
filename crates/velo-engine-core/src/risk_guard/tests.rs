@@ -5947,6 +5947,304 @@ mod close_limits {
     }
 
     #[test]
+    fn late_fees_already_in_the_previous_balance_cannot_be_charged_again() {
+        for prior in [990, 991] {
+            for reverse in [false, true] {
+                let mut s = Session::new(Some(11), None);
+                let mut orders = s.pair(SID, "101.00");
+                s.verify(DAY_NS - 4 * MS, 991);
+                s.verify(DAY_NS - MS, prior);
+                s.verify(DAY_NS, 990);
+                s.gate.reset_drawdown_watermarks().unwrap();
+                s.gate.set_reconcile_blocking(true);
+                if reverse {
+                    orders.reverse();
+                }
+                s.replay_pair(&orders, DAY_NS - 3 * MS, 1);
+                assert!(!s.gate.status().paused);
+                s.verify(DAY_NS + MS, 989);
+                let st = s.gate.status();
+                assert!(st.recovering && !st.paused);
+                assert_eq!(st.current_equity, Some(990.into()));
+                assert_eq!(
+                    opening_result(&s.gate).as_deref(),
+                    Some("recovery_in_progress")
+                );
+                for n in [2, 3] {
+                    s.verify(DAY_NS + n * MS, 990);
+                    s.check(990, false, false);
+                    assert_eq!(
+                        s.gate
+                            .inner
+                            .lock()
+                            .unwrap()
+                            .ledger
+                            .prior_close
+                            .as_ref()
+                            .unwrap()
+                            .end,
+                        Decimal::from(990)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_partial_cash_witness_cannot_publish_an_incomplete_batch() {
+        for first in [SID, OTHER] {
+            let mut s = Session::new(None, None);
+            let a = s.pair(SID, "101.00");
+            let b = s.pair(OTHER, "101.00");
+            s.verify(DAY_NS, 989);
+            s.gate.reset_drawdown_watermarks().unwrap();
+            s.gate.set_reconcile_blocking(true);
+            let mut trips = [(&a, 4), (&b, 2)];
+            if first == OTHER {
+                trips.reverse();
+            }
+            for (orders, stamp) in trips {
+                s.replay_pair(orders, DAY_NS - stamp * MS, 1);
+                s.verify(DAY_NS + MS, 990);
+                assert!(s.gate.status().recovering);
+                assert_eq!(s.gate.status().current_equity, Some(989.into()));
+                assert_eq!(
+                    opening_result(&s.gate).as_deref(),
+                    Some("recovery_in_progress")
+                );
+                s.gate.set_reconcile_blocking(true);
+            }
+            s.verify(DAY_NS + 2 * MS, 989);
+            s.check(989, false, false);
+        }
+    }
+
+    #[test]
+    fn a_delayed_reset_with_offsetting_cash_still_needs_review() {
+        let mut s = Session::new(None, None);
+        let gain = s.pair(OTHER, "101.00");
+        let loss = s.pair(SID, "101.00");
+        s.verify(DAY_NS + 3 * MS, 991);
+        s.gate.reset_drawdown_watermarks().unwrap();
+        s.gate.set_reconcile_blocking(true);
+        s.replay_pair(&gain, DAY_NS + MS, 0);
+        s.replay_pair(&loss, DAY_NS - 2 * MS, 1);
+        s.verify(DAY_NS + 4 * MS, 991);
+        assert_eq!(s.gate.status().current_equity, Some(991.into()));
+        s.resume_review();
+        s.verify(DAY_NS + 5 * MS, 991);
+        assert_eq!(opening_result(&s.gate), None);
+    }
+
+    impl Session {
+        fn cached_eth_lot(
+            &mut self,
+            order: &ProposedRiskOrder,
+            fee: i64,
+            time: u64,
+            pos: PositionId,
+        ) {
+            let fill = cache_trade(
+                &mut self.cache,
+                &self.eth,
+                self.btc.account_id,
+                order,
+                (
+                    Quantity::from_decimal(order.quantity).unwrap(),
+                    Some(Money::new(fee as f64, Currency::USDC())),
+                ),
+                time.into(),
+                pos,
+            );
+            if self.cache.position(&pos).is_some() {
+                self.cache.update_position_from_fill(pos, &fill).unwrap();
+            } else {
+                self.cache
+                    .add_position(&Position::new(&self.eth, fill.clone()), OmsType::Netting)
+                    .unwrap();
+            }
+            for _ in 0..2 {
+                self.gate.on_cached_fill(&self.cache, &fill);
+            }
+        }
+    }
+
+    #[test]
+    fn split_and_equal_native_fills_keep_their_own_cash_before_a_net_add() {
+        // Fee-bearing trades and zero-fee splits can share the same timestamp.
+        for (buys, sells, paid) in [(2, 1, 1), (1, 2, 1), (2, 2, 1), (2, 2, 2)] {
+            for reverse in [true, false] {
+                let mut s = Session::new(None, None);
+                let mut lots = Vec::new();
+                for (side, count, price, time) in [
+                    (OrderSide::Buy, buys, "100.00", 3),
+                    (OrderSide::Sell, sells, "101.00", 2),
+                ] {
+                    for part in 0..count {
+                        let size = if count == paid { "1.0000" } else { "0.5000" };
+                        let o = prop(
+                            &format!("PART-{}", lots.len()),
+                            ETH,
+                            Some(SID),
+                            side,
+                            price,
+                            size,
+                            false,
+                        );
+                        s.gate.admit(std::slice::from_ref(&o)).unwrap();
+                        lots.push((o, i64::from(part < paid), time));
+                    }
+                }
+                lots.push((s.order("NET", SID), 0, 1));
+                if reverse {
+                    lots.reverse();
+                }
+                let real = 991 - paid;
+                s.verify(DAY_NS, real);
+                s.gate.reset_drawdown_watermarks().unwrap();
+                s.gate.set_reconcile_blocking(true);
+                for (o, fee, time) in lots {
+                    s.cached_eth_lot(&o, fee, DAY_NS - time * MS, PositionId::from("ONE-LOT"));
+                }
+                s.verify(DAY_NS + MS, real - paid);
+                assert!(s.gate.status().recovering);
+                assert_eq!(s.gate.status().current_equity, Some(real.into()));
+                assert_eq!(
+                    opening_result(&s.gate).as_deref(),
+                    Some("recovery_in_progress")
+                );
+                for i in [2, 3] {
+                    s.verify(DAY_NS + i * MS, real);
+                    assert_eq!(s.gate.status().current_equity, Some(real.into()));
+                    s.assert_review();
+                }
+                s.resume_review();
+                s.verify(DAY_NS + 4 * MS, real);
+                assert_eq!(opening_result(&s.gate), None);
+            }
+        }
+    }
+
+    #[test]
+    fn an_unrelated_flat_round_trip_cannot_mark_a_new_position() {
+        for sold in [80, 82] {
+            let mut s = Session::new(None, Some(10));
+            let old = [
+                prop(
+                    "OLD-B",
+                    ETH,
+                    Some(OTHER),
+                    OrderSide::Buy,
+                    "130.00",
+                    "1.0000",
+                    false,
+                ),
+                prop(
+                    "OLD-S",
+                    ETH,
+                    Some(OTHER),
+                    OrderSide::Sell,
+                    "131.00",
+                    "1.0000",
+                    false,
+                ),
+            ];
+            for order in &old {
+                s.gate.admit(std::slice::from_ref(order)).unwrap();
+            }
+            let add = s.order("NEW", SID);
+            let sell = prop(
+                "SELL",
+                BTC,
+                Some(SID),
+                OrderSide::Sell,
+                &format!("{sold}.00"),
+                "1.0000",
+                true,
+            );
+            s.gate.admit(std::slice::from_ref(&sell)).unwrap();
+            s.verify(DAY_NS, 992);
+            s.gate.reset_drawdown_watermarks().unwrap();
+            edit(&s.gate, None, 10);
+            s.gate.set_reconcile_blocking(true);
+            s.replay_pair(&old, DAY_NS - 2 * MS, 0);
+            s.cached_eth_lot(&add, 0, DAY_NS + MS, PositionId::from("NEW"));
+            assert_eq!(
+                s.gate.inner.lock().unwrap().ledger.position_mark_px[&s.eth.id()],
+                Decimal::from(100)
+            );
+            s.cached_btc(&sell, DAY_NS + 2 * MS);
+            let hit = sold == 80;
+            let st = s.gate.status();
+            assert_eq!(st.paused, hit);
+            assert_eq!(st.per_strategy[SID].paused, hit);
+            s.submit_image(DAY_NS + 3 * MS, 992, 91, 191 - sold);
+            s.gate.set_reconcile_blocking(false);
+            let end = s.gate.status();
+            assert!(!end.recovering);
+            assert_eq!(end.peak_equity, Some(992.into()));
+            assert_eq!(end.current_equity, Some(992.into()));
+            assert_eq!(end.per_strategy[SID].paused, hit);
+            assert_eq!(end.per_strategy[SID].daily_pnl, Decimal::ZERO);
+            assert_eq!(opening_for(&s.gate, BTC, OTHER).is_some(), hit);
+        }
+    }
+
+    #[test]
+    fn a_real_close_retires_the_verified_price_even_with_pending_fills() {
+        let mut s = Session::new(None, None);
+        let buy = s.yesterday_add();
+        let old = prop(
+            "OLD",
+            BTC,
+            Some(SID),
+            OrderSide::Sell,
+            "92.00",
+            "1.0000",
+            true,
+        );
+        let sell = prop(
+            "CLOSE",
+            BTC,
+            Some(SID),
+            OrderSide::Sell,
+            "100.00",
+            "1.0000",
+            true,
+        );
+        let open = prop(
+            "REOPEN",
+            BTC,
+            Some(SID),
+            OrderSide::Buy,
+            "83.00",
+            "1.0000",
+            false,
+        );
+        for order in [&old, &sell, &open] {
+            s.gate.admit(std::slice::from_ref(order)).unwrap();
+        }
+        s.verify_at(DAY_NS, 1001, 100);
+        s.gate.reset_drawdown_watermarks().unwrap();
+        s.gate.set_reconcile_blocking(true);
+        for (order, t) in [
+            (&buy, DAY_NS - 2 * MS),
+            (&old, DAY_NS - MS),
+            (&sell, DAY_NS + MS),
+            (&open, DAY_NS + 2 * MS),
+        ] {
+            s.cached_btc(order, t);
+        }
+        assert_eq!(
+            s.gate.inner.lock().unwrap().ledger.position_mark_px[&s.btc.instrument_id],
+            Decimal::from(83)
+        );
+        s.verify_at(DAY_NS + 3 * MS, 1001, 83);
+        assert_eq!(s.gate.status().peak_equity, Some(1001.into()));
+        s.check(1001, false, false);
+    }
+
+    #[test]
     fn netting_one_position_preserves_the_evidence_of_a_paid_pair() {
         for extra_first in [true, false] {
             let mut s = Session::new(None, None);

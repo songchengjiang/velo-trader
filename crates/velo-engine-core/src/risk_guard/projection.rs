@@ -72,6 +72,7 @@ pub(super) struct DayClose {
     pub(super) end: Decimal,
     // Last close minus marked inventory, carried forward by verified trades.
     pub(super) execution_cash: Option<Decimal>,
+    pub(super) movement: Option<CashMovement>,
     pub(super) reset: Option<ResetBasis>,
     pub(super) account_sample_ms: u64,
     pub(super) prices: HashMap<InstrumentId, Decimal>,
@@ -86,6 +87,8 @@ pub(super) struct ResetBasis {
     pub(super) account_ms: u64,
     pub(super) cash: Decimal,
     pub(super) unexplained: Option<Decimal>,
+    pub(super) same_day_cash: Decimal,
+    pub(super) original: HashSet<(InstrumentId, PositionId)>,
     // Only evidence of a later day, never a valuation or a sample timestamp.
     pub(super) observed_day: u64,
     pub(super) pending: HashMap<InstrumentId, LateExecutions>,
@@ -99,6 +102,8 @@ impl ResetBasis {
             account_ms,
             cash,
             unexplained: projected.map(|p| cash - p),
+            same_day_cash: Decimal::ZERO,
+            original: HashSet::new(),
             observed_day: account_ms / 1000 / SECS_PER_DAY,
             pending: HashMap::new(),
             overnight: HashMap::new(),
@@ -107,9 +112,38 @@ impl ResetBasis {
 
     // Keep the reset and execution identities until the next clean UTC
     // rollover. Publication consumes this batch only, even across Resume.
+    // An image can cover just the first of several complete round trips.
+    // Require a single chronological cut with *all* positions flat.
+    fn covers_prefix(&self, witness: Decimal) -> bool {
+        let mut legs = Vec::new();
+        for (market, group) in &self.pending {
+            for (owner, position) in &group.positions {
+                for (event, amounts) in &position.legs {
+                    legs.push((event, market, owner, amounts));
+                }
+            }
+        }
+        legs.sort_unstable();
+        let mut inventory = HashMap::new();
+        let mut cash = Decimal::ZERO;
+        for (_, market, owner, &(qty, amount)) in legs {
+            let delta = inventory.entry((market, owner)).or_insert(Decimal::ZERO);
+            *delta += qty;
+            if delta.is_zero() {
+                inventory.remove(&(market, owner));
+            }
+            cash += amount;
+            if inventory.is_empty() && cash == witness {
+                return true;
+            }
+        }
+        false
+    }
+
     pub(super) fn confirmed(&mut self, change: &ResetAdjustment) {
         if change.settled_trips {
             self.unexplained = Some(Decimal::ZERO);
+            self.same_day_cash = Decimal::ZERO;
         }
         self.pending.clear();
     }
@@ -121,51 +155,37 @@ impl ResetBasis {
         let mut cash = self.cash;
         let mut opening = Decimal::ZERO;
         let mut review = false;
-        let mut trips = None;
-        let mut matched_pair = false;
+        let mut closed = [None, None];
         for group in self.pending.values() {
             cash += group.cash;
             opening += group.pnl;
-            if group.quantity.is_zero() {
-                *trips.get_or_insert(Decimal::ZERO) += group.cash;
-            } else {
-                review = true;
-                // A separate position may still be open on this market.
-                // Match whole native positions, never an arrival prefix.
-                for leg in group.positions.values() {
-                    if leg.quantity.is_zero() {
-                        *trips.get_or_insert(Decimal::ZERO) += leg.cash;
-                    } else if let Some(covered) = self.unexplained {
-                        // NETTING can put an independent add on the very
-                        // same position. Require two distinct opposite
-                        // executions proving the reset's cash difference.
-                        matched_pair |= leg.legs.iter().any(|&(qty, cash)| {
-                            qty.is_sign_positive() && leg.legs.contains(&(-qty, covered - cash))
-                        });
-                    }
+            review |= !group.quantity.is_zero();
+            for (sum, amount) in closed.iter_mut().zip(group.closed_cash()) {
+                if let Some(amount) = amount {
+                    *sum.get_or_insert(Decimal::ZERO) += amount;
                 }
             }
         }
-        if matched_pair {
-            trips = self.unexplained;
-        }
-        if let Some(settled) = trips {
-            // Today's fills enter expected cash only. Subtract the part
-            // already present at reset exactly once from both bases.
-            let covered = match self.unexplained {
-                Some(before) => before,
-                None => {
-                    review = true;
-                    if reported == cash {
-                        Decimal::ZERO
-                    } else {
-                        settled
-                    }
-                }
-            };
-            review |= covered != settled;
+        if let Some(settled) = closed[0] {
+            // Coverage is established by the reset, never by a later
+            // proposed balance. Do not spend a larger credit on the
+            // first part of a batch which has not yet arrived in full.
+            let covered = self.unexplained?;
+            if !covered.is_zero()
+                && !closed.contains(&Some(covered))
+                && !self.covers_prefix(covered)
+            {
+                return None;
+            }
+            // Today's pre-sample cash and yesterday's settlement can
+            // cancel. A zero observed difference cannot prove either.
+            review |= covered != settled
+                || !self.same_day_cash.is_zero() && covered + self.same_day_cash == Decimal::ZERO;
             cash -= covered;
             opening -= covered;
+        } else if self.unexplained.is_some_and(|amount| !amount.is_zero()) {
+            // A partial set of legs cannot explain settled cash yet.
+            return None;
         }
         if reported != cash {
             return None;
@@ -173,7 +193,7 @@ impl ResetBasis {
         Some(ResetAdjustment {
             opening,
             review,
-            settled_trips: trips.is_some(),
+            settled_trips: closed[0].is_some(),
         })
     }
 }
@@ -189,16 +209,59 @@ pub(super) struct LateExecutions {
     pub(super) quantity: Decimal,
     pub(super) cash: Decimal,
     pub(super) pnl: Decimal,
-    pub(super) mark: Decimal,
-    pub(super) basis: Decimal,
+    pub(super) continuation: Option<(StrategyId, PositionId, Decimal, Decimal)>,
     pub(super) positions: HashMap<(StrategyId, Option<PositionId>), PositionChange>,
 }
 
+pub(super) type ExecutionOrder = (u64, std::cmp::Reverse<TradeId>, ClientOrderId);
+
 #[derive(Default)]
 pub(super) struct PositionChange {
-    pub(super) quantity: Decimal,
-    pub(super) cash: Decimal,
-    pub(super) legs: HashSet<(Decimal, Decimal)>,
+    // Native execution order, including equal amounts and split fills.
+    // The same event cannot contribute twice on a repeated callback.
+    pub(super) legs: std::collections::BTreeMap<ExecutionOrder, (Decimal, Decimal)>,
+}
+
+impl LateExecutions {
+    fn closed_cash(&self) -> [Option<Decimal>; 2] {
+        if self.quantity.is_zero() {
+            return [Some(self.cash); 2];
+        }
+        // NETTING can retain an independent lot either before or after
+        // the completed trades. Only consider entire flat prefixes and
+        // suffixes, never combinations of individual legs or positions.
+        fn flat<'a>(legs: impl Iterator<Item = &'a (Decimal, Decimal)>) -> Option<Decimal> {
+            let (mut qty, mut cash) = (Decimal::ZERO, Decimal::ZERO);
+            let mut closed = None;
+            for &(delta, amount) in legs {
+                qty += delta;
+                cash += amount;
+                if qty.is_zero() {
+                    closed = Some(cash);
+                }
+            }
+            closed
+        }
+        let mut totals = [None, None];
+        for position in self.positions.values() {
+            let prefix = flat(position.legs.values());
+            let suffix = flat(position.legs.values().rev());
+            if let Some(amount) = prefix.or(suffix) {
+                *totals[0].get_or_insert(Decimal::ZERO) += amount;
+                *totals[1].get_or_insert(Decimal::ZERO) += suffix.unwrap_or(amount);
+            }
+        }
+        totals
+    }
+}
+
+// Last unexplained change between verified balances, net of marks and
+// executions already projected in that interval. No price history.
+#[derive(Clone, Copy)]
+pub(super) struct CashMovement {
+    pub(super) from_ms: u64,
+    pub(super) to_ms: u64,
+    pub(super) amount: Decimal,
 }
 
 pub(super) struct StrategyClose {
@@ -326,6 +389,8 @@ pub(super) struct ExposureView {
     // Identity outlives a manual reset. Only the current and amendable
     // days can participate in a subsequent reset.
     executions: HashMap<u64, HashSet<ExecutionId>>,
+    pub(super) projected_cash: Option<Decimal>,
+    movement: Option<CashMovement>,
     pub(super) reset_candidate: Option<ResetCandidate>,
     // Identify the loss actually being acknowledged, even after a rebound.
     // Like the amendable close these records only exist within a session.
@@ -521,8 +586,43 @@ impl ExposureView {
                 .is_none_or(|close| close.reset.is_none())
     }
 
-    fn pending_market(&self, id: InstrumentId) -> Option<&LateExecutions> {
-        self.prior_close.as_ref()?.reset.as_ref()?.pending.get(&id)
+    pub(super) fn reset_positions(&mut self) {
+        if let Some(reset) = self.prior_close.as_mut().and_then(|c| c.reset.as_mut()) {
+            for (market, owners) in &self.owners {
+                reset
+                    .original
+                    .extend(owners.keys().map(|id| (*market, *id)));
+            }
+        }
+    }
+
+    fn take_continuation(
+        &mut self,
+        cache: &Cache,
+        fill: &OrderFilled,
+        day: u64,
+        removed: &HashMap<PositionId, OwnerProof>,
+    ) -> Option<(Decimal, Decimal)> {
+        let close = self.prior_close.as_mut()?;
+        let reset = close.reset.as_mut()?;
+        if day != close.day {
+            for id in removed.keys() {
+                reset.original.remove(&(fill.instrument_id, *id));
+            }
+        }
+        let group = reset.pending.get_mut(&fill.instrument_id)?;
+        let (sid, position, mark, basis) = group.continuation.take()?;
+        let id = fill.position_id.or_else(|| {
+            cache
+                .position_for_order_ref(&fill.client_order_id)
+                .map(|p| p.id)
+        });
+        (day == close.day
+            && !self.position_mark_px.contains_key(&fill.instrument_id)
+            && sid == fill.strategy_id
+            && id == Some(position)
+            && group.quantity.is_sign_negative() == (fill.order_side == OrderSide::Buy))
+            .then_some((mark, basis))
     }
 
     pub(super) fn remember_close_before(&mut self, day: u64) {
@@ -546,6 +646,7 @@ impl ExposureView {
                 start: self.day_start_equity,
                 end,
                 execution_cash: self.cash_at(end, &self.position_mark_px),
+                movement: self.movement.take(),
                 reset: None,
                 account_sample_ms: self.account_sample_ms,
                 prices: self.position_mark_px.clone(),
@@ -682,7 +783,19 @@ impl ExposureView {
         self.last_price_ns.get(id).copied()
     }
 
-    pub(super) fn record_sample_time(&mut self, event_ms: u64) {
+    pub(super) fn record_sample_time(&mut self, event_ms: u64, equity: Decimal) {
+        let cash = self.cash_at(equity, &self.position_mark_px);
+        if event_ms / 1000 / SECS_PER_DAY == self.account_sample_ms / 1000 / SECS_PER_DAY
+            && let (Some(before), Some(after)) = (self.projected_cash, cash)
+            && after != before
+        {
+            self.movement = Some(CashMovement {
+                from_ms: self.account_sample_ms,
+                to_ms: event_ms,
+                amount: after - before,
+            });
+        }
+        self.projected_cash = cash;
         self.account_sample_ms = event_ms;
         self.last_valuation_ms = self.last_valuation_ms.max(event_ms);
     }
@@ -797,6 +910,8 @@ impl ExposureView {
         *self = Self {
             reserve: std::mem::take(&mut self.reserve),
             executions: std::mem::take(&mut self.executions),
+            projected_cash: self.projected_cash,
+            movement: self.movement,
             older_losses: std::mem::take(&mut self.older_losses),
             prior_close: self.prior_close.take(),
             account_loss_day: self.account_loss_day,
