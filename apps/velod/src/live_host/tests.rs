@@ -1441,13 +1441,19 @@ mod account_burst {
 
     #[test]
     fn verified_reports_trip_both_circuits_before_the_rebound() {
-        run_position_cases(true, check_intraday_reports::<6, 1>);
-        run_position_cases(true, check_intraday_reports::<7, 1>);
-        run_position_cases(true, check_intraday_reports::<6, 2>);
-        run_position_cases(true, check_intraday_reports::<7, 2>);
+        run_position_cases(true, check_intraday_reports::<6, 1, false>);
+        run_position_cases(true, check_intraday_reports::<7, 1, false>);
+        run_position_cases(true, check_intraday_reports::<6, 2, false>);
+        run_position_cases(true, check_intraday_reports::<7, 2, false>);
     }
 
-    fn check_intraday_reports<const F: u32, const COPIES: usize>(
+    #[test]
+    fn mixed_live_and_reported_legs_cross_the_same_limits() {
+        run_position_cases(true, check_intraday_reports::<6, 2, true>);
+        run_position_cases(true, check_intraday_reports::<7, 2, true>);
+    }
+
+    fn check_intraday_reports<const F: u32, const COPIES: usize, const MIXED: bool>(
         ctx: &LiveNodeContext,
         exchange: &Exchange,
         reset: bool,
@@ -1512,7 +1518,12 @@ mod account_burst {
         let low = 3 - 2 * fee;
         let end = low + 3;
         for (i, leg) in legs.iter().enumerate() {
-            post_execution(ctx, leg, i < 2 || report_rebound, COPIES);
+            let reported = if MIXED {
+                (i % 2 == 0) == report_rebound
+            } else {
+                i < 2 || report_rebound
+            };
+            post_execution(ctx, leg, reported, COPIES);
             let st = risk.status();
             let hit = i > 0 && low <= -10;
             assert!(st.recovering);

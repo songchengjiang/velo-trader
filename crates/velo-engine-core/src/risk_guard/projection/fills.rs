@@ -6,7 +6,7 @@ impl VeloRiskGuard {
     /// OrderFilled. Refresh this instrument only, including zero after a close.
     /// A duplicate notification therefore cannot add the fill a second time.
     pub fn on_cached_fill(&self, cache: &Cache, fill: &OrderFilled) {
-        self.project_fill(cache, fill, false, None, false);
+        self.project_fill(cache, fill, false, None, None);
     }
 
     /// True if a new halt or an unprojected execution needs host attention.
@@ -22,7 +22,7 @@ impl VeloRiskGuard {
         fill: &OrderFilled,
         quote: Option<&QuoteTick>,
     ) -> bool {
-        self.project_fill(cache, fill, true, quote, false)
+        self.project_fill(cache, fill, true, quote, None)
     }
 
     /// The execution host can prove which reconciliation fills were
@@ -35,12 +35,7 @@ impl VeloRiskGuard {
         quote: Option<&QuoteTick>,
         inferred_ids: fn(&OrderAny) -> anyhow::Result<Vec<TradeId>>,
     ) -> bool {
-        let reported = fill.reconciliation
-            && cache.order(&fill.client_order_id).is_some_and(|order| {
-                ExposureView::order_confirms(&order, fill)
-                    && inferred_ids(&order).is_ok_and(|ids| !ids.contains(&fill.trade_id))
-            });
-        self.project_fill(cache, fill, live, quote, reported)
+        self.project_fill(cache, fill, live, quote, Some(inferred_ids))
     }
 
     fn project_fill(
@@ -49,12 +44,13 @@ impl VeloRiskGuard {
         fill: &OrderFilled,
         live: bool,
         quote: Option<&QuoteTick>,
-        reported: bool,
+        inferred_ids: Option<InferredIds>,
     ) -> bool {
         let id = fill.instrument_id;
         let cid = &fill.client_order_id;
         let mut inner = self.inner.lock().unwrap();
         let verify_fill = live && !inner.recovering() && !fill.reconciliation;
+        let reported = ExposureView::reported(cache, fill, inferred_ids);
         // Record each proven identity before any early return. Several
         // executions may already be in Cache at the first notification.
         let first = inner.ledger.observe_execution(cache, fill, reported);
@@ -89,7 +85,7 @@ impl VeloRiskGuard {
                 Some(InstrumentAny::CryptoPerpetual(_))
             );
         if first && separate {
-            self.recovery_strategy_trade(&mut inner, cache, fill, day, reported);
+            self.recovery_strategy_trade(&mut inner, cache, fill, day, inferred_ids);
         }
         let mut unverified = Vec::new();
         let view = &mut inner.ledger;
@@ -111,7 +107,29 @@ impl VeloRiskGuard {
         }
         let previous_net = view.net_position_qty.get(&id).copied().unwrap_or_default();
         let change = net - previous_net;
+        // Seeing a callback invalidates an older candidate, but is not
+        // evidence that this execution has already contributed to PnL.
+        let batch = if (verify_fill || check_recovery)
+            && !change.is_zero()
+            && view.reset.is_none()
+            && matches!(
+                cache.instrument(&id),
+                Some(InstrumentAny::CryptoPerpetual(_))
+            )
+            && view.proven_opening_batch(cache, fill, &owned, change)
+        {
+            view.opening_batch(cache, fill)
+        } else {
+            None
+        };
+        let automatic = verify_fill && batch.is_some();
+        if automatic {
+            self.require_fill_verification(&mut inner);
+        }
+        let check_recovery = check_recovery || automatic;
+        let view = &mut inner.ledger;
         if verify_fill
+            && !automatic
             && (change.abs() != fill.last_qty.as_decimal()
                 || (change > Decimal::ZERO) != (fill.order_side == OrderSide::Buy))
         {
@@ -142,7 +160,7 @@ impl VeloRiskGuard {
                 return true;
             }
         }
-        let incremental = verify_fill && !change.is_zero();
+        let incremental = verify_fill && !automatic && !change.is_zero();
         let check_execution = (verify_fill || check_recovery)
             && (!fill.reconciliation || (first && local_report))
             && !change.is_zero()
@@ -152,16 +170,6 @@ impl VeloRiskGuard {
             );
         // Equal signed quantities do not identify a trade. In particular a
         // replay during recovery can precede the real owner's callback.
-        let batch = if check_execution
-            && check_recovery
-            && first
-            && view.reset.is_none()
-            && view.proven_opening_batch(cache, fill, &owned, change)
-        {
-            view.opening_batch(cache, fill)
-        } else {
-            None
-        };
         if check_execution
             && batch.is_none()
             && !view.confirms_execution(cache, fill, change, &owned, &proof)
@@ -211,7 +219,7 @@ impl VeloRiskGuard {
             opening_price = events[0].last_px.as_decimal();
         }
         let value_execution = (!fill.reconciliation || (local_report && first))
-            && (!check_execution || first || view.reset.is_none());
+            && (!check_execution || first || (view.reset.is_none() && !view.valued(fill)));
         let px = view.position_mark_px.get(&id).copied();
         let unpriced = px.is_none() && view.pending_reset() && view.before_reset(day);
         if incremental
@@ -290,10 +298,11 @@ impl VeloRiskGuard {
         if unpriced {
             inner.ledger.position_mark_px.remove(&id);
         }
-        let mut batch_halt = false;
+        let mut batch_halt = automatic;
         if let Some(events) = &batch {
             for event in events {
-                if (event == fill || inner.ledger.observe_execution(cache, event, false))
+                inner.ledger.observe_execution(cache, event, false);
+                if !inner.ledger.valued(event)
                     && let Some(step) = inner.ledger.value_fill(
                         cache,
                         event,
@@ -302,6 +311,7 @@ impl VeloRiskGuard {
                         opening_price,
                     )
                 {
+                    inner.ledger.mark_valued(event);
                     batch_halt |=
                         self.revalue_recovery_fill(&mut inner, event.ts_event.as_millis(), step);
                     self.strategy_fill(&mut inner, event, step, false);
@@ -315,6 +325,9 @@ impl VeloRiskGuard {
         } else {
             None
         };
+        if value.is_some() {
+            inner.ledger.mark_valued(fill);
+        }
         let mut halted = if late || batch_halt {
             true
         } else if check_recovery && check_execution {

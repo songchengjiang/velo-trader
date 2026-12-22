@@ -212,6 +212,7 @@ impl VeloRiskGuard {
             )
         } else if let Some(max) = breached_rejections(state.consecutive_rejections, limit)
             && (first
+                || state.breach.as_deref() == Some(Self::POSITION_HOLD)
                 || previous.is_some_and(|old| {
                     breached_rejections(state.consecutive_rejections, old).is_none()
                 }))
@@ -391,6 +392,17 @@ impl VeloRiskGuard {
         marks: &HashMap<InstrumentId, Decimal>,
         recovered: Option<&HashMap<(StrategyId, InstrumentId), Decimal>>,
     ) {
+        // The next UTC day retires the reset window. A published image
+        // can resolve the pending cause before rollover, never replay PnL.
+        if let Some(reset) = inner.ledger.reset.as_mut()
+            && !reset.pending
+            && reset.reset_day < day
+            && recovered.is_some()
+        {
+            let previous = reset.reset_day;
+            let mut positions = std::mem::take(&mut reset.strategies);
+            self.settle_position_holds(inner, &mut positions, recovered, previous, false);
+        }
         self.apply_valuation_step(inner, day, None, |inner| {
             self.mark_strategy_snapshot(inner, day, marks, recovered, None);
         });
@@ -415,7 +427,7 @@ impl VeloRiskGuard {
             .filter(|reset| !reset.pending && reset.reset_day == day)
             .map(|reset| std::mem::take(&mut reset.strategies))
             .unwrap_or_default();
-        self.settle_position_holds(inner, &mut settled, recovered, day);
+        self.settle_position_holds(inner, &mut settled, recovered, day, true);
         for (&(sid, id), position) in &settled {
             if !inner
                 .config
@@ -563,8 +575,8 @@ impl VeloRiskGuard {
         settled: &mut HashMap<(StrategyId, InstrumentId), projection::StrategyBasis>,
         recovered: Option<&HashMap<(StrategyId, InstrumentId), Decimal>>,
         day: u64,
+        same_day: bool,
     ) {
-        let known = recovered.unwrap_or(&inner.ledger.strategy_pos_qty);
         let mut holds = HashMap::new();
         for (&(sid, id), basis) in settled {
             let Some(state) = inner.strategy_state.get_mut(sid.as_str()) else {
@@ -573,19 +585,25 @@ impl VeloRiskGuard {
             let Some(corrected) = basis.corrected else {
                 continue;
             };
-            if known.get(&(sid, id)).copied().unwrap_or_default() != basis.expected {
-                // The normal ownership check below will keep this circuit closed.
+            let known = recovered.unwrap_or(&inner.ledger.strategy_pos_qty);
+            if !basis.proven || known.get(&(sid, id)).copied().unwrap_or_default() != basis.expected
+            {
+                // Even an apparent zero is inconclusive without the
+                // original execution and a matching ownership image.
+                if self.unverified_strategy_pnl(inner, sid) {
+                    self.checkpoint_changed(inner);
+                }
                 continue;
             }
-            let same = basis.overnight == basis.corrected_opening;
-            if same {
+            let flat = basis.overnight.is_zero();
+            if flat && same_day {
                 // Move the displayed estimate to the confirmed cost before
                 // testing the final mark. It may cross the limit in its own right.
                 state.daily_pnl += basis.correction;
                 basis.priced = corrected;
             }
             if state.breach.as_deref() == Some(Self::POSITION_HOLD) {
-                *holds.entry(sid).or_insert(true) &= same;
+                *holds.entry(sid).or_insert(true) &= flat;
             }
         }
         for (sid, corrected) in holds {

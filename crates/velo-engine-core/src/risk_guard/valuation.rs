@@ -65,13 +65,15 @@ impl projection::StrategyBasis {
                 cost: self.overnight * mark,
             };
             if self.overnight != self.priced.quantity {
-                if self.overnight * self.priced.quantity > Decimal::ZERO
-                    && self.overnight.abs() > self.priced.quantity.abs()
-                {
+                // A reduction can be only the first part of an old close.
+                // Keep the flat alternative until publication, but do not
+                // charge today's new lots against an already reduced basis.
+                let same_side = self.overnight * self.priced.quantity > Decimal::ZERO;
+                if !same_side || self.overnight.abs() < self.priced.quantity.abs() {
+                    self.corrected = Some(projection::ExecutionCost::default());
+                }
+                if same_side {
                     self.priced = updated;
-                } else {
-                    self.corrected_opening = self.overnight;
-                    self.corrected = Some(updated);
                 }
             }
         }

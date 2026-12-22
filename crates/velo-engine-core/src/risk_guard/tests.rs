@@ -5888,6 +5888,381 @@ mod close_limits {
     }
 
     impl Session {
+        fn btc_order(
+            &self,
+            name: &str,
+            side: OrderSide,
+            price: &str,
+            size: &str,
+        ) -> ProposedRiskOrder {
+            let order = prop(name, BTC, Some(SID), side, price, size, false);
+            self.gate.admit(std::slice::from_ref(&order)).unwrap();
+            order
+        }
+
+        fn write_btc(
+            &mut self,
+            order: &ProposedRiskOrder,
+            size: &str,
+            ns: u64,
+            reported: bool,
+        ) -> OrderFilled {
+            let instrument = crate::test_support::test_perp_instrument(BTC, Currency::USDC());
+            let pos = self.btc.position_id.unwrap();
+            let fill = cache_execution(
+                &mut self.cache,
+                &instrument,
+                self.btc.account_id,
+                order,
+                (Quantity::from(size), None, reported),
+                ns.into(),
+                pos,
+            );
+            self.cache.update_position_from_fill(pos, &fill).unwrap();
+            fill
+        }
+
+        fn start_review(&self, eq: i64) {
+            self.verify(DAY_NS, eq);
+            self.gate.reset_drawdown_watermarks().unwrap();
+            edit(&self.gate, Some(SID), 10);
+            self.gate.set_reconcile_blocking(true);
+        }
+    }
+
+    #[test]
+    fn opening_short_after_the_remaining_half_lot_cannot_close_it_twice() {
+        for sold in ["81.00", "71.00"] {
+            let mut s = Session::new(None, None);
+            let q = "0.5000";
+            let a = s.btc_order("S", OrderSide::Sell, "105.00", q);
+            let x = s.btc_order("X", OrderSide::Sell, sold, q);
+            let y = s.btc_order("Y", OrderSide::Sell, "81.00", q);
+            let c = s.btc_order("C", OrderSide::Buy, "69.00", q);
+            s.start_review(998);
+            let true_hit = sold == "71.00";
+            for (o, at) in [
+                (&a, DAY_NS - MS),
+                (&x, DAY_NS + MS),
+                (&y, DAY_NS + 2 * MS),
+                (&c, DAY_NS + 3 * MS),
+            ] {
+                let f = s.write_btc(o, q, at, false);
+                s.gate.on_cached_fill(&s.cache, &f);
+                let st = &s.gate.status().per_strategy[SID];
+                if at == DAY_NS + 2 * MS {
+                    assert_eq!(st.daily_pnl, Decimal::from(if true_hit { -10 } else { -5 }));
+                    assert_eq!(st.paused, true_hit);
+                }
+            }
+            let end = if true_hit { 994 } else { 999 };
+            s.verify(DAY_NS + 4 * MS, end);
+            s.assert_review();
+            let st = &s.gate.status().per_strategy[SID];
+            assert_eq!(st.daily_pnl, Decimal::from(end - 998));
+            assert_eq!(st.paused, true_hit);
+            s.resume_review();
+            assert_eq!(
+                opening_result(&s.gate).as_deref(),
+                true_hit.then_some("strategy_halted")
+            );
+        }
+    }
+
+    #[test]
+    fn a_disputed_close_cannot_consume_an_independent_rejection() {
+        for d2 in [false, true] {
+            for reject in [false, true] {
+                for ack in [false, true] {
+                    let mut s = Session::new(None, None);
+                    let sell = s.btc_order("S", OrderSide::Sell, "105.00", "1.0000");
+                    let x = s.btc_order("X", OrderSide::Sell, "81.00", "1.0000");
+                    let c = s.btc_order("C", OrderSide::Buy, "78.00", "1.0000");
+                    s.verify(DAY_NS, 1005);
+                    s.gate.reset_drawdown_watermarks().unwrap();
+                    edit(&s.gate, Some(SID), 10);
+                    s.gate
+                        .configure(
+                            RiskLimitUpdate {
+                                strategy: Some(SID.into()),
+                                max_consecutive_rejections: Some(1),
+                                ..Default::default()
+                            },
+                            None,
+                        )
+                        .unwrap();
+                    let r = s.order("REJECT", SID);
+                    let a = s.order("NEXT", SID);
+                    s.gate.set_reconcile_blocking(true);
+                    s.cached_btc(&sell, DAY_NS - MS);
+                    s.cached_btc(&x, DAY_NS + MS);
+                    let before = &s.gate.status().per_strategy[SID];
+                    assert_eq!(before.daily_pnl, Decimal::from(-10));
+                    assert!(before.paused);
+                    s.cached_btc(&c, DAY_NS + 2 * MS);
+                    if reject {
+                        for _ in 0..2 {
+                            s.gate.on_order_rejected(&r.client_order_id);
+                            let st = &s.gate.status().per_strategy[SID];
+                            assert_eq!(st.consecutive_rejections, 1);
+                            assert!(
+                                st.halt_reason
+                                    .as_ref()
+                                    .unwrap()
+                                    .contains("consecutive order rejections")
+                            );
+                        }
+                    }
+                    if ack {
+                        s.gate.on_order_accepted(&a.client_order_id);
+                        s.gate.on_order_accepted(&a.client_order_id);
+                    }
+                    let t = if d2 { 2 * DAY_NS } else { DAY_NS };
+                    s.stage_image(t + 3 * MS, 1008, 91);
+                    let stamp = t / MS;
+                    // A mismatched receipt revokes the image. A second
+                    // receipt for the original read cannot publish it.
+                    for ms in [stamp + 2, stamp + 3] {
+                        s.gate.confirm_reset_publication(ms, stamp + 4);
+                        let st = s.gate.status();
+                        assert!(st.recovering && st.per_strategy[SID].paused);
+                        assert_eq!(
+                            opening_for(&s.gate, BTC, OTHER).as_deref(),
+                            Some("recovery_in_progress")
+                        );
+                    }
+                    s.verify(t + 5 * MS, 1008);
+                    let st = &s.gate.status().per_strategy[SID];
+                    assert_eq!(st.daily_pnl, Decimal::from(if d2 { 0 } else { 3 }));
+                    assert_eq!(st.paused, reject);
+                    assert_eq!(st.consecutive_rejections, u32::from(reject && !ack));
+                    s.resume_review();
+                    assert_eq!(opening_for(&s.gate, BTC, OTHER), None);
+                    assert_eq!(
+                        opening_result(&s.gate).as_deref(),
+                        reject.then_some("strategy_halted")
+                    );
+                    if reject {
+                        assert!(
+                            s.gate.status().per_strategy[SID]
+                                .halt_reason
+                                .as_ref()
+                                .unwrap()
+                                .contains("consecutive order rejections")
+                        );
+                        s.gate.set_strategy_paused(SID, false).unwrap();
+                        assert_eq!(opening_result(&s.gate), None);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_split_overnight_reduction_is_final_only_at_publication() {
+        for sequence in ["1XC", "12XC", "1X2C", "1XC2", "2XC1"] {
+            for d2 in [false, true] {
+                let mut s = Session::new(None, None);
+                let half = "0.5000";
+                let a = s.btc_order("S1", OrderSide::Sell, "105.00", half);
+                let b = s.btc_order("S2", OrderSide::Sell, "105.00", half);
+                let x = s.btc_order("X", OrderSide::Sell, "71.00", half);
+                let c = s.btc_order("C", OrderSide::Buy, "65.00", half);
+                let remaining = sequence == "1XC";
+                let eq = if remaining { 998 } else { 1005 };
+                s.start_review(eq);
+                for step in sequence.chars() {
+                    let (order, ns) = match step {
+                        '1' => (&a, DAY_NS - 2 * MS),
+                        '2' => (&b, DAY_NS - MS),
+                        'X' => (&x, DAY_NS + MS),
+                        _ => (&c, DAY_NS + 2 * MS),
+                    };
+                    let fill = s.write_btc(order, half, ns, false);
+                    for _ in 0..2 {
+                        s.gate.on_cached_fill(&s.cache, &fill);
+                    }
+                    if step == 'X' {
+                        let st = &s.gate.status().per_strategy[SID];
+                        assert_eq!(st.daily_pnl, Decimal::from(-10));
+                        assert!(st.paused);
+                    }
+                }
+                let t = if d2 { 2 * DAY_NS } else { DAY_NS };
+                for i in [4, 5] {
+                    s.verify(t + i * MS, eq + 3);
+                    s.assert_review();
+                    let st = &s.gate.status().per_strategy[SID];
+                    assert_eq!(st.paused, remaining);
+                    // D2 marks only the reopened half from 65 to 91.
+                    // The prior day is not reconstructed at publication.
+                    let expected = match (d2, remaining) {
+                        (false, _) => 3,
+                        (true, true) => 13,
+                        (true, false) => 0,
+                    };
+                    assert_eq!(st.daily_pnl, Decimal::from(expected));
+                }
+                s.resume_review();
+                assert_eq!(
+                    opening_result(&s.gate).as_deref(),
+                    remaining.then_some("strategy_halted")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_delayed_overnight_callback_still_precedes_the_first_reduction() {
+        for larger in [false, true] {
+            let mut s = Session::new(None, None);
+            let old = if larger {
+                s.btc_order("B", OrderSide::Buy, "75.00", "1.0000")
+            } else {
+                s.btc_order("S", OrderSide::Sell, "105.00", "1.0000")
+            };
+            let size = if larger { "2.0000" } else { "1.0000" };
+            let x = s.btc_order(
+                "X",
+                OrderSide::Sell,
+                if larger { "86.00" } else { "81.00" },
+                size,
+            );
+            let c = s.btc_order("C", OrderSide::Buy, "78.00", "1.0000");
+            let eq = if larger { 1007 } else { 1005 };
+            s.start_review(eq);
+            let prior = s.write_btc(&old, "1.0000", DAY_NS - MS, false);
+            let close = s.write_btc(&x, size, DAY_NS + MS, false);
+            s.gate.on_live_fill(&s.cache, &close);
+            let at_x = &s.gate.status().per_strategy[SID];
+            assert_eq!(at_x.daily_pnl, Decimal::from(-10));
+            assert!(at_x.paused);
+            s.cached_btc(&c, DAY_NS + 2 * MS);
+            for _ in 0..2 {
+                s.gate.on_cached_fill(&s.cache, &prior);
+            }
+            s.verify(DAY_NS + 3 * MS, eq + 3);
+            assert_eq!(
+                s.gate.status().per_strategy[SID].daily_pnl,
+                Decimal::from(3)
+            );
+            s.resume_review();
+            assert_eq!(
+                opening_result(&s.gate).as_deref(),
+                larger.then_some("strategy_halted")
+            );
+        }
+    }
+
+    #[test]
+    fn a_reported_close_in_the_previous_cycle_needs_its_own_source() {
+        for source in ["report", "inferred", "unknown", "error"] {
+            let mut s = Session::new(None, None);
+            let b = s.btc_order("B", OrderSide::Buy, "75.00", "1.0000");
+            let z = s.btc_order("S", OrderSide::Sell, "105.00", "1.0000");
+            let x = s.btc_order("X", OrderSide::Sell, "81.00", "1.0000");
+            let c = s.btc_order("C", OrderSide::Buy, "78.00", "1.0000");
+            s.start_review(1021);
+            s.cached_btc(&b, DAY_NS - 2 * MS);
+            s.cached_btc(&z, DAY_NS - MS);
+            let close = s.write_btc(&x, "1.0000", DAY_NS + MS, true);
+            let reopened = s.write_btc(&c, "1.0000", DAY_NS + 2 * MS, false);
+            for f in [&reopened, &close, &reopened] {
+                if source == "unknown" {
+                    s.gate.on_cached_fill(&s.cache, f);
+                } else {
+                    s.gate.on_fill_with_reports(
+                        &s.cache,
+                        f,
+                        true,
+                        None,
+                        match source {
+                            "report" => |_| Ok(Vec::new()),
+                            "inferred" => {
+                                |order| Ok(order.trade_ids().into_iter().copied().collect())
+                            }
+                            _ => |_| anyhow::bail!("source unavailable"),
+                        },
+                    );
+                }
+                let st = &s.gate.status().per_strategy[SID];
+                assert!(st.paused);
+                if source == "report" {
+                    assert_eq!(st.daily_pnl, Decimal::from(-10));
+                } else {
+                    assert!(
+                        st.halt_reason
+                            .as_ref()
+                            .unwrap()
+                            .contains("cannot be verified")
+                    );
+                }
+            }
+            s.verify(DAY_NS + 4 * MS, 1024);
+            s.resume_review();
+            assert_eq!(opening_result(&s.gate).as_deref(), Some("strategy_halted"));
+            assert_eq!(opening_for(&s.gate, BTC, OTHER), None);
+        }
+    }
+
+    #[test]
+    fn crossing_midnight_with_a_cached_batch_settles_each_execution_once() {
+        for blocked in [false, true] {
+            for reverse in [false, true] {
+                for late in [false, true] {
+                    let mut s = Session::new(Some(10), Some(10));
+                    let [a, b] = [s.order("A", SID), s.order("B", SID)];
+                    s.verify(DAY_NS, 991);
+                    if blocked {
+                        s.gate.set_reconcile_blocking(true);
+                    }
+                    let first =
+                        s.write_eth(&a, if late { DAY_NS - 3 * MS } else { DAY_NS + MS }, 1);
+                    let second = s.write_eth(&b, DAY_NS + 2 * MS, 1);
+                    let mut fills = [first, second];
+                    if reverse {
+                        fills.reverse();
+                    }
+                    for f in &fills {
+                        s.gate.on_live_fill(&s.cache, f);
+                        s.gate.on_cached_fill(&s.cache, f);
+                        let status = s.gate.status();
+                        assert!(status.recovering);
+                        assert_eq!(status.paused, late);
+                        assert_eq!(status.per_strategy[SID].paused, late);
+                    }
+                    for i in [3, 4] {
+                        s.verify(DAY_NS + i * MS, 989);
+                        let st = s.gate.status();
+                        assert!(!st.recovering);
+                        assert_eq!(st.current_equity, Some(989.into()));
+                        assert_eq!(
+                            st.day_start_equity,
+                            Some(if late { 990.into() } else { 991.into() })
+                        );
+                        assert_eq!(
+                            st.per_strategy[SID].daily_pnl,
+                            Decimal::from(if late { -1 } else { -2 })
+                        );
+                        assert_eq!(
+                            opening_for(&s.gate, BTC, OTHER).as_deref(),
+                            late.then_some("risk_breach_halted")
+                        );
+                    }
+                    if late {
+                        s.gate.set_paused(false, None).unwrap();
+                    }
+                    assert_eq!(
+                        opening_result(&s.gate).as_deref(),
+                        late.then_some("strategy_halted")
+                    );
+                    assert_eq!(opening_for(&s.gate, BTC, OTHER), None);
+                }
+            }
+        }
+    }
+
+    impl Session {
         fn write_eth(&mut self, o: &ProposedRiskOrder, ns: u64, fee: i64) -> OrderFilled {
             let pos = PositionId::from("BATCH");
             let f = cache_trade(
@@ -8714,6 +9089,26 @@ fn cache_trade(
     ts: UnixNanos,
     position_id: PositionId,
 ) -> OrderFilled {
+    cache_execution(
+        cache,
+        inst,
+        account,
+        entry,
+        (fill_qty, commission, false),
+        ts,
+        position_id,
+    )
+}
+
+fn cache_execution(
+    cache: &mut Cache,
+    inst: &InstrumentAny,
+    account: AccountId,
+    entry: &ProposedRiskOrder,
+    (fill_qty, commission, reported): (Quantity, Option<nautilus_model::types::Money>, bool),
+    ts: UnixNanos,
+    position_id: PositionId,
+) -> OrderFilled {
     use nautilus_model::{
         enums::{LiquiditySide, OrderType},
         events::{OrderEventAny, OrderSubmitted},
@@ -8767,7 +9162,7 @@ fn cache_trade(
             ts,
         )))
         .unwrap();
-    let fill = OrderFilled::new(
+    let mut fill = OrderFilled::new(
         trader,
         sid,
         id,
@@ -8789,6 +9184,9 @@ fn cache_trade(
         commission,
         None,
     );
+    if reported {
+        fill.reconciliation = true;
+    }
     cache
         .update_order(&OrderEventAny::Filled(fill.clone()))
         .unwrap();
