@@ -131,15 +131,7 @@ impl VeloRiskGuard {
         }
         let mut next_day_top = None;
         let mut opening_price = fill.last_px.as_decimal();
-        // A sale today can appear to flatten a position before yesterday's
-        // missing lot arrives. A true close yesterday retired its price.
-        let px = view.position_mark_px.get(&id).copied().or_else(|| {
-            let close = view.prior_close.as_ref()?;
-            if !check_execution || day != close.day || !close.prices.contains_key(&id) {
-                return None;
-            }
-            close.reset.as_ref()?.last_mark(id)
-        });
+        let px = view.position_mark_px.get(&id).copied();
         if incremental
             && let Some(q) = quote
             && q.instrument_id == id

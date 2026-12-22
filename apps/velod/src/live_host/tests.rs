@@ -980,8 +980,8 @@ mod account_burst {
     }
 
     #[test]
-    fn delayed_lot_rechecks_ordered_marks_before_opening_either_gate() {
-        run_reset_cases(|ctx, exchange, overflow, adverse| {
+    fn delayed_lot_requires_review_before_opening_either_gate() {
+        run_reset_cases(|ctx, exchange, many_marks, adverse| {
             const MS: u64 = 1_000_000;
             const DAY: u64 = 86_400_000 * MS;
             let t = (get_atomic_clock_realtime().get_time_ns().as_u64() / DAY + 1) * DAY;
@@ -989,7 +989,7 @@ mod account_burst {
             let id = order(false).instrument_id;
             risk.on_mark(id, 50_000.into(), t - 60 * MS);
             let add = pending_leg(ctx, (t - MS).into(), 0, OrderSide::Buy, 50_000.);
-            let sale = pending_leg(ctx, (t + 200 * MS).into(), 0, OrderSide::Sell, 58_000.);
+            let sale = pending_leg(ctx, (t + 300 * MS).into(), 0, OrderSide::Sell, 58_000.);
             let handle = ctx
                 .venue
                 .adapter
@@ -1009,14 +1009,14 @@ mod account_burst {
                 None,
             )
             .unwrap();
-            if overflow {
-                for i in 1..=130 {
+            if many_marks {
+                for i in 1..=260 {
                     risk.on_mark(id, (50_000 + (i % 2) * 100).into(), t + i * MS);
                 }
             }
             let dip = if adverse { 59000 } else { 60000 };
             for (i, p) in [66000, dip, 66000].into_iter().enumerate() {
-                risk.on_mark(id, p.into(), t + (150 + i as u64) * MS);
+                risk.on_mark(id, p.into(), t + (270 + i as u64) * MS);
             }
             risk.set_reconcile_blocking(true);
             for event in [&sale, &add] {
@@ -1024,7 +1024,7 @@ mod account_burst {
             }
             assert!(gates.acquire_order_guard(true).is_err());
             exchange.http_equity.store(124, Ordering::SeqCst);
-            for step in [201, 202] {
+            for step in [301, 302] {
                 let at = t + step * MS;
                 publish_image(ctx, at, "66000", false);
                 risk.confirm_reset_publication(at / MS, at / MS);
@@ -1033,18 +1033,84 @@ mod account_burst {
                 let st = risk.status();
                 assert!(!st.recovering);
                 assert_eq!(st.current_equity, Some(124.into()));
-                assert_eq!(st.peak_equity, Some(132.into()));
-                check_openings(ctx, (overflow || adverse).then_some("risk_breach_halted"));
+                assert_eq!(st.peak_equity, Some(124.into()));
+                check_openings(ctx, Some("risk_breach_halted"));
                 assert!(gates.acquire_order_guard(false).is_ok());
-                if overflow {
-                    assert!(st.halt_reason.unwrap().contains("reset history"));
-                }
+                assert!(st.halt_reason.unwrap().contains("manual reset"));
                 risk.set_reconcile_blocking(true);
             }
             risk.set_reconcile_blocking(false);
-            if overflow || adverse {
-                risk.set_paused(false, Some(&ctx.node.risk_engine)).unwrap();
+            risk.set_paused(false, Some(&ctx.node.risk_engine)).unwrap();
+            check_openings(ctx, None);
+            risk.on_mark(id, 50_000.into(), t + 303 * MS);
+            risk.sync_to_risk_engine(&ctx.node.risk_engine);
+            check_openings(ctx, Some("risk_breach_halted"));
+            assert!(gates.acquire_order_guard(false).is_ok());
+        });
+    }
+
+    #[test]
+    fn covered_pair_never_latches_a_hypothetical_overnight_loss() {
+        run_reset_cases(|ctx, exchange, wrap, adverse| {
+            const MS: u64 = 1_000_000;
+            const DAY: u64 = 86_400_000 * MS;
+            let t = (get_atomic_clock_realtime().get_time_ns().as_u64() / DAY + 1) * DAY;
+            let risk = ctx.risk_gate();
+            risk.on_mark(order(false).instrument_id, 50_000.into(), t - 60 * MS);
+            let buy = pending_trade(ctx, (t - 40 * MS).into(), 2, OrderSide::Buy, 48_000., false);
+            let sell = pending_trade(
+                ctx,
+                (t - 39 * MS).into(),
+                2,
+                OrderSide::Sell,
+                52_000.,
+                false,
+            );
+            let px = if adverse { 48_500. } else { 49_000. };
+            let exit = pending_trade(ctx, (t + MS).into(), 0, OrderSide::Sell, px, true);
+            let reopen = pending_trade(
+                ctx,
+                (t + 2 * MS).into(),
+                0,
+                OrderSide::Buy,
+                px - 1000.,
+                true,
+            );
+            exchange.http_equity.store(99, Ordering::SeqCst);
+            risk.set_reconcile_blocking(true);
+            commit_after_midnight(ctx, t, "49000");
+            risk.reset_drawdown_watermarks().unwrap();
+            risk.configure(
+                RiskLimitUpdate {
+                    max_drawdown_pct: Some(1.into()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+            let handle = ctx
+                .venue
+                .adapter
+                .as_ref()
+                .unwrap()
+                .execution_handle()
+                .unwrap();
+            risk.set_reconcile_blocking(true);
+            let last = if wrap {
+                [&reopen, &sell]
+            } else {
+                [&sell, &reopen]
+            };
+            for event in [&buy, &exit, last[0], last[1]] {
+                ctx.node.exec_engine.borrow_mut().process(event);
+                assert!(risk.status().halt_reason.is_none());
+                check_openings(ctx, Some("recovery_in_progress"));
+                assert!(handle.gates.acquire_order_guard(false).is_ok());
             }
+            exchange.http_equity.store(100, Ordering::SeqCst);
+            commit_after_midnight(ctx, t + 3 * MS, "49000");
+            assert_eq!(risk.status().current_equity, Some(100.into()));
+            assert!(!risk.status().recovering);
             check_openings(ctx, None);
         });
     }
@@ -1130,6 +1196,10 @@ mod account_burst {
             publish_with_buffer(ctx, at, "50000", false, Some(confirmed));
             risk.confirm_reset_publication(at / MS, at / MS);
             risk.set_reconcile_blocking(false);
+            if !covered {
+                assert!(risk.status().halt_reason.unwrap().contains("manual reset"));
+                risk.set_paused(false, Some(&ctx.node.risk_engine)).unwrap();
+            }
             for (ns, blocked) in [(t + 2 * MS, inside), (t + 6 * MS, !inside)] {
                 risk.update_liquidation_snapshot(
                     HashMap::from([(id, incoming.into())]),
@@ -1258,7 +1328,7 @@ mod account_burst {
         }
         ctx.node.exec_engine.borrow_mut().process(&close);
         if !late || !loss {
-            assert_eq!(risk.status().halt_reason.is_some(), loss);
+            assert_eq!(risk.status().halt_reason.is_some(), loss && !drawdown);
         }
         ctx.node.exec_engine.borrow_mut().process(&reopen);
         if late {
@@ -1280,10 +1350,13 @@ mod account_burst {
             assert_eq!(status.current_equity, Some(end.into()));
             assert_eq!(status.peak_equity, Some(end.into()));
             assert!(!status.recovering);
-            check_openings(ctx, loss.then_some("risk_breach_halted"));
+            if !covered {
+                assert!(status.halt_reason.unwrap().contains("manual reset"));
+            }
+            check_openings(ctx, (loss || !covered).then_some("risk_breach_halted"));
             assert!(gates.acquire_order_guard(false).is_ok());
         }
-        if loss {
+        if loss || !covered {
             risk.set_paused(false, Some(&ctx.node.risk_engine)).unwrap();
         }
         check_openings(ctx, None);
@@ -1360,6 +1433,11 @@ mod account_burst {
         assert!(risk.reconcile_blocking());
         risk.set_reconcile_blocking(true);
         commit_after_midnight(ctx, d2 + MS, "50000");
+        if !late {
+            check_openings(ctx, Some("risk_breach_halted"));
+            assert!(risk.status().halt_reason.unwrap().contains("manual reset"));
+            risk.set_paused(false, Some(&ctx.node.risk_engine)).unwrap();
+        }
         let halt = late.then_some("risk_breach_halted");
         check_openings(ctx, halt);
         assert!(!risk.status().recovering);
@@ -1617,6 +1695,10 @@ mod account_burst {
         check_openings(ctx, Some("recovery_in_progress"));
         if early {
             image(t + DAY - MS, 99);
+            check_openings(ctx, Some("risk_breach_halted"));
+            assert!(risk.status().halt_reason.unwrap().contains("manual reset"));
+            risk.set_paused(false, Some(&ctx.node.risk_engine)).unwrap();
+            check_openings(ctx, None);
         }
         if let Some(next) = second {
             for leg in &next {

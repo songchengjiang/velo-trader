@@ -48,14 +48,14 @@ impl ExposureView {
         if let Some(equity) = self.current_equity
             && let Some(cash) = self.cash_at(equity, &self.position_mark_px)
             && let Some(close) = self.prior_close.as_mut()
-            && self.account_sample_ms / 1000 / SECS_PER_DAY > close.day
+            && let Some(day) = self.day_utc_index
+            && day > close.day
         {
             close.reset = Some(projection::ResetBasis::new(
-                self.account_sample_ms,
+                // A mark can advance the day before the next balance.
+                self.account_sample_ms.max(day * SECS_PER_DAY * 1000),
                 cash,
                 close.execution_cash,
-                equity,
-                &self.position_mark_px,
             ));
         }
     }
@@ -79,13 +79,9 @@ impl ExposureView {
         &mut self,
         cash: Decimal,
         publish: bool,
-        config: &PersistedRiskConfig,
     ) -> Option<projection::ResetAdjustment> {
         let basis = self.prior_close.as_mut()?.reset.as_mut()?;
-        let change = basis.adjustment(config, self.day_start_equity)?;
-        if cash != change.cash {
-            return None;
-        }
+        let change = basis.adjustment(cash)?;
         if publish {
             basis.cash = cash;
             basis.confirmed();
@@ -302,9 +298,9 @@ impl VeloRiskGuard {
                 pending.quantity += value.quantity;
                 pending.cash += value.cash;
                 pending.pnl += value.closing_pnl;
-                pending.overnight += value.daily_pnl;
                 if pending.quantity.is_zero() {
-                    reset.round_trips.push(std::mem::take(pending));
+                    *reset.round_trip_cash.get_or_insert(Decimal::ZERO) +=
+                        std::mem::take(pending).cash;
                 }
                 inner.awaiting_equity = true;
                 true
@@ -372,7 +368,10 @@ impl VeloRiskGuard {
         value: FillValuation,
     ) -> bool {
         let prior_halt = self.amend_close(inner, ts, value);
-        if ts < inner.ledger.account_sample_ms || inner.ledger.current_equity.is_none() {
+        if ts < inner.ledger.account_sample_ms
+            || inner.ledger.current_equity.is_none()
+            || (inner.ledger.pending_reset() && ts / 1000 / SECS_PER_DAY < value.day)
+        {
             return prior_halt;
         }
         self.apply_valuation_step(inner, value.day, None, |_| {});
@@ -380,8 +379,6 @@ impl VeloRiskGuard {
             &inner.config,
             ts,
             value.closing_pnl + value.daily_pnl,
-            value.market,
-            value.quantity,
         ) && self.latch_account_loss(
             inner,
             (rule == "max_daily_loss").then_some(value.day),
@@ -415,7 +412,7 @@ impl VeloRiskGuard {
         let view = &mut inner.ledger;
         let market_ts = view.market_fill_ms.entry(fill.instrument_id).or_default();
         *market_ts = (*market_ts).max(ts);
-        if ts < view.account_sample_ms {
+        if ts < view.account_sample_ms || view.pending_reset() {
             // A late reduction can be catching up with a position repair.
             // Opening or adding in the direction of the resulting position
             // contradicts the matched image. Never debit that image twice.
@@ -485,8 +482,7 @@ impl VeloRiskGuard {
             return false;
         }
         view.observe_reset_day(event_ms / 1000 / SECS_PER_DAY);
-        if let Some(change) = cash.and_then(|cash| view.settle_reset(cash, publish, &inner.config))
-        {
+        if let Some(change) = cash.and_then(|cash| view.settle_reset(cash, publish)) {
             if !publish {
                 return true;
             }
@@ -497,37 +493,26 @@ impl VeloRiskGuard {
                 .is_some_and(|b| b.observed_day > b.account_ms / 1000 / SECS_PER_DAY);
             if !change.opening.is_zero() {
                 view.adjust_start(change.opening);
-                self.checkpoint_changed(inner);
             }
-            let needs_review = change.path.review;
-            let view = &mut inner.ledger;
-            if !crossed_midnight
-                && let Some(latest) = view.current_equity
-                && let Some((rule, detail)) = view
-                    .recovery_equity
-                    .get_or_insert_with(|| {
-                        projection::RecoveryEquity::new(latest, view.peak_equity)
-                    })
-                    .confirm_reset(change)
-            {
-                let day = view.day_utc_index.filter(|_| rule == "max_daily_loss");
-                if self.latch_account_loss(inner, day, detail) {
-                    self.checkpoint_changed(inner);
-                    self.publish_change();
+            if crossed_midnight || change.review {
+                // The old inventory path cannot price this correction. Use
+                // the corrected opening and the incoming verified sample,
+                // never the provisional peak, as the new watermarks.
+                if !crossed_midnight {
+                    view.peak_equity = view.day_start_equity;
+                    view.recovery_equity = None;
                 }
-            }
-            if crossed_midnight || needs_review {
-                // A valid balance ends recovery. It cannot reconstruct a UTC
-                // split or reprice a discarded, varying inventory path.
                 let review = if crossed_midnight {
                     "Unverified reset cash crossed a UTC day boundary. Verify equity and explicitly resume trading."
                 } else {
-                    "Late position correction exceeded reset history. Verify equity and explicitly resume trading."
+                    "Late executions changed cash or positions after a manual reset. Review equity and positions, then explicitly resume trading."
                 };
                 if let Some(breach) = &mut inner.breach {
                     // Preserve the existing breach and its acknowledgement scope.
-                    breach.message.push(' ');
-                    breach.message.push_str(review);
+                    if !breach.message.contains(review) {
+                        breach.message.push(' ');
+                        breach.message.push_str(review);
+                    }
                     self.audit_breach(breach, None);
                     inner.invalidate_openings();
                 } else {
@@ -740,14 +725,6 @@ impl VeloRiskGuard {
         let new_peak = view.peak_equity.is_none_or(|prev| peak > prev);
         if new_peak {
             view.peak_equity = Some(peak);
-        }
-        if let Some(reset) = view.prior_close.as_mut().and_then(|c| c.reset.as_mut()) {
-            reset.record(
-                equity,
-                &view.position_mark_px,
-                view.peak_equity,
-                inner.config.max_drawdown_pct,
-            );
         }
         if new_day || new_peak {
             self.checkpoint_changed(inner);

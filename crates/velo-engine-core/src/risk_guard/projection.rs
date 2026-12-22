@@ -90,18 +90,13 @@ pub(super) struct ResetBasis {
     pub(super) observed_day: u64,
     seen: HashSet<(AccountId, InstrumentId, ClientOrderId, TradeId)>,
     pub(super) pending: HashMap<InstrumentId, LateExecutions>,
-    pub(super) round_trips: Vec<LateExecutions>,
-    path: Option<ResetPath>,
+    // Only completed, market-flat groups can have settled at reset.
+    // Distinguish zero cash from no completed group in this batch.
+    pub(super) round_trip_cash: Option<Decimal>,
 }
 
 impl ResetBasis {
-    pub(super) fn new(
-        account_ms: u64,
-        cash: Decimal,
-        projected: Option<Decimal>,
-        equity: Decimal,
-        marks: &HashMap<InstrumentId, Decimal>,
-    ) -> Self {
+    pub(super) fn new(account_ms: u64, cash: Decimal, projected: Option<Decimal>) -> Self {
         Self {
             account_ms,
             cash,
@@ -109,121 +104,60 @@ impl ResetBasis {
             observed_day: account_ms / 1000 / SECS_PER_DAY,
             seen: HashSet::new(),
             pending: HashMap::new(),
-            round_trips: Vec::new(),
-            path: Some(ResetPath::new(equity, marks, equity)),
+            round_trip_cash: None,
         }
     }
 
-    // Old executions can arrive even after the entire recovery trade sequence.
-    // The path therefore starts at the reset itself.
-    pub(super) fn record(
-        &mut self,
-        equity: Decimal,
-        marks: &HashMap<InstrumentId, Decimal>,
-        peak: Option<Decimal>,
-        limit: Option<Decimal>,
-    ) {
-        if let Some(path) = &mut self.path {
-            path.record(equity, marks, limit);
-        } else {
-            self.path = Some(ResetPath::new(equity, marks, peak.unwrap_or(equity)));
-        }
-    }
-
+    // Keep the reset and execution identities until the next clean UTC
+    // rollover. Publication consumes this batch only, even across Resume.
     pub(super) fn confirmed(&mut self) {
-        if !self.round_trips.is_empty() {
+        if self.round_trip_cash.take().is_some() {
             self.unexplained = Some(Decimal::ZERO);
-            self.round_trips.clear();
         }
         self.pending.clear();
-        // Re-anchor at the published sample. Its cash includes this correction.
-        self.path = None;
-    }
-
-    pub(super) fn acknowledge(&mut self) {
-        if let Some(path) = &mut self.path {
-            path.acknowledged = path.points.len();
-            // Keep the peak for all subsequent checks, including new fills.
-            path.prefix.low = None;
-            path.prefix.drawdown = None;
-        }
-    }
-
-    fn last_mark(&self, id: InstrumentId) -> Option<Decimal> {
-        self.path
-            .as_ref()?
-            .points
-            .iter()
-            .rev()
-            .find_map(|p| p.marks.get(&id).copied())
-    }
-
-    // A single overnight leg can still be part of a flat, already paid pair.
-    // Only recognize the realized result of a matching reduction now. Its
-    // hypothetical earlier marks must wait for the complete account image.
-    fn realized_reduction(&self, id: InstrumentId, quantity: Decimal) -> Option<Decimal> {
-        let add = self.pending.get(&id)?;
-        (add.quantity == -quantity
-            && add.pnl.is_zero()
-            && self.unexplained == Some(Decimal::ZERO)
-            && self.round_trips.is_empty()
-            && self.pending.len() == 1
-            && self.last_mark(id).is_some())
-        .then_some(add.overnight)
     }
 
     // Derive the expected cash independently of the next report. A signed
     // inventory change was absent from the matched reset. A complete round
     // trip, on the other hand, may already have settled in its balance.
-    pub(super) fn adjustment(
-        &self,
-        config: &PersistedRiskConfig,
-        start: Option<Decimal>,
-    ) -> Option<ResetAdjustment> {
+    pub(super) fn adjustment(&self, reported: Decimal) -> Option<ResetAdjustment> {
         let mut cash = self.cash;
         let mut opening = Decimal::ZERO;
-        let mut overnight = Decimal::ZERO;
+        let mut review = false;
         for group in self.pending.values() {
             cash += group.cash;
             opening += group.pnl;
-            overnight += group.overnight;
+            review |= !group.quantity.is_zero();
         }
-        if !self.round_trips.is_empty() {
-            let before = self.unexplained?;
-            let trips = &self.round_trips;
-            let after = trips.iter().map(|t| t.cash).sum::<Decimal>() - before;
-            cash += after;
-            if before.is_zero() {
-                opening += trips.iter().map(|t| t.pnl).sum::<Decimal>();
-            } else if !after.is_zero() {
-                // Partial coverage needs a complete group on one side and
-                // the same PnL for every possible allocation.
-                if trips.iter().any(|t| t.cash != t.pnl)
-                    || !trips.iter().any(|t| t.cash == before || t.cash == after)
-                {
-                    return None;
+        if let Some(trips) = self.round_trip_cash {
+            // Today's executions affect expected cash, never the coverage
+            // test. If the close lacks a cash witness, require an exact
+            // match to one of the two balances and review either outcome.
+            let uncovered = match self.unexplained {
+                Some(before) => trips - before,
+                None => {
+                    review = true;
+                    if reported == cash {
+                        Decimal::ZERO
+                    } else {
+                        trips
+                    }
                 }
-                opening += after;
-            }
+            };
+            review |= !uncovered.is_zero();
+            cash += uncovered;
+            opening += uncovered;
         }
-        let path = self
-            .path
-            .as_ref()?
-            .corrected(opening, &self.pending, config, start);
-        Some(ResetAdjustment {
-            cash,
-            opening,
-            overnight,
-            path,
-        })
+        if reported != cash {
+            return None;
+        }
+        Some(ResetAdjustment { opening, review })
     }
 }
 
 pub(super) struct ResetAdjustment {
-    pub(super) cash: Decimal,
     pub(super) opening: Decimal,
-    overnight: Decimal,
-    pub(super) path: ResetEvaluation,
+    pub(super) review: bool,
 }
 
 #[derive(Default)]
@@ -231,7 +165,6 @@ pub(super) struct LateExecutions {
     pub(super) quantity: Decimal,
     pub(super) cash: Decimal,
     pub(super) pnl: Decimal,
-    pub(super) overnight: Decimal,
 }
 
 pub(super) struct StrategyClose {
@@ -274,204 +207,12 @@ pub(super) struct RecoveryEquity {
     pub(super) peak: Decimal,
 }
 
-struct ResetPoint {
-    equity: Decimal,
-    marks: HashMap<InstrumentId, Decimal>,
-}
-
-// The reset counts as one observation. Merge only adjacent identical images:
-// equal account equity does not imply equal prices for a missing lot.
-const RESET_POINTS: usize = 128;
-struct ResetPath {
-    prior_peak: Decimal,
-    points: std::collections::VecDeque<ResetPoint>,
-    acknowledged: usize,
-    prefix: ResetPrefix,
-}
-
-#[derive(Default)]
-struct ResetPrefix {
-    high: Option<Decimal>,
-    low: Option<Decimal>,
-    drawdown: Option<(Decimal, Decimal)>,
-    varied: HashSet<InstrumentId>,
-}
-
-pub(super) struct ResetEvaluation {
-    peak: Decimal,
-    breach: Option<(&'static str, String)>,
-    pub(super) review: bool,
-}
-
-impl ResetPrefix {
-    fn archive(
-        &mut self,
-        old: ResetPoint,
-        next: &ResetPoint,
-        acknowledged: bool,
-        limit: Option<Decimal>,
-    ) {
-        // The oldest retained image is also the price witness for any
-        // instrument that did not vary in the compacted prefix.
-        for id in old.marks.keys().chain(next.marks.keys()) {
-            if old.marks.get(id) != next.marks.get(id) {
-                self.varied.insert(*id);
-            }
-        }
-        let equity = old.equity;
-        let high = self.high.unwrap_or(equity).max(equity);
-        self.high = Some(high);
-        if acknowledged {
-            return;
-        }
-        self.low = Some(self.low.unwrap_or(equity).min(equity));
-        if let Some(limit) = limit {
-            // A constant cash shift changes all margins by the same amount.
-            let margin = |h: Decimal, l: Decimal| (h - l) * Decimal::from(100) - h * limit;
-            if self
-                .drawdown
-                .is_none_or(|(h, l)| margin(high, equity) > margin(h, l))
-            {
-                self.drawdown = Some((high, equity));
-            }
-        }
-    }
-}
-
-fn check_reset_loss(
-    config: &PersistedRiskConfig,
-    start: Option<Decimal>,
-    peak: Decimal,
-    current: Decimal,
-) -> Option<(&'static str, String)> {
-    policy::check_drawdown_breach(
-        config,
-        &ExposureView {
-            current_equity: Some(current),
-            peak_equity: Some(peak),
-            day_start_equity: start,
-            ..ExposureView::default()
-        },
-    )
-}
-
-impl ResetPath {
-    fn new(equity: Decimal, marks: &HashMap<InstrumentId, Decimal>, prior_peak: Decimal) -> Self {
-        Self {
-            prior_peak,
-            points: [ResetPoint {
-                equity,
-                marks: marks.clone(),
-            }]
-            .into(),
-            acknowledged: 0,
-            prefix: ResetPrefix::default(),
-        }
-    }
-
-    fn record(
-        &mut self,
-        equity: Decimal,
-        marks: &HashMap<InstrumentId, Decimal>,
-        limit: Option<Decimal>,
-    ) {
-        if self
-            .points
-            .back()
-            .is_some_and(|p| p.equity == equity && p.marks == *marks)
-        {
-            return;
-        }
-        if self.points.len() == RESET_POINTS {
-            let old = self.points.pop_front().unwrap();
-            self.prefix
-                .archive(old, &self.points[0], self.acknowledged > 0, limit);
-            self.acknowledged = self.acknowledged.saturating_sub(1);
-        }
-        self.points.push_back(ResetPoint {
-            equity,
-            marks: marks.clone(),
-        });
-    }
-
-    fn corrected(
-        &self,
-        opening: Decimal,
-        pending: &HashMap<InstrumentId, LateExecutions>,
-        config: &PersistedRiskConfig,
-        original_start: Option<Decimal>,
-    ) -> ResetEvaluation {
-        let shift = |point: &ResetPoint| {
-            pending.iter().fold(opening, |v, (id, group)| {
-                v + point.marks.get(id).map_or(group.overnight, |px| {
-                    group.quantity * *px + group.cash - group.pnl
-                })
-            })
-        };
-        let prefix = &self.prefix;
-        let review = pending
-            .iter()
-            .any(|(id, group)| !group.quantity.is_zero() && prefix.varied.contains(id));
-        let start = original_start.map(|v| v + opening);
-        let mut peak = self.prior_peak.max(start.unwrap_or(self.prior_peak));
-        let mut breach = None;
-        if !review && let Some(high) = prefix.high {
-            let delta = shift(&self.points[0]);
-            if let Some(low) = prefix.low {
-                breach = check_reset_loss(config, start, peak, low + delta);
-            }
-            if breach.is_none()
-                && let Some((h, l)) = prefix.drawdown
-            {
-                breach = check_reset_loss(config, start, h + delta, l + delta);
-            }
-            peak = peak.max(high + delta);
-        }
-        // Reprice *before* selecting the running high. A later sale or an
-        // offset in another market can change which drawdown is largest.
-        let mut raw_peak = self.prior_peak.max(prefix.high.unwrap_or(self.prior_peak));
-        for (i, point) in self.points.iter().enumerate() {
-            let current = point.equity + shift(point);
-            peak = peak.max(current);
-            raw_peak = raw_peak.max(point.equity);
-            if breach.is_none()
-                && let Some(hit) = check_reset_loss(config, start, peak, current)
-            {
-                // A successful receipt covers the old crossing, not a new
-                // one first proved by the missing cash or inventory.
-                let acknowledged = i < self.acknowledged
-                    && check_reset_loss(config, original_start, raw_peak, point.equity)
-                        .is_some_and(|(rule, _)| rule == hit.0);
-                if !acknowledged {
-                    breach = Some(hit);
-                }
-            }
-        }
-        ResetEvaluation {
-            peak,
-            breach,
-            review,
-        }
-    }
-}
-
 impl RecoveryEquity {
     pub(super) fn new(latest: Decimal, peak: Option<Decimal>) -> Self {
         Self {
             latest,
             peak: peak.unwrap_or(latest),
         }
-    }
-
-    pub(super) fn confirm_reset(
-        &mut self,
-        change: ResetAdjustment,
-    ) -> Option<(&'static str, String)> {
-        self.latest += change.opening + change.overnight;
-        // The provisional peak may include unpaid cash. Only carry the
-        // repriced path and the latest confirmed execution value forward.
-        self.peak = change.path.peak.max(self.latest);
-        change.path.breach
     }
 }
 
@@ -582,8 +323,6 @@ impl ExposureView {
         config: &PersistedRiskConfig,
         ts: u64,
         pnl: Decimal,
-        market: InstrumentId,
-        quantity: Decimal,
     ) -> Option<(&'static str, String)> {
         let equity = self.current_equity?;
         let pending = self
@@ -591,35 +330,8 @@ impl ExposureView {
             .get_or_insert_with(|| RecoveryEquity::new(equity, self.peak_equity));
         pending.latest += pnl;
         self.last_valuation_ms = self.last_valuation_ms.max(ts);
-        if let Some(reset) = self
-            .prior_close
-            .as_mut()
-            .and_then(|close| close.reset.as_mut())
-        {
-            reset.record(
-                pending.latest,
-                &self.position_mark_px,
-                self.peak_equity,
-                config.max_drawdown_pct,
-            );
-            if !reset.pending.is_empty() {
-                if reset.pending.values().any(|g| !g.quantity.is_zero()) {
-                    // A profitable or unrelated fill does not prove a loss
-                    // on a still unmatched overnight leg.
-                    if pnl >= Decimal::ZERO {
-                        return None;
-                    }
-                    let realized = pending.latest + reset.realized_reduction(market, quantity)?;
-                    return check_reset_loss(
-                        config,
-                        self.day_start_equity,
-                        self.peak_equity.unwrap_or(equity),
-                        realized,
-                    );
-                }
-                return reset.adjustment(config, self.day_start_equity)?.path.breach;
-            }
-        }
+        // Only today's proven fills affect this running estimate. An
+        // unmatched prior-day leg is neither a mark nor a realized loss.
         pending.peak = pending
             .peak
             .max(self.peak_equity.unwrap_or(equity))
