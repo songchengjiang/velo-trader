@@ -85,13 +85,24 @@ pub(super) struct ResetBasis {
     pub(super) strategies: HashMap<(StrategyId, InstrumentId), StrategyBasis>,
 }
 
-// Only the confirmed starting position and today's executions can realize
-// a strategy loss. Late size belongs to the ownership check at publication.
+// Keep the last confirmed basis until the batch publishes. If the old
+// fills reduce it, also price today's trades with the corrected size.
+// Neither basis supplies market prices to the account projection.
+#[derive(Clone, Copy, Default)]
+pub(super) struct ExecutionCost {
+    pub(super) quantity: Decimal,
+    pub(super) cost: Decimal,
+}
+
 pub(super) struct StrategyBasis {
     pub(super) reference: Option<Decimal>,
     pub(super) expected: Decimal,
-    pub(super) quantity: Decimal,
-    pub(super) cost: Decimal,
+    pub(super) overnight: Decimal,
+    pub(super) priced: ExecutionCost,
+    pub(super) corrected: Option<ExecutionCost>,
+    pub(super) correction: Decimal,
+    pub(super) corrected_opening: Decimal,
+    pub(super) started: bool,
 }
 
 pub(super) struct StrategyClose {
@@ -399,7 +410,7 @@ impl ExposureView {
         }
     }
 
-    fn local_execution(cache: &Cache, fill: &OrderFilled) -> bool {
+    pub(super) fn local_execution(cache: &Cache, fill: &OrderFilled) -> bool {
         !fill.strategy_id.is_external()
             && cache.order(&fill.client_order_id).is_some_and(|order| {
                 !order.init_event().reconciliation
@@ -419,9 +430,8 @@ impl ExposureView {
             && Self::local_execution(cache, fill)
     }
 
-    // A new position may already contain several local trades on the
-    // previous day. A mismatch with one notification is not a lost owner
-    // when the whole change is accounted for by the original orders.
+    // A position may already contain multiple fills. Only an entirely
+    // proven local batch can account for a larger change than the callback.
     fn proven_opening_batch(
         &self,
         cache: &Cache,
@@ -453,11 +463,31 @@ impl ExposureView {
                             && e.account_id == fill.account_id
                             && e.instrument_id == id
                             && !e.reconciliation
-                            && e.ts_event.as_millis() / 1000 / SECS_PER_DAY < today
+                            && e.ts_event.as_millis() / 1000 / SECS_PER_DAY <= today
                             && Self::local_execution(cache, e)
                     })
                     && p.events.iter().map(Self::signed_size).sum::<Decimal>() == change
             })
+    }
+
+    // Original position order determines the basis, independently of
+    // notification order. Never reconstruct missing legs from a net delta.
+    fn opening_batch(&self, cache: &Cache, fill: &OrderFilled) -> Option<Vec<OrderFilled>> {
+        let position = fill
+            .position_id
+            .as_ref()
+            .and_then(|id| cache.position(id))
+            .or_else(|| cache.position_for_order_ref(&fill.client_order_id))?;
+        let day = fill.ts_event.as_millis() / 1000 / SECS_PER_DAY;
+        position
+            .events
+            .iter()
+            .all(|e| {
+                e.order_side == fill.order_side
+                    && e.ts_event.as_millis() / 1000 / SECS_PER_DAY == day
+                    && (e == fill || !self.executions.contains(&Self::execution_id(e)))
+            })
+            .then(|| position.events.clone())
     }
 
     // Cache can already contain the whole batch (including a flat round
@@ -520,7 +550,13 @@ impl ExposureView {
                     .order(&fill.client_order_id)
                     .is_some_and(|o| Self::order_confirms(&o, fill))
         };
-        confirmed && self.executions.insert(Self::execution_id(fill))
+        if !confirmed || !self.executions.insert(Self::execution_id(fill)) {
+            return false;
+        }
+        // Even a round trip changes the account image. A duplicate receipt
+        // must not revoke a newer candidate for the same executions.
+        self.reset_candidate = None;
+        true
     }
 
     pub(super) fn signed_size(fill: &OrderFilled) -> Decimal {
@@ -531,7 +567,7 @@ impl ExposureView {
         }
     }
 
-    fn strategy_basis(&mut self, fill: &OrderFilled) -> &mut StrategyBasis {
+    pub(super) fn strategy_basis(&mut self, fill: &OrderFilled) -> &mut StrategyBasis {
         let reset = self.reset.as_mut().expect("execution in reset window");
         let key = (fill.strategy_id, fill.instrument_id);
         reset.strategies.entry(key).or_insert_with(|| {
@@ -544,9 +580,15 @@ impl ExposureView {
             StrategyBasis {
                 reference,
                 expected: quantity,
-                // Unpriced late inventory is not a zero-cost opening lot.
-                quantity: reference.map_or(Decimal::ZERO, |_| quantity),
-                cost: quantity * reference.unwrap_or_default(),
+                overnight: quantity,
+                priced: ExecutionCost {
+                    quantity: reference.map_or(Decimal::ZERO, |_| quantity),
+                    cost: quantity * reference.unwrap_or_default(),
+                },
+                corrected: None,
+                correction: Decimal::ZERO,
+                corrected_opening: Decimal::ZERO,
+                started: false,
             }
         })
     }
@@ -558,7 +600,9 @@ impl ExposureView {
             .pending = true;
         self.reset_candidate = None;
         if tracked && Self::local_execution(cache, fill) {
-            self.strategy_basis(fill).expected += Self::signed_size(fill);
+            let basis = self.strategy_basis(fill);
+            basis.expected += Self::signed_size(fill);
+            basis.overnight += Self::signed_size(fill);
         }
     }
 }
@@ -580,34 +624,41 @@ impl VeloRiskGuard {
             .as_ref()
             .and_then(|id| cache.position(id))
             .or_else(|| cache.position_for_order_ref(&fill.client_order_id));
+        use nautilus_model::position::PositionReplayEvent::Filled;
+        // events starts over on a NETTING reopen. The native replay stream
+        // still owns the closing trade of the previous cycle.
         if let Some(p) = p
-            && let Some(index) = p.events.iter().rposition(|e| e == fill)
+            && let Some(index) = p
+                .replay_events
+                .iter()
+                .rposition(|e| matches!(e, Filled(f) if f == fill))
         {
-            let earlier = &p.events[..index];
+            let earlier = &p.replay_events[..index];
             let start = earlier
                 .iter()
                 .rposition(|e| {
-                    e.reconciliation
-                        || e.strategy_id != fill.strategy_id
-                        || e.instrument_id != fill.instrument_id
-                        || e.account_id != fill.account_id
-                        || e.ts_event.as_millis() / 1000 / SECS_PER_DAY != day
+                    let Filled(f) = e else { return true };
+                    f.reconciliation
+                        || f.strategy_id != fill.strategy_id
+                        || f.instrument_id != fill.instrument_id
+                        || f.account_id != fill.account_id
+                        || f.ts_event.as_millis() / 1000 / SECS_PER_DAY != day
                         || inner
                             .ledger
                             .executions
-                            .contains(&ExposureView::execution_id(e))
-                        || !ExposureView::local_execution(cache, e)
+                            .contains(&ExposureView::execution_id(f))
+                        || !ExposureView::local_execution(cache, f)
                 })
                 .map_or(0, |i| i + 1);
             for event in &earlier[start..] {
-                if inner.ledger.observe_execution(cache, event, false) {
-                    let value = inner.ledger.strategy_basis(event).execute(event, day);
-                    self.strategy_fill(inner, event, value, false);
+                if let Filled(f) = event
+                    && inner.ledger.observe_execution(cache, f, false)
+                {
+                    self.post_recovery_trade(inner, f, day, false);
                 }
             }
         }
-        let value = inner.ledger.strategy_basis(fill).execute(fill, day);
-        self.strategy_fill(inner, fill, value, reported);
+        self.post_recovery_trade(inner, fill, day, reported);
     }
 }
 

@@ -58,6 +58,7 @@ mod account_burst {
 
     #[derive(Default)]
     struct Exchange {
+        start_flat: bool,
         http_equity: AtomicU32,
         filled_position_value: AtomicU32,
         hold: AtomicBool,
@@ -71,6 +72,15 @@ mod account_burst {
         // Serve the same position to private reports and recovery reads.
         fn account(&self, equity: u32) -> Value {
             let mut image = clearinghouse(equity);
+            if self.start_flat {
+                image["assetPositions"] = json!([]);
+                image["withdrawable"] = json!(equity.to_string());
+                for summary in ["marginSummary", "crossMarginSummary"] {
+                    image[summary]["totalNtlPos"] = json!("0");
+                    image[summary]["totalMarginUsed"] = json!("0");
+                }
+                return image;
+            }
             let value = self.filled_position_value.load(Ordering::SeqCst);
             if value != 0 {
                 let position = &mut image["assetPositions"][0]["position"];
@@ -1350,6 +1360,10 @@ mod account_burst {
     }
 
     fn run_reset_cases(check: fn(&LiveNodeContext, &Exchange, bool, bool)) {
+        run_position_cases(false, check);
+    }
+
+    fn run_position_cases(start_flat: bool, check: fn(&LiveNodeContext, &Exchange, bool, bool)) {
         let _lock = LIVE_NODE_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -1361,7 +1375,10 @@ mod account_burst {
         LocalSet::new().block_on(&rt, async {
             for (first, second) in [(false, false), (false, true), (true, false), (true, true)] {
                 let dir = tempfile::tempdir().unwrap();
-                let exchange = Arc::new(Exchange::default());
+                let exchange = Arc::new(Exchange {
+                    start_flat,
+                    ..Exchange::default()
+                });
                 exchange.http_equity.store(100, Ordering::SeqCst);
                 let (host, _feed) = fixture(
                     AuditLog::open(dir.path().join("audit.jsonl")).unwrap(),
@@ -1392,13 +1409,162 @@ mod account_burst {
         }
     }
 
+    fn post_execution(ctx: &LiveNodeContext, leg: &OrderEventAny, reported: bool, copies: usize) {
+        use nautilus_model::reports::FillReport;
+        let OrderEventAny::Filled(f) = leg else {
+            unreachable!()
+        };
+        if reported {
+            let r = FillReport::new(
+                f.account_id,
+                f.instrument_id,
+                f.venue_order_id,
+                f.trade_id,
+                f.order_side,
+                f.last_qty,
+                f.last_px,
+                f.commission.unwrap(),
+                f.liquidity_side,
+                Some(f.client_order_id),
+                None,
+                f.ts_event,
+                f.ts_init,
+                None,
+            );
+            for _ in 0..copies {
+                ctx.node.exec_engine.borrow_mut().reconcile_fill_report(&r);
+            }
+        } else {
+            ctx.node.exec_engine.borrow_mut().process(leg);
+        }
+    }
+
+    #[test]
+    fn verified_reports_trip_both_circuits_before_the_rebound() {
+        run_position_cases(true, check_intraday_reports::<6, 1>);
+        run_position_cases(true, check_intraday_reports::<7, 1>);
+        run_position_cases(true, check_intraday_reports::<6, 2>);
+        run_position_cases(true, check_intraday_reports::<7, 2>);
+    }
+
+    fn check_intraday_reports<const F: u32, const COPIES: usize>(
+        ctx: &LiveNodeContext,
+        exchange: &Exchange,
+        reset: bool,
+        report_rebound: bool,
+    ) {
+        const MS: u64 = 1_000_000;
+        const DAY: u64 = 86_400_000 * MS;
+        let t = (get_atomic_clock_realtime().get_time_ns().as_u64() / DAY + 1) * DAY;
+        let risk = ctx.risk_gate();
+        let sid = StrategyId::from("BUYER-1");
+        risk.on_mark(order(false).instrument_id, 50_000.into(), t - 60 * MS);
+        let legs = [
+            pending_trade(ctx, (t + MS).into(), F, OrderSide::Buy, 48_000., false),
+            pending_trade(ctx, (t + 2 * MS).into(), F, OrderSide::Sell, 51_000., false),
+            pending_trade_for(
+                ctx,
+                (t + 3 * MS).into(),
+                0,
+                OrderSide::Buy,
+                48_000.,
+                true,
+                sid,
+            ),
+            pending_trade_for(
+                ctx,
+                (t + 4 * MS).into(),
+                0,
+                OrderSide::Sell,
+                51_000.,
+                true,
+                sid,
+            ),
+        ];
+        exchange.http_equity.store(99, Ordering::SeqCst);
+        for at in [t - 10 * MS, t] {
+            risk.set_reconcile_blocking(true);
+            commit_after_midnight(ctx, at, "50000");
+        }
+        if reset {
+            risk.reset_drawdown_watermarks().unwrap();
+        }
+        for strategy in [None, Some("BUYER-1".to_owned())] {
+            risk.configure(
+                RiskLimitUpdate {
+                    strategy,
+                    max_daily_loss: Some(10.into()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        }
+        let handle = ctx
+            .venue
+            .adapter
+            .as_ref()
+            .unwrap()
+            .execution_handle()
+            .unwrap();
+        risk.set_reconcile_blocking(true);
+        let fee = i64::from(F);
+        let low = 3 - 2 * fee;
+        let end = low + 3;
+        for (i, leg) in legs.iter().enumerate() {
+            post_execution(ctx, leg, i < 2 || report_rebound, COPIES);
+            let st = risk.status();
+            let hit = i > 0 && low <= -10;
+            assert!(st.recovering);
+            assert_eq!(st.paused, hit);
+            assert_eq!(
+                st.per_strategy["BUYER-1"].daily_pnl,
+                [-fee, low, low, end][i].into()
+            );
+            assert_eq!(st.per_strategy["BUYER-1"].paused, hit);
+            check_openings(
+                ctx,
+                Some(if hit {
+                    "risk_breach_halted"
+                } else {
+                    "recovery_in_progress"
+                }),
+            );
+            assert!(handle.gates.acquire_order_guard(false).is_ok());
+        }
+        exchange
+            .http_equity
+            .store((99 + end) as u32, Ordering::SeqCst);
+        for ms in [5, 6] {
+            risk.set_reconcile_blocking(true);
+            commit_after_midnight(ctx, t + ms * MS, "50000");
+            risk.sync_to_risk_engine(&ctx.node.risk_engine);
+            let st = risk.status();
+            assert!(!st.recovering);
+            assert_eq!(st.current_equity, Some((99 + end).into()));
+            assert_eq!(st.per_strategy["BUYER-1"].daily_pnl, end.into());
+            assert_eq!(st.per_strategy["BUYER-1"].paused, low <= -10);
+            check_openings(ctx, (low <= -10).then_some("risk_breach_halted"));
+            assert!(handle.gates.acquire_order_guard(false).is_ok());
+        }
+        if low <= -10 {
+            risk.set_paused(false, Some(&ctx.node.risk_engine)).unwrap();
+        }
+        check_openings(ctx, None);
+        let mut q = order(false);
+        q.strategy_id = Some(sid);
+        q.client_order_id = ClientOrderId::from("AFTER-RECOVERY");
+        let err = risk.admit(std::slice::from_ref(&q)).err().map(|e| e.code);
+        risk.release(&q.client_order_id);
+        assert_eq!(err.as_deref(), (low <= -10).then_some("strategy_halted"));
+    }
+
     fn check_strategy_receipt<const F: u32>(
         ctx: &LiveNodeContext,
         exchange: &Exchange,
         old_report: bool,
         new_report: bool,
     ) {
-        use nautilus_model::reports::FillReport;
         const MS: u64 = 1_000_000;
         const DAY: u64 = 86_400_000 * MS;
         let t = (get_atomic_clock_realtime().get_time_ns().as_u64() / DAY + 1) * DAY;
@@ -1451,33 +1617,7 @@ mod account_burst {
             .execution_handle()
             .unwrap();
         for (i, leg) in legs.iter().enumerate() {
-            let OrderEventAny::Filled(f) = leg else {
-                unreachable!()
-            };
-            let reported = if i < 2 { old_report } else { new_report };
-            if reported {
-                let r = FillReport::new(
-                    f.account_id,
-                    f.instrument_id,
-                    f.venue_order_id,
-                    f.trade_id,
-                    f.order_side,
-                    f.last_qty,
-                    f.last_px,
-                    f.commission.unwrap(),
-                    f.liquidity_side,
-                    Some(f.client_order_id),
-                    None,
-                    f.ts_event,
-                    f.ts_init,
-                    None,
-                );
-                for _ in 0..2 {
-                    ctx.node.exec_engine.borrow_mut().reconcile_fill_report(&r);
-                }
-            } else {
-                ctx.node.exec_engine.borrow_mut().process(leg);
-            }
+            post_execution(ctx, leg, if i < 2 { old_report } else { new_report }, 2);
             check_openings(ctx, Some("recovery_in_progress"));
             assert!(handle.gates.acquire_order_guard(false).is_ok());
             let state = &risk.status().per_strategy["BUYER-1"];

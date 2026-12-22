@@ -74,6 +74,7 @@ impl VeloRiskGuard {
             inner.reconcile_blocking || (inner.awaiting_equity && inner.ledger.pending_reset());
         // Strategy execution and account projection have different proofs.
         // A native round trip is real even when Cache has no net change.
+        let local_report = reported && ExposureView::local_execution(cache, fill);
         let separate = tracked
             && check_recovery
             && inner
@@ -143,7 +144,7 @@ impl VeloRiskGuard {
         }
         let incremental = verify_fill && !change.is_zero();
         let check_execution = (verify_fill || check_recovery)
-            && !fill.reconciliation
+            && (!fill.reconciliation || (first && local_report))
             && !change.is_zero()
             && matches!(
                 cache.instrument(&id),
@@ -151,7 +152,20 @@ impl VeloRiskGuard {
             );
         // Equal signed quantities do not identify a trade. In particular a
         // replay during recovery can precede the real owner's callback.
-        if check_execution && !view.confirms_execution(cache, fill, change, &owned, &proof) {
+        let batch = if check_execution
+            && check_recovery
+            && first
+            && view.reset.is_none()
+            && view.proven_opening_batch(cache, fill, &owned, change)
+        {
+            view.opening_batch(cache, fill)
+        } else {
+            None
+        };
+        if check_execution
+            && batch.is_none()
+            && !view.confirms_execution(cache, fill, change, &owned, &proof)
+        {
             for (&sid, qty) in &owned {
                 if view.strategy_pos_qty.get(&(sid, id)) != Some(qty) {
                     unverified.push(sid);
@@ -163,6 +177,7 @@ impl VeloRiskGuard {
             unverified.retain(|&sid| {
                 !view.pending_owner(cache, sid, fill)
                     && !(sid == fill.strategy_id
+                        && view.day_utc_index.is_some_and(|today| day < today)
                         && view.proven_opening_batch(cache, fill, &owned, change))
             });
             view.defer_change(id, proof);
@@ -192,7 +207,11 @@ impl VeloRiskGuard {
         let mut opening_price = fill.last_px.as_decimal();
         // Cache-only fills may have been projected before the reset, even
         // without a live valuation or strategy policy.
-        let value_execution = !check_execution || first || view.reset.is_none();
+        if let Some(events) = &batch {
+            opening_price = events[0].last_px.as_decimal();
+        }
+        let value_execution = (!fill.reconciliation || (local_report && first))
+            && (!check_execution || first || view.reset.is_none());
         let px = view.position_mark_px.get(&id).copied();
         let unpriced = px.is_none() && view.pending_reset() && view.before_reset(day);
         if incremental
@@ -229,7 +248,7 @@ impl VeloRiskGuard {
                     if new_qty != old_qty
                         && !((!fill.reconciliation || reported)
                             && view.pending_owner(cache, sid, fill))
-                        && (fill.reconciliation
+                        && ((fill.reconciliation && !local_report)
                             || sid != fill.strategy_id
                             || new_qty - old_qty != change
                             || change.abs() != fill.last_qty.as_decimal()
@@ -271,14 +290,32 @@ impl VeloRiskGuard {
         if unpriced {
             inner.ledger.position_mark_px.remove(&id);
         }
-        let value = if perpetual && value_execution {
+        let mut batch_halt = false;
+        if let Some(events) = &batch {
+            for event in events {
+                if (event == fill || inner.ledger.observe_execution(cache, event, false))
+                    && let Some(step) = inner.ledger.value_fill(
+                        cache,
+                        event,
+                        ExposureView::signed_size(event),
+                        px,
+                        opening_price,
+                    )
+                {
+                    batch_halt |=
+                        self.revalue_recovery_fill(&mut inner, event.ts_event.as_millis(), step);
+                    self.strategy_fill(&mut inner, event, step, false);
+                }
+            }
+        }
+        let value = if batch.is_none() && perpetual && value_execution {
             inner
                 .ledger
                 .value_fill(cache, fill, change, px, opening_price)
         } else {
             None
         };
-        let mut halted = if late {
+        let mut halted = if late || batch_halt {
             true
         } else if check_recovery && check_execution {
             value.is_some_and(|v| {

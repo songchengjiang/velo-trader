@@ -408,13 +408,14 @@ impl VeloRiskGuard {
             return;
         }
         let mut movements = HashMap::new();
-        let settled = inner
+        let mut settled = inner
             .ledger
             .reset
             .as_mut()
             .filter(|reset| !reset.pending && reset.reset_day == day)
             .map(|reset| std::mem::take(&mut reset.strategies))
             .unwrap_or_default();
+        self.settle_position_holds(inner, &mut settled, recovered, day);
         for (&(sid, id), position) in &settled {
             if !inner
                 .config
@@ -439,7 +440,7 @@ impl VeloRiskGuard {
             });
             if let Some(delta) = total {
                 if let Some(mark) = position.reference {
-                    *delta += position.quantity * mark - position.cost;
+                    *delta += position.priced.quantity * mark - position.priced.cost;
                     if !qty.is_zero() {
                         if let Some(px) = endpoint {
                             *delta += qty * (px - mark);
@@ -448,7 +449,7 @@ impl VeloRiskGuard {
                         }
                     }
                 } else if let Some(px) = endpoint {
-                    *delta += position.quantity * px - position.cost;
+                    *delta += position.priced.quantity * px - position.priced.cost;
                 }
             }
         }
@@ -505,6 +506,103 @@ impl VeloRiskGuard {
             }
         }
         if changed {
+            self.checkpoint_changed(inner);
+            self.publish_change();
+        }
+    }
+
+    // This hold is visible immediately, but is not an independently proven
+    // loss. Only this cause can expire at complete publication.
+    const POSITION_HOLD: &str = "Strategy daily loss pending prior UTC position verification";
+
+    pub(super) fn post_recovery_trade(
+        &self,
+        inner: &mut GateInner,
+        fill: &OrderFilled,
+        day: u64,
+        reported: bool,
+    ) {
+        let sid = fill.strategy_id;
+        let position = inner.ledger.strategy_basis(fill);
+        let before = position.correction;
+        let mut value = position.execute(fill, day);
+        let adjustment = position.correction - before;
+        value.daily_pnl += adjustment;
+        // Keep the independent circuit on the realized result including
+        // all other markets, even while the visible estimate is below limit.
+        let correction: Decimal = inner
+            .ledger
+            .reset
+            .iter()
+            .flat_map(|reset| &reset.strategies)
+            .filter(|((owner, _), _)| *owner == sid)
+            .map(|(_, basis)| basis.correction)
+            .sum();
+        if let Some(state) = inner.strategy_state.get_mut(sid.as_str()) {
+            state.daily_pnl += correction - adjustment;
+        }
+        self.strategy_fill(inner, fill, value, reported);
+        if let Some(state) = inner.strategy_state.get_mut(sid.as_str()) {
+            state.daily_pnl -= correction;
+            if state.breach.is_none()
+                && correction > Decimal::ZERO
+                && breached_loss(state.daily_pnl, &inner.config.per_strategy[sid.as_str()])
+                    .is_some()
+            {
+                self.latch_strategy_breach(sid.as_str(), state, Self::POSITION_HOLD.to_owned());
+                inner.bump_strategy_halt(sid.as_str());
+                inner.sync_strategy_gate(sid.as_str());
+                self.publish_change();
+            }
+        }
+    }
+
+    fn settle_position_holds(
+        &self,
+        inner: &mut GateInner,
+        settled: &mut HashMap<(StrategyId, InstrumentId), projection::StrategyBasis>,
+        recovered: Option<&HashMap<(StrategyId, InstrumentId), Decimal>>,
+        day: u64,
+    ) {
+        let known = recovered.unwrap_or(&inner.ledger.strategy_pos_qty);
+        let mut holds = HashMap::new();
+        for (&(sid, id), basis) in settled {
+            let Some(state) = inner.strategy_state.get_mut(sid.as_str()) else {
+                continue;
+            };
+            let Some(corrected) = basis.corrected else {
+                continue;
+            };
+            if known.get(&(sid, id)).copied().unwrap_or_default() != basis.expected {
+                // The normal ownership check below will keep this circuit closed.
+                continue;
+            }
+            let same = basis.overnight == basis.corrected_opening;
+            if same {
+                // Move the displayed estimate to the confirmed cost before
+                // testing the final mark. It may cross the limit in its own right.
+                state.daily_pnl += basis.correction;
+                basis.priced = corrected;
+            }
+            if state.breach.as_deref() == Some(Self::POSITION_HOLD) {
+                *holds.entry(sid).or_insert(true) &= same;
+            }
+        }
+        for (sid, corrected) in holds {
+            let state = inner.strategy_state.get_mut(sid.as_str()).unwrap();
+            if corrected {
+                state.breach = None;
+            } else {
+                // A matching late opening has restored the original basis.
+                // The close crossed its limit even if it has since rebounded.
+                inner.ledger.strategy_loss_days.insert(sid.to_string(), day);
+                self.latch_strategy_breach(
+                    sid.as_str(),
+                    state,
+                    format!("Strategy {sid} daily PnL breached loss limit on a verified close"),
+                );
+            }
+            inner.sync_strategy_gate(sid.as_str());
             self.checkpoint_changed(inner);
             self.publish_change();
         }

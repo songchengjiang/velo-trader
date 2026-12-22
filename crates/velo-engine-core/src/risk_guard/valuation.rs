@@ -28,11 +28,11 @@ fn execution_fee(fill: &OrderFilled) -> Decimal {
         .map_or(Decimal::ZERO, |f| f.as_decimal())
 }
 
-impl projection::StrategyBasis {
+impl projection::ExecutionCost {
     // Use the strategy's confirmed basis, never the cache's provisional
     // mark. Reductions realize their share of cost immediately. A new lot
     // starts at its own price and is marked only on publication.
-    pub(super) fn execute(&mut self, fill: &OrderFilled, day: u64) -> FillValuation {
+    fn realize(&mut self, fill: &OrderFilled) -> Decimal {
         let change = ExposureView::signed_size(fill);
         let price = fill.last_px.as_decimal();
         let mut realized = Decimal::ZERO;
@@ -50,8 +50,37 @@ impl projection::StrategyBasis {
             realized = closing * price - basis;
         }
         self.quantity += change;
-        self.expected += change;
         self.cost += change * price + realized;
+        realized
+    }
+}
+
+impl projection::StrategyBasis {
+    pub(super) fn execute(&mut self, fill: &OrderFilled, day: u64) -> FillValuation {
+        if !self.started
+            && let Some(mark) = self.reference
+        {
+            let updated = projection::ExecutionCost {
+                quantity: self.overnight,
+                cost: self.overnight * mark,
+            };
+            if self.overnight != self.priced.quantity {
+                if self.overnight * self.priced.quantity > Decimal::ZERO
+                    && self.overnight.abs() > self.priced.quantity.abs()
+                {
+                    self.priced = updated;
+                } else {
+                    self.corrected_opening = self.overnight;
+                    self.corrected = Some(updated);
+                }
+            }
+        }
+        self.started = true;
+        self.expected += ExposureView::signed_size(fill);
+        let realized = self.priced.realize(fill);
+        if let Some(actual) = &mut self.corrected {
+            self.correction += actual.realize(fill) - realized;
+        }
         FillValuation {
             day,
             daily_pnl: realized - execution_fee(fill),
@@ -108,7 +137,7 @@ impl ExposureView {
         if let Some(today) = self.day_utc_index
             && day < today
         {
-            if fill.reconciliation {
+            if fill.reconciliation && !Self::local_execution(cache, fill) {
                 return None;
             }
             // The old size already participated in each new-day mark. Only
@@ -132,7 +161,8 @@ impl ExposureView {
                             e.trade_id == fill.trade_id
                                 && e.last_qty == fill.last_qty
                                 && e.commission == fill.commission
-                        }) || Self::confirms_flip(cache, &p, fill, change)
+                        }) || (Self::local_execution(cache, fill) && p.events.contains(fill))
+                            || Self::confirms_flip(cache, &p, fill, change)
                     }) {
                 change * (basis - fill.last_px.as_decimal())
             } else {
