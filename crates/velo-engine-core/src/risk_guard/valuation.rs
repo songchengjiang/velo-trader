@@ -9,6 +9,9 @@ pub(super) struct FillValuation {
     pub(super) daily_pnl: Decimal,
     pub(super) closing_pnl: Decimal,
     market: InstrumentId,
+    owner: (StrategyId, Option<PositionId>),
+    mark: Decimal,
+    basis: Decimal,
     quantity: Decimal,
     cash: Decimal,
 }
@@ -84,7 +87,7 @@ impl ExposureView {
         let change = basis.adjustment(cash)?;
         if publish {
             basis.cash = cash;
-            basis.confirmed();
+            basis.confirmed(&change);
         }
         Some(change)
     }
@@ -144,6 +147,16 @@ impl ExposureView {
                 daily_pnl: overnight,
                 closing_pnl,
                 market: fill.instrument_id,
+                owner: (
+                    fill.strategy_id,
+                    fill.position_id.or_else(|| {
+                        cache
+                            .position_for_order_ref(&fill.client_order_id)
+                            .map(|p| p.id)
+                    }),
+                ),
+                mark,
+                basis,
                 quantity: change,
                 cash: closing_pnl - change * basis,
             });
@@ -153,6 +166,9 @@ impl ExposureView {
             daily_pnl: total,
             closing_pnl: Decimal::ZERO,
             market: fill.instrument_id,
+            owner: (fill.strategy_id, fill.position_id),
+            mark,
+            basis: mark,
             quantity: change,
             cash: total - change * mark,
         })
@@ -281,7 +297,11 @@ impl VeloRiskGuard {
         let Some(close) = view.prior_close.as_mut() else {
             return false;
         };
-        if view.day_start_equity.is_none() || ts < close.account_sample_ms {
+        // A prior account timestamp fences ordinary corrections. It
+        // cannot establish that a newly proven native fill was in the
+        // reset image. Its execution identity was checked separately.
+        let late_reset = close.reset.is_some() && ts / 1000 / SECS_PER_DAY == close.day;
+        if view.day_start_equity.is_none() || (ts < close.account_sample_ms && !late_reset) {
             return false;
         }
         // Keep both legs, even one with zero marked PnL. Executions after
@@ -298,10 +318,12 @@ impl VeloRiskGuard {
                 pending.quantity += value.quantity;
                 pending.cash += value.cash;
                 pending.pnl += value.closing_pnl;
-                if pending.quantity.is_zero() {
-                    *reset.round_trip_cash.get_or_insert(Decimal::ZERO) +=
-                        std::mem::take(pending).cash;
-                }
+                pending.mark = value.mark;
+                pending.basis = value.basis;
+                let position = pending.positions.entry(value.owner).or_default();
+                position.quantity += value.quantity;
+                position.cash += value.cash;
+                position.legs.insert((value.quantity, value.cash));
                 inner.awaiting_equity = true;
                 true
             } else {
@@ -704,6 +726,10 @@ impl VeloRiskGuard {
             .is_some_and(|d| d > day || (day > d && inner.ledger.pending_reset()))
         {
             return false;
+        }
+        // Equity-only verification has no ownership/price callback.
+        if equity.is_some() && inner.ledger.has_confirmed_overnight(day) {
+            self.mark_strategy_snapshot(inner, day, &HashMap::new(), None, None);
         }
         let new_day = inner.advance_utc_day(day, equity);
         update(inner);

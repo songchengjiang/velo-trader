@@ -5850,6 +5850,248 @@ mod close_limits {
     }
 
     #[test]
+    fn a_prior_balance_between_late_legs_does_not_prove_coverage() {
+        for offset in [1, 2, 3] {
+            for initial in [990, 991] {
+                let mut s = Session::new(None, Some(10));
+                let pair = s.pair(SID, "101.00");
+                s.verify(DAY_NS - offset * MS, 991);
+                s.verify(DAY_NS, initial);
+                s.gate.reset_drawdown_watermarks().unwrap();
+                s.gate.set_reconcile_blocking(true);
+                s.replay_pair(&pair, DAY_NS - 3 * MS, 1);
+                assert!(s.gate.status().per_strategy[SID].paused);
+                assert!(s.gate.status().recovering);
+                s.verify(DAY_NS + MS, 990);
+                if initial == 991 {
+                    s.resume_review();
+                }
+                assert_eq!(opening_for(&s.gate, BTC, OTHER), None);
+                assert_eq!(
+                    opening_for(&s.gate, BTC, SID).as_deref(),
+                    Some("strategy_halted")
+                );
+                s.verify(DAY_NS + 2 * MS, 990);
+                assert_eq!(s.gate.status().day_start_equity, Some(990.into()));
+                assert_eq!(
+                    s.gate
+                        .inner
+                        .lock()
+                        .unwrap()
+                        .ledger
+                        .prior_close
+                        .as_ref()
+                        .unwrap()
+                        .end,
+                    Decimal::from(990)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_previously_projected_native_trade_is_not_new_after_reset() {
+        let mut s = Session::new(None, None);
+        let order = s.order("PAID", SID);
+        let fill = s.fill(&order, 1, false);
+        s.verify(DAY_NS, 990);
+        for _ in 0..2 {
+            s.gate.reset_drawdown_watermarks().unwrap();
+            // A rebuilt projection can present the original delta again.
+            s.gate
+                .sync_from_snapshot(&[(s.btc.instrument_id, Decimal::ONE, 91.into())], &[]);
+            s.gate.set_reconcile_blocking(true);
+            s.gate.on_cached_fill(&s.cache, &fill);
+            assert!(!s.gate.inner.lock().unwrap().ledger.pending_reset());
+            s.verify(DAY_NS + MS, 990);
+            assert_eq!(opening_result(&s.gate), None);
+            assert_eq!(s.gate.status().day_start_equity, Some(990.into()));
+        }
+    }
+
+    #[test]
+    fn a_covered_round_trip_is_independent_of_another_open_position() {
+        for owner in [SID, OTHER] {
+            for extra_first in [false, true] {
+                for initial in [990, 991] {
+                    let mut s = Session::new(None, None);
+                    let pair = s.pair(SID, "101.00");
+                    let extra = s.order("EXTRA", owner);
+                    s.verify(DAY_NS, initial);
+                    s.gate.reset_drawdown_watermarks().unwrap();
+                    s.gate.set_reconcile_blocking(true);
+                    if extra_first {
+                        s.fill(&extra, 0, true);
+                    }
+                    s.replay_pair(&pair, DAY_NS - 3 * MS, 1);
+                    if !extra_first {
+                        s.fill(&extra, 0, true);
+                    }
+                    for (step, wrong) in [(1, 989), (2, 991)] {
+                        s.verify(DAY_NS + step * MS, wrong);
+                        assert_eq!(
+                            opening_result(&s.gate).as_deref(),
+                            Some("recovery_in_progress")
+                        );
+                        assert_eq!(s.gate.status().current_equity, Some(initial.into()));
+                    }
+                    s.verify(DAY_NS + 3 * MS, 990);
+                    assert_eq!(s.gate.status().current_equity, Some(990.into()));
+                    assert_eq!(s.gate.status().day_start_equity, Some(990.into()));
+                    s.resume_review();
+                    s.verify(DAY_NS + 4 * MS, 990);
+                    assert_eq!(opening_result(&s.gate), None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn netting_one_position_preserves_the_evidence_of_a_paid_pair() {
+        for extra_first in [true, false] {
+            let mut s = Session::new(None, None);
+            let [buy, sell] = s.pair(SID, "101.00");
+            let extra = s.order("EXTRA", SID);
+            s.verify(DAY_NS, 990);
+            s.gate.reset_drawdown_watermarks().unwrap();
+            let first = if extra_first {
+                s.fill(&extra, 0, true)
+            } else {
+                s.fill(&buy, 1, true)
+            };
+            let second = if extra_first {
+                s.execute(&buy, 1, true, Some(&first))
+            } else {
+                s.execute(&extra, 0, true, Some(&first))
+            };
+            s.execute(&sell, 1, true, Some(&second));
+            s.verify(DAY_NS + MS, 989);
+            assert!(s.gate.status().recovering);
+            s.verify(DAY_NS + 2 * MS, 990);
+            s.resume_review();
+            s.verify(DAY_NS + 3 * MS, 990);
+            assert_eq!(opening_result(&s.gate), None);
+        }
+    }
+
+    #[test]
+    fn a_pending_flat_preserves_the_verified_mark_for_real_sales_only() {
+        for (px, sale, hit) in [(100, "90.00", true), (80, "80.00", false)] {
+            for reverse in [false, true] {
+                let mut s = Session::new(None, None);
+                let add = s.yesterday_add();
+                let close = prop(
+                    "EXIT",
+                    BTC,
+                    Some(SID),
+                    OrderSide::Sell,
+                    "92.00",
+                    "1.0000",
+                    true,
+                );
+                s.gate.admit(std::slice::from_ref(&close)).unwrap();
+                let gain = s.pair(OTHER, "102.00");
+                s.verify_at(DAY_NS, 901 + px, px);
+                s.gate.reset_drawdown_watermarks().unwrap();
+                edit(&s.gate, None, 10);
+                s.gate.set_reconcile_blocking(true);
+                s.cached_btc(&close, DAY_NS - if reverse { MS } else { 2 * MS });
+                s.cached_btc(&add, DAY_NS - if reverse { 2 * MS } else { MS });
+                let sell = prop(
+                    "TODAY",
+                    BTC,
+                    Some(SID),
+                    OrderSide::Sell,
+                    sale,
+                    "1.0000",
+                    true,
+                );
+                s.gate.admit(std::slice::from_ref(&sell)).unwrap();
+                s.cached_btc(&sell, DAY_NS + MS);
+                assert_eq!(s.gate.status().halt_reason.is_some(), hit);
+                if hit {
+                    s.replay_pair(&gain, DAY_NS + 2 * MS, 0);
+                }
+                s.verify_at(DAY_NS + 4 * MS, if hit { 993 } else { 981 }, px);
+                assert!(!s.gate.status().recovering);
+                assert_eq!(s.gate.status().peak_equity, Some((901 + px).into()));
+                assert_eq!(
+                    opening_result(&s.gate).as_deref(),
+                    hit.then_some("risk_breach_halted")
+                );
+                if hit {
+                    s.gate.set_paused(false, None).unwrap();
+                }
+                s.verify_at(2 * DAY_NS, if hit { 993 } else { 981 }, px);
+                assert_eq!(opening_result(&s.gate), None);
+                assert!(
+                    !s.gate
+                        .inner
+                        .lock()
+                        .unwrap()
+                        .ledger
+                        .position_mark_px
+                        .contains_key(&s.btc.instrument_id)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pending_overnight_size_cannot_trip_or_mask_a_strategy_limit() {
+        for buy_first in [true, false] {
+            for sell_today in [true, false] {
+                let mut s = Session::new(None, Some(10));
+                let add = s.yesterday_add();
+                let close = prop(
+                    "EXIT",
+                    BTC,
+                    Some(SID),
+                    OrderSide::Sell,
+                    "92.00",
+                    "1.0000",
+                    true,
+                );
+                s.gate.admit(std::slice::from_ref(&close)).unwrap();
+                s.verify_at(DAY_NS, 986, 85);
+                s.gate.reset_drawdown_watermarks().unwrap();
+                s.gate.set_reconcile_blocking(true);
+                let legs = if buy_first {
+                    [&add, &close]
+                } else {
+                    [&close, &add]
+                };
+                for (i, leg) in legs.into_iter().enumerate() {
+                    s.cached_btc(leg, DAY_NS - (2 - i as u64) * MS);
+                    let st = s.gate.status();
+                    assert!(st.recovering && !st.per_strategy[SID].paused);
+                    assert_eq!(st.per_strategy[SID].daily_pnl, Decimal::from(-6));
+                }
+                if sell_today {
+                    let sell = prop(
+                        "TODAY",
+                        BTC,
+                        Some(SID),
+                        OrderSide::Sell,
+                        "80.00",
+                        "1.0000",
+                        true,
+                    );
+                    s.gate.admit(std::slice::from_ref(&sell)).unwrap();
+                    s.cached_btc(&sell, DAY_NS + MS);
+                    assert!(s.gate.status().per_strategy[SID].paused);
+                }
+                s.verify_at(DAY_NS + 2 * MS, if sell_today { 981 } else { 986 }, 85);
+                assert_eq!(opening_for(&s.gate, BTC, OTHER), None);
+                assert_eq!(
+                    opening_for(&s.gate, BTC, SID).as_deref(),
+                    sell_today.then_some("strategy_halted")
+                );
+            }
+        }
+    }
+
+    #[test]
     fn independent_strategy_limits_follow_their_own_executions() {
         for clear_first in [false, true] {
             let mut s = Session::new(None, Some(10));

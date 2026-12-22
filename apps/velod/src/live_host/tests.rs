@@ -1214,6 +1214,70 @@ mod account_burst {
         });
     }
 
+    #[test]
+    fn a_late_native_lot_behind_yesterdays_sample_still_requires_review() {
+        run_reset_cases(|ctx, exchange, buy_first, older| {
+            const MS: u64 = 1_000_000;
+            const DAY: u64 = 86_400_000 * MS;
+            let t = (get_atomic_clock_realtime().get_time_ns().as_u64() / DAY + 1) * DAY;
+            let risk = ctx.risk_gate();
+            let id = order(false).instrument_id;
+            risk.on_mark(id, 50_000.into(), t - 60 * MS);
+            let add = pending_trade(ctx, (t - 40 * MS).into(), 0, OrderSide::Buy, 50_000., false);
+            let sale = pending_trade(ctx, (t + MS).into(), 0, OrderSide::Sell, 51_000., false);
+            let handle = ctx
+                .venue
+                .adapter
+                .as_ref()
+                .unwrap()
+                .execution_handle()
+                .unwrap();
+            for at in [t - if older { 50 } else { 10 } * MS, t] {
+                risk.set_reconcile_blocking(true);
+                commit_after_midnight(ctx, at, "50000");
+            }
+            risk.reset_drawdown_watermarks().unwrap();
+            risk.configure(
+                RiskLimitUpdate {
+                    max_drawdown_pct: Some(10.into()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+            if buy_first {
+                risk.set_reconcile_blocking(true);
+            }
+            let legs = if buy_first {
+                [&add, &sale]
+            } else {
+                [&sale, &add]
+            };
+            ctx.node.exec_engine.borrow_mut().process(legs[0]);
+            risk.set_reconcile_blocking(true);
+            ctx.node.exec_engine.borrow_mut().process(legs[1]);
+            assert!(risk.status().halt_reason.is_none());
+            check_openings(ctx, Some("recovery_in_progress"));
+            assert!(handle.gates.acquire_order_guard(false).is_ok());
+            exchange.http_equity.store(101, Ordering::SeqCst);
+            for i in [5, 6] {
+                risk.set_reconcile_blocking(true);
+                commit_after_midnight(ctx, t + i * MS, "50000");
+                let st = risk.status();
+                assert_eq!(st.current_equity, Some(101.into()));
+                assert!(!st.recovering && st.halt_reason.unwrap().contains("manual reset"));
+                check_openings(ctx, Some("risk_breach_halted"));
+                assert!(handle.gates.acquire_order_guard(false).is_ok());
+            }
+            risk.set_paused(false, Some(&ctx.node.risk_engine)).unwrap();
+            check_openings(ctx, None);
+            risk.on_mark(id, 38_000.into(), t + 7 * MS);
+            risk.sync_to_risk_engine(&ctx.node.risk_engine);
+            check_openings(ctx, Some("risk_breach_halted"));
+            assert!(handle.gates.acquire_order_guard(false).is_ok());
+        });
+    }
+
     fn run_reset_cases(check: fn(&LiveNodeContext, &Exchange, bool, bool)) {
         let _lock = LIVE_NODE_TEST_LOCK
             .lock()

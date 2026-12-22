@@ -131,7 +131,25 @@ impl VeloRiskGuard {
         }
         let mut next_day_top = None;
         let mut opening_price = fill.last_px.as_decimal();
-        let px = view.position_mark_px.get(&id).copied();
+        // Cache-only fills may have been projected before the reset, even
+        // without a live valuation or strategy policy.
+        if !check_execution
+            && !fill.reconciliation
+            && !change.is_zero()
+            && view.confirms_execution(cache, fill, change, &owned, &proof)
+        {
+            view.first_reset_execution(fill);
+        }
+        let mut px = view.position_mark_px.get(&id).copied();
+        // A late close can temporarily remove the last holder. Keep the
+        // verified price only within this market's pending reset batch.
+        if check_execution
+            && view.day_utc_index.is_some_and(|today| day <= today)
+            && let Some(pending) = view.pending_market(id)
+        {
+            px = px.or(Some(pending.mark));
+            opening_price = pending.basis;
+        }
         if incremental
             && let Some(q) = quote
             && q.instrument_id == id
