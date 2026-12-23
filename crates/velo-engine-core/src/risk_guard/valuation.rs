@@ -22,73 +22,10 @@ fn fill_pnl(fill: &OrderFilled, change: Decimal, mark: Decimal) -> Option<Decima
     Some(change * (mark - fill.last_px.as_decimal()) - execution_fee(fill))
 }
 
-fn execution_fee(fill: &OrderFilled) -> Decimal {
+pub(super) fn execution_fee(fill: &OrderFilled) -> Decimal {
     fill.commission
         .filter(|f| f.currency == nautilus_model::types::Currency::USDC())
         .map_or(Decimal::ZERO, |f| f.as_decimal())
-}
-
-impl projection::ExecutionCost {
-    // Use the strategy's confirmed basis, never the cache's provisional
-    // mark. Reductions realize their share of cost immediately. A new lot
-    // starts at its own price and is marked only on publication.
-    fn realize(&mut self, fill: &OrderFilled) -> Decimal {
-        let change = ExposureView::signed_size(fill);
-        let price = fill.last_px.as_decimal();
-        let mut realized = Decimal::ZERO;
-        if !self.quantity.is_zero() && (self.quantity > Decimal::ZERO) != (change > Decimal::ZERO) {
-            let closing = if change.abs() >= self.quantity.abs() {
-                self.quantity
-            } else {
-                -change
-            };
-            let basis = if closing == self.quantity {
-                self.cost
-            } else {
-                self.cost * closing / self.quantity
-            };
-            realized = closing * price - basis;
-        }
-        self.quantity += change;
-        self.cost += change * price + realized;
-        realized
-    }
-}
-
-impl projection::StrategyBasis {
-    pub(super) fn execute(&mut self, fill: &OrderFilled, day: u64) -> FillValuation {
-        if !self.started
-            && let Some(mark) = self.reference
-        {
-            let updated = projection::ExecutionCost {
-                quantity: self.overnight,
-                cost: self.overnight * mark,
-            };
-            if self.overnight != self.priced.quantity {
-                // A reduction can be only the first part of an old close.
-                // Keep the flat alternative until publication, but do not
-                // charge today's new lots against an already reduced basis.
-                let same_side = self.overnight * self.priced.quantity > Decimal::ZERO;
-                if !same_side || self.overnight.abs() < self.priced.quantity.abs() {
-                    self.corrected = Some(projection::ExecutionCost::default());
-                }
-                if same_side {
-                    self.priced = updated;
-                }
-            }
-        }
-        self.started = true;
-        self.expected += ExposureView::signed_size(fill);
-        let realized = self.priced.realize(fill);
-        if let Some(actual) = &mut self.corrected {
-            self.correction += actual.realize(fill) - realized;
-        }
-        FillValuation {
-            day,
-            daily_pnl: realized - execution_fee(fill),
-            closing_pnl: Decimal::ZERO,
-        }
-    }
 }
 
 impl ExposureView {
@@ -97,7 +34,7 @@ impl ExposureView {
             reset_day,
             pending: false,
             crossed_midnight: false,
-            strategies: HashMap::new(),
+            affected: HashMap::new(),
         });
     }
 
@@ -458,6 +395,7 @@ impl VeloRiskGuard {
             return false;
         };
         reset.pending = false;
+        let affected: HashSet<_> = reset.affected.keys().map(|&(sid, _)| sid).collect();
         view.reset_candidate = None;
         let review = if reset.crossed_midnight {
             "Late executions after a manual reset crossed a UTC day boundary. Review reset cash and positions, then explicitly resume trading."
@@ -466,6 +404,7 @@ impl VeloRiskGuard {
             view.recovery_equity = None;
             "Prior-day execution after a manual reset. Review equity and positions, then explicitly resume trading."
         };
+        self.review_strategies(inner, affected);
         if let Some(breach) = &mut inner.breach {
             // Preserve independently established limits and their receipts.
             if !breach.message.contains(review) {

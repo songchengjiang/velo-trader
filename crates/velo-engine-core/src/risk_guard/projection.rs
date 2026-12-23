@@ -82,7 +82,7 @@ pub(super) struct ResetBasis {
     pub(super) reset_day: u64,
     pub(super) pending: bool,
     pub(super) crossed_midnight: bool,
-    pub(super) strategies: HashMap<(StrategyId, InstrumentId), StrategyBasis>,
+    pub(super) affected: HashMap<(StrategyId, InstrumentId), ReviewTrades>,
 }
 
 type InferredIds = fn(&OrderAny) -> anyhow::Result<Vec<TradeId>>;
@@ -93,24 +93,12 @@ enum ExecutionStatus {
     Valued,
 }
 
-// Keep the last confirmed basis until the batch publishes. When old
-// reductions are incomplete, isolate today's result without the disputed lot.
-// Neither basis supplies market prices to the account projection.
-#[derive(Clone, Copy, Default)]
-pub(super) struct ExecutionCost {
-    pub(super) quantity: Decimal,
-    pub(super) cost: Decimal,
-}
-
-pub(super) struct StrategyBasis {
+// Only today's signed executions enter PnL. The old fills identify who
+// must review, never the cost or quantity of a hypothetical overnight lot.
+pub(super) struct ReviewTrades {
     pub(super) reference: Option<Decimal>,
-    pub(super) expected: Decimal,
-    pub(super) overnight: Decimal,
-    pub(super) priced: ExecutionCost,
-    pub(super) corrected: Option<ExecutionCost>,
-    pub(super) correction: Decimal,
-    pub(super) proven: bool,
-    pub(super) started: bool,
+    pub(super) quantity: Decimal,
+    pub(super) proceeds: Decimal,
 }
 
 pub(super) struct StrategyClose {
@@ -434,77 +422,83 @@ impl ExposureView {
             && self
                 .reset
                 .as_ref()
-                .is_some_and(|reset| reset.strategies.contains_key(&(sid, fill.instrument_id)))
+                .is_some_and(|reset| reset.affected.contains_key(&(sid, fill.instrument_id)))
             && Self::local_execution(cache, fill)
     }
 
-    // A position may already contain multiple fills. Only an entirely
-    // proven local batch can account for a larger change than the callback.
-    fn proven_opening_batch(
+    // A larger Cache movement can only be decomposed when native orders
+    // prove every execution and the valued prefix matches our last position.
+    fn opening_batch(
         &self,
         cache: &Cache,
         fill: &OrderFilled,
         owned: &HashMap<StrategyId, Decimal>,
         change: Decimal,
-    ) -> bool {
+        inferred_ids: Option<InferredIds>,
+    ) -> Option<Vec<OrderFilled>> {
         let sid = fill.strategy_id;
         let id = fill.instrument_id;
-        let Some(today) = self.day_utc_index else {
-            return false;
-        };
-        if self.strategy_pos_qty.contains_key(&(sid, id))
-            || owned.get(&sid) != Some(&change)
-            || self.unattributed.contains(&id)
-        {
-            return false;
-        }
-        fill.position_id
-            .as_ref()
-            .and_then(|id| cache.position(id))
-            .or_else(|| cache.position_for_order_ref(&fill.client_order_id))
-            .is_some_and(|p| {
-                p.signed_decimal_qty() == change
-                    && p.events.len() > 1
-                    && p.events.contains(fill)
-                    && p.events.iter().all(|e| {
-                        e.strategy_id == sid
-                            && e.account_id == fill.account_id
-                            && e.instrument_id == id
-                            && !e.reconciliation
-                            && e.ts_event.as_millis() / 1000 / SECS_PER_DAY <= today
-                            && Self::local_execution(cache, e)
-                    })
-                    && p.events.iter().map(Self::signed_size).sum::<Decimal>() == change
-            })
-    }
-
-    // Original position order determines the basis, independently of
-    // notification order. Never reconstruct missing legs from a net delta.
-    fn opening_batch(&self, cache: &Cache, fill: &OrderFilled) -> Option<Vec<OrderFilled>> {
-        let position = fill
+        let today = self.day_utc_index?;
+        let prior = self
+            .strategy_pos_qty
+            .get(&(sid, id))
+            .copied()
+            .unwrap_or_default();
+        let p = fill
             .position_id
             .as_ref()
             .and_then(|id| cache.position(id))
             .or_else(|| cache.position_for_order_ref(&fill.client_order_id))?;
-        let today = self.day_utc_index?;
-        if !position.events.iter().all(|e| {
-            let day = e.ts_event.as_millis() / 1000 / SECS_PER_DAY;
-            e.order_side == fill.order_side
-                && (day == today
-                    || (day + 1 == today
-                        && self
-                            .prior_close
-                            .as_ref()
-                            .is_some_and(|close| close.day == day)))
-                && !self.valued(e)
-        }) {
+        let qty = prior + change;
+        if self.unattributed.contains(&id)
+            || owned.get(&sid) != Some(&qty)
+            || p.signed_decimal_qty() != qty
+            || p.events.len() < 2
+            || !p.events.contains(fill)
+        {
             return None;
         }
-        // A native callback can be out of order across midnight. Keep
-        // native order on ties and settle each fee on the execution day.
-        let mut events = position.events.clone();
-        events.sort_by_key(|e| e.ts_event);
-        Some(events)
+        let mut posted = Decimal::ZERO;
+        let mut pending = Vec::new();
+        let mut delta = Decimal::ZERO;
+        for event in &p.events {
+            if event.strategy_id != sid
+                || event.account_id != fill.account_id
+                || event.instrument_id != id
+                || event.order_side != fill.order_side
+                || !Self::local_execution(cache, event)
+                || (event.reconciliation && !Self::reported(cache, event, inferred_ids))
+            {
+                return None;
+            }
+            let size = Self::signed_size(event);
+            if self.valued(event) {
+                if !pending.is_empty() {
+                    return None;
+                }
+                posted += size;
+                continue;
+            }
+            let day = event.ts_event.as_millis() / 1000 / SECS_PER_DAY;
+            if self.before_reset(day)
+                || day > today + 1
+                || (day < today
+                    && (day + 1 != today || self.prior_close.as_ref().is_none_or(|c| c.day != day)))
+            {
+                return None;
+            }
+            delta += size;
+            pending.push(event.clone());
+        }
+        if posted != prior
+            || delta != change
+            || pending.is_empty()
+            || (pending.len() == 1 && !self.valued(fill))
+        {
+            return None;
+        }
+        pending.sort_by_key(|e| e.ts_event);
+        Some(pending)
     }
 
     // Cache can already contain the whole batch (including a flat round
@@ -610,32 +604,6 @@ impl ExposureView {
         }
     }
 
-    pub(super) fn strategy_basis(&mut self, fill: &OrderFilled) -> &mut StrategyBasis {
-        let reset = self.reset.as_mut().expect("execution in reset window");
-        let key = (fill.strategy_id, fill.instrument_id);
-        reset.strategies.entry(key).or_insert_with(|| {
-            let quantity = self.strategy_pos_qty.get(&key).copied().unwrap_or_default();
-            let reference = self
-                .position_mark_px
-                .get(&fill.instrument_id)
-                .copied()
-                .filter(|_| !quantity.is_zero());
-            StrategyBasis {
-                reference,
-                expected: quantity,
-                overnight: quantity,
-                priced: ExecutionCost {
-                    quantity: reference.map_or(Decimal::ZERO, |_| quantity),
-                    cost: quantity * reference.unwrap_or_default(),
-                },
-                corrected: None,
-                correction: Decimal::ZERO,
-                proven: true,
-                started: false,
-            }
-        })
-    }
-
     fn in_position_history(cache: &Cache, fill: &OrderFilled) -> bool {
         use nautilus_model::position::PositionReplayEvent::Filled;
         fill.position_id
@@ -650,88 +618,92 @@ impl ExposureView {
             })
     }
 
-    fn begin_review(&mut self, cache: &Cache, fill: &OrderFilled, tracked: bool) {
-        self.reset
-            .as_mut()
-            .expect("late execution in reset window")
-            .pending = true;
+    fn begin_review(&mut self, cache: &Cache, fill: &OrderFilled) -> bool {
+        let reset = self.reset.as_mut().expect("late execution in reset window");
+        reset.pending = true;
         self.reset_candidate = None;
-        if tracked && Self::local_execution(cache, fill) {
-            let proven = Self::in_position_history(cache, fill);
-            let basis = self.strategy_basis(fill);
-            basis.proven &= proven;
-            basis.expected += Self::signed_size(fill);
-            basis.overnight += Self::signed_size(fill);
-        }
+        let key = (fill.strategy_id, fill.instrument_id);
+        reset.affected.entry(key).or_insert_with(|| ReviewTrades {
+            reference: self
+                .position_mark_px
+                .get(&fill.instrument_id)
+                .copied()
+                .filter(|_| self.strategy_pos_qty.contains_key(&key)),
+            quantity: Decimal::ZERO,
+            proceeds: Decimal::ZERO,
+        });
+        Self::local_execution(cache, fill) && Self::in_position_history(cache, fill)
     }
 }
 
-// A later callback can arrive first. Consume any unobserved, proven local
-// trades preceding it in the native position, in native order. Never infer
-// a report's source from its identifier or use a provisional price as a mark.
 impl VeloRiskGuard {
-    fn recovery_strategy_trade(
+    fn review_late_trade(&self, inner: &mut GateInner, cache: &Cache, fill: &OrderFilled) {
+        if !inner.ledger.begin_review(cache, fill)
+            && self.unverified_strategy_pnl(inner, fill.strategy_id)
+        {
+            self.checkpoint_changed(inner);
+        }
+        inner.awaiting_equity = true;
+        self.require_fill_verification(inner);
+    }
+
+    // A current callback can follow an unreported old trade, even across
+    // NETTING cycles. A seen but unvalued event is not a settlement frontier.
+    fn review_predecessors(
         &self,
         inner: &mut GateInner,
         cache: &Cache,
         fill: &OrderFilled,
-        day: u64,
         inferred_ids: Option<InferredIds>,
     ) {
-        let p = fill
+        use nautilus_model::position::PositionReplayEvent::Filled;
+        let Some(p) = fill
             .position_id
             .as_ref()
             .and_then(|id| cache.position(id))
-            .or_else(|| cache.position_for_order_ref(&fill.client_order_id));
-        use nautilus_model::position::PositionReplayEvent::Filled;
-        // events starts over on a NETTING reopen. The native replay stream
-        // still owns the closing trade of the previous cycle.
-        if let Some(p) = p
-            && let Some(index) = p
-                .replay_events
-                .iter()
-                .rposition(|e| matches!(e, Filled(f) if f == fill))
-        {
-            let mut predecessors = Vec::new();
-            for event in p.replay_events[..index].iter().rev() {
-                let Filled(f) = event else { break };
-                if f.strategy_id != fill.strategy_id
-                    || f.instrument_id != fill.instrument_id
-                    || f.account_id != fill.account_id
-                    || f.ts_event.as_millis() / 1000 / SECS_PER_DAY > day
-                    || inner
-                        .ledger
-                        .executions
-                        .contains_key(&ExposureView::execution_id(f))
-                {
-                    break;
-                }
-                if !ExposureView::local_execution(cache, f)
-                    || (f.reconciliation && !ExposureView::reported(cache, f, inferred_ids))
-                {
-                    // A gap may hide the close of a previous cycle. Never
-                    // price it from the next open or assume report origin.
-                    if self.unverified_strategy_pnl(inner, fill.strategy_id) {
-                        self.checkpoint_changed(inner);
-                    }
-                    break;
-                }
-                predecessors.push(f);
+            .or_else(|| cache.position_for_order_ref(&fill.client_order_id))
+        else {
+            return;
+        };
+        let Some(index) = p
+            .replay_events
+            .iter()
+            .rposition(|e| matches!(e,Filled(f) if f==fill))
+        else {
+            return;
+        };
+        for event in p.replay_events[..index].iter().rev() {
+            let Filled(f) = event else { break };
+            if f.strategy_id != fill.strategy_id
+                || f.instrument_id != fill.instrument_id
+                || f.account_id != fill.account_id
+                || inner.ledger.valued(f)
+            {
+                break;
             }
-            for f in predecessors.into_iter().rev() {
-                if !inner.ledger.observe_execution(cache, f, f.reconciliation) {
-                    continue;
+            if inner
+                .ledger
+                .executions
+                .contains_key(&ExposureView::execution_id(f))
+            {
+                continue;
+            }
+            if !ExposureView::local_execution(cache, f)
+                || (f.reconciliation && !ExposureView::reported(cache, f, inferred_ids))
+            {
+                if self.unverified_strategy_pnl(inner, fill.strategy_id) {
+                    self.checkpoint_changed(inner);
                 }
-                if f.ts_event.as_millis() / 1000 / SECS_PER_DAY < day {
-                    inner.ledger.begin_review(cache, f, true);
-                    inner.awaiting_equity = true;
-                    self.require_fill_verification(inner);
-                } else {
-                    self.post_recovery_trade(inner, f, day, f.reconciliation);
-                }
+                break;
+            }
+            if inner
+                .ledger
+                .before_reset(f.ts_event.as_millis() / 1000 / SECS_PER_DAY)
+                && inner.ledger.observe_execution(cache, f, f.reconciliation)
+            {
+                self.review_late_trade(inner, cache, f);
             }
         }
-        self.post_recovery_trade(inner, fill, day, fill.reconciliation);
     }
 }
 

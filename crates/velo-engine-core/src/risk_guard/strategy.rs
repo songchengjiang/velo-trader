@@ -212,7 +212,7 @@ impl VeloRiskGuard {
             )
         } else if let Some(max) = breached_rejections(state.consecutive_rejections, limit)
             && (first
-                || state.breach.as_deref() == Some(Self::POSITION_HOLD)
+                || state.breach.as_deref() == Some(Self::MANUAL_REVIEW)
                 || previous.is_some_and(|old| {
                     breached_rejections(state.consecutive_rejections, old).is_none()
                 }))
@@ -392,17 +392,6 @@ impl VeloRiskGuard {
         marks: &HashMap<InstrumentId, Decimal>,
         recovered: Option<&HashMap<(StrategyId, InstrumentId), Decimal>>,
     ) {
-        // The next UTC day retires the reset window. A published image
-        // can resolve the pending cause before rollover, never replay PnL.
-        if let Some(reset) = inner.ledger.reset.as_mut()
-            && !reset.pending
-            && reset.reset_day < day
-            && recovered.is_some()
-        {
-            let previous = reset.reset_day;
-            let mut positions = std::mem::take(&mut reset.strategies);
-            self.settle_position_holds(inner, &mut positions, recovered, previous, false);
-        }
         self.apply_valuation_step(inner, day, None, |inner| {
             self.mark_strategy_snapshot(inner, day, marks, recovered, None);
         });
@@ -416,53 +405,26 @@ impl VeloRiskGuard {
         recovered: Option<&HashMap<(StrategyId, InstrumentId), Decimal>>,
         event_ns: Option<u64>,
     ) {
-        if inner.strategy_state.is_empty() {
-            return;
-        }
         let mut movements = HashMap::new();
-        let mut settled = inner
+        // Settle today's signed turnover once at the verified endpoint.
+        // Old quantities and provisional cache marks do not price today's fills.
+        let settled = inner
             .ledger
             .reset
             .as_mut()
-            .filter(|reset| !reset.pending && reset.reset_day == day)
-            .map(|reset| std::mem::take(&mut reset.strategies))
+            .filter(|r| !r.pending && day == r.reset_day)
+            .map(|r| std::mem::take(&mut r.affected))
             .unwrap_or_default();
-        self.settle_position_holds(inner, &mut settled, recovered, day, true);
-        for (&(sid, id), position) in &settled {
-            if !inner
-                .config
-                .per_strategy
-                .get(sid.as_str())
-                .is_some_and(|l| l.max_daily_loss.is_some())
-            {
-                continue;
-            }
-            let known = recovered.unwrap_or(&inner.ledger.strategy_pos_qty);
-            let total = movements.entry(sid).or_insert(Some(Decimal::ZERO));
-            let qty = known.get(&(sid, id)).copied().unwrap_or_default();
-            if qty != position.expected {
-                *total = None;
-                continue;
-            }
-            // Realized PnL and fees were posted per execution. Only the
-            // remaining cost and any verified overnight movement are due.
-            let endpoint = marks.get(&id).copied().filter(|&px| {
-                px > Decimal::ZERO
-                    && event_ns.is_none_or(|ts| inner.ledger.accepts_mark(id, px, ts))
-            });
-            if let Some(delta) = total {
-                if let Some(mark) = position.reference {
-                    *delta += position.priced.quantity * mark - position.priced.cost;
-                    if !qty.is_zero() {
-                        if let Some(px) = endpoint {
-                            *delta += qty * (px - mark);
-                        } else {
-                            *total = None;
-                        }
-                    }
-                } else if let Some(px) = endpoint {
-                    *delta += position.priced.quantity * px - position.priced.cost;
-                }
+        for (&(sid, id), trade) in &settled {
+            let qty = recovered
+                .unwrap_or(&inner.ledger.strategy_pos_qty)
+                .get(&(sid, id))
+                .copied()
+                .unwrap_or_default();
+            let mark = marks.get(&id).copied().unwrap_or_default();
+            let reference = trade.reference.unwrap_or(mark);
+            if let Some(delta) = movements.entry(sid).or_insert(Some(Decimal::ZERO)) {
+                *delta += trade.proceeds + trade.quantity * reference + qty * (mark - reference);
             }
         }
         for (&(sid, id), &qty) in &inner.ledger.strategy_pos_qty {
@@ -523,109 +485,21 @@ impl VeloRiskGuard {
         }
     }
 
-    // This hold is visible immediately, but is not an independently proven
-    // loss. Only this cause can expire at complete publication.
-    const POSITION_HOLD: &str = "Strategy daily loss pending prior UTC position verification";
+    const MANUAL_REVIEW: &str = "Prior-day execution after a manual reset. Review the position and explicitly resume this strategy.";
 
-    pub(super) fn post_recovery_trade(
-        &self,
-        inner: &mut GateInner,
-        fill: &OrderFilled,
-        day: u64,
-        reported: bool,
-    ) {
-        let sid = fill.strategy_id;
-        let position = inner.ledger.strategy_basis(fill);
-        let before = position.correction;
-        let mut value = position.execute(fill, day);
-        let adjustment = position.correction - before;
-        value.daily_pnl += adjustment;
-        // Keep the independent circuit on the realized result including
-        // all other markets, even while the visible estimate is below limit.
-        let correction: Decimal = inner
-            .ledger
-            .reset
-            .iter()
-            .flat_map(|reset| &reset.strategies)
-            .filter(|((owner, _), _)| *owner == sid)
-            .map(|(_, basis)| basis.correction)
-            .sum();
-        if let Some(state) = inner.strategy_state.get_mut(sid.as_str()) {
-            state.daily_pnl += correction - adjustment;
-        }
-        self.strategy_fill(inner, fill, value, reported);
-        if let Some(state) = inner.strategy_state.get_mut(sid.as_str()) {
-            state.daily_pnl -= correction;
-            if state.breach.is_none()
-                && correction > Decimal::ZERO
-                && breached_loss(state.daily_pnl, &inner.config.per_strategy[sid.as_str()])
-                    .is_some()
-            {
-                self.latch_strategy_breach(sid.as_str(), state, Self::POSITION_HOLD.to_owned());
-                inner.bump_strategy_halt(sid.as_str());
-                inner.sync_strategy_gate(sid.as_str());
-                self.publish_change();
-            }
-        }
-    }
-
-    fn settle_position_holds(
-        &self,
-        inner: &mut GateInner,
-        settled: &mut HashMap<(StrategyId, InstrumentId), projection::StrategyBasis>,
-        recovered: Option<&HashMap<(StrategyId, InstrumentId), Decimal>>,
-        day: u64,
-        same_day: bool,
-    ) {
-        let mut holds = HashMap::new();
-        for (&(sid, id), basis) in settled {
-            let Some(state) = inner.strategy_state.get_mut(sid.as_str()) else {
-                continue;
-            };
-            let Some(corrected) = basis.corrected else {
-                continue;
-            };
-            let known = recovered.unwrap_or(&inner.ledger.strategy_pos_qty);
-            if !basis.proven || known.get(&(sid, id)).copied().unwrap_or_default() != basis.expected
-            {
-                // Even an apparent zero is inconclusive without the
-                // original execution and a matching ownership image.
-                if self.unverified_strategy_pnl(inner, sid) {
-                    self.checkpoint_changed(inner);
-                }
+    pub(super) fn review_strategies(&self, inner: &mut GateInner, affected: HashSet<StrategyId>) {
+        for sid in affected {
+            if !inner.config.per_strategy.contains_key(sid.as_str()) {
                 continue;
             }
-            let flat = basis.overnight.is_zero();
-            if flat && same_day {
-                // Move the displayed estimate to the confirmed cost before
-                // testing the final mark. It may cross the limit in its own right.
-                state.daily_pnl += basis.correction;
-                basis.priced = corrected;
+            let state = inner.strategy_state.entry(sid.to_string()).or_default();
+            if state.breach.is_none() {
+                self.latch_strategy_breach(sid.as_str(), state, Self::MANUAL_REVIEW.to_owned());
             }
-            if state.breach.as_deref() == Some(Self::POSITION_HOLD) {
-                *holds.entry(sid).or_insert(true) &= flat;
-            }
-        }
-        for (sid, corrected) in holds {
-            let state = inner.strategy_state.get_mut(sid.as_str()).unwrap();
-            if corrected {
-                state.breach = None;
-            } else {
-                // A matching late opening has restored the original basis.
-                // The close crossed its limit even if it has since rebounded.
-                inner.ledger.strategy_loss_days.insert(sid.to_string(), day);
-                self.latch_strategy_breach(
-                    sid.as_str(),
-                    state,
-                    format!("Strategy {sid} daily PnL breached loss limit on a verified close"),
-                );
-            }
+            inner.bump_strategy_halt(sid.as_str());
             inner.sync_strategy_gate(sid.as_str());
-            self.checkpoint_changed(inner);
-            self.publish_change();
         }
     }
-
     // Account and strategy share the same split at the UTC boundary.
     pub(super) fn strategy_fill(
         &self,

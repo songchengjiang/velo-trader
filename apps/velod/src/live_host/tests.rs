@@ -1669,10 +1669,21 @@ mod account_burst {
             .admit(std::slice::from_ref(&trade))
             .err()
             .map(|e| e.code);
-        assert_eq!(
-            reason.as_deref(),
-            (expected <= -10).then_some("strategy_halted")
-        );
+        assert_eq!(reason.as_deref(), Some("strategy_halted"));
+        if expected <= -10 {
+            assert!(risk.set_strategy_paused("BUYER-1", false).is_err());
+        } else {
+            assert!(
+                risk.status().per_strategy["BUYER-1"]
+                    .halt_reason
+                    .as_ref()
+                    .unwrap()
+                    .contains("manual reset")
+            );
+            risk.set_strategy_paused("BUYER-1", false).unwrap();
+            risk.admit(std::slice::from_ref(&trade)).unwrap();
+            risk.release(&trade.client_order_id);
+        }
     }
 
     #[test]
