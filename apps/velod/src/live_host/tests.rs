@@ -1440,6 +1440,44 @@ mod account_burst {
     }
 
     #[test]
+    fn a_reopened_native_position_preserves_the_closed_cycles_realized_result() {
+        run_position_cases(true, |ctx, _, reported, repeat| {
+            let risk = ctx.risk_gate();
+            let before = risk.status().current_equity.unwrap();
+            let ts = get_atomic_clock_realtime().get_time_ns();
+            let sid = StrategyId::from("BUYER-1");
+            let legs = [
+                pending_trade(ctx, ts, 1, OrderSide::Buy, 48_000., false),
+                pending_trade(ctx, ts, 3, OrderSide::Sell, 51_000., false),
+                pending_trade_for(ctx, ts, 0, OrderSide::Buy, 48_000., true, sid),
+            ];
+            risk.configure(
+                RiskLimitUpdate {
+                    strategy: Some("BUYER-1".into()),
+                    max_daily_loss: Some(10.into()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+            for (i, leg) in legs.iter().enumerate() {
+                post_execution(ctx, leg, reported, if repeat { 2 } else { 1 });
+                if i == 1 {
+                    let st = risk.status();
+                    assert_eq!(st.current_equity, Some(before - Decimal::ONE));
+                    assert_eq!(st.per_strategy["BUYER-1"].daily_pnl, -Decimal::ONE);
+                }
+            }
+            let id = order(false).instrument_id;
+            risk.on_mark(id, 50_000.into(), ts.as_u64() + 1);
+            let st = risk.status();
+            assert!(!st.recovering);
+            assert_eq!(st.current_equity, Some(before + Decimal::ONE));
+            assert_eq!(st.per_strategy["BUYER-1"].daily_pnl, Decimal::ONE);
+        });
+    }
+
+    #[test]
     fn a_connected_native_report_applies_the_opening_mark_and_fee_once() {
         run_position_cases(true, |ctx, _, reported, repeat| {
             let risk = ctx.risk_gate();

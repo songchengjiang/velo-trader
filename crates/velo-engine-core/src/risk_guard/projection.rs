@@ -87,10 +87,18 @@ pub(super) struct ResetBasis {
 
 type InferredIds = fn(&OrderAny) -> anyhow::Result<Vec<TradeId>>;
 
+struct ReplayLeg {
+    event: OrderFilled,
+    // A later cycle has its own opening mark, even under the same ID.
+    reopened_at: Option<Decimal>,
+    closes_market: bool,
+}
+
 #[derive(PartialEq)]
 enum ExecutionStatus {
     Seen,
     Valued,
+    Published(PositionId),
 }
 
 // Only today's signed executions enter PnL. The old fills identify who
@@ -167,6 +175,8 @@ pub(super) struct PositionOwnership {
     owners: HashMap<InstrumentId, HashMap<PositionId, OwnerProof>>,
     known: HashMap<(StrategyId, InstrumentId), Decimal>,
     cached: bool,
+    // Only a verified image can commit these native position prefixes.
+    covered: Vec<(ExecutionId, PositionId)>,
     // Settlement only. Never install a closed market in the live projection.
     settlement_marks: HashMap<InstrumentId, Decimal>,
 }
@@ -187,6 +197,10 @@ impl PositionOwnership {
             gate.value_strategy_snapshot(inner, day, &marks, Some(&self.known));
         }
         let view = &mut inner.ledger;
+        for (execution, position) in self.covered {
+            view.executions
+                .insert(execution, ExecutionStatus::Published(position));
+        }
         view.clear_positions();
         view.owners = self.owners;
         for &(id, qty, px) in positions {
@@ -429,6 +443,79 @@ impl ExposureView {
             && Self::local_execution(cache, fill)
     }
 
+    // Nautilus resets events on a NETTING reopen. The replay stream must
+    // prove both the earlier cycles and the complete current cycle.
+    fn native_history(
+        &self,
+        cache: &Cache,
+        p: &Position,
+        inferred_ids: Option<InferredIds>,
+        mut visit: impl FnMut(&OrderFilled, Decimal) -> bool,
+    ) -> bool {
+        use nautilus_model::position::PositionReplayEvent::Filled;
+        let mut ids = HashSet::new();
+        let mut qty = Decimal::ZERO;
+        let mut cycle = 0;
+        for (i, entry) in p.replay_events.iter().enumerate() {
+            let Filled(f) = entry else { return false };
+            let key = Self::execution_id(f);
+            if f.account_id != p.account_id
+                || f.strategy_id != p.strategy_id
+                || f.instrument_id != p.instrument_id
+                || f.position_id.is_some_and(|id| id != p.id)
+                || !ids.insert(key)
+                || matches!(self.executions.get(&key), Some(ExecutionStatus::Published(id)) if *id != p.id)
+                || !Self::local_execution(cache, f)
+                || (f.reconciliation
+                    && !self.executions.contains_key(&key)
+                    && !Self::reported(cache, f, inferred_ids))
+            {
+                return false;
+            }
+            if qty.is_zero() {
+                cycle = i;
+            }
+            qty += Self::signed_size(f);
+            if !visit(f, qty) {
+                return false;
+            }
+        }
+        qty == p.signed_decimal_qty()
+            && !p.events.is_empty()
+            && p.replay_events.len() - cycle == p.events.len()
+            && p.replay_events[cycle..]
+                .iter()
+                .zip(&p.events)
+                .all(|(e, f)| matches!(e, Filled(g) if g == f))
+    }
+
+    fn stage_prefix(
+        &self,
+        cache: &Cache,
+        p: &Position,
+        covered: &mut Vec<(ExecutionId, PositionId)>,
+    ) {
+        if p.events.last().is_none_or(|last| self.valued(last)) {
+            return;
+        }
+        let start = covered.len();
+        if !self.native_history(cache, p, None, |event, _| {
+            let key = Self::execution_id(event);
+            // An unseen old leg must still enter manual review on delivery.
+            if self.before_reset(event.ts_event.as_millis() / 1000 / SECS_PER_DAY)
+                && !self.executions.contains_key(&key)
+            {
+                return false;
+            }
+            if !self.valued(event) {
+                covered.push((key, p.id));
+            }
+            true
+        }) {
+            covered.truncate(start);
+        }
+    }
+
     // A closed round trip can change fees and PnL without changing size.
     // Only book the unvalued suffix of a fully corroborated position.
     fn execution_batch(
@@ -438,7 +525,7 @@ impl ExposureView {
         owned: &HashMap<StrategyId, Decimal>,
         change: Decimal,
         inferred_ids: Option<InferredIds>,
-    ) -> Option<Vec<OrderFilled>> {
+    ) -> Option<Vec<ReplayLeg>> {
         let sid = fill.strategy_id;
         let id = fill.instrument_id;
         let today = self.day_utc_index?;
@@ -463,30 +550,27 @@ impl ExposureView {
             || p.instrument_id != id
             || p.strategy_id != sid
             || p.signed_decimal_qty() != qty
-            || p.events.len() < 2
-            || !p.events.contains(fill)
+            || p.replay_events.len() < 2
         {
             return None;
         }
+        let alone = self
+            .owners
+            .get(&id)
+            .is_none_or(|owners| owners.keys().all(|key| *key == p.id));
         let mut posted = Decimal::ZERO;
         let mut pending = Vec::new();
-        let mut delta = Decimal::ZERO;
-        for event in &p.events {
-            if event.strategy_id != sid
-                || event.account_id != fill.account_id
-                || event.instrument_id != id
-                || !Self::local_execution(cache, event)
-                || (event.reconciliation && !Self::reported(cache, event, inferred_ids))
-            {
-                return None;
-            }
-            let size = Self::signed_size(event);
+        let mut matched = false;
+        let mut flat = false;
+        let mut reopened_at = None;
+        let verified = self.native_history(cache, &p, inferred_ids, |event, qty| {
+            matched |= event == fill;
             if self.valued(event) {
                 if !pending.is_empty() {
-                    return None;
+                    return false;
                 }
-                posted += size;
-                continue;
+                posted = qty;
+                return true;
             }
             let day = event.ts_event.as_millis() / 1000 / SECS_PER_DAY;
             if self.before_reset(day)
@@ -494,19 +578,27 @@ impl ExposureView {
                 || (day < today
                     && (day + 1 != today || self.prior_close.as_ref().is_none_or(|c| c.day != day)))
             {
-                return None;
+                return false;
             }
-            delta += size;
-            pending.push(event.clone());
-        }
-        if posted != prior
-            || delta != change
+            if flat {
+                reopened_at = Some(event.last_px.as_decimal());
+            }
+            flat = alone && qty.is_zero();
+            pending.push(ReplayLeg {
+                event: event.clone(),
+                reopened_at,
+                closes_market: flat,
+            });
+            true
+        });
+        if !verified
+            || !matched
+            || posted != prior
             || pending.is_empty()
             || (pending.len() == 1 && !self.valued(fill))
         {
             return None;
         }
-        pending.sort_by_key(|e| e.ts_event);
         Some(pending)
     }
 
@@ -572,7 +664,10 @@ impl ExposureView {
     }
 
     fn valued(&self, fill: &OrderFilled) -> bool {
-        self.executions.get(&Self::execution_id(fill)) == Some(&ExecutionStatus::Valued)
+        matches!(
+            self.executions.get(&Self::execution_id(fill)),
+            Some(ExecutionStatus::Valued | ExecutionStatus::Published(_))
+        )
     }
 
     fn mark_valued(&mut self, fill: &OrderFilled) {
@@ -613,7 +708,7 @@ impl ExposureView {
         }
     }
 
-    fn in_position_history(cache: &Cache, fill: &OrderFilled) -> bool {
+    pub(super) fn in_position_history(cache: &Cache, fill: &OrderFilled) -> bool {
         use nautilus_model::position::PositionReplayEvent::Filled;
         fill.position_id
             .as_ref()
@@ -754,13 +849,16 @@ impl ExposureView {
         opening_price: Decimal,
     ) -> Option<Decimal> {
         let close = self.prior_close.as_mut().filter(|c| c.day == day)?;
-        let basis = *close.prices.entry(id).or_insert(opening_price);
-        // Use the old basis for this close, then retire it. A net of zero
-        // can still have open positions, including external hedge legs.
-        if !self.owners.contains_key(&id) {
-            close.prices.remove(&id);
+        Some(*close.prices.entry(id).or_insert(opening_price))
+    }
+
+    fn retire_close(&mut self, event: &OrderFilled) {
+        // A close today cannot erase the previous day's price evidence.
+        if let Some(close) = &mut self.prior_close
+            && close.day == event.ts_event.as_millis() / 1000 / SECS_PER_DAY
+        {
+            close.prices.remove(&event.instrument_id);
         }
-        Some(basis)
     }
 
     pub(super) fn for_simulation(initial_equity: Decimal, day: u64) -> Self {

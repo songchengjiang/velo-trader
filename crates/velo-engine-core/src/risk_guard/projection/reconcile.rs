@@ -228,10 +228,19 @@ impl VeloRiskGuard {
         let mut pending = Vec::new();
         let mut owners = HashMap::new();
         let mut known = HashMap::new();
+        let mut covered = Vec::new();
         if let Some(cache) = cache {
+            if sample.is_some() {
+                for p in cache.positions_closed_refs(venue, None, None, account, None) {
+                    inner.ledger.stage_prefix(cache, &p, &mut covered);
+                }
+            }
             for p in cache.positions_open_refs(venue, None, None, account, None) {
                 let mut owner = OwnerProof::default();
                 if owner.verify(cache, &p) {
+                    if sample.is_some() {
+                        inner.ledger.stage_prefix(cache, &p, &mut covered);
+                    }
                     *known
                         .entry((p.strategy_id, p.instrument_id))
                         .or_insert(Decimal::ZERO) += p.signed_decimal_qty();
@@ -298,6 +307,7 @@ impl VeloRiskGuard {
         let ownership = PositionOwnership {
             owners,
             known,
+            covered,
             cached: cache.is_some(),
             settlement_marks: inner
                 .ledger

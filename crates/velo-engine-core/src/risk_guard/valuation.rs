@@ -131,7 +131,8 @@ impl ExposureView {
                             e.trade_id == fill.trade_id
                                 && e.last_qty == fill.last_qty
                                 && e.commission == fill.commission
-                        }) || (Self::local_execution(cache, fill) && p.events.contains(fill))
+                        }) || (Self::local_execution(cache, fill)
+                            && Self::in_position_history(cache, fill))
                             || Self::confirms_flip(cache, &p, fill, change)
                     }) {
                 change * (basis - fill.last_px.as_decimal())
