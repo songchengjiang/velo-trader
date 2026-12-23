@@ -153,13 +153,13 @@ impl VeloRiskGuard {
                     view.mark_valued(fill);
                     return false;
                 }
-                // During verification a duplicate can precede the one
-                // outstanding callback. It must not consume that delta.
-                if verifying
-                    && !first
+                // A settled report can replay after the next partial has
+                // reached Cache, even while connected. Leave its delta
+                // for the outstanding callback.
+                if !first
                     && view.valued(fill)
-                    && view.day_utc_index == Some(day)
                     && cursor.len + 1 == n
+                    && ((verifying && view.day_utc_index == Some(day)) || (earlier && reported))
                 {
                     return false;
                 }

@@ -6447,7 +6447,6 @@ mod close_limits {
 
     #[test]
     fn non_tail_partial_fill_settles_once_after_account_publication() {
-        use nautilus_model::events::{OrderCanceled, OrderEventAny};
         let mut failures = Vec::new();
         for cancel in [false, true] {
             for reported in [false, true] {
@@ -6462,23 +6461,7 @@ mod close_limits {
                     let equity = 1005 - fee;
                     s.verify(DAY_NS + 2 * MS, equity);
                     if cancel {
-                        let t = (DAY_NS + 3 * MS).into();
-                        s.cache
-                            .update_order(&OrderEventAny::Canceled(OrderCanceled::new(
-                                f.trader_id,
-                                f.strategy_id,
-                                f.instrument_id,
-                                f.client_order_id,
-                                UUID4::new(),
-                                t,
-                                t,
-                                false,
-                                Some(f.venue_order_id),
-                                Some(f.account_id),
-                                None,
-                            )))
-                            .unwrap();
-                        s.gate.on_order_canceled(&f.client_order_id);
+                        s.cancel_remainder(&f, DAY_NS + 3 * MS);
                     }
                     for _ in 0..3 {
                         s.gate
@@ -6508,6 +6491,27 @@ mod close_limits {
     }
 
     impl Session {
+        fn cancel_remainder(&mut self, f: &OrderFilled, ns: u64) {
+            use nautilus_model::events::{OrderCanceled, OrderEventAny};
+            let t = ns.into();
+            self.cache
+                .update_order(&OrderEventAny::Canceled(OrderCanceled::new(
+                    f.trader_id,
+                    f.strategy_id,
+                    f.instrument_id,
+                    f.client_order_id,
+                    UUID4::new(),
+                    t,
+                    t,
+                    false,
+                    Some(f.venue_order_id),
+                    Some(f.account_id),
+                    None,
+                )))
+                .unwrap();
+            self.gate.on_order_canceled(&f.client_order_id);
+        }
+
         fn eth_partial_order(&self) -> ProposedRiskOrder {
             let o = prop(
                 "PART",
@@ -6606,6 +6610,64 @@ mod close_limits {
             Session::new(None, None).reversed_partials(same, false, true);
             Session::new(None, Some(10)).reversed_partials(same, false, false);
         }
+    }
+
+    #[test]
+    fn non_tail_settled_replay_preserves_the_next_partial_fee() {
+        let mut failures = Vec::new();
+        for reported in [false, true] {
+            for cancel in [false, true] {
+                for fee in [9, 10, 12] {
+                    for sequence in ["AB", "AAB", "BAA"] {
+                        let mut s = Session::new(None, Some(10));
+                        let order = s.eth_partial_order();
+                        s.verify(DAY_NS, 991);
+                        let a = s.write_report(&order, DAY_NS + MS, 0, reported);
+                        s.verify(DAY_NS + 2 * MS, 991);
+                        let notify =
+                            |s: &Session, f: &OrderFilled| {
+                                s.gate.on_fill_with_reports(&s.cache, f, true, None, |_| {
+                                    Ok(Vec::new())
+                                });
+                            };
+                        if sequence != "BAA" {
+                            notify(&s, &a);
+                        }
+                        let mut b = a.clone();
+                        b.commission = Some(Money::new(fee as f64, Currency::USDC()));
+                        let b = s.next_partial(&b, "SECOND", DAY_NS + 3 * MS);
+                        if cancel {
+                            s.cancel_remainder(&b, DAY_NS + 4 * MS);
+                        }
+                        if sequence == "AAB" {
+                            notify(&s, &a);
+                        }
+                        notify(&s, &b);
+                        if sequence == "BAA" {
+                            notify(&s, &a);
+                            notify(&s, &a);
+                        }
+                        for ms in [5, 6] {
+                            s.verify(DAY_NS + ms * MS, 991 - fee);
+                        }
+                        let st = s.gate.status();
+                        assert_eq!(st.current_equity, Some((991 - fee).into()));
+                        assert!(!st.recovering);
+                        assert_eq!(opening_for(&s.gate, BTC, OTHER), None);
+                        let pnl = st.per_strategy[SID].daily_pnl;
+                        let resumed = s.gate.set_strategy_paused(SID, false).is_ok();
+                        let opening = opening_result(&s.gate);
+                        if pnl != Decimal::from(-fee)
+                            || resumed != (fee < 10)
+                            || opening.as_deref() != (fee >= 10).then_some("strategy_halted")
+                        {
+                            failures.push((sequence, reported, cancel, fee, pnl, resumed, opening));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:?}");
     }
 
     #[test]
