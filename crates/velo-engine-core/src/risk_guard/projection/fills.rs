@@ -50,19 +50,22 @@ impl VeloRiskGuard {
         let cid = &fill.client_order_id;
         // The host's native inference query can inspect the order history.
         // Run it outside the guard. The callback holds an immutable Cache.
-        let inferred = ExposureView::inferred(cache, fill, inferred_ids);
-        let reported = inferred == Some(false);
         let local = ExposureView::local_execution(cache, fill);
+        let earlier = !local && ExposureView::earlier_partial(cache, fill);
+        let inferred = ExposureView::inferred(cache, fill, inferred_ids, local || earlier);
+        let reported = inferred == Some(false);
         let local_report = reported && local;
         let triggered = cache
             .order(cid)
             .and_then(|order| OpenOrderSnapshot::triggered_limit(&order));
         let mut inner = self.inner.lock().unwrap();
-        let first = inner.ledger.observe_execution(cache, fill, reported);
+        let first = inner
+            .ledger
+            .observe_execution(cache, fill, reported, earlier);
         let day = fill.ts_event.as_millis() / 1000 / SECS_PER_DAY;
         let sid = fill.strategy_id;
         let key = ExposureView::execution_id(fill);
-        let proven = local && (!fill.reconciliation || reported);
+        let proven = (local || earlier) && (!fill.reconciliation || reported);
         let late = first && inner.ledger.before_reset(day);
         if late {
             self.review_late_trade(&mut inner, cache, fill);
@@ -72,7 +75,7 @@ impl VeloRiskGuard {
             && (inner.ledger.batches.contains_key(&(sid, id))
                 || matches!(
                     inner.ledger.executions.get(&key),
-                    Some(ExecutionStatus::Published(_))
+                    Some(ExecutionStatus::Published(..))
                 ))
         {
             if self.unverified_strategy_pnl(&mut inner, sid) {
@@ -107,8 +110,22 @@ impl VeloRiskGuard {
                 inner.awaiting_equity = true;
                 return self.require_fill_verification(&mut inner);
             }
-            if let Some(ExecutionStatus::Published(px)) = view.executions.get(&key) {
+            if let Some(ExecutionStatus::Published(px, n)) = view.executions.get(&key) {
                 let px = *px;
+                if earlier {
+                    use nautilus_model::position::PositionReplayEvent::Filled;
+                    let slot = n.checked_sub(1).and_then(|i| p.replay_events.get(i));
+                    if view.day_utc_index.is_some_and(|current| day != current)
+                        || !matches!(slot, Some(Filled(event)) if event == fill)
+                    {
+                        // The account already includes this fill. An out-of-order
+                        // prior day cannot safely amend its strategy basis.
+                        view.queue_review(fill, day);
+                        view.mark_valued(fill);
+                        inner.awaiting_equity = true;
+                        return self.require_fill_verification(&mut inner);
+                    }
+                }
                 view.mark_valued(fill);
                 if let Some(v) = view.value_fill(
                     cache,
@@ -120,6 +137,11 @@ impl VeloRiskGuard {
                     self.strategy_fill(&mut inner, fill, v, reported);
                 }
                 return inner.strategy_paused(sid.as_str());
+            }
+            if earlier && first {
+                view.queue_review(fill, day);
+                inner.awaiting_equity = true;
+                return self.require_fill_verification(&mut inner);
             }
             if let Some(cursor) = view.cursors.get(&p.id) {
                 let n = p.replay_events.len();

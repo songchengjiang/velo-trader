@@ -6446,6 +6446,191 @@ mod close_limits {
     }
 
     #[test]
+    fn non_tail_partial_fill_settles_once_after_account_publication() {
+        use nautilus_model::events::{OrderCanceled, OrderEventAny};
+        let mut failures = Vec::new();
+        for cancel in [false, true] {
+            for reported in [false, true] {
+                for fee in [9, 10, 12] {
+                    let mut s = Session::new(None, None);
+                    let close = s.btc_order("CLOSE", OrderSide::Sell, "105.00", "1.0000");
+                    let order = s.eth_partial_order();
+                    s.start_review(1005);
+                    let old = s.write_btc(&close, "1.0000", DAY_NS - MS, false);
+                    s.gate.on_live_fill(&s.cache, &old);
+                    let f = s.write_report(&order, DAY_NS + MS, fee, reported);
+                    let equity = 1005 - fee;
+                    s.verify(DAY_NS + 2 * MS, equity);
+                    if cancel {
+                        let t = (DAY_NS + 3 * MS).into();
+                        s.cache
+                            .update_order(&OrderEventAny::Canceled(OrderCanceled::new(
+                                f.trader_id,
+                                f.strategy_id,
+                                f.instrument_id,
+                                f.client_order_id,
+                                UUID4::new(),
+                                t,
+                                t,
+                                false,
+                                Some(f.venue_order_id),
+                                Some(f.account_id),
+                                None,
+                            )))
+                            .unwrap();
+                        s.gate.on_order_canceled(&f.client_order_id);
+                    }
+                    for _ in 0..3 {
+                        s.gate
+                            .on_fill_with_reports(&s.cache, &f, true, None, |_| Ok(Vec::new()));
+                    }
+                    for ms in [4, 5] {
+                        s.verify(DAY_NS + ms * MS, equity);
+                    }
+                    s.resume_review();
+                    let st = s.gate.status();
+                    assert_eq!(st.current_equity, Some(equity.into()));
+                    assert_eq!(opening_for(&s.gate, BTC, OTHER), None);
+                    assert_eq!(opening_result(&s.gate).as_deref(), Some("strategy_halted"));
+                    let pnl = st.per_strategy[SID].daily_pnl;
+                    let resumed = s.gate.set_strategy_paused(SID, false).is_ok();
+                    let opening = opening_result(&s.gate);
+                    if pnl != Decimal::from(-fee)
+                        || resumed != (fee < 10)
+                        || opening.as_deref() != (fee >= 10).then_some("strategy_halted")
+                    {
+                        failures.push((cancel, reported, fee, pnl, resumed, opening));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:?}");
+    }
+
+    impl Session {
+        fn eth_partial_order(&self) -> ProposedRiskOrder {
+            let o = prop(
+                "PART",
+                ETH,
+                Some(SID),
+                OrderSide::Buy,
+                "100.00",
+                "3.0000",
+                false,
+            );
+            self.gate.admit(std::slice::from_ref(&o)).unwrap();
+            o
+        }
+
+        fn next_partial(&mut self, first: &OrderFilled, id: &str, ns: u64) -> OrderFilled {
+            let mut f = first.clone();
+            f.trade_id = TradeId::from(id);
+            f.event_id = UUID4::new();
+            f.ts_event = ns.into();
+            f.ts_init = f.ts_event;
+            self.cache
+                .update_order(&nautilus_model::events::OrderEventAny::Filled(f.clone()))
+                .unwrap();
+            self.cache
+                .update_position_from_fill(f.position_id.unwrap(), &f)
+                .unwrap();
+            f
+        }
+
+        fn reversed_partials(&mut self, same_order: bool, publish_first: bool, reset: bool) {
+            let a = self.eth_partial_order();
+            let b = self.order("B", SID);
+            let c = self.order("C", SID);
+            if reset {
+                self.start_review(991);
+            } else {
+                self.verify(DAY_NS, 991);
+                self.gate.set_reconcile_blocking(true);
+            }
+            let yesterday = DAY_NS - MS;
+            let today = DAY_NS + MS;
+            let first = self.write_eth(&a, if publish_first { yesterday } else { today }, 0);
+            if publish_first {
+                self.verify(today, 991);
+            }
+            let second_time = if publish_first { today + MS } else { yesterday };
+            let second = if same_order {
+                self.next_partial(&first, "SECOND", second_time)
+            } else {
+                self.write_eth(&b, second_time, 0)
+            };
+            if !publish_first {
+                let third = if same_order {
+                    self.next_partial(&first, "THIRD", today + MS)
+                } else {
+                    self.write_eth(&c, today + MS, 0)
+                };
+                self.gate.on_live_fill(&self.cache, &third);
+            }
+            self.gate.on_live_fill(&self.cache, &second);
+            self.gate.on_live_fill(&self.cache, &first);
+            for ms in [3, 4] {
+                self.verify(DAY_NS + ms * MS, 991);
+            }
+            let st = self.gate.status();
+            assert!(
+                !st.recovering && st.paused && st.per_strategy[SID].paused,
+                "same_order={same_order} publish_first={publish_first} account={} strategy={}",
+                st.paused,
+                st.per_strategy[SID].paused
+            );
+            assert_eq!(
+                opening_for(&self.gate, BTC, OTHER).as_deref(),
+                Some("risk_breach_halted")
+            );
+            self.gate.set_paused(false, None).unwrap();
+            assert_eq!(opening_for(&self.gate, BTC, OTHER), None);
+            assert_eq!(
+                opening_result(&self.gate).as_deref(),
+                Some("strategy_halted")
+            );
+        }
+    }
+
+    #[test]
+    fn non_tail_yesterday_fill_after_published_prefix_requires_both_reviews() {
+        for same in [false, true] {
+            Session::new(None, None).reversed_partials(same, true, true);
+        }
+        Session::new(None, Some(10)).reversed_partials(true, true, false);
+    }
+
+    #[test]
+    fn non_tail_yesterday_fill_inside_reversed_batch_requires_both_reviews() {
+        for same in [false, true] {
+            Session::new(None, None).reversed_partials(same, false, true);
+            Session::new(None, Some(10)).reversed_partials(same, false, false);
+        }
+    }
+
+    #[test]
+    fn non_tail_published_partial_keeps_its_fee_after_a_later_execution() {
+        for reported in [false, true] {
+            let mut s = Session::new(None, Some(10));
+            let o = s.eth_partial_order();
+            s.verify(DAY_NS, 991);
+            let a = s.write_report(&o, DAY_NS + MS, 10, reported);
+            s.verify(DAY_NS + 2 * MS, 981);
+            let mut b = a.clone();
+            b.commission = None;
+            let b = s.next_partial(&b, "SECOND", DAY_NS + 3 * MS);
+            for f in [&b, &a, &a] {
+                s.gate
+                    .on_fill_with_reports(&s.cache, f, true, None, |_| Ok(Vec::new()));
+            }
+            s.verify(DAY_NS + 4 * MS, 981);
+            assert_eq!(s.gate.status().per_strategy[SID].daily_pnl, -Decimal::TEN);
+            assert!(s.gate.set_strategy_paused(SID, false).is_err());
+            assert_eq!(opening_for(&s.gate, BTC, OTHER), None);
+        }
+    }
+
+    #[test]
     fn revoking_an_image_cannot_consume_an_unreported_fee() {
         let mut s = Session::new(None, None);
         let old = s.btc_order("CLOSE", OrderSide::Sell, "105.00", "1.0000");

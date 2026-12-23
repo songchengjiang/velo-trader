@@ -117,7 +117,7 @@ enum ExecutionStatus {
     Valued,
     // Account covered, strategy still owes this single execution at
     // the published mark. The notification still has to prove its source.
-    Published(Decimal),
+    Published(Decimal, usize),
 }
 
 // Only today's signed executions enter PnL. The old fills identify who
@@ -245,7 +245,9 @@ impl PositionOwnership {
                         .map(|p| p.2)
                         .or_else(|| v.position_mark_px.get(&f.instrument_id).copied())
                         .unwrap_or_else(|| f.last_px.as_decimal());
-                    ExecutionStatus::Published(px)
+                    // Retain the native prefix we proved at publication. Both
+                    // the order and the position can advance before delivery.
+                    ExecutionStatus::Published(px, n)
                 } else {
                     ExecutionStatus::Valued
                 };
@@ -490,15 +492,49 @@ impl ExposureView {
         }
     }
 
-    pub(super) fn local_execution(cache: &Cache, fill: &OrderFilled) -> bool {
+    fn same_local_order(order: &OrderAny, fill: &OrderFilled) -> bool {
         !fill.strategy_id.is_external()
-            && cache.order(&fill.client_order_id).is_some_and(|order| {
-                local_order(&order)
-                    && order.account_id() == Some(fill.account_id)
-                    && order.instrument_id() == fill.instrument_id
-                    && order.strategy_id() == fill.strategy_id
-                    && Self::order_confirms(&order, fill)
-            })
+            && local_order(order)
+            && order.account_id() == Some(fill.account_id)
+            && order.instrument_id() == fill.instrument_id
+            && order.strategy_id() == fill.strategy_id
+    }
+
+    pub(super) fn local_execution(cache: &Cache, fill: &OrderFilled) -> bool {
+        cache.order(&fill.client_order_id).is_some_and(|order| {
+            Self::same_local_order(&order, fill)
+                && (Self::order_confirms(&order, fill)
+                    // A cancel or amendment preserves the last trade ID.
+                    // The position must also confirm the complete fill.
+                    || (!matches!(order_events(&order).last(), Some(OrderEventAny::Filled(_) | OrderEventAny::FillVoided(_)))
+                        && order.last_trade_id() == Some(fill.trade_id)
+                        && order.position_id() == fill.position_id
+                        && order.order_side() == fill.order_side
+                        && Self::matches_position(cache, fill)))
+        })
+    }
+
+    // A later partial can supersede both native tails. Membership in the
+    // current position proves a gap, never the economics of the callback.
+    fn earlier_partial(cache: &Cache, fill: &OrderFilled) -> bool {
+        let Some(order) = cache.order(&fill.client_order_id) else {
+            return false;
+        };
+        Self::same_local_order(&order, fill)
+            && order.last_trade_id().is_some()
+            && !matches!(order_events(&order).last(), Some(OrderEventAny::Filled(e)) if e.trade_id == fill.trade_id)
+            && order.order_side() == fill.order_side
+            && order.position_id() == fill.position_id
+            && fill
+                .position_id
+                .as_ref()
+                .and_then(|id| cache.position(id))
+                .is_some_and(|p| {
+                    p.account_id == fill.account_id
+                        && p.instrument_id == fill.instrument_id
+                        && p.strategy_id == fill.strategy_id
+                        && p.trade_ids.contains(&fill.trade_id)
+                })
     }
 
     fn pending_owner(&self, cache: &Cache, sid: StrategyId, fill: &OrderFilled) -> bool {
@@ -591,13 +627,14 @@ impl ExposureView {
         cache: &Cache,
         fill: &OrderFilled,
         inferred_ids: Option<InferredIds>,
+        linked: bool,
     ) -> Option<bool> {
         if !fill.reconciliation {
             return None;
         }
         let query = inferred_ids?;
         let order = cache.order(&fill.client_order_id)?;
-        if !Self::order_confirms(&order, fill) {
+        if !linked && !Self::order_confirms(&order, fill) {
             return None;
         }
         Some(query(&order).ok()?.contains(&fill.trade_id))
@@ -606,7 +643,7 @@ impl ExposureView {
     fn valued(&self, fill: &OrderFilled) -> bool {
         matches!(
             self.executions.get(&Self::execution_id(fill)),
-            Some(ExecutionStatus::Valued | ExecutionStatus::Published(_))
+            Some(ExecutionStatus::Valued | ExecutionStatus::Published(..))
         )
     }
 
@@ -616,7 +653,13 @@ impl ExposureView {
         }
     }
 
-    fn observe_execution(&mut self, cache: &Cache, fill: &OrderFilled, reported: bool) -> bool {
+    fn observe_execution(
+        &mut self,
+        cache: &Cache,
+        fill: &OrderFilled,
+        reported: bool,
+        earlier: bool,
+    ) -> bool {
         let confirmed = if fill.reconciliation {
             reported
         } else {
@@ -638,6 +681,7 @@ impl ExposureView {
                 || cache
                     .order(&fill.client_order_id)
                     .is_some_and(|o| Self::order_confirms(&o, fill))
+                || earlier
         };
         if !confirmed {
             return false;
