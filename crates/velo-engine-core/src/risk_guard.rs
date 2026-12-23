@@ -426,13 +426,18 @@ impl VeloRiskGuard {
     }
 
     fn maybe_drawdown_halt(&self, inner: &mut GateInner) -> Result<(), CommandError> {
-        let Some((_, detail)) = policy::check_drawdown_breach(&inner.config, &inner.ledger) else {
+        let Some((rule, detail)) = policy::check_drawdown_breach(&inner.config, &inner.ledger)
+        else {
             return Ok(());
         };
         inner.close_opening_gates();
         let err = rerr("risk_breach_halted", detail);
         if inner.breach.is_none() {
             inner.invalidate_openings();
+            inner.ledger.account_loss_day = inner
+                .ledger
+                .day_utc_index
+                .filter(|_| rule == "max_daily_loss");
             inner.breach = Some(err.clone());
             self.checkpoint_changed(inner);
             self.publish_change();
@@ -487,7 +492,13 @@ impl VeloRiskGuard {
     pub fn set_reconcile_blocking(&self, blocking: bool) {
         let mut i = self.inner.lock().unwrap();
         if blocking {
+            i.ledger.reset_candidate = None;
             i.signals.recovery_epoch.fetch_add(1, Ordering::Release);
+        } else if i.ledger.reset_candidate.is_some() {
+            let Some(ready) = self.finish_reset_before_open(i) else {
+                return;
+            };
+            i = ready;
         }
         i.reconcile_blocking = blocking;
         self.publish_change();

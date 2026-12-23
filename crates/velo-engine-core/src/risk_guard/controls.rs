@@ -394,6 +394,15 @@ impl PreparedResume {
         }
         inner.session_paused = false;
         inner.set_emergency(false);
+        // Staging can still roll back. Only the final receipt acknowledges
+        // the specific daily loss removed by this account resume.
+        if self.previous_breach.is_some()
+            && let Some(day) = inner.ledger.account_loss_day.take()
+            && let Some(close) = &mut inner.ledger.prior_close
+            && close.day == day
+        {
+            close.max_daily_loss = None;
+        }
         inner.resume_pending = false;
         self.phase = ResumePhase::Finished;
         self.gate.publish_change();
@@ -795,6 +804,7 @@ impl VeloRiskGuard {
             };
             (candidate, limiters)
         };
+        let retire_day;
         let status = {
             let mut inner = if let Some((strategy, expected)) = change.recovery() {
                 self.save_strategy_change(
@@ -812,7 +822,10 @@ impl VeloRiskGuard {
             // Removed limits also release the run, but cannot resurrect leases
             // issued before the pause.
             for sid in inner.config.per_strategy.keys() {
-                if !candidate.per_strategy.contains_key(sid) && inner.strategy_paused(sid) {
+                if !candidate.per_strategy.contains_key(sid)
+                    && inner.strategy_paused(sid)
+                    && !inner.ledger.continuing_loss(sid)
+                {
                     for gate in &inner.opening_gates {
                         gate.set_strategy_paused(sid, false);
                     }
@@ -821,6 +834,17 @@ impl VeloRiskGuard {
             if let ConfigChange::Pause(sid) = change {
                 inner.bump_strategy_halt(sid);
             }
+            // Capture the affected close before replacing the live state.
+            // A later receipt must not retire a different day's protection.
+            retire_day = inner
+                .ledger
+                .prior_close
+                .as_ref()
+                .and_then(|close| match change {
+                    ConfigChange::ClearStrategy(..) | ConfigChange::ClearAll(_) => Some(close.day),
+                    ConfigChange::Resume(sid, _) => inner.ledger.resume_loss_day(sid, close.day),
+                    _ => None,
+                });
             let previous = std::mem::replace(&mut inner.config, candidate);
             inner.refresh_liquidation_buffer();
             self.refresh_strategy_limits(&mut inner, Some(&previous), resume_strategy);
@@ -860,7 +884,7 @@ impl VeloRiskGuard {
                 )
             })?;
             let current = self.account_current(epoch);
-            let inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap();
             if !inner.strategy_current(strategy, epoch) {
                 return Err(superseded());
             }
@@ -872,6 +896,31 @@ impl VeloRiskGuard {
                         err.message
                     ),
                 ));
+            }
+            if let Some(close) = &mut inner.ledger.prior_close
+                && Some(close.day) == retire_day
+            {
+                close.clear_limits(strategy);
+            }
+            if let Some(sid) = resume_strategy {
+                // Only the successful receipt releases earlier, no longer
+                // amendable losses. It cannot retire an untouched close.
+                let older = inner.ledger.older_losses.remove(sid);
+                if let Some(day) = retire_day {
+                    if inner.ledger.outstanding_losses.get(sid) == Some(&day) {
+                        inner.ledger.outstanding_losses.remove(sid);
+                    }
+                    if inner.ledger.strategy_loss_days.get(sid) == Some(&day) {
+                        inner.ledger.strategy_loss_days.remove(sid);
+                    }
+                }
+                if older || retire_day.is_some() {
+                    inner.sync_strategy_gate(sid);
+                    self.publish_change();
+                    return Ok(build_status(&inner, self.audit.as_deref()));
+                }
+            } else {
+                inner.clear_unconfigured_losses(strategy);
             }
         } else {
             self.sync_checkpoint()?;
@@ -1071,6 +1120,7 @@ impl VeloRiskGuard {
             ));
         }
         let ledger = &mut inner.ledger;
+        ledger.remember_reset_basis();
         ledger.day_start_equity = ledger.current_equity;
         ledger.peak_equity = ledger.current_equity;
         self.publish_change();

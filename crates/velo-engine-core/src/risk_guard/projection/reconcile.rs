@@ -208,8 +208,9 @@ impl VeloRiskGuard {
         cache: Option<&Cache>,
         venue: Option<&Venue>,
         account: Option<&AccountId>,
-        sample: Option<(u64, Decimal)>,
+        verified: Option<(u64, Decimal, &HashMap<InstrumentId, Decimal>)>,
     ) -> Result<(), String> {
+        let sample = verified.map(|(ms, equity, _)| (ms, equity));
         let mut inner = self.inner.lock().unwrap();
         if let Some((ms, _)) = sample
             && (ms
@@ -227,10 +228,19 @@ impl VeloRiskGuard {
         let mut pending = Vec::new();
         let mut owners = HashMap::new();
         let mut known = HashMap::new();
+        let mut covered = Vec::new();
         if let Some(cache) = cache {
+            if sample.is_some() {
+                for p in cache.positions_closed_refs(venue, None, None, account, None) {
+                    inner.ledger.stage_prefix(cache, &p, &mut covered);
+                }
+            }
             for p in cache.positions_open_refs(venue, None, None, account, None) {
                 let mut owner = OwnerProof::default();
-                if owner.verify(cache, &p) {
+                if owner.verify(cache, &p, true) {
+                    if sample.is_some() {
+                        inner.ledger.stage_prefix(cache, &p, &mut covered);
+                    }
                     *known
                         .entry((p.strategy_id, p.instrument_id))
                         .or_insert(Decimal::ZERO) += p.signed_decimal_qty();
@@ -262,34 +272,72 @@ impl VeloRiskGuard {
             // A net-only snapshot cannot establish any new owner.
             known = std::mem::take(&mut inner.ledger.strategy_pos_qty);
         }
-        if account.is_some()
-            && inner.reconcile_blocking
-            && !inner.strategy_state.is_empty()
-            && let Some(day) = sample
-                .map(|(ms, _)| ms / 1000 / SECS_PER_DAY)
-                .or(inner.ledger.day_utc_index)
+        // A verified image can omit prices for offsetting positions. Keep
+        // the same proven basis for both settlement and the rebuilt view.
+        let mut priced = std::borrow::Cow::Borrowed(positions);
+        if sample.is_some()
+            && positions
+                .iter()
+                .any(|(_, qty, px)| qty.is_zero() && *px <= Decimal::ZERO)
         {
-            let marks = positions.iter().map(|&(id, _, px)| (id, px)).collect();
-            self.value_strategy_snapshot(&mut inner, day, &marks, Some(&known));
-        }
-        inner.ledger.clear_orders_and_positions();
-        self.publish_change();
-        inner.ledger.owners = owners;
-        for &(id, qty, px) in positions {
-            inner.ledger.update_position_qty(id, qty, px);
-        }
-        for ((sid, id), qty) in known {
-            if inner.ledger.net_position_qty.contains_key(&id)
-                || (cache.is_some() && inner.ledger.owners.contains_key(&id))
-            {
-                inner
-                    .ledger
-                    .update_strategy_position_qty(sid, id, qty, Decimal::ZERO);
+            for (id, qty, px) in priced.to_mut() {
+                if qty.is_zero() && *px <= Decimal::ZERO {
+                    *px = *inner.ledger.position_mark_px.get(id).ok_or_else(|| {
+                        format!("Missing valuation basis for offsetting positions in {id}")
+                    })?;
+                }
             }
         }
-        for &(id, _, _) in positions {
-            inner.ledger.refresh_ownership(id);
+        let positions = priced.as_ref();
+        // Capture the validated account's prior marks before rebuilding
+        // positions, even when no strategy needs a recovery valuation.
+        let sample_day = sample.map(|(ms, _)| ms / 1000 / SECS_PER_DAY);
+        let mut staged = None;
+        if let Some((ms, equity)) = sample {
+            if inner.ledger.pending_reset() {
+                if !self.verify_reset(&mut inner, ms) {
+                    return Ok(());
+                }
+                if inner.reconcile_blocking {
+                    staged = Some((ms, equity));
+                }
+            }
+            inner.ledger.remember_close_before(ms / 1000 / SECS_PER_DAY);
         }
+        let ownership = PositionOwnership {
+            owners,
+            known,
+            covered,
+            verified_ms: sample.map(|(ms, _)| ms),
+            cached: cache.is_some(),
+            settlement_marks: inner
+                .ledger
+                .settlement_marks(verified.map(|(_, _, marks)| marks)),
+        };
+        // Rebuild reservations immediately, independently of publication.
+        inner.ledger.reserve = OpenOrderReserve::default();
+        if let Some((sample_ms, equity)) = staged {
+            // Fence older reads without treating intervening fills as
+            // already covered by a balance which can still be revoked.
+            inner.ledger.last_valuation_ms = sample_ms;
+            inner.ledger.reset_candidate = Some(ResetCandidate {
+                sample_ms,
+                equity,
+                epoch: inner.signals.recovery_epoch.load(Ordering::Acquire),
+                positions: positions.to_vec(),
+                ownership,
+                liquidation: Default::default(),
+            });
+        } else {
+            let day = if account.is_some() && inner.reconcile_blocking {
+                sample_day.or(inner.ledger.day_utc_index)
+            } else {
+                None
+            };
+            let settlement_day = sample_day.filter(|_| inner.ledger.has_unsettled_trades());
+            ownership.install(self, &mut inner, positions, day.or(settlement_day));
+        }
+        self.publish_change();
         inner.reset_liquidation_snapshot(positions, cache);
         self.signals.refresh_positions(&inner.ledger);
         let inflight: HashSet<_> = pending.iter().map(|(cid, _)| *cid).collect();
@@ -336,7 +384,9 @@ impl VeloRiskGuard {
             }
             inner.restore_open_order(order);
         }
-        if let Some((ms, equity)) = sample {
+        if let Some((ms, equity)) = sample
+            && staged.is_none()
+        {
             self.replace_equity_sample(&mut inner, equity, ms);
         }
         Ok(())
@@ -463,20 +513,21 @@ impl VeloRiskGuard {
                 PositionSide::Short => -p.quantity.as_decimal().abs(),
                 _ => continue,
             };
-            let px = basis
-                .as_ref()
-                .and_then(|m| m.get(&p.instrument_id).copied())
-                .or_else(|| {
-                    cache
-                        .mark_price(&p.instrument_id)
-                        .map(|m| m.value.as_decimal())
-                })
-                .or_else(|| {
-                    cache.quote(&p.instrument_id).map(|q| {
-                        (q.bid_price.as_decimal() + q.ask_price.as_decimal()) / Decimal::TWO
+            let px = if let Some(basis) = &basis {
+                // Preserve the absence of a venue price. Cache and entry
+                // prices are not observations from this account image.
+                basis.get(&p.instrument_id).copied().unwrap_or_default()
+            } else {
+                cache
+                    .mark_price(&p.instrument_id)
+                    .map(|m| m.value.as_decimal())
+                    .or_else(|| {
+                        cache.quote(&p.instrument_id).map(|q| {
+                            (q.bid_price.as_decimal() + q.ask_price.as_decimal()) / Decimal::TWO
+                        })
                     })
-                })
-                .unwrap_or(p.avg_px_open);
+                    .unwrap_or(p.avg_px_open)
+            };
             totals
                 .entry(p.instrument_id)
                 .or_insert((Decimal::ZERO, px))
@@ -489,10 +540,10 @@ impl VeloRiskGuard {
             .filter_map(|order| OpenOrderSnapshot::from_order(&order))
             .collect();
         if account.is_some() {
-            if positions.iter().any(|(id, q, p)| {
-                !q.is_zero()
-                    && (*p <= Decimal::ZERO || basis.as_ref().is_some_and(|m| !m.contains_key(id)))
-            }) {
+            if positions
+                .iter()
+                .any(|(_, q, p)| !q.is_zero() && *p <= Decimal::ZERO)
+            {
                 return Err("Missing price for non-flat position".into());
             }
             if open_orders
@@ -508,7 +559,9 @@ impl VeloRiskGuard {
             Some(cache),
             venue,
             account,
-            verified.map(|(ms, equity, _)| (ms, equity)),
+            verified
+                .zip(basis.as_ref())
+                .map(|((ms, equity, _), marks)| (ms, equity, marks)),
         )
     }
 }

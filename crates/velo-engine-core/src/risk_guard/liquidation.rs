@@ -141,9 +141,9 @@ impl GateInner {
         positions: &[(InstrumentId, Decimal, Decimal)],
         cache: Option<&Cache>,
     ) {
-        self.liquidation.prices.clear();
-        self.liquidation.marks.clear();
-        self.liquidation.snapshot_ns.clear();
+        // A reset read may still be revoked. Its marks and private-stream
+        // floors belong to its positions, not to the active account.
+        let mut snapshot = LiquidationGuard::default();
         for &(id, qty, px) in positions {
             if qty.is_zero() {
                 continue;
@@ -155,12 +155,62 @@ impl GateInner {
                 None => Some((px, 0)),
             };
             if let Some(mark) = mark {
-                self.liquidation.marks.insert(id, mark);
+                snapshot.marks.insert(id, mark);
+            }
+            if let Some(candidate) = &self.ledger.reset_candidate {
+                let floor = candidate.sample_ms.saturating_mul(1_000_000);
+                snapshot.snapshot_ns.insert(id, floor);
+                if let Some(&newer) = self.liquidation.snapshot_ns.get(&id)
+                    && newer > floor
+                    && self.ledger.net_position_qty.get(&id) == Some(&qty)
+                {
+                    snapshot.snapshot_ns.insert(id, newer);
+                    if let Some(&price) = self.liquidation.prices.get(&id) {
+                        snapshot.prices.insert(id, price);
+                    }
+                }
+                if let Some(&(value, ts)) = self.liquidation.marks.get(&id)
+                    && mark.is_none_or(|(_, time)| time < ts)
+                {
+                    snapshot.marks.insert(id, (value, ts));
+                }
             }
         }
-        self.refresh_liquidation_buffer();
+        if let Some(candidate) = &mut self.ledger.reset_candidate {
+            candidate.liquidation = snapshot;
+            return;
+        }
+        self.install_liquidation_snapshot(snapshot);
     }
 
+    pub(super) fn install_liquidation_snapshot(&mut self, snapshot: LiquidationGuard) {
+        // Keep the previous block set until the transition has been checked.
+        self.liquidation.prices = snapshot.prices;
+        self.liquidation.marks = snapshot.marks;
+        self.liquidation.snapshot_ns = snapshot.snapshot_ns;
+        self.refresh_liquidation_buffer();
+    }
+}
+
+impl LiquidationGuard {
+    fn update_private(&mut self, id: InstrumentId, price: Decimal, mark: Decimal, ts: u64) -> bool {
+        if self.snapshot_ns.get(&id).is_some_and(|prev| ts < *prev) {
+            return false;
+        }
+        self.snapshot_ns.insert(id, ts);
+        if price > Decimal::ZERO {
+            self.prices.insert(id, price);
+        } else {
+            self.prices.remove(&id);
+        }
+        if self.marks.get(&id).is_none_or(|(_, prev)| *prev <= ts) {
+            self.marks.insert(id, (mark, ts));
+        }
+        true
+    }
+}
+
+impl GateInner {
     pub(super) fn liquidation_quantity_changed(&mut self, id: InstrumentId, qty: Decimal) {
         let was_clear = self.liquidation.clear();
         self.liquidation.prices.remove(&id);
@@ -217,6 +267,24 @@ impl VeloRiskGuard {
     /// cannot replace the verified liquidation price, even if size is unchanged.
     pub fn set_liquidation_prices(&self, prices: HashMap<InstrumentId, Decimal>) {
         let mut inner = self.inner.lock().unwrap();
+        if inner.ledger.pending_reset() {
+            // The host also calls the setter after a conflicting cash read.
+            // Without a matching candidate there is nothing to publish.
+            if let Some(candidate) = &mut inner.ledger.reset_candidate {
+                let floor = candidate.sample_ms.saturating_mul(1_000_000);
+                let snapshot = &mut candidate.liquidation;
+                for (&id, &stamp) in &snapshot.snapshot_ns {
+                    if stamp == floor {
+                        if let Some(&price) = prices.get(&id) {
+                            snapshot.prices.insert(id, price);
+                        } else {
+                            snapshot.prices.remove(&id);
+                        }
+                    }
+                }
+            }
+            return;
+        }
         let floor = inner.ledger.account_sample_ms.saturating_mul(1_000_000);
         inner.liquidation.snapshot_ns = inner
             .ledger
@@ -243,30 +311,14 @@ impl VeloRiskGuard {
         let mut inner = self.inner.lock().unwrap();
         let mut changed = false;
         for (id, price) in prices {
-            if !inner.ledger.net_position_qty.contains_key(&id)
-                || inner
-                    .liquidation
-                    .snapshot_ns
-                    .get(&id)
-                    .is_some_and(|prev| ts_ns < *prev)
+            let mark = marks.get(&id).copied().unwrap_or_default();
+            if let Some(candidate) = &mut inner.ledger.reset_candidate
+                && candidate.liquidation.snapshot_ns.contains_key(&id)
             {
-                continue;
+                candidate.liquidation.update_private(id, price, mark, ts_ns);
             }
-            changed = true;
-            inner.liquidation.snapshot_ns.insert(id, ts_ns);
-            if price > Decimal::ZERO {
-                inner.liquidation.prices.insert(id, price);
-            } else {
-                inner.liquidation.prices.remove(&id);
-            }
-            if inner
-                .liquidation
-                .marks
-                .get(&id)
-                .is_none_or(|(_, ts)| *ts <= ts_ns)
-            {
-                let mark = marks.get(&id).copied().unwrap_or_default();
-                inner.liquidation.marks.insert(id, (mark, ts_ns));
+            if inner.ledger.net_position_qty.contains_key(&id) {
+                changed |= inner.liquidation.update_private(id, price, mark, ts_ns);
             }
         }
         if changed {
