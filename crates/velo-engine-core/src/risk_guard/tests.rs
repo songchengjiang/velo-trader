@@ -5233,7 +5233,13 @@ mod close_limits {
 
     #[test]
     fn published_liquidations_fence_older_private_updates_in_both_directions() {
-        for (published, later) in [(90, 70), (70, 90)] {
+        let t = DAY_NS + 4 * MS;
+        for (published, later, source) in [
+            (90, 70, Some(t + 2 * MS)),
+            (70, 90, Some(t + 2 * MS)),
+            (90, 70, None),
+            (70, 90, Some(t - 2 * MS)),
+        ] {
             let mut s = Session::new(None, None);
             s.reset_with_late_cash(991);
             let id = s.btc.instrument_id;
@@ -5246,25 +5252,45 @@ mod close_limits {
                     None,
                 )
                 .unwrap();
-            let t = DAY_NS + 4 * MS;
             s.venue_mark(id, 91, t);
             s.stage_image(t, 990, 91);
-            s.gate
-                .set_liquidation_prices(HashMap::from([(id, published.into())]));
-            s.gate.confirm_reset_publication(t / MS, t / MS);
-            s.gate.set_reconcile_blocking(false);
-            s.resume_review();
-            for (ns, danger) in [(t - MS, published == 90), (t + MS, later == 90)] {
+            let private = |ns| {
                 s.gate.update_liquidation_snapshot(
                     HashMap::from([(id, later.into())]),
                     HashMap::from([(id, 91.into())]),
                     ns,
                 );
+            };
+            let floor = source.unwrap_or(t).max(t);
+            let times = source.map(|ns| (id, ns)).into_iter().collect();
+            let publish = || {
+                s.gate.set_liquidation_prices_with_times(
+                    HashMap::from([(id, published.into())]),
+                    &times,
+                );
+            };
+            private(floor - MS);
+            publish();
+            s.gate.confirm_reset_publication(t / MS, t / MS);
+            s.gate.set_reconcile_blocking(false);
+            s.resume_review();
+            assert_eq!(
+                s.gate.inner.lock().unwrap().ledger.account_sample_ms,
+                t / MS
+            );
+            for (ns, danger) in [(floor - MS, published == 90), (floor + MS, later == 90)] {
+                private(ns);
                 assert_eq!(
                     opening_for(&s.gate, ETH, OTHER).as_deref(),
                     danger.then_some("liquidation_buffer_breached")
                 );
             }
+            // A newer private report can also win the race to the active setter.
+            publish();
+            assert_eq!(
+                opening_for(&s.gate, ETH, OTHER).as_deref(),
+                (later == 90).then_some("liquidation_buffer_breached")
+            );
         }
     }
 
@@ -5305,8 +5331,10 @@ mod close_limits {
         for i in 1..=3 {
             let t = DAY_NS + i * MS;
             s.submit_image(t, if i == 3 { 988 } else { 990 }, 91, 100);
-            s.gate
-                .set_liquidation_prices(HashMap::from([(btc, 90.into())]));
+            s.gate.set_liquidation_prices_with_times(
+                HashMap::from([(btc, 90.into())]),
+                &HashMap::from([(btc, t + 10 * MS)]),
+            );
             if i == 1 {
                 s.gate.confirm_reset_publication(t / MS - 1, t / MS);
             }
@@ -5331,7 +5359,8 @@ mod close_limits {
         update(btc, 90, t + MS, 91);
         s.submit_image(t, 990, 91, 100);
         update(eth, 99, t + MS, 100);
-        s.gate.set_liquidation_prices(safe);
+        s.gate
+            .set_liquidation_prices_with_times(safe, &HashMap::from([(eth, t)]));
         s.gate.confirm_reset_publication(t / MS, t / MS + 4);
         s.gate.set_reconcile_blocking(false);
         s.resume_review();
@@ -5393,8 +5422,10 @@ mod close_limits {
                 .net_position_qty
                 .contains_key(&eth)
         );
-        s.gate
-            .set_liquidation_prices(HashMap::from([(btc, 70.into())]));
+        s.gate.set_liquidation_prices_with_times(
+            HashMap::from([(btc, 70.into())]),
+            &HashMap::from([(btc, t + 5 * MS), (eth, t + 2 * MS)]),
+        );
         s.gate.confirm_reset_publication(t / MS, t / MS);
         s.gate.set_reconcile_blocking(false);
         s.resume_review();
@@ -5409,7 +5440,8 @@ mod close_limits {
         );
         for (at, expected) in [
             (t - MS, Some("liquidation_price_unavailable")),
-            (t + MS, None),
+            (t + MS, Some("liquidation_price_unavailable")),
+            (t + 3 * MS, None),
         ] {
             s.gate.update_liquidation_snapshot(
                 HashMap::from([(eth, 70.into())]),
