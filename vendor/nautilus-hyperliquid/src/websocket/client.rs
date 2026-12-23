@@ -134,6 +134,29 @@ pub(super) enum AssetContextDataType {
     OpenInterest,
 }
 
+#[derive(Debug, Default)]
+struct AssetContextSubscriptions {
+    rev: u64,
+    data_types: AHashSet<AssetContextDataType>,
+}
+
+impl AssetContextSubscriptions {
+    fn publish(
+        &mut self,
+        coin: Ustr,
+        cmd_tx: &tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
+    ) -> anyhow::Result<()> {
+        self.rev += 1;
+        cmd_tx
+            .send(HandlerCommand::UpdateAssetContextSubs {
+                coin,
+                rev: self.rev,
+                data_types: self.data_types.clone(),
+            })
+            .map_err(|e| anyhow::anyhow!("Failed to send UpdateAssetContextSubs command: {e}"))
+    }
+}
+
 struct StateCallback(Arc<dyn Fn(SocketState) + Send + Sync>);
 
 impl Clone for StateCallback {
@@ -174,7 +197,7 @@ pub struct HyperliquidWebSocketClient {
     instruments: Arc<AtomicMap<Ustr, InstrumentAny>>,
     cache_tx: Arc<Mutex<tokio::sync::mpsc::UnboundedSender<HandlerCommand>>>,
     bar_types: Arc<AtomicMap<String, BarType>>,
-    asset_context_subs: Arc<DashMap<Ustr, AHashSet<AssetContextDataType>>>,
+    asset_context_subs: Arc<DashMap<Ustr, AssetContextSubscriptions>>,
     all_dex_asset_ctxs_instrument_ids: Arc<AtomicMap<Ustr, Vec<Option<InstrumentId>>>>,
     cloid_cache: CloidCache,
     pub(crate) fill_ids: crate::common::fills::FillIds,
@@ -2846,52 +2869,34 @@ impl HyperliquidWebSocketClient {
             .ok_or_else(|| InstrumentLookupError::not_found(instrument_id))?;
         let coin = instrument.raw_symbol().inner();
 
-        let mut entry = self.asset_context_subs.entry(coin).or_default();
-        let is_first_subscription = entry.is_empty();
-        entry.insert(data_type);
-        let data_types = entry.clone();
-        drop(entry);
-
+        // Serialize the first/last topic command and any rollback with the snapshot.
+        // All sends under the entry guard are synchronous.
         let cmd_tx = self.cmd_tx.read().await;
+        let mut entry = self.asset_context_subs.entry(coin).or_default();
+        let is_first_subscription = entry.data_types.is_empty();
+        let inserted = entry.data_types.insert(data_type);
 
-        cmd_tx
-            .send(HandlerCommand::UpdateAssetContextSubs { coin, data_types })
-            .map_err(|e| anyhow::anyhow!("Failed to send UpdateAssetContextSubs command: {e}"))?;
-
-        if is_first_subscription {
-            log::debug!(
-                "First asset context subscription for coin '{coin}', subscribing to ActiveAssetCtx"
-            );
-            let subscription = SubscriptionRequest::ActiveAssetCtx { coin };
-
-            cmd_tx
-                .send(HandlerCommand::UpdateInstrument(instrument.clone()))
-                .map_err(|e| anyhow::anyhow!("Failed to send UpdateInstrument command: {e}"))?;
-
-            if let Err(e) = self.send_subscription(&cmd_tx, subscription) {
-                if let Some(mut entry) = self.asset_context_subs.get_mut(&coin) {
-                    entry.remove(&data_type);
-                    let rollback = entry.clone();
-                    let remove_entry = entry.is_empty();
-                    drop(entry);
-
-                    if remove_entry {
-                        self.asset_context_subs.remove(&coin);
-                    }
-                    let _ = cmd_tx.send(HandlerCommand::UpdateAssetContextSubs {
-                        coin,
-                        data_types: rollback,
-                    });
-                }
-                return Err(e);
+        let result = entry.publish(coin, &cmd_tx).and_then(|()| {
+            if is_first_subscription {
+                log::debug!(
+                    "First asset context subscription for coin '{coin}', subscribing to ActiveAssetCtx"
+                );
+                cmd_tx
+                    .send(HandlerCommand::UpdateInstrument(instrument))
+                    .map_err(|e| anyhow::anyhow!("Failed to send UpdateInstrument command: {e}"))?;
+                self.send_subscription(&cmd_tx, SubscriptionRequest::ActiveAssetCtx { coin })?;
+            } else {
+                log::debug!(
+                    "Already subscribed to ActiveAssetCtx for coin '{coin}', adding {data_type:?} to tracked types"
+                );
             }
-        } else {
-            log::debug!(
-                "Already subscribed to ActiveAssetCtx for coin '{coin}', adding {data_type:?} to tracked types"
-            );
+            Ok(())
+        });
+        if result.is_err() && inserted {
+            entry.data_types.remove(&data_type);
+            let _ = entry.publish(coin, &cmd_tx);
         }
-
-        Ok(())
+        result
     }
 
     async fn unsubscribe_asset_context_data(
@@ -2903,47 +2908,34 @@ impl HyperliquidWebSocketClient {
             .get_instrument(&instrument_id)
             .ok_or_else(|| InstrumentLookupError::not_found(instrument_id))?;
         let coin = instrument.raw_symbol().inner();
+        let cmd_tx = self.cmd_tx.read().await;
+        let Some(mut entry) = self.asset_context_subs.get_mut(&coin) else {
+            return Ok(());
+        };
+        if entry.data_types.is_empty() {
+            return Ok(());
+        }
 
-        if let Some(mut entry) = self.asset_context_subs.get_mut(&coin) {
-            entry.remove(&data_type);
-            let should_unsubscribe = entry.is_empty();
-            let data_types = entry.clone();
-            drop(entry);
-
-            let cmd_tx = self.cmd_tx.read().await;
-
-            if should_unsubscribe {
-                self.asset_context_subs.remove(&coin);
-
+        // Keep the revision even when the last data type is removed.
+        let removed = entry.data_types.remove(&data_type);
+        let result = entry.publish(coin, &cmd_tx).and_then(|()| {
+            if entry.data_types.is_empty() {
                 log::debug!(
                     "Last asset context subscription removed for coin '{coin}', unsubscribing from ActiveAssetCtx"
                 );
-                let subscription = SubscriptionRequest::ActiveAssetCtx { coin };
-
-                cmd_tx
-                    .send(HandlerCommand::UpdateAssetContextSubs {
-                        coin,
-                        data_types: AHashSet::new(),
-                    })
-                    .map_err(|e| {
-                        anyhow::anyhow!("Failed to send UpdateAssetContextSubs command: {e}")
-                    })?;
-
-                self.send_unsubscription(&cmd_tx, subscription)?;
+                self.send_unsubscription(&cmd_tx, SubscriptionRequest::ActiveAssetCtx { coin })?;
             } else {
                 log::debug!(
                     "Removed {data_type:?} from tracked types for coin '{coin}', but keeping ActiveAssetCtx subscription"
                 );
-
-                cmd_tx
-                    .send(HandlerCommand::UpdateAssetContextSubs { coin, data_types })
-                    .map_err(|e| {
-                        anyhow::anyhow!("Failed to send UpdateAssetContextSubs command: {e}")
-                    })?;
             }
+            Ok(())
+        });
+        if result.is_err() && removed {
+            entry.data_types.insert(data_type);
+            let _ = entry.publish(coin, &cmd_tx);
         }
-
-        Ok(())
+        result
     }
 
     fn send_subscription(
@@ -4467,6 +4459,80 @@ pub(crate) mod tests {
 
         assert!(matches!(error, HyperliquidError::Timeout));
         assert_eq!(receivers.len(), HYPERLIQUID_WS_POST_INFLIGHT_MAX);
+    }
+
+    pub(in crate::websocket) async fn asset_context_client(
+        instrument: InstrumentAny,
+    ) -> (
+        HyperliquidWebSocketClient,
+        tokio::sync::mpsc::UnboundedReceiver<HandlerCommand>,
+    ) {
+        let mut client = HyperliquidWebSocketClient::new(
+            None,
+            HyperliquidEnvironment::Testnet,
+            None,
+            TransportBackend::default(),
+            None,
+        );
+        client.rate_limits = Arc::new(WebSocketRateLimits::new());
+        client.cache_instrument(instrument);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        *client.cmd_tx.write().await = tx;
+        (client, rx)
+    }
+
+    #[tokio::test]
+    async fn asset_context_rollback_and_resubscribe_keep_increasing_revisions() {
+        use AssetContextDataType::{IndexPrice, MarkPrice};
+
+        let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+        let id = instrument.id();
+        let coin = instrument.raw_symbol().inner();
+        let (client, mut rx) = asset_context_client(instrument).await;
+        for i in 0..HYPERLIQUID_WS_SUBSCRIPTIONS_MAX {
+            client
+                .rate_limits
+                .reserve_key(client.client_id, format!("trades:{i}"), None)
+                .unwrap();
+        }
+        let error = client.subscribe_mark_prices(id).await.unwrap_err();
+        assert!(error.to_string().contains("at most 1000"));
+        let state = client.asset_context_subs.get(&coin).unwrap();
+        assert!(state.data_types.is_empty());
+        assert_eq!(state.rev, 2);
+        drop(state);
+
+        client.rate_limits.release_client(client.client_id);
+        client.subscribe_index_prices(id).await.unwrap();
+        client.unsubscribe_index_prices(id).await.unwrap();
+        client.subscribe_mark_prices(id).await.unwrap();
+        let snapshots = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|cmd| match cmd {
+                HandlerCommand::UpdateAssetContextSubs {
+                    rev, data_types, ..
+                } => Some((rev, data_types)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let mark = AHashSet::from_iter([MarkPrice]);
+        assert_eq!(
+            snapshots,
+            [
+                (1, mark.clone()),
+                (2, AHashSet::new()),
+                (3, AHashSet::from_iter([IndexPrice])),
+                (4, AHashSet::new()),
+                (5, mark.clone()),
+            ]
+        );
+
+        // Failed commands must preserve the one successful subscription.
+        drop(rx);
+        assert!(client.subscribe_mark_prices(id).await.is_err());
+        assert!(client.subscribe_index_prices(id).await.is_err());
+        assert!(client.unsubscribe_mark_prices(id).await.is_err());
+        let state = client.asset_context_subs.get(&coin).unwrap();
+        assert_eq!(state.data_types, mark);
     }
 
     #[rstest]
