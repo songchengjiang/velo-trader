@@ -60,6 +60,7 @@ mod account_burst {
     struct Exchange {
         start_flat: bool,
         http_equity: AtomicU32,
+        http_liquidation: std::sync::Mutex<Option<(u64, Option<u32>)>>,
         filled_position_value: AtomicU32,
         hold: AtomicBool,
         waiting: tokio::sync::Notify,
@@ -145,7 +146,15 @@ mod account_burst {
             "spotMeta" => json!({"tokens":[],"universe":[]}),
             "spotMetaAndAssetCtxs" => json!([{"tokens":[],"universe":[]},[]]),
             "spotClearinghouseState" => json!({"balances":[]}),
-            "clearinghouseState" => exchange.account(exchange.http_equity.load(Ordering::SeqCst)),
+            "clearinghouseState" => {
+                let mut state = exchange.account(exchange.http_equity.load(Ordering::SeqCst));
+                if let Some((time, price)) = *exchange.http_liquidation.lock().unwrap() {
+                    state["time"] = json!(time);
+                    state["assetPositions"][0]["position"]["liquidationPx"] =
+                        json!(price.map(|p| p.to_string()));
+                }
+                state
+            }
             "userAbstraction" => {
                 if exchange.hold.swap(false, Ordering::SeqCst) {
                     exchange.waiting.notify_one();
@@ -1164,6 +1173,52 @@ mod account_burst {
     fn yesterday_fees_after_the_rebound_preserve_both_drawdown_gates() {
         run_reset_cases(|ctx, exchange, covered, split| {
             verify_recovery_sale(ctx, exchange, covered, split, true, true);
+        });
+    }
+
+    #[test]
+    fn reconciled_liquidations_use_clearinghouse_time_for_both_opening_gates() {
+        run_reset_cases(|ctx, exchange, missing, inside| {
+            use std::collections::HashMap;
+            let risk = ctx.risk_gate();
+            let id = order(false).instrument_id;
+            risk.set_price_freshness_budget(None);
+            risk.configure(
+                RiskLimitUpdate {
+                    min_liquidation_buffer_bps: Some(500),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+            let time = get_atomic_clock_realtime().get_time_ms() + 60_000;
+            let price = (!missing).then_some(if inside { 47_501 } else { 47_499 });
+            *exchange.http_liquidation.lock().unwrap() = Some((time, price));
+            finish(ctx.reconcile_account_recovery()).unwrap();
+            let breached = "liquidation_buffer_breached";
+            let verified = if missing {
+                Some("liquidation_price_unavailable")
+            } else {
+                inside.then_some(breached)
+            };
+            check_openings(ctx, verified);
+            // Request < first private state < verified HTTP state < second private state.
+            let incoming = if inside { 47_499 } else { 47_501 };
+            for (ms, expected) in [
+                (time - 1, verified),
+                (time + 1, (!inside).then_some(breached)),
+            ] {
+                risk.update_liquidation_snapshot(
+                    HashMap::from([(id, incoming.into())]),
+                    HashMap::from([(id, 50_000.into())]),
+                    ms * 1_000_000,
+                );
+                risk.sync_to_risk_engine(&ctx.node.risk_engine);
+                check_openings(ctx, expected);
+                let exit = order(true);
+                risk.admit(std::slice::from_ref(&exit)).unwrap();
+                risk.release(&exit.client_order_id);
+            }
         });
     }
 

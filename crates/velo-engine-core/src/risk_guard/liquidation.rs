@@ -266,35 +266,58 @@ impl VeloRiskGuard {
     /// Replace all DEXes after account verification. Earlier private updates
     /// cannot replace the verified liquidation price, even if size is unchanged.
     pub fn set_liquidation_prices(&self, prices: HashMap<InstrumentId, Decimal>) {
+        self.set_liquidation_prices_with_times(prices, &HashMap::new());
+    }
+
+    /// The clearinghouse time can raise the account floor for a market's
+    /// liquidation price, including when the verified price is missing.
+    pub fn set_liquidation_prices_with_times(
+        &self,
+        prices: HashMap<InstrumentId, Decimal>,
+        times_ns: &HashMap<InstrumentId, u64>,
+    ) {
         let mut inner = self.inner.lock().unwrap();
-        if inner.ledger.pending_reset() {
+        let GateInner {
+            ledger,
+            liquidation,
+            ..
+        } = &mut *inner;
+        let pending = ledger.pending_reset();
+        let (snapshot, sample_ms) = if pending {
             // The host also calls the setter after a conflicting cash read.
             // Without a matching candidate there is nothing to publish.
-            if let Some(candidate) = &mut inner.ledger.reset_candidate {
-                let floor = candidate.sample_ms.saturating_mul(1_000_000);
-                let snapshot = &mut candidate.liquidation;
-                for (&id, &stamp) in &snapshot.snapshot_ns {
-                    if stamp == floor {
-                        if let Some(&price) = prices.get(&id) {
-                            snapshot.prices.insert(id, price);
-                        } else {
-                            snapshot.prices.remove(&id);
-                        }
-                    }
-                }
+            let Some(candidate) = &mut ledger.reset_candidate else {
+                return;
+            };
+            (&mut candidate.liquidation, candidate.sample_ms)
+        } else {
+            // A private report can arrive between position sync and this setter.
+            liquidation
+                .snapshot_ns
+                .retain(|id, _| ledger.net_position_qty.contains_key(id));
+            for &id in ledger.net_position_qty.keys() {
+                liquidation.snapshot_ns.entry(id).or_default();
             }
-            return;
+            (liquidation, ledger.account_sample_ms)
+        };
+        let floor = sample_ms.saturating_mul(1_000_000);
+        for (&id, stamp) in &mut snapshot.snapshot_ns {
+            let time = times_ns.get(&id).copied().unwrap_or_default().max(floor);
+            // An untimed simulation snapshot still replaces the full price set.
+            if (pending || time != 0) && *stamp > time {
+                continue;
+            }
+            *stamp = time;
+            if let Some(&price) = prices.get(&id) {
+                snapshot.prices.insert(id, price);
+            } else {
+                snapshot.prices.remove(&id);
+            }
         }
-        let floor = inner.ledger.account_sample_ms.saturating_mul(1_000_000);
-        inner.liquidation.snapshot_ns = inner
-            .ledger
-            .net_position_qty
-            .keys()
-            .map(|&id| (id, floor))
-            .collect();
-        inner.liquidation.prices = prices;
-        inner.refresh_liquidation_buffer();
-        self.publish_change();
+        if !pending {
+            inner.refresh_liquidation_buffer();
+            self.publish_change();
+        }
     }
 
     /// One atomic private-stream update. Preserve marks from a newer public

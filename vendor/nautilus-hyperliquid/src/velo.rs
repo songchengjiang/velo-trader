@@ -110,6 +110,8 @@ pub struct AccountSnapshot {
     pub marks: Vec<MarkPriceUpdate>,
     /// Exchange-reported liquidation prices for all DEXes in this complete read.
     pub liquidation_prices: HashMap<InstrumentId, Decimal>,
+    /// Clearinghouse time per non-flat market, including unavailable liquidation prices.
+    pub liquidation_times_ns: HashMap<InstrumentId, u64>,
 }
 
 /// The exact HTTP image verified by the host, scoped to a single read.

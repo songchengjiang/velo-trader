@@ -488,9 +488,10 @@ impl LiveNodeContext {
                     snapshot.equity,
                     &snapshot.marks,
                 )?;
-                self.execution
-                    .risk_gate
-                    .set_liquidation_prices(snapshot.liquidation_prices);
+                self.execution.risk_gate.set_liquidation_prices_with_times(
+                    snapshot.liquidation_prices,
+                    &snapshot.liquidation_times_ns,
+                );
                 if !current() || !self.twap_snapshot_current(&twaps) {
                     return Err("Execution changed before confirming account snapshot".into());
                 }

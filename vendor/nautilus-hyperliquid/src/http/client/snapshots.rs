@@ -141,6 +141,7 @@ impl HyperliquidHttpClient {
         let mut positions = Vec::new();
         let mut marks = Vec::new();
         let mut liquidation_prices = HashMap::new();
+        let mut liquidation_times_ns = HashMap::new();
         let mut instruments = AHashSet::new();
         let mut default_state = None;
         for (dex, raw) in states {
@@ -149,6 +150,7 @@ impl HyperliquidHttpClient {
                 "Incomplete clearinghouse state for {dex:?}"
             );
             let state: ClearinghouseState = serde_json::from_value(raw)?;
+            let state_ns = state.time.and_then(|ms| ms.checked_mul(1_000_000));
             for row in &state.asset_positions {
                 let coin = &row.position.coin;
                 ensure!(
@@ -169,6 +171,9 @@ impl HyperliquidHttpClient {
                 // price or an extra REST request per position.
                 let p = &row.position;
                 if !p.szi.is_zero() {
+                    if let Some(time) = state_ns {
+                        liquidation_times_ns.insert(inst.id(), time);
+                    }
                     if let Some(price) = p.liquidation_px.filter(|price| *price > Decimal::ZERO) {
                         liquidation_prices.insert(inst.id(), price);
                     }
@@ -213,6 +218,7 @@ impl HyperliquidHttpClient {
             equity: equity.context("Missing account equity")?,
             marks,
             liquidation_prices,
+            liquidation_times_ns,
         })
     }
 }
