@@ -134,6 +134,7 @@ pub enum HandlerCommand {
     /// Update asset context subscriptions for a coin.
     UpdateAssetContextSubs {
         coin: Ustr,
+        rev: u64,
         data_types: AHashSet<AssetContextDataType>,
     },
     /// Update the logical consumers of a `trades` stream for a coin.
@@ -285,6 +286,7 @@ pub(super) struct FeedHandler {
     candle_epoch: u64,
     candle_expiry: Option<CandleExpiry>,
     asset_context_subs: AHashMap<Ustr, AHashSet<AssetContextDataType>>,
+    asset_context_revisions: AHashMap<Ustr, u64>,
     trade_subs: AHashMap<Ustr, TradeStreamUses>,
     all_dex_asset_ctxs_instrument_ids: AHashMap<Ustr, Vec<Option<InstrumentId>>>,
     depth_subs: AHashSet<Ustr>,
@@ -347,6 +349,7 @@ impl FeedHandler {
             candle_epoch: 0,
             candle_expiry: None,
             asset_context_subs: AHashMap::new(),
+            asset_context_revisions: AHashMap::new(),
             trade_subs: AHashMap::new(),
             all_dex_asset_ctxs_instrument_ids: AHashMap::new(),
             depth_subs: AHashSet::new(),
@@ -556,11 +559,16 @@ impl FeedHandler {
                         HandlerCommand::RemoveBarType { key } => {
                             self.candles.unregister(&key);
                         }
-                        HandlerCommand::UpdateAssetContextSubs { coin, data_types } => {
-                            let previous_data_types = self.asset_context_subs.get(&coin).cloned();
+                        HandlerCommand::UpdateAssetContextSubs { coin, rev, data_types } => {
+                            let applied = self.asset_context_revisions.get(&coin).copied().unwrap_or(0);
+                            if rev <= applied {
+                                continue;
+                            }
+                            // Retain the revision for empty snapshots to reject late subscribes.
+                            self.asset_context_revisions.insert(coin, rev);
                             self.asset_context_caches.clear_removed(
                                 coin,
-                                previous_data_types.as_ref(),
+                                self.asset_context_subs.get(&coin),
                                 &data_types,
                             );
 
@@ -4219,6 +4227,105 @@ pub(super) mod tests {
         };
         let frame = json!({"channel":channel,"data":{"coin":"BTC","ctx":ctx}});
         Message::Text(frame.to_string().into())
+    }
+
+    async fn replay_context_updates(
+        handler: &mut FeedHandler,
+        updates: impl IntoIterator<Item = HandlerCommand>,
+    ) -> Vec<NautilusWsMessage> {
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        handler.cmd_rx = cmd_rx;
+        for update in updates {
+            cmd_tx.send(update).unwrap();
+        }
+        // Drain commands with the raw channel closed before presenting the frame.
+        assert!(handler.next().await.is_none());
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        handler.raw_rx = rx;
+        handler.raw_closed = false;
+        let frame = context_frame(false, "50001", "50002", "0.0003");
+        tx.send((0, 101.into(), frame)).unwrap();
+        drop(tx);
+        let mut messages = Vec::new();
+        while let Some(message) = handler.next().await {
+            messages.push(message);
+        }
+        messages
+    }
+
+    fn publishes_all_prices(messages: &[NautilusWsMessage]) -> bool {
+        matches!(
+            messages,
+            [
+                NautilusWsMessage::MarkPrice(_),
+                NautilusWsMessage::IndexPrice(_),
+                NautilusWsMessage::FundingRate(_)
+            ]
+        )
+    }
+
+    #[tokio::test]
+    async fn stale_asset_context_subscriptions_cannot_overwrite_newer_snapshots() {
+        use AssetContextDataType::{FundingRate, IndexPrice, MarkPrice};
+        let update = |rev, types: &[AssetContextDataType]| HandlerCommand::UpdateAssetContextSubs {
+            coin: Ustr::from("BTC"),
+            rev,
+            data_types: types.iter().copied().collect(),
+        };
+        let mut handler = compact_handler();
+        let all = &[MarkPrice, IndexPrice, FundingRate];
+        let updates = [
+            update(3, all),
+            update(2, &[MarkPrice, IndexPrice]),
+            update(1, &[MarkPrice]),
+        ];
+        let messages = replay_context_updates(&mut handler, updates).await;
+        assert!(publishes_all_prices(&messages), "{messages:?}");
+
+        // Neither equal nor older revisions may clear deduplication caches.
+        let stale = [update(3, &[]), update(2, &[MarkPrice]), update(4, all)];
+        assert!(replay_context_updates(&mut handler, stale).await.is_empty());
+
+        let removed = [update(5, &[]), update(4, all)];
+        let messages = replay_context_updates(&mut handler, removed).await;
+        assert!(messages.is_empty());
+        let messages = replay_context_updates(&mut handler, [update(6, all)]).await;
+        assert!(publishes_all_prices(&messages));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 12)]
+    async fn concurrent_asset_context_subscriptions_publish_all_prices() {
+        use crate::websocket::client::tests::asset_context_client;
+
+        let instrument = btc_perp();
+        let id = instrument.id();
+        let mut missing = 0;
+        for _ in 0..4_000 {
+            let (client, mut rx) = asset_context_client(instrument.clone()).await;
+            let start = Arc::new(tokio::sync::Barrier::new(3));
+            let mut tasks = tokio::task::JoinSet::new();
+            for i in 0..3 {
+                let client = client.clone();
+                let start = start.clone();
+                tasks.spawn(async move {
+                    start.wait().await;
+                    match i {
+                        0 => client.subscribe_mark_prices(id).await,
+                        1 => client.subscribe_index_prices(id).await,
+                        _ => client.subscribe_funding_rates(id).await,
+                    }
+                    .unwrap();
+                });
+            }
+            tasks.join_all().await;
+            let updates = std::iter::from_fn(|| rx.try_recv().ok())
+                .filter(|cmd| matches!(cmd, HandlerCommand::UpdateAssetContextSubs { .. }));
+            let messages = replay_context_updates(&mut compact_handler(), updates).await;
+            if !publishes_all_prices(&messages) {
+                missing += 1;
+            }
+        }
+        assert_eq!(missing, 0);
     }
 
     #[tokio::test]
