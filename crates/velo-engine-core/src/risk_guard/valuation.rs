@@ -10,8 +10,6 @@ pub(super) struct FillValuation {
     pub(super) closing_pnl: Decimal,
 }
 
-// The signed quantity is either the verified single change or one proven
-// execution in a batch. The latter may have no aggregate position change.
 fn fill_pnl(fill: &OrderFilled, change: Decimal, mark: Decimal) -> Option<Decimal> {
     if change.is_zero()
         || change.abs() != fill.last_qty.as_decimal()
@@ -39,7 +37,7 @@ impl ExposureView {
     }
 
     pub(super) fn pending_reset(&self) -> bool {
-        self.reset.as_ref().is_some_and(|reset| reset.pending)
+        !self.batches.is_empty() || self.reset.as_ref().is_some_and(|reset| reset.pending)
     }
 
     fn observe_reset_day(&mut self, day: u64) {
@@ -132,7 +130,7 @@ impl ExposureView {
                                 && e.last_qty == fill.last_qty
                                 && e.commission == fill.commission
                         }) || (Self::local_execution(cache, fill)
-                            && Self::in_position_history(cache, fill))
+                            && Self::matches_position(cache, fill))
                             || Self::confirms_flip(cache, &p, fill, change)
                     }) {
                 change * (basis - fill.last_px.as_decimal())
@@ -363,6 +361,7 @@ impl VeloRiskGuard {
         fill: &OrderFilled,
         change: Decimal,
         value: FillValuation,
+        recheck: &mut bool,
     ) -> bool {
         let ts = fill.ts_event.as_millis();
         let Some(equity) = inner.ledger.current_equity else {
@@ -389,7 +388,10 @@ impl VeloRiskGuard {
             if fill.reconciliation || (!overnight && (!increases || value.daily_pnl.is_zero())) {
                 return prior_halt;
             }
-            return self.require_fill_verification(inner);
+            // Apply the already accepted first quote before closing the
+            // gate. Both changes are made under the same lock.
+            *recheck = true;
+            return prior_halt;
         }
         let next = equity + value.closing_pnl + value.daily_pnl;
         self.apply_valuation_step(inner, value.day, Some(next), |inner| {
@@ -417,6 +419,37 @@ impl VeloRiskGuard {
         self.publish_reset(inner, event_ms)
     }
 
+    pub(super) fn finish_batch(&self, inner: &mut GateInner, day: u64) {
+        let batches = std::mem::take(&mut inner.ledger.batches);
+        if batches.is_empty() {
+            return;
+        }
+        if batches.values().any(|d| *d != day) {
+            self.latch_account_loss(inner,None,"Unverified executions across UTC days. Review the opening equity and explicitly resume trading.".into());
+        }
+        for (sid, id) in batches.into_keys() {
+            // The quantity change is already under review. It cannot
+            // establish a price delta or replace an independent halt.
+            inner.ledger.strategy_pos_qty.remove(&(sid, id));
+            if let Some(r) = inner.ledger.reset.as_mut() {
+                r.affected.remove(&(sid, id));
+            }
+            if !inner.config.per_strategy.contains_key(sid.as_str()) {
+                continue;
+            }
+            let state = inner.strategy_state.entry(sid.to_string()).or_default();
+            if state.breach.is_none() {
+                let reason="Multiple outstanding executions. Review strategy fills and explicitly resume this strategy.".to_owned();
+                self.audit_breach(&rerr("strategy_halted", reason.clone()), Some(sid));
+                state.breach = Some(reason);
+            }
+            inner.bump_strategy_halt(sid.as_str());
+            inner.sync_strategy_gate(sid.as_str());
+        }
+        self.checkpoint_changed(inner);
+        self.publish_change();
+    }
+
     fn publish_reset(&self, inner: &mut GateInner, event_ms: u64) -> bool {
         let view = &mut inner.ledger;
         if event_ms < view.last_valuation_ms {
@@ -424,7 +457,7 @@ impl VeloRiskGuard {
         }
         view.observe_reset_day(event_ms / 1000 / SECS_PER_DAY);
         let Some(reset) = view.reset.as_mut().filter(|reset| reset.pending) else {
-            return false;
+            return !view.batches.is_empty();
         };
         reset.pending = false;
         let affected: HashSet<_> = reset.affected.keys().map(|&(sid, _)| sid).collect();

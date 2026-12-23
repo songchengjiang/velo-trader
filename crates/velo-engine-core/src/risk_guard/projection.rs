@@ -19,7 +19,7 @@ struct OwnerProof {
     change: Decimal,
 }
 impl OwnerProof {
-    fn verify(&mut self, cache: &Cache, p: &Position) -> bool {
+    fn verify(&mut self, cache: &Cache, p: &Position, cold: bool) -> bool {
         // External positions also need a quantity witness. A replay on a
         // different position can match the aggregate market delta exactly.
         let qty = p.signed_decimal_qty();
@@ -38,7 +38,10 @@ impl OwnerProof {
                     && p.events.get(*n - 1).is_some_and(|e| e.trade_id == *trade)
             })
             .map_or((0, true), |(_, n, _, ok)| (n, ok));
+        // Never chase an unbounded suffix inside a fill callback. Only a
+        // full ownership rebuild checks pre-existing open positions.
         let ok = valid
+            && (cold || p.events.len() - start <= 1)
             && p.events[start..].iter().all(|e| {
                 e.strategy_id == p.strategy_id
                     && e.account_id == p.account_id
@@ -47,7 +50,7 @@ impl OwnerProof {
                         order.account_id() == Some(p.account_id)
                             && order.strategy_id() == p.strategy_id
                             && order.instrument_id() == p.instrument_id
-                            && !order.init_event().reconciliation
+                            && local_order(&order)
                     })
             });
         self.prefix = Some((
@@ -61,7 +64,7 @@ impl OwnerProof {
 }
 
 pub fn verified_position_owner(cache: &Cache, p: &Position) -> bool {
-    OwnerProof::default().verify(cache, p)
+    OwnerProof::default().verify(cache, p, true)
 }
 
 /// The last observed UTC close, kept only for the running session.
@@ -87,18 +90,34 @@ pub(super) struct ResetBasis {
 
 type InferredIds = fn(&OrderAny) -> anyhow::Result<Vec<TradeId>>;
 
-struct ReplayLeg {
-    event: OrderFilled,
-    // A later cycle has its own opening mark, even under the same ID.
-    reopened_at: Option<Decimal>,
-    closes_market: bool,
+// Order::events and Order::trade_ids allocate vectors. Borrow the
+// native slice instead, including when checking the initial order.
+fn order_events(order: &OrderAny) -> &[OrderEventAny] {
+    use OrderAny::*;
+    let core: &nautilus_model::orders::OrderCore = match order {
+        Limit(o) => o,
+        LimitIfTouched(o) => o,
+        Market(o) => o,
+        MarketIfTouched(o) => o,
+        MarketToLimit(o) => o,
+        StopLimit(o) => o,
+        StopMarket(o) => o,
+        TrailingStopLimit(o) => o,
+        TrailingStopMarket(o) => o,
+    };
+    core.events()
+}
+fn local_order(order: &OrderAny) -> bool {
+    matches!(order_events(order).first(),Some(OrderEventAny::Initialized(e)) if !e.reconciliation)
 }
 
 #[derive(PartialEq)]
 enum ExecutionStatus {
     Seen,
     Valued,
-    Published(PositionId),
+    // Account covered, strategy still owes this single execution at
+    // the published mark. The notification still has to prove its source.
+    Published(Decimal),
 }
 
 // Only today's signed executions enter PnL. The old fills identify who
@@ -171,12 +190,21 @@ pub(super) struct ResetCandidate {
 
 // Valuation and attribution belong to the same image. Neither can be
 // applied ahead of the balance used to settle subsequent executions.
+// Only the native tail is needed. A verified batch retires all of
+// its callbacks together, including a flat position with no mark.
+type Coverage = (PositionId, usize, OrderFilled, Option<u64>);
+#[derive(Clone, Copy, Default)]
+struct NativeCursor {
+    len: usize,
+    reviewed: bool,
+}
 pub(super) struct PositionOwnership {
+    verified_ms: Option<u64>,
     owners: HashMap<InstrumentId, HashMap<PositionId, OwnerProof>>,
     known: HashMap<(StrategyId, InstrumentId), Decimal>,
     cached: bool,
     // Only a verified image can commit these native position prefixes.
-    covered: Vec<(ExecutionId, PositionId)>,
+    covered: Vec<Coverage>,
     // Settlement only. Never install a closed market in the live projection.
     settlement_marks: HashMap<InstrumentId, Decimal>,
 }
@@ -189,6 +217,45 @@ impl PositionOwnership {
         positions: &[(InstrumentId, Decimal, Decimal)],
         recovery_day: Option<u64>,
     ) {
+        // Only install advances the native cursor for a verified image.
+        for (pid, n, f, gap) in self.covered {
+            let v = &mut inner.ledger;
+            v.cursors.insert(
+                pid,
+                NativeCursor {
+                    len: n,
+                    reviewed: gap.is_some(),
+                },
+            );
+            let key = ExposureView::execution_id(&f);
+            if let Some(day) = gap {
+                v.queue_review(&f, day);
+                v.executions.insert(key, ExecutionStatus::Valued);
+            } else if !v.before_reset(f.ts_event.as_millis() / 1000 / SECS_PER_DAY)
+                && !v.executions.contains_key(&key)
+            {
+                let status = if inner
+                    .config
+                    .per_strategy
+                    .contains_key(f.strategy_id.as_str())
+                {
+                    let px = positions
+                        .iter()
+                        .find(|p| p.0 == f.instrument_id)
+                        .map(|p| p.2)
+                        .or_else(|| v.position_mark_px.get(&f.instrument_id).copied())
+                        .unwrap_or_else(|| f.last_px.as_decimal());
+                    ExecutionStatus::Published(px)
+                } else {
+                    ExecutionStatus::Valued
+                };
+                v.executions.insert(key, status);
+            }
+        }
+        if let Some(ms) = self.verified_ms {
+            inner.ledger.verified_ms = ms;
+            gate.finish_batch(inner, ms / 1000 / SECS_PER_DAY);
+        }
         if let Some(day) = recovery_day
             && (!inner.strategy_state.is_empty() || inner.ledger.has_unsettled_trades())
         {
@@ -197,10 +264,6 @@ impl PositionOwnership {
             gate.value_strategy_snapshot(inner, day, &marks, Some(&self.known));
         }
         let view = &mut inner.ledger;
-        for (execution, position) in self.covered {
-            view.executions
-                .insert(execution, ExecutionStatus::Published(position));
-        }
         view.clear_positions();
         view.owners = self.owners;
         for &(id, qty, px) in positions {
@@ -242,6 +305,8 @@ pub(super) struct ExposureView {
     // Retain native identities across resets and projection rebuilds. The
     // event can predate even the most recent amendable UTC close.
     executions: HashMap<ExecutionId, ExecutionStatus>,
+    cursors: HashMap<PositionId, NativeCursor>,
+    pub(super) batches: HashMap<(StrategyId, InstrumentId), u64>,
     pub(super) reset: Option<ResetBasis>,
     pub(super) reset_candidate: Option<ResetCandidate>,
     // Identify the loss actually being acknowledged, even after a rebound.
@@ -262,6 +327,9 @@ pub(super) struct ExposureView {
     pub(super) account_sample_ms: u64,
     // A portfolio valuation or full rebuild fences even net-flat markets.
     pub(super) portfolio_sample_ms: u64,
+    // Balance-only updates cannot prove whether a late opening was
+    // included. Only a verified quantity image accepts a new initial mark.
+    pub(super) verified_ms: u64,
     // Unlike a market tick, a later execution changes the cash/position basis.
     pub(super) last_fill_ms: u64,
     pub(super) market_fill_ms: HashMap<InstrumentId, u64>,
@@ -327,10 +395,9 @@ impl ExposureView {
             || (after > Decimal::ZERO) != (fill.order_side == OrderSide::Buy)
             || after.abs() != open.last_qty.as_decimal()
             || change.abs() != fill.last_qty.as_decimal()
-            || !cache.order(&fill.client_order_id).is_some_and(|order| {
-                !order.is_reduce_only()
-                    && matches!(order.last_event(), OrderEventAny::Filled(original) if original == fill)
-            })
+            || !cache
+                .order(&fill.client_order_id)
+                .is_some_and(|order| !order.is_reduce_only() && Self::order_confirms(&order, fill))
         {
             return false;
         }
@@ -365,7 +432,7 @@ impl ExposureView {
             && prev.is_zero()
             && !owned.contains_key(&sid)
             && cache.order(&fill.client_order_id).is_some_and(|o| {
-                !o.init_event().reconciliation
+                local_order(&o)
                     && o.account_id() == Some(fill.account_id)
                     && o.instrument_id() == id
                     && o.strategy_id() == sid
@@ -426,7 +493,7 @@ impl ExposureView {
     pub(super) fn local_execution(cache: &Cache, fill: &OrderFilled) -> bool {
         !fill.strategy_id.is_external()
             && cache.order(&fill.client_order_id).is_some_and(|order| {
-                !order.init_event().reconciliation
+                local_order(&order)
                     && order.account_id() == Some(fill.account_id)
                     && order.instrument_id() == fill.instrument_id
                     && order.strategy_id() == fill.strategy_id
@@ -443,187 +510,59 @@ impl ExposureView {
             && Self::local_execution(cache, fill)
     }
 
-    // Nautilus resets events on a NETTING reopen. The replay stream must
-    // prove both the earlier cycles and the complete current cycle.
-    fn native_history(
-        &self,
-        cache: &Cache,
-        p: &Position,
-        inferred_ids: Option<InferredIds>,
-        mut visit: impl FnMut(&OrderFilled, Decimal) -> bool,
-    ) -> bool {
+    // A notification may only explain one new native event. Do not
+    // reconstruct intervening executions, even if the net delta fits.
+    fn gap(&self, p: &Position) -> Option<u64> {
         use nautilus_model::position::PositionReplayEvent::Filled;
-        let mut ids = HashSet::new();
-        let mut qty = Decimal::ZERO;
-        let mut cycle = 0;
-        for (i, entry) in p.replay_events.iter().enumerate() {
-            let Filled(f) = entry else { return false };
-            let key = Self::execution_id(f);
-            if f.account_id != p.account_id
-                || f.strategy_id != p.strategy_id
-                || f.instrument_id != p.instrument_id
-                || f.position_id.is_some_and(|id| id != p.id)
-                || !ids.insert(key)
-                || matches!(self.executions.get(&key), Some(ExecutionStatus::Published(id)) if *id != p.id)
-                || !Self::local_execution(cache, f)
-                || (f.reconciliation
-                    && !self.executions.contains_key(&key)
-                    && !Self::reported(cache, f, inferred_ids))
-            {
-                return false;
-            }
-            if qty.is_zero() {
-                cycle = i;
-            }
-            qty += Self::signed_size(f);
-            if !visit(f, qty) {
-                return false;
-            }
+        let start = self.cursors.get(&p.id).map_or(0, |cursor| cursor.len);
+        // A position inherited without a local order keeps its unknown
+        // ownership. Its earlier external fills are not a new local batch.
+        if p.replay_events.len() <= start + 1
+            || (start == 0
+                && self.unattributed.contains(&p.instrument_id)
+                && self
+                    .owners
+                    .get(&p.instrument_id)
+                    .is_some_and(|proofs| proofs.contains_key(&p.id)))
+        {
+            return None;
         }
-        qty == p.signed_decimal_qty()
-            && !p.events.is_empty()
-            && p.replay_events.len() - cycle == p.events.len()
-            && p.replay_events[cycle..]
-                .iter()
-                .zip(&p.events)
-                .all(|(e, f)| matches!(e, Filled(g) if g == f))
+        match p.replay_events.get(start) {
+            Some(Filled(first)) => Some(first.ts_event.as_millis() / 1000 / SECS_PER_DAY),
+            _ => Some(u64::MAX),
+        }
     }
 
-    fn stage_prefix(
-        &self,
-        cache: &Cache,
-        p: &Position,
-        covered: &mut Vec<(ExecutionId, PositionId)>,
-    ) {
-        if p.events.last().is_none_or(|last| self.valued(last)) {
+    fn queue_review(&mut self, f: &OrderFilled, day: u64) {
+        if self.batches.is_empty() {
+            self.reset_candidate = None;
+        }
+        let since = self
+            .batches
+            .entry((f.strategy_id, f.instrument_id))
+            .or_insert(day);
+        if day != *since
+            || f.ts_event.as_millis() / 1000 / SECS_PER_DAY != day
+            || self.day_utc_index.is_some_and(|d| d != day)
+        {
+            *since = u64::MAX;
+        }
+    }
+
+    fn stage_prefix(&self, cache: &Cache, p: &Position, covered: &mut Vec<Coverage>) {
+        let n = p.replay_events.len();
+        if self
+            .cursors
+            .get(&p.id)
+            .is_some_and(|cursor| cursor.len == n)
+        {
             return;
         }
-        let start = covered.len();
-        if !self.native_history(cache, p, None, |event, _| {
-            let key = Self::execution_id(event);
-            // An unseen old leg must still enter manual review on delivery.
-            if self.before_reset(event.ts_event.as_millis() / 1000 / SECS_PER_DAY)
-                && !self.executions.contains_key(&key)
-            {
-                return false;
-            }
-            if !self.valued(event) {
-                covered.push((key, p.id));
-            }
-            true
-        }) {
-            covered.truncate(start);
-        }
-    }
-
-    // A closed round trip can change fees and PnL without changing size.
-    // Only book the unvalued suffix of a fully corroborated position.
-    fn execution_batch(
-        &self,
-        cache: &Cache,
-        fill: &OrderFilled,
-        owned: &HashMap<StrategyId, Decimal>,
-        change: Decimal,
-        inferred_ids: Option<InferredIds>,
-    ) -> Option<Vec<ReplayLeg>> {
-        let sid = fill.strategy_id;
-        let id = fill.instrument_id;
-        let today = self.day_utc_index?;
-        let prior = self
-            .strategy_pos_qty
-            .get(&(sid, id))
-            .copied()
-            .unwrap_or_default();
-        let p = fill
-            .position_id
-            .as_ref()
-            .and_then(|id| cache.position(id))
-            .or_else(|| cache.position_for_order_ref(&fill.client_order_id))?;
-        let qty = prior + change;
-        if self.unattributed.contains(&id)
-            || self
-                .reset
-                .as_ref()
-                .is_some_and(|r| r.affected.contains_key(&(sid, id)))
-            || owned.get(&sid).copied().unwrap_or_default() != qty
-            || p.account_id != fill.account_id
-            || p.instrument_id != id
-            || p.strategy_id != sid
-            || p.signed_decimal_qty() != qty
-            || p.replay_events.len() < 2
+        if let Some(f) = p.events.last()
+            && Self::local_execution(cache, f)
         {
-            return None;
+            covered.push((p.id, n, f.clone(), self.gap(p)));
         }
-        let alone = self
-            .owners
-            .get(&id)
-            .is_none_or(|owners| owners.keys().all(|key| *key == p.id));
-        let mut posted = Decimal::ZERO;
-        let mut pending = Vec::new();
-        let mut matched = false;
-        let mut flat = false;
-        let mut reopened_at = None;
-        let verified = self.native_history(cache, &p, inferred_ids, |event, qty| {
-            matched |= event == fill;
-            if self.valued(event) {
-                if !pending.is_empty() {
-                    return false;
-                }
-                posted = qty;
-                return true;
-            }
-            let day = event.ts_event.as_millis() / 1000 / SECS_PER_DAY;
-            if self.before_reset(day)
-                || day > today + 1
-                || (day < today
-                    && (day + 1 != today || self.prior_close.as_ref().is_none_or(|c| c.day != day)))
-            {
-                return false;
-            }
-            if flat {
-                reopened_at = Some(event.last_px.as_decimal());
-            }
-            flat = alone && qty.is_zero();
-            pending.push(ReplayLeg {
-                event: event.clone(),
-                reopened_at,
-                closes_market: flat,
-            });
-            true
-        });
-        if !verified
-            || !matched
-            || posted != prior
-            || pending.is_empty()
-            || (pending.len() == 1 && !self.valued(fill))
-        {
-            return None;
-        }
-        Some(pending)
-    }
-
-    // Cache can already contain the whole batch (including a flat round
-    // trip). A zero position delta alone neither proves nor refutes a fill.
-    fn confirms_native_trade(cache: &Cache, fill: &OrderFilled) -> bool {
-        let Some(position) = fill
-            .position_id
-            .as_ref()
-            .and_then(|id| cache.position(id))
-            .or_else(|| cache.position_for_order_ref(&fill.client_order_id))
-        else {
-            return false;
-        };
-        position.events.iter().rev().any(|event| {
-            event.account_id == fill.account_id
-                && event.instrument_id == fill.instrument_id
-                && event.strategy_id == fill.strategy_id
-                && event.trade_id == fill.trade_id
-                && event.client_order_id == fill.client_order_id
-                && event.ts_event == fill.ts_event
-                && event.order_side == fill.order_side
-                && event.last_px == fill.last_px
-                && (event.last_qty == fill.last_qty || event.causation_id == Some(fill.event_id))
-        })
     }
 
     pub(super) fn before_reset(&self, day: u64) -> bool {
@@ -636,12 +575,7 @@ impl ExposureView {
     // original order still identifies the execution, but cannot by itself
     // prove that this one fill explains the entire position change.
     fn order_confirms(order: &OrderAny, fill: &OrderFilled) -> bool {
-        order.trade_ids().contains(&&fill.trade_id)
-            && order
-                .events()
-                .into_iter()
-                .rev()
-                .any(|event| matches!(event, OrderEventAny::Filled(e) if e == fill))
+        matches!(order_events(order).last(),Some(OrderEventAny::Filled(e)) if e==fill)
     }
 
     fn execution_id(fill: &OrderFilled) -> ExecutionId {
@@ -653,14 +587,20 @@ impl ExposureView {
         )
     }
 
-    fn reported(cache: &Cache, fill: &OrderFilled, inferred_ids: Option<InferredIds>) -> bool {
-        fill.reconciliation
-            && inferred_ids.is_some_and(|query| {
-                cache.order(&fill.client_order_id).is_some_and(|o| {
-                    Self::order_confirms(&o, fill)
-                        && query(&o).is_ok_and(|ids| !ids.contains(&fill.trade_id))
-                })
-            })
+    fn inferred(
+        cache: &Cache,
+        fill: &OrderFilled,
+        inferred_ids: Option<InferredIds>,
+    ) -> Option<bool> {
+        if !fill.reconciliation {
+            return None;
+        }
+        let query = inferred_ids?;
+        let order = cache.order(&fill.client_order_id)?;
+        if !Self::order_confirms(&order, fill) {
+            return None;
+        }
+        Some(query(&order).ok()?.contains(&fill.trade_id))
     }
 
     fn valued(&self, fill: &OrderFilled) -> bool {
@@ -680,7 +620,21 @@ impl ExposureView {
         let confirmed = if fill.reconciliation {
             reported
         } else {
-            Self::confirms_native_trade(cache, fill)
+            fill.position_id
+                .as_ref()
+                .and_then(|pid| cache.position(pid))
+                .or_else(|| cache.position_for_order_ref(&fill.client_order_id))
+                .is_some_and(|p| {
+                    p.events.last().is_some_and(|e| {
+                        Self::execution_id(e) == Self::execution_id(fill)
+                            && e.strategy_id == fill.strategy_id
+                            && e.ts_event == fill.ts_event
+                            && e.order_side == fill.order_side
+                            && e.last_px == fill.last_px
+                            && (e.last_qty == fill.last_qty
+                                || e.causation_id == Some(fill.event_id))
+                    })
+                })
                 || cache
                     .order(&fill.client_order_id)
                     .is_some_and(|o| Self::order_confirms(&o, fill))
@@ -708,18 +662,12 @@ impl ExposureView {
         }
     }
 
-    pub(super) fn in_position_history(cache: &Cache, fill: &OrderFilled) -> bool {
-        use nautilus_model::position::PositionReplayEvent::Filled;
+    pub(super) fn matches_position(cache: &Cache, fill: &OrderFilled) -> bool {
         fill.position_id
             .as_ref()
             .and_then(|id| cache.position(id))
             .or_else(|| cache.position_for_order_ref(&fill.client_order_id))
-            .is_some_and(|p| {
-                p.replay_events
-                    .iter()
-                    .rev()
-                    .any(|e| matches!(e, Filled(f) if f == fill))
-            })
+            .is_some_and(|p| p.events.last() == Some(fill))
     }
 
     fn begin_review(&mut self, cache: &Cache, fill: &OrderFilled) -> bool {
@@ -736,7 +684,7 @@ impl ExposureView {
             quantity: Decimal::ZERO,
             proceeds: Decimal::ZERO,
         });
-        Self::local_execution(cache, fill) && Self::in_position_history(cache, fill)
+        Self::local_execution(cache, fill) && Self::matches_position(cache, fill)
     }
 }
 
@@ -749,65 +697,6 @@ impl VeloRiskGuard {
         }
         inner.awaiting_equity = true;
         self.require_fill_verification(inner);
-    }
-
-    // A current callback can follow an unreported old trade, even across
-    // NETTING cycles. A seen but unvalued event is not a settlement frontier.
-    fn review_predecessors(
-        &self,
-        inner: &mut GateInner,
-        cache: &Cache,
-        fill: &OrderFilled,
-        inferred_ids: Option<InferredIds>,
-    ) {
-        use nautilus_model::position::PositionReplayEvent::Filled;
-        let Some(p) = fill
-            .position_id
-            .as_ref()
-            .and_then(|id| cache.position(id))
-            .or_else(|| cache.position_for_order_ref(&fill.client_order_id))
-        else {
-            return;
-        };
-        let Some(index) = p
-            .replay_events
-            .iter()
-            .rposition(|e| matches!(e,Filled(f) if f==fill))
-        else {
-            return;
-        };
-        for event in p.replay_events[..index].iter().rev() {
-            let Filled(f) = event else { break };
-            if f.strategy_id != fill.strategy_id
-                || f.instrument_id != fill.instrument_id
-                || f.account_id != fill.account_id
-                || inner.ledger.valued(f)
-            {
-                break;
-            }
-            if inner
-                .ledger
-                .executions
-                .contains_key(&ExposureView::execution_id(f))
-            {
-                continue;
-            }
-            if !ExposureView::local_execution(cache, f)
-                || (f.reconciliation && !ExposureView::reported(cache, f, inferred_ids))
-            {
-                if self.unverified_strategy_pnl(inner, fill.strategy_id) {
-                    self.checkpoint_changed(inner);
-                }
-                break;
-            }
-            if inner
-                .ledger
-                .before_reset(f.ts_event.as_millis() / 1000 / SECS_PER_DAY)
-                && inner.ledger.observe_execution(cache, f, f.reconciliation)
-            {
-                self.review_late_trade(inner, cache, f);
-            }
-        }
     }
 }
 
@@ -1085,6 +974,8 @@ impl ExposureView {
         *self = Self {
             reserve: std::mem::take(&mut self.reserve),
             executions: std::mem::take(&mut self.executions),
+            cursors: std::mem::take(&mut self.cursors),
+            batches: std::mem::take(&mut self.batches),
             reset: self.reset.take(),
             older_losses: std::mem::take(&mut self.older_losses),
             prior_close: self.prior_close.take(),
@@ -1093,6 +984,7 @@ impl ExposureView {
             outstanding_losses: std::mem::take(&mut self.outstanding_losses),
             account_sample_ms: self.account_sample_ms,
             portfolio_sample_ms: self.account_sample_ms,
+            verified_ms: self.verified_ms,
             day_start_equity: self.day_start_equity,
             day_utc_index: self.day_utc_index,
             peak_equity: self.peak_equity,

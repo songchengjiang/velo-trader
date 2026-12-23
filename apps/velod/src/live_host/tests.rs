@@ -1440,6 +1440,31 @@ mod account_burst {
     }
 
     #[test]
+    fn a_connected_fee_at_the_strategy_limit_is_not_cleared_by_a_duplicate() {
+        run_position_cases(true, |ctx, _, reported, repeat| {
+            let risk = ctx.risk_gate();
+            let ts = get_atomic_clock_realtime().get_time_ns();
+            let event = pending_trade(ctx, ts, 10, OrderSide::Buy, 50_000., false);
+            risk.configure(
+                RiskLimitUpdate {
+                    strategy: Some("BUYER-1".into()),
+                    max_daily_loss: Some(10.into()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+            post_execution(ctx, &event, reported, if repeat { 2 } else { 1 });
+            risk.on_mark(order(false).instrument_id, 50_000.into(), ts.as_u64() + 1);
+            let st = risk.status();
+            let buyer = &st.per_strategy["BUYER-1"];
+            assert!(!st.recovering && !st.paused && buyer.paused);
+            assert_eq!(buyer.daily_pnl, -Decimal::TEN);
+            assert!(risk.set_strategy_paused("BUYER-1", false).is_err());
+        });
+    }
+
+    #[test]
     fn a_reopened_native_position_preserves_the_closed_cycles_realized_result() {
         run_position_cases(true, |ctx, _, reported, repeat| {
             let risk = ctx.risk_gate();

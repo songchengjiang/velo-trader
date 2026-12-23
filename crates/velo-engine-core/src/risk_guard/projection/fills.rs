@@ -48,26 +48,100 @@ impl VeloRiskGuard {
     ) -> bool {
         let id = fill.instrument_id;
         let cid = &fill.client_order_id;
+        // The host's native inference query can inspect the order history.
+        // Run it outside the guard. The callback holds an immutable Cache.
+        let inferred = ExposureView::inferred(cache, fill, inferred_ids);
+        let reported = inferred == Some(false);
+        let local = ExposureView::local_execution(cache, fill);
+        let local_report = reported && local;
+        let triggered = cache
+            .order(cid)
+            .and_then(|order| OpenOrderSnapshot::triggered_limit(&order));
         let mut inner = self.inner.lock().unwrap();
-        let reported = ExposureView::reported(cache, fill, inferred_ids);
-        // Record each proven identity before any early return. Several
-        // executions may already be in Cache at the first notification.
         let first = inner.ledger.observe_execution(cache, fill, reported);
         let day = fill.ts_event.as_millis() / 1000 / SECS_PER_DAY;
+        let sid = fill.strategy_id;
+        let key = ExposureView::execution_id(fill);
+        let proven = local && (!fill.reconciliation || reported);
         let late = first && inner.ledger.before_reset(day);
-        let local_report = reported && ExposureView::local_execution(cache, fill);
         if late {
             self.review_late_trade(&mut inner, cache, fill);
-        } else if first
-            && (live || inner.recovering())
-            && inner
-                .ledger
-                .reset
-                .as_ref()
-                .is_some_and(|r| r.reset_day == day)
-            && ExposureView::local_execution(cache, fill)
+        }
+        if fill.reconciliation
+            && !reported
+            && (inner.ledger.batches.contains_key(&(sid, id))
+                || matches!(
+                    inner.ledger.executions.get(&key),
+                    Some(ExecutionStatus::Published(_))
+                ))
         {
-            self.review_predecessors(&mut inner, cache, fill, inferred_ids);
+            if self.unverified_strategy_pnl(&mut inner, sid) {
+                self.checkpoint_changed(&mut inner);
+            }
+            return self.require_fill_verification(&mut inner);
+        }
+        if proven
+            && let Some(p) = fill
+                .position_id
+                .as_ref()
+                .and_then(|pid| cache.position(pid))
+                .or_else(|| cache.position_for_order_ref(cid))
+            && p.account_id == fill.account_id
+            && p.instrument_id == id
+            && p.strategy_id == sid
+        {
+            let verifying = inner.reconcile_blocking;
+            let view = &mut inner.ledger;
+            if let Some(start) = view.gap(&p)
+                && !p
+                    .events
+                    .last()
+                    .is_some_and(|e| e.causation_id == Some(fill.event_id))
+            {
+                if first {
+                    view.queue_review(fill, start);
+                }
+                if let Some(last) = p.events.last() {
+                    view.queue_review(last, start);
+                }
+                inner.awaiting_equity = true;
+                return self.require_fill_verification(&mut inner);
+            }
+            if let Some(ExecutionStatus::Published(px)) = view.executions.get(&key) {
+                let px = *px;
+                view.mark_valued(fill);
+                if let Some(v) = view.value_fill(
+                    cache,
+                    fill,
+                    ExposureView::signed_size(fill),
+                    px,
+                    fill.last_px.as_decimal(),
+                ) {
+                    self.strategy_fill(&mut inner, fill, v, reported);
+                }
+                return inner.strategy_paused(sid.as_str());
+            }
+            if let Some(cursor) = view.cursors.get(&p.id) {
+                let n = p.replay_events.len();
+                if cursor.reviewed
+                    && n == cursor.len
+                    && p.trade_ids.contains(&fill.trade_id)
+                    && !late
+                {
+                    view.mark_valued(fill);
+                    return false;
+                }
+                // During verification a duplicate can precede the one
+                // outstanding callback. It must not consume that delta.
+                if verifying
+                    && !first
+                    && view.valued(fill)
+                    && view.day_utc_index == Some(day)
+                    && cursor.len + 1 == n
+                {
+                    return false;
+                }
+            }
         }
         let verify_fill = live && !inner.recovering() && (!fill.reconciliation || local_report);
         let check_recovery =
@@ -123,7 +197,7 @@ impl VeloRiskGuard {
             let qty = p.signed_decimal_qty();
             net += qty;
             let mut owner = proof.remove(&p.id).unwrap_or_default();
-            if owner.verify(cache, &p) {
+            if owner.verify(cache, &p, false) {
                 *owned.entry(p.strategy_id).or_insert(Decimal::ZERO) += qty;
             }
             current.insert(p.id, owner);
@@ -133,26 +207,7 @@ impl VeloRiskGuard {
         }
         let previous_net = view.net_position_qty.get(&id).copied().unwrap_or_default();
         let change = net - previous_net;
-        let batch = if (verify_fill || check_recovery)
-            && (!fill.reconciliation || local_report)
-            && matches!(
-                cache.instrument(&id),
-                Some(InstrumentAny::CryptoPerpetual(_))
-            ) {
-            view.execution_batch(cache, fill, &owned, change, inferred_ids)
-        } else {
-            None
-        };
-        // Even on a replay, only the unvalued suffix may be booked.
-        // Without a matching prefix keep the ownership check below.
-        let automatic = verify_fill && batch.is_some();
-        if automatic {
-            self.require_fill_verification(&mut inner);
-        }
-        let check_recovery = check_recovery || automatic;
-        let view = &mut inner.ledger;
         if verify_fill
-            && !automatic
             && (change.abs() != fill.last_qty.as_decimal()
                 || (change > Decimal::ZERO) != (fill.order_side == OrderSide::Buy))
         {
@@ -169,13 +224,8 @@ impl VeloRiskGuard {
                         p.account_id == fill.account_id
                             && p.instrument_id == id
                             && (p.trade_ids.contains(&fill.trade_id)
-                                || (view.valued(fill)
-                                    && ExposureView::in_position_history(cache, fill))
-                                || (!first
-                                    && view.before_reset(day)
-                                    && cache
-                                        .order(cid)
-                                        .is_some_and(|o| ExposureView::order_confirms(&o, fill))))
+                                || view.valued(fill)
+                                || (!first && view.before_reset(day) && local))
                     });
             if !already_applied {
                 inner.reconcile_blocking = true;
@@ -185,7 +235,7 @@ impl VeloRiskGuard {
                 return true;
             }
         }
-        let incremental = verify_fill && (automatic || !change.is_zero());
+        let incremental = verify_fill && !change.is_zero();
         let check_execution = (verify_fill || check_recovery)
             && (!fill.reconciliation || local_report)
             && !change.is_zero()
@@ -203,11 +253,10 @@ impl VeloRiskGuard {
                 cache.instrument(&id),
                 Some(InstrumentAny::CryptoPerpetual(_))
             );
-        if batch.is_none()
-            && (missing_turnover
-                || (check_execution
-                    && (view.valued(fill)
-                        || !view.confirms_execution(cache, fill, change, &owned, &proof))))
+        if missing_turnover
+            || (check_execution
+                && (view.valued(fill)
+                    || !view.confirms_execution(cache, fill, change, &owned, &proof)))
         {
             if missing_turnover {
                 unverified.push(fill.strategy_id);
@@ -241,15 +290,11 @@ impl VeloRiskGuard {
         }
         // A new-day execution can remove the last holder before the
         // valuation step advances the day. Capture the old price first.
-        if batch.is_none() && check_execution && view.day_utc_index.is_some_and(|d| day > d) {
+        if check_execution && view.day_utc_index.is_some_and(|d| day > d) {
             view.remember_close_before(day);
         }
         let mut next_day_top = None;
         let mut opening_price = fill.last_px.as_decimal();
-        // The callback need not be the first execution of a proven batch.
-        if let Some(events) = &batch {
-            opening_price = events[0].event.last_px.as_decimal();
-        }
         let value_execution = (!fill.reconciliation || (local_report && first))
             && (!check_execution || first || (view.reset.is_none() && !view.valued(fill)));
         let px = view.position_mark_px.get(&id).copied();
@@ -257,6 +302,7 @@ impl VeloRiskGuard {
         if incremental
             && let Some(q) = quote
             && q.instrument_id == id
+            && q.ts_event.as_millis() >= view.verified_ms
             && q.bid_price.raw() > 0
             && q.ask_price >= q.bid_price
             && view
@@ -276,11 +322,7 @@ impl VeloRiskGuard {
                 opening_price = mid;
             }
         }
-        let initial_mark = px.unwrap_or(opening_price);
-        let px = batch
-            .as_ref()
-            .and_then(|legs| legs.last()?.reopened_at)
-            .unwrap_or(initial_mark);
+        let px = px.unwrap_or(opening_price);
         view.update_position_qty(id, net, px);
         if let Some(old) = view.holders.remove(&id) {
             for sid in old {
@@ -290,7 +332,6 @@ impl VeloRiskGuard {
                     let old_qty = view.strategy_pos_qty[&(sid, id)];
                     let new_qty = owned.get(&sid).copied().unwrap_or_default();
                     if new_qty != old_qty
-                        && batch.is_none()
                         && !((!fill.reconciliation || reported)
                             && view.pending_owner(cache, sid, fill))
                         && ((fill.reconciliation && !local_report)
@@ -299,7 +340,7 @@ impl VeloRiskGuard {
                             || change.abs() != fill.last_qty.as_decimal()
                             || (change > Decimal::ZERO) != (fill.order_side == OrderSide::Buy)
                             || cache.order(cid).is_none_or(|o| {
-                                o.init_event().reconciliation
+                                !local_order(&o)
                                     || o.strategy_id() != sid
                                     || o.instrument_id() != id
                                     || o.account_id() != Some(fill.account_id)
@@ -335,53 +376,52 @@ impl VeloRiskGuard {
         if unpriced {
             inner.ledger.position_mark_px.remove(&id);
         }
-        let mut batch_halt = automatic;
-        if let Some(events) = &batch {
-            for leg in events {
-                let event = &leg.event;
-                inner
-                    .ledger
-                    .observe_execution(cache, event, event.reconciliation);
-                if !inner.ledger.valued(event)
-                    && let Some(step) = inner.ledger.value_fill(
-                        cache,
-                        event,
-                        ExposureView::signed_size(event),
-                        leg.reopened_at.unwrap_or(initial_mark),
-                        leg.reopened_at.unwrap_or(opening_price),
-                    )
-                {
-                    inner.ledger.mark_valued(event);
-                    batch_halt |=
-                        self.revalue_recovery_fill(&mut inner, event.ts_event.as_millis(), step);
-                    self.strategy_fill(&mut inner, event, step, event.reconciliation);
-                    if leg.closes_market {
-                        inner.ledger.retire_close(event);
-                    }
-                }
-            }
-        }
-        let value = if batch.is_none() && perpetual && value_execution {
+        let value = if perpetual && value_execution {
             inner
                 .ledger
                 .value_fill(cache, fill, change, px, opening_price)
         } else {
             None
         };
+        // A single native inference advances the position sequence only.
+        // It is not a reported trade and cannot settle strategy P&L.
+        if (first || (local && inferred == Some(true)))
+            && let Some(p) = fill
+                .position_id
+                .as_ref()
+                .and_then(|pid| cache.position(pid))
+                .or_else(|| cache.position_for_order_ref(cid))
+            && (first
+                || p.replay_events.len()
+                    == inner.ledger.cursors.get(&p.id).map_or(1, |c| c.len + 1))
+            && p.events
+                .last()
+                .is_some_and(|e| ExposureView::execution_id(e) == key)
+        {
+            inner.ledger.cursors.insert(
+                p.id,
+                NativeCursor {
+                    len: p.replay_events.len(),
+                    reviewed: false,
+                },
+            );
+        }
         if value.is_some() {
             inner.ledger.mark_valued(fill);
             if !inner.ledger.owners.contains_key(&id) {
                 inner.ledger.retire_close(fill);
             }
         }
-        let mut halted = if late || batch_halt {
+        let mut recheck = false;
+        let mut halted = if late {
             true
         } else if check_recovery && check_execution {
             value.is_some_and(|v| {
                 self.revalue_recovery_fill(&mut inner, fill.ts_event.as_millis(), v)
             })
         } else {
-            live && value.is_some_and(|v| self.revalue_live_fill(&mut inner, fill, change, v))
+            live && value
+                .is_some_and(|v| self.revalue_live_fill(&mut inner, fill, change, v, &mut recheck))
         };
         let order = cache.order(cid).filter(|order| {
             order.account_id() == Some(fill.account_id) && order.instrument_id() == id
@@ -392,14 +432,20 @@ impl VeloRiskGuard {
                 && let Some(value) = value
                 && (!value.closing_pnl.is_zero() || !inner.strategy_state.is_empty())
                 && order.strategy_id() == fill.strategy_id
-                && !order.init_event().reconciliation
+                && local_order(order)
             {
                 self.strategy_fill(&mut inner, fill, value, reported && first);
             }
         }
         // Account exposure also changes for fills without a local order.
-        if perpetual && let Some((mid, ts)) = next_day_top {
+        if perpetual
+            && (!recheck || inner.ledger.verified_ms == inner.ledger.account_sample_ms)
+            && let Some((mid, ts)) = next_day_top
+        {
             halted |= self.apply_price(&mut inner, id, mid, ts, false);
+        }
+        if recheck {
+            halted |= self.require_fill_verification(&mut inner);
         }
         let Some(order) = order else {
             return halted;
@@ -421,7 +467,7 @@ impl VeloRiskGuard {
         // Only promote an existing hold. A late fill must not recreate a
         // released reservation. The cache supplies the authoritative leaves.
         if inner.ledger.reserve.open_order_notional.contains_key(cid)
-            && let Some(snapshot) = OpenOrderSnapshot::triggered_limit(&order)
+            && let Some(snapshot) = triggered
         {
             self.promote_triggered(&mut inner, snapshot);
         }

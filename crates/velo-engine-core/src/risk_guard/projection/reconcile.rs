@@ -237,7 +237,7 @@ impl VeloRiskGuard {
             }
             for p in cache.positions_open_refs(venue, None, None, account, None) {
                 let mut owner = OwnerProof::default();
-                if owner.verify(cache, &p) {
+                if owner.verify(cache, &p, true) {
                     if sample.is_some() {
                         inner.ledger.stage_prefix(cache, &p, &mut covered);
                     }
@@ -308,6 +308,7 @@ impl VeloRiskGuard {
             owners,
             known,
             covered,
+            verified_ms: sample.map(|(ms, _)| ms),
             cached: cache.is_some(),
             settlement_marks: inner
                 .ledger

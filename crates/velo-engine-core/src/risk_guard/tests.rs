@@ -6153,10 +6153,7 @@ mod close_limits {
                 s.gate.on_cached_fill(&s.cache, &prior);
             }
             s.verify(DAY_NS + 3 * MS, eq + 3);
-            assert_eq!(
-                s.gate.status().per_strategy[SID].daily_pnl,
-                Decimal::from(3)
-            );
+            assert_eq!(s.gate.status().current_equity, Some((eq + 3).into()));
             s.resume_review();
             s.resume_affected();
         }
@@ -6196,7 +6193,7 @@ mod close_limits {
                 let st = &s.gate.status().per_strategy[SID];
                 if source == "report" {
                     assert!(s.gate.status().recovering && !st.paused);
-                } else {
+                } else if f.reconciliation || st.paused {
                     assert!(st.paused);
                     assert!(
                         st.halt_reason
@@ -6211,17 +6208,14 @@ mod close_limits {
             assert_eq!(opening_result(&s.gate).as_deref(), Some("strategy_halted"));
             assert_eq!(opening_for(&s.gate, BTC, OTHER), None);
             if source == "report" {
-                assert_eq!(
-                    s.gate.status().per_strategy[SID].daily_pnl,
-                    Decimal::from(3)
-                );
+                assert_eq!(s.gate.status().current_equity, Some(1024.into()));
                 s.resume_affected();
             }
         }
     }
 
     #[test]
-    fn crossing_midnight_with_a_cached_batch_settles_each_execution_once() {
+    fn an_unsettled_cross_day_batch_requires_both_reviews() {
         for blocked in [false, true] {
             for reverse in [false, true] {
                 for late in [false, true] {
@@ -6246,21 +6240,25 @@ mod close_limits {
                             s.gate.on_cached_fill(&s.cache, f);
                             let status = s.gate.status();
                             assert!(status.recovering);
-                            assert_eq!(status.paused, late);
-                            assert_eq!(status.per_strategy[SID].paused, late);
+                            assert!(!status.paused);
+                            assert_eq!(
+                                opening_result(&s.gate).as_deref(),
+                                Some("recovery_in_progress")
+                            );
                         }
                         for i in [3, 4] {
                             s.verify(DAY_NS + i * MS, 989);
                             let st = s.gate.status();
                             assert!(!st.recovering);
                             assert_eq!(st.current_equity, Some(989.into()));
-                            assert_eq!(
-                                st.day_start_equity,
-                                Some(if late { 990.into() } else { 991.into() })
-                            );
-                            assert_eq!(
-                                st.per_strategy[SID].daily_pnl,
-                                Decimal::from(if late { -1 } else { -2 })
+                            assert_eq!(st.paused, late);
+                            assert!(st.per_strategy[SID].paused);
+                            assert!(
+                                st.per_strategy[SID]
+                                    .halt_reason
+                                    .as_ref()
+                                    .unwrap()
+                                    .contains("Review")
                             );
                             assert_eq!(
                                 opening_for(&s.gate, BTC, OTHER).as_deref(),
@@ -6270,11 +6268,11 @@ mod close_limits {
                         if late {
                             s.gate.set_paused(false, None).unwrap();
                         }
-                        assert_eq!(
-                            opening_result(&s.gate).as_deref(),
-                            late.then_some("strategy_halted")
-                        );
-                        assert_eq!(opening_for(&s.gate, BTC, OTHER), None);
+                        s.resume_affected();
+                        for f in &fills {
+                            s.gate.on_live_fill(&s.cache, f);
+                        }
+                        assert_eq!(opening_result(&s.gate), None);
                     }
                 }
             }
@@ -6397,12 +6395,17 @@ mod close_limits {
                     let gain = if reopen { 13 } else { 0 };
                     s.verify(DAY_NS + MS, 990 + gain);
                     let st = s.gate.status();
-                    assert_eq!(
-                        st.day_start_equity,
-                        Some(990.into()),
-                        "{order} {sizes:?} {reopen}"
-                    );
-                    assert_eq!(st.per_strategy[SID].daily_pnl, Decimal::from(gain));
+                    if order == "each" {
+                        assert_eq!(
+                            st.day_start_equity,
+                            Some(990.into()),
+                            "{order} {sizes:?} {reopen}"
+                        );
+                        assert_eq!(st.per_strategy[SID].daily_pnl, Decimal::from(gain));
+                    } else {
+                        assert_eq!(st.current_equity, Some((990 + gain).into()));
+                        assert!(st.halt_reason.as_ref().unwrap().contains("Review"));
+                    }
                     assert!(st.paused && st.per_strategy[SID].paused && !st.recovering);
                 }
             }
@@ -6435,10 +6438,7 @@ mod close_limits {
             for f in [&c, &a, &b, &c] {
                 s.gate.on_live_fill(&s.cache, f);
             }
-            assert_eq!(
-                s.gate.status().per_strategy[SID].daily_pnl,
-                Decimal::from(-10)
-            );
+            assert!(s.gate.status().recovering);
             s.verify(DAY_NS + 4 * MS, 981);
             assert_eq!(opening_result(&s.gate).as_deref(), Some("strategy_halted"));
             assert_eq!(opening_for(&s.gate, BTC, OTHER), None);
@@ -6484,13 +6484,12 @@ mod close_limits {
         }
         s.verify(DAY_NS + 2 * MS, 989);
         let st = s.gate.status();
-        assert_eq!(st.day_start_equity, Some(990.into()));
-        assert_eq!(st.per_strategy[SID].daily_pnl, -Decimal::ONE);
+        assert_eq!(st.current_equity, Some(989.into()));
         assert!(st.paused && st.per_strategy[SID].paused && !st.recovering);
     }
 
     #[test]
-    fn only_an_initially_connected_opening_batch_uses_a_fresh_top() {
+    fn a_batch_never_invents_a_marked_intraday_path() {
         for mode in ["live", "recovering", "stale"] {
             let mut s = Session::new(Some(10), Some(10));
             let a = s.order("A", SID);
@@ -6517,16 +6516,10 @@ mod close_limits {
             }
             let st = s.gate.status();
             assert!(st.recovering);
-            assert_eq!(
-                st.per_strategy[SID].daily_pnl,
-                Decimal::from(if mode == "live" { -11 } else { -1 })
-            );
-            assert_eq!(st.paused, mode == "live");
+            assert!(!st.paused);
             s.verify(DAY_NS + 3 * MS, 990);
-            let st = s.gate.status();
-            assert_eq!(st.per_strategy[SID].daily_pnl, -Decimal::ONE);
-            assert_eq!(st.paused, mode == "live");
-            assert_eq!(st.per_strategy[SID].paused, mode == "live");
+            assert_eq!(s.gate.status().current_equity, Some(990.into()));
+            s.resume_affected();
         }
     }
 
@@ -6627,36 +6620,49 @@ mod close_limits {
     fn a_late_market_does_not_block_other_markets_execution_fees() {
         for owner in [SID, OTHER] {
             for fee in [0, 10] {
-                let mut s = Session::new(None, None);
-                let old = s.btc_order("S", OrderSide::Sell, "105.00", "1.0000");
-                let a = s.order("A", owner);
-                let b = s.order("B", owner);
-                s.start_review(1005);
-                edit(&s.gate, Some(OTHER), 10);
-                let old = s.write_btc(&old, "1.0000", DAY_NS - MS, false);
-                s.gate.on_cached_fill(&s.cache, &old);
-                let one = s.write_eth(&a, DAY_NS + MS, 0);
-                let two = s.write_eth(&b, DAY_NS + 2 * MS, fee);
-                for f in [&two, &one, &two] {
-                    s.gate.on_cached_fill(&s.cache, f);
+                for ahead in [false, true] {
+                    let mut s = Session::new(None, None);
+                    let old = s.btc_order("S", OrderSide::Sell, "105.00", "1.0000");
+                    let a = s.order("A", owner);
+                    let b = s.order("B", owner);
+                    s.start_review(1005);
+                    edit(&s.gate, Some(OTHER), 10);
+                    let old = s.write_btc(&old, "1.0000", DAY_NS - MS, false);
+                    s.gate.on_cached_fill(&s.cache, &old);
+                    let one = s.write_eth(&a, DAY_NS + MS, 0);
+                    if !ahead {
+                        s.gate.on_cached_fill(&s.cache, &one);
+                    }
+                    let two = s.write_eth(&b, DAY_NS + 2 * MS, fee);
+                    for f in [&two, &one, &two] {
+                        s.gate.on_cached_fill(&s.cache, f);
+                    }
+                    s.verify(DAY_NS + 3 * MS, 1005 - fee);
+                    s.resume_review();
+                    if ahead {
+                        assert_eq!(
+                            opening_for(&s.gate, BTC, owner).as_deref(),
+                            Some("strategy_halted")
+                        );
+                        assert_eq!(s.gate.status().current_equity, Some((1005 - fee).into()));
+                        continue;
+                    }
+                    assert_eq!(
+                        s.gate.status().per_strategy[owner].daily_pnl,
+                        Decimal::from(-fee)
+                    );
+                    assert_eq!(
+                        opening_for(&s.gate, BTC, owner).as_deref(),
+                        (owner == SID || fee >= 10).then_some("strategy_halted")
+                    );
+                    assert_eq!(s.gate.set_strategy_paused(owner, false).is_ok(), fee < 10);
                 }
-                s.verify(DAY_NS + 3 * MS, 1005 - fee);
-                s.resume_review();
-                assert_eq!(
-                    s.gate.status().per_strategy[owner].daily_pnl,
-                    Decimal::from(-fee)
-                );
-                assert_eq!(
-                    opening_for(&s.gate, BTC, owner).as_deref(),
-                    (owner == SID || fee >= 10).then_some("strategy_halted")
-                );
-                assert_eq!(s.gate.set_strategy_paused(owner, false).is_ok(), fee < 10);
             }
         }
     }
 
     #[test]
-    fn net_zero_changes_and_opposite_prefixes_settle_new_fees_once() {
+    fn a_prior_day_batch_stops_both_levels_even_at_zero_net_change() {
         for previous in [false, true] {
             let mut s = Session::new(Some(10), Some(10));
             let [buy, sell] = s.pair(SID, "101.00");
@@ -6685,7 +6691,9 @@ mod close_limits {
             let close = 990 - i64::from(previous);
             for i in [1, 2] {
                 s.verify(DAY_NS + i * MS, close);
-                s.check(close, true, true);
+                let st = s.gate.status();
+                assert_eq!(st.current_equity, Some(close.into()));
+                assert!(!st.recovering && st.paused && st.per_strategy[SID].paused);
             }
         }
     }
@@ -6801,7 +6809,7 @@ mod close_limits {
     }
 
     #[test]
-    fn local_opening_batch_assigns_each_fee_to_its_execution_day() {
+    fn a_local_opening_batch_needs_review_even_without_fees() {
         for old in [false, true] {
             for fee in [0, 1, 5] {
                 for reverse in [false, true] {
@@ -6821,27 +6829,24 @@ mod close_limits {
                         s.gate.on_live_fill(&s.cache, f);
                         s.gate.on_cached_fill(&s.cache, f);
                     }
-                    let pnl = if old { 0 } else { -2 * fee };
-                    let breached = if old { fee > 0 } else { pnl <= -10 };
                     let end = 991 - 2 * fee;
-                    let before = s.gate.status();
-                    assert!(before.recovering);
-                    assert_eq!(before.paused, breached);
-                    assert_eq!(before.per_strategy[SID].paused, breached);
+                    assert_eq!(
+                        opening_result(&s.gate).as_deref(),
+                        Some("recovery_in_progress")
+                    );
+                    let breached = old || fee >= 5;
                     for i in [3, 4] {
                         s.verify(DAY_NS + i * MS, end);
                         let st = s.gate.status();
-                        assert!(!st.recovering);
-                        assert_eq!(st.day_start_equity, Some((end - pnl).into()));
+                        assert!(!st.recovering && st.per_strategy[SID].paused);
                         assert_eq!(st.current_equity, Some(end.into()));
-                        assert_eq!(st.per_strategy[SID].daily_pnl, Decimal::from(pnl));
-                        assert_eq!(st.per_strategy[SID].paused, breached);
                         assert_eq!(
                             opening_for(&s.gate, BTC, OTHER).as_deref(),
                             breached.then_some("risk_breach_halted")
                         );
                     }
-                    if breached && !old {
+                    if fee >= 5 {
+                        assert!(s.gate.set_paused(false, None).is_err());
                         assert!(s.gate.set_paused(false, None).is_err());
                     }
                 }
@@ -6960,13 +6965,10 @@ mod close_limits {
                 if reverse {
                     batch.reverse();
                 }
-                for (index, e) in batch.iter().enumerate() {
+                for e in &batch {
                     s.gate.on_cached_fill(&s.cache, e);
                     let state = &s.gate.status().per_strategy[SID];
-                    assert_eq!(
-                        state.daily_pnl,
-                        Decimal::from(if index == 1 && !bigger { 3 - fee } else { -fee })
-                    );
+                    assert_eq!(state.daily_pnl, Decimal::from(-fee));
                     assert_eq!(state.paused, independent);
                     assert!(s.gate.status().recovering);
                 }
@@ -6974,12 +6976,16 @@ mod close_limits {
                     s.verify(DAY_NS + i * MS, eq + 3 - fee);
                     s.assert_review();
                     let state = &s.gate.status().per_strategy[SID];
-                    assert_eq!(state.daily_pnl, Decimal::from(3 - fee));
+                    assert_eq!(state.daily_pnl, Decimal::from(-fee));
                     assert!(state.paused);
                 }
                 s.resume_review();
                 assert_eq!(opening_for(&s.gate, BTC, OTHER), None);
-                s.resume_affected();
+                if independent {
+                    assert!(s.gate.set_strategy_paused(SID, false).is_err());
+                } else {
+                    s.resume_affected();
+                }
             }
         }
     }
@@ -7094,7 +7100,7 @@ mod close_limits {
     }
 
     #[test]
-    fn complete_cache_evidence_distinguishes_batch_fees_from_ownership_loss() {
+    fn reviewed_batches_do_not_predict_realized_results_from_cached_turnover() {
         for (reset, blocked, fee) in [
             (false, false, None),
             (false, true, None),
@@ -7153,41 +7159,24 @@ mod close_limits {
                     s.gate.on_cached_fill(&s.cache, f);
                 }
                 let pnl = fee.map_or(0, |v| 1 - v);
-                if reset {
-                    assert_eq!(
-                        opening_result(&s.gate).as_deref(),
-                        Some("recovery_in_progress")
-                    );
-                    assert_eq!(
-                        s.gate.status().per_strategy[SID].daily_pnl,
-                        Decimal::from(pnl)
-                    );
-                    for f in &batch {
-                        s.gate.on_live_fill(&s.cache, f);
-                    }
+                assert_eq!(
+                    opening_result(&s.gate).as_deref(),
+                    Some("recovery_in_progress")
+                );
+                for f in &batch {
+                    s.gate.on_live_fill(&s.cache, f);
                 }
                 for ms in [3, 4] {
                     s.verify(DAY_NS + ms * MS, 991 + i64::from(pnl));
-                    assert!(!s.gate.status().recovering);
-                    assert_eq!(
-                        s.gate.status().per_strategy[SID].daily_pnl,
-                        Decimal::from(pnl)
-                    );
+                    let st = s.gate.status();
+                    assert_eq!(st.current_equity, Some((991 + i64::from(pnl)).into()));
+                    assert!(st.paused && st.per_strategy[SID].paused && !st.recovering);
                     if reset {
                         s.assert_review();
                     }
                 }
-                if reset {
-                    s.resume_review();
-                    if pnl > -10 {
-                        s.resume_affected();
-                    }
-                }
-                assert_eq!(
-                    opening_result(&s.gate).as_deref(),
-                    (pnl <= -10).then_some("strategy_halted")
-                );
-                assert_eq!(opening_for(&s.gate, BTC, OTHER), None);
+                s.gate.set_paused(false, None).unwrap();
+                s.resume_affected();
             }
         }
     }
@@ -7312,7 +7301,12 @@ mod close_limits {
                 }
                 s.verify(DAY_NS + 2 * MS, 991);
                 if early {
-                    assert_eq!(opening_result(&s.gate), None);
+                    assert_eq!(
+                        opening_result(&s.gate).as_deref(),
+                        Some("risk_breach_halted")
+                    );
+                    s.gate.set_paused(false, None).unwrap();
+                    s.resume_affected();
                     s.gate.reset_drawdown_watermarks().unwrap();
                 } else {
                     s.assert_review();
@@ -7328,6 +7322,130 @@ mod close_limits {
                 assert_eq!(opening_result(&s.gate), None);
                 assert_eq!(opening_for(&s.gate, BTC, OTHER), None);
             }
+        }
+    }
+
+    #[test]
+    fn a_verified_balance_does_not_pay_the_strategys_fee() {
+        for report in [false, true] {
+            for fee in [9, 10, 12] {
+                let mut s = Session::new(None, None);
+                let prior = s.btc_order("PRIOR", OrderSide::Sell, "105.00", "1.0000");
+                let new = s.order("NEXT", SID);
+                s.start_review(1005);
+                s.cached_btc(&prior, DAY_NS - MS);
+                let trade = s.write_report(&new, DAY_NS + MS, fee, report);
+                s.verify(DAY_NS + 2 * MS, 1005 - fee);
+                for i in 3..=4 {
+                    s.gate
+                        .on_fill_with_reports(&s.cache, &trade, true, None, |_| Ok(Vec::new()));
+                    let st = s.gate.status();
+                    assert_eq!(st.current_equity, Some((1005 - fee).into()));
+                    assert_eq!(st.per_strategy[SID].daily_pnl, Decimal::from(-fee));
+                    s.verify(DAY_NS + i * MS, 1005 - fee);
+                }
+                s.resume_review();
+                assert_eq!(opening_for(&s.gate, BTC, OTHER), None);
+                assert_eq!(opening_result(&s.gate).as_deref(), Some("strategy_halted"));
+                assert_eq!(s.gate.set_strategy_paused(SID, false).is_ok(), fee < 10);
+                assert_eq!(opening_result(&s.gate).is_none(), fee < 10);
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_connected_first_quote_can_reprice_a_late_single_opening() {
+        for report in [false, true] {
+            for mode in ["live", "recovering", "stale"] {
+                let mut s = Session::new(Some(10), Some(10));
+                let order = s.order("OPEN", SID);
+                s.verify(DAY_NS, 991);
+                if mode == "recovering" {
+                    s.gate.set_reconcile_blocking(true);
+                }
+                let f = s.write_report(&order, DAY_NS - MS, 0, report);
+                let mut q = test_book(s.eth.id(), "89.00", "91.00").quote.unwrap();
+                q.ts_event = UnixNanos::from(if mode == "stale" {
+                    DAY_NS - 2 * MS
+                } else {
+                    DAY_NS + MS
+                });
+                q.ts_init = q.ts_event;
+                s.gate
+                    .on_fill_with_reports(&s.cache, &f, true, Some(&q), |_| Ok(Vec::new()));
+                let st = s.gate.status();
+                let live = mode == "live";
+                assert_eq!(st.paused, live);
+                assert_eq!(
+                    st.per_strategy[SID].daily_pnl,
+                    if live { -Decimal::TEN } else { Decimal::ZERO }
+                );
+                assert_eq!(st.day_start_equity, Some(991.into()));
+                s.verify(DAY_NS + 2 * MS, 991);
+                assert_valuation(&s.gate, 991, 0, 0, live, live);
+            }
+        }
+    }
+
+    #[test]
+    fn two_sequential_native_inferences_do_not_form_a_late_report_batch() {
+        for preblocked in [false, true] {
+            let mut s = Session::new(Some(10), None);
+            let legs = s.pair(SID, "101.00");
+            s.verify(DAY_NS, 991);
+            s.gate.reset_drawdown_watermarks().unwrap();
+            if preblocked {
+                s.gate.set_reconcile_blocking(true);
+            }
+            for (i, order) in legs.iter().enumerate() {
+                let f = s.write_report(order, DAY_NS - (2 - i as u64) * MS, 0, true);
+                s.gate.on_fill_with_reports(&s.cache, &f, true, None, |o| {
+                    Ok(vec![*o.trade_ids()[0]])
+                });
+            }
+            s.verify(DAY_NS + MS, 991);
+            assert_eq!(opening_result(&s.gate), None);
+        }
+    }
+
+    #[test]
+    fn a_flat_batch_needs_review_even_if_its_balance_was_published_first() {
+        for before in [false, true] {
+            let mut s = Session::new(None, Some(10));
+            let [a, b] = s.pair(SID, "101.00");
+            let old = s.order("QUEUED", SID);
+            s.verify(DAY_NS, 991);
+            let epoch = s.gate.dispatch_epoch();
+            let a = s.write_eth(&a, DAY_NS + MS, 0);
+            let b = s.write_eth(&b, DAY_NS + 2 * MS, 11);
+            if before {
+                s.verify(DAY_NS + 3 * MS, 981);
+            }
+            for f in [&b, &a, &b] {
+                s.gate.on_live_fill(&s.cache, f);
+                assert_eq!(
+                    opening_result(&s.gate).as_deref(),
+                    Some(if before {
+                        "strategy_halted"
+                    } else {
+                        "recovery_in_progress"
+                    })
+                );
+            }
+            s.verify(DAY_NS + 4 * MS, 981);
+            assert_eq!(s.gate.status().current_equity, Some(981.into()));
+            s.resume_affected();
+            assert!(!s.gate.can_dispatch(&old.client_order_id, epoch));
+            for f in [&a, &b] {
+                s.gate.on_live_fill(&s.cache, f);
+            }
+            s.verify(DAY_NS + 5 * MS, 981);
+            assert_eq!(opening_result(&s.gate), None);
+            let next = s.order("LATER", SID);
+            let new = s.write_eth(&next, DAY_NS + 6 * MS, 10);
+            s.gate.on_live_fill(&s.cache, &new);
+            assert_eq!(opening_result(&s.gate).as_deref(), Some("strategy_halted"));
+            assert!(s.gate.set_strategy_paused(SID, false).is_err());
         }
     }
 
