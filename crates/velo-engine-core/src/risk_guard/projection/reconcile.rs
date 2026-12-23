@@ -208,8 +208,9 @@ impl VeloRiskGuard {
         cache: Option<&Cache>,
         venue: Option<&Venue>,
         account: Option<&AccountId>,
-        sample: Option<(u64, Decimal)>,
+        verified: Option<(u64, Decimal, &HashMap<InstrumentId, Decimal>)>,
     ) -> Result<(), String> {
+        let sample = verified.map(|(ms, equity, _)| (ms, equity));
         let mut inner = self.inner.lock().unwrap();
         if let Some((ms, _)) = sample
             && (ms
@@ -298,6 +299,9 @@ impl VeloRiskGuard {
             owners,
             known,
             cached: cache.is_some(),
+            settlement_marks: inner
+                .ledger
+                .settlement_marks(verified.map(|(_, _, marks)| marks)),
         };
         // Rebuild reservations immediately, independently of publication.
         inner.ledger.reserve = OpenOrderReserve::default();
@@ -319,7 +323,8 @@ impl VeloRiskGuard {
             } else {
                 None
             };
-            ownership.install(self, &mut inner, positions, day);
+            let settlement_day = sample_day.filter(|_| inner.ledger.has_unsettled_trades());
+            ownership.install(self, &mut inner, positions, day.or(settlement_day));
         }
         self.publish_change();
         inner.reset_liquidation_snapshot(positions, cache);
@@ -543,7 +548,9 @@ impl VeloRiskGuard {
             Some(cache),
             venue,
             account,
-            verified.map(|(ms, equity, _)| (ms, equity)),
+            verified
+                .zip(basis.as_ref())
+                .map(|((ms, equity, _), marks)| (ms, equity, marks)),
         )
     }
 }

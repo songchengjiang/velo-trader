@@ -406,6 +406,7 @@ impl VeloRiskGuard {
         event_ns: Option<u64>,
     ) {
         let mut movements = HashMap::new();
+        let mut changed = false;
         // Settle today's signed turnover once at the verified endpoint.
         // Old quantities and provisional cache marks do not price today's fills.
         let settled = inner
@@ -421,10 +422,30 @@ impl VeloRiskGuard {
                 .get(&(sid, id))
                 .copied()
                 .unwrap_or_default();
-            let mark = marks.get(&id).copied().unwrap_or_default();
-            let reference = trade.reference.unwrap_or(mark);
+            if qty.is_zero() && trade.quantity.is_zero() {
+                if let Some(delta) = movements.entry(sid).or_insert(Some(Decimal::ZERO)) {
+                    *delta += trade.proceeds;
+                }
+                continue;
+            }
+            let mark = marks.get(&id).copied().filter(|px| *px > Decimal::ZERO);
+            // A flat instrument needs only the basis for today's turnover.
+            // Without one, keep the review and price other markets normally.
+            let Some(reference) = trade.reference.or(mark) else {
+                if inner
+                    .strategy_state
+                    .get(sid.as_str())
+                    .and_then(|s| s.breach.as_deref())
+                    == Some(Self::MANUAL_REVIEW)
+                {
+                    changed |= self.unverified_strategy_pnl(inner, sid);
+                }
+                continue;
+            };
             if let Some(delta) = movements.entry(sid).or_insert(Some(Decimal::ZERO)) {
-                *delta += trade.proceeds + trade.quantity * reference + qty * (mark - reference);
+                *delta += trade.proceeds
+                    + trade.quantity * reference
+                    + qty * (mark.unwrap_or(reference) - reference);
             }
         }
         for (&(sid, id), &qty) in &inner.ledger.strategy_pos_qty {
@@ -455,7 +476,6 @@ impl VeloRiskGuard {
                 *total = None;
             }
         }
-        let mut changed = false;
         for (sid, movement) in movements {
             let Some(delta) = movement else {
                 changed |= self.unverified_strategy_pnl(inner, sid);
@@ -464,7 +484,10 @@ impl VeloRiskGuard {
             let Some(state) = inner.strategy_state.get_mut(sid.as_str()) else {
                 continue;
             };
-            let limit = &inner.config.per_strategy[sid.as_str()];
+            // A superseded Clear may retain a circuit after removing its policy.
+            let Some(limit) = inner.config.per_strategy.get(sid.as_str()) else {
+                continue;
+            };
             let change = self.add_strategy_pnl(
                 state,
                 &mut inner.ledger.strategy_loss_days,

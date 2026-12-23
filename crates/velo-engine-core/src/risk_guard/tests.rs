@@ -6356,6 +6356,204 @@ mod close_limits {
     }
 
     #[test]
+    fn late_batches_retire_even_without_configured_limits() {
+        let mut s = Session::new(None, None);
+        let first = s.pair(SID, "101.00");
+        let second = s.pair(OTHER, "101.00");
+        s.verify(DAY_NS, 993);
+        s.gate.reset_drawdown_watermarks().unwrap();
+        s.replay_pair(&first, DAY_NS - 5 * MS, 0);
+        s.verify(DAY_NS + MS, 993);
+        s.resume_review();
+        edit(&s.gate, Some(SID), 10);
+        edit(&s.gate, Some(OTHER), 10);
+        s.replay_pair(&second, DAY_NS - 3 * MS, 0);
+        s.verify(DAY_NS + 2 * MS, 993);
+        s.resume_review();
+        assert_eq!(opening_result(&s.gate), None);
+        assert_eq!(
+            opening_for(&s.gate, BTC, OTHER).as_deref(),
+            Some("strategy_halted")
+        );
+
+        let mut s = Session::new(None, Some(10));
+        let a = s.order("A", SID);
+        let b = s.order("B", SID);
+        s.mark(91, DAY_NS);
+        supersede_clear(&s.gate, Some(SID), 1);
+        let f = s.fill(&a, 1, false);
+        s.verify(DAY_NS + MS, 990);
+        assert!(!s.gate.config().per_strategy.contains_key(SID));
+        let halt = s.gate.inner.lock().unwrap().strategy_state[SID]
+            .breach
+            .clone();
+        assert!(halt.is_some());
+        s.gate.reset_drawdown_watermarks().unwrap();
+        s.execute(&b, 0, true, Some(&f));
+        s.verify(DAY_NS + 2 * MS, 990);
+        s.resume_review();
+        assert_eq!(
+            s.gate.inner.lock().unwrap().strategy_state[SID].breach,
+            halt
+        );
+        assert_eq!(opening_result(&s.gate).as_deref(), Some("strategy_halted"));
+    }
+
+    #[test]
+    fn flat_turnover_uses_only_the_published_image_and_never_the_principal() {
+        for short in [false, true] {
+            for price in [0, 100] {
+                let mut s = Session::new(None, Some(10));
+                let [buy, sell] = s.pair(SID, "101.00");
+                s.verify(DAY_NS, 992);
+                s.gate.reset_drawdown_watermarks().unwrap();
+                let pair = if short { [sell, buy] } else { [buy, sell] };
+                s.replay_pair(&pair, DAY_NS - MS, 0);
+                s.gate.set_reconcile_blocking(true);
+                s.submit_image(DAY_NS + MS, 999, 91, 150);
+                s.gate.set_reconcile_blocking(true);
+                s.gate.set_reconcile_blocking(false);
+                assert_eq!(s.recovery_flags(), (false, true));
+                assert_eq!(s.gate.status().per_strategy[SID].daily_pnl, Decimal::ZERO);
+                s.gate.set_reconcile_blocking(true);
+                s.submit_image(DAY_NS + 2 * MS, 992, 91, price);
+                s.gate.set_reconcile_blocking(false);
+                let expected = if short || price == 0 { 0 } else { 1 };
+                let status = s.gate.status();
+                assert_eq!(status.current_equity, Some(992.into()));
+                assert_eq!(status.per_strategy[SID].daily_pnl, Decimal::from(expected));
+                if price == 0 {
+                    assert!(
+                        status.per_strategy[SID]
+                            .halt_reason
+                            .as_ref()
+                            .unwrap()
+                            .contains("cannot be verified")
+                    );
+                }
+                {
+                    let guard = s.gate.inner.lock().unwrap();
+                    assert!(!guard.ledger.position_mark_px.contains_key(&s.eth.id()));
+                    assert!(!guard.ledger.net_position_qty.contains_key(&s.eth.id()));
+                }
+                s.resume_review();
+                s.resume_affected();
+                s.mark(80, DAY_NS + 3 * MS);
+                assert_eq!(
+                    s.gate.status().per_strategy[SID].daily_pnl,
+                    Decimal::from(expected - 11)
+                );
+                assert_eq!(opening_result(&s.gate).as_deref(), Some("strategy_halted"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_late_market_does_not_block_other_markets_execution_fees() {
+        for owner in [SID, OTHER] {
+            for fee in [0, 10] {
+                let mut s = Session::new(None, None);
+                let old = s.btc_order("S", OrderSide::Sell, "105.00", "1.0000");
+                let a = s.order("A", owner);
+                let b = s.order("B", owner);
+                s.start_review(1005);
+                edit(&s.gate, Some(OTHER), 10);
+                let old = s.write_btc(&old, "1.0000", DAY_NS - MS, false);
+                s.gate.on_cached_fill(&s.cache, &old);
+                let one = s.write_eth(&a, DAY_NS + MS, 0);
+                let two = s.write_eth(&b, DAY_NS + 2 * MS, fee);
+                for f in [&two, &one, &two] {
+                    s.gate.on_cached_fill(&s.cache, f);
+                }
+                s.verify(DAY_NS + 3 * MS, 1005 - fee);
+                s.resume_review();
+                assert_eq!(
+                    s.gate.status().per_strategy[owner].daily_pnl,
+                    Decimal::from(-fee)
+                );
+                assert_eq!(
+                    opening_for(&s.gate, BTC, owner).as_deref(),
+                    (owner == SID || fee >= 10).then_some("strategy_halted")
+                );
+                assert_eq!(s.gate.set_strategy_paused(owner, false).is_ok(), fee < 10);
+            }
+        }
+    }
+
+    #[test]
+    fn net_zero_changes_and_opposite_prefixes_settle_new_fees_once() {
+        for previous in [false, true] {
+            let mut s = Session::new(Some(10), Some(10));
+            let [buy, sell] = s.pair(SID, "101.00");
+            let a = s.order("A", SID);
+            let b = s.order("B", SID);
+            if previous {
+                let p = s.order("P", SID);
+                for (i, order) in [&p, &buy, &sell].into_iter().enumerate() {
+                    let f = s.write_eth(order, DAY_NS - (6 - i as u64) * MS, i64::from(i == 2));
+                    s.gate.on_live_fill(&s.cache, &f);
+                }
+            }
+            s.verify(DAY_NS, 991);
+            s.gate.set_reconcile_blocking(true);
+            let (one, two, fee) = if previous {
+                (&a, &b, 1)
+            } else {
+                (&buy, &sell, 2)
+            };
+            let f = s.write_report(one, DAY_NS - 2 * MS, i64::from(previous), true);
+            let g = s.write_eth(two, DAY_NS - MS, fee);
+            for e in [&g, &f, &g] {
+                s.gate
+                    .on_fill_with_reports(&s.cache, e, true, None, |_| Ok(Vec::new()));
+            }
+            let close = 990 - i64::from(previous);
+            for i in [1, 2] {
+                s.verify(DAY_NS + i * MS, close);
+                s.check(close, true, true);
+            }
+        }
+    }
+
+    #[test]
+    fn connected_reports_use_the_same_opening_quote_and_execution_proof_as_streams() {
+        for report in [false, true] {
+            let mut s = Session::new(Some(10), Some(10));
+            let order = s.order("PRICE", SID);
+            s.verify(DAY_NS, 991);
+            let f = s.write_report(&order, DAY_NS + MS, 1, report);
+            let mut q = test_book(s.eth.id(), "89.00", "91.00").quote.unwrap();
+            q.ts_event = f.ts_event;
+            q.ts_init = f.ts_event;
+            for _ in 0..2 {
+                s.gate
+                    .on_fill_with_reports(&s.cache, &f, true, Some(&q), |_| Ok(Vec::new()));
+                assert_valuation(&s.gate, 991, 11, -11, true, true);
+            }
+            for prior in [false, true] {
+                let mut s = Session::new(None, Some(10));
+                let a = s.order("A", SID);
+                let b = s.order("B", SID);
+                s.verify(DAY_NS, 991);
+                s.gate.set_reconcile_blocking(prior);
+                let first = s.write_report(&a, DAY_NS + MS, 0, report);
+                s.gate
+                    .on_fill_with_reports(&s.cache, &first, true, None, |_| Ok(Vec::new()));
+                if prior {
+                    s.verify(DAY_NS + 2 * MS, 991);
+                }
+                let last = s.write_eth(&b, DAY_NS + 3 * MS, 10);
+                for e in [&first, &last, &first] {
+                    s.gate
+                        .on_fill_with_reports(&s.cache, e, true, None, |_| Ok(Vec::new()));
+                }
+                s.verify(DAY_NS + 4 * MS, 981);
+                assert_valuation(&s.gate, 991, 10, -10, false, true);
+            }
+        }
+    }
+
+    #[test]
     fn only_the_configured_owners_of_each_late_batch_must_resume_separately() {
         let mut s = Session::new(None, Some(10));
         s.gate

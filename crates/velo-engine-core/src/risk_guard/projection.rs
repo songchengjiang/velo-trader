@@ -167,6 +167,8 @@ pub(super) struct PositionOwnership {
     owners: HashMap<InstrumentId, HashMap<PositionId, OwnerProof>>,
     known: HashMap<(StrategyId, InstrumentId), Decimal>,
     cached: bool,
+    // Settlement only. Never install a closed market in the live projection.
+    settlement_marks: HashMap<InstrumentId, Decimal>,
 }
 
 impl PositionOwnership {
@@ -178,9 +180,10 @@ impl PositionOwnership {
         recovery_day: Option<u64>,
     ) {
         if let Some(day) = recovery_day
-            && !inner.strategy_state.is_empty()
+            && (!inner.strategy_state.is_empty() || inner.ledger.has_unsettled_trades())
         {
-            let marks = positions.iter().map(|&(id, _, px)| (id, px)).collect();
+            let mut marks = self.settlement_marks;
+            marks.extend(positions.iter().map(|&(id, _, px)| (id, px)));
             gate.value_strategy_snapshot(inner, day, &marks, Some(&self.known));
         }
         let view = &mut inner.ledger;
@@ -426,9 +429,9 @@ impl ExposureView {
             && Self::local_execution(cache, fill)
     }
 
-    // A larger Cache movement can only be decomposed when native orders
-    // prove every execution and the valued prefix matches our last position.
-    fn opening_batch(
+    // A closed round trip can change fees and PnL without changing size.
+    // Only book the unvalued suffix of a fully corroborated position.
+    fn execution_batch(
         &self,
         cache: &Cache,
         fill: &OrderFilled,
@@ -451,7 +454,14 @@ impl ExposureView {
             .or_else(|| cache.position_for_order_ref(&fill.client_order_id))?;
         let qty = prior + change;
         if self.unattributed.contains(&id)
-            || owned.get(&sid) != Some(&qty)
+            || self
+                .reset
+                .as_ref()
+                .is_some_and(|r| r.affected.contains_key(&(sid, id)))
+            || owned.get(&sid).copied().unwrap_or_default() != qty
+            || p.account_id != fill.account_id
+            || p.instrument_id != id
+            || p.strategy_id != sid
             || p.signed_decimal_qty() != qty
             || p.events.len() < 2
             || !p.events.contains(fill)
@@ -465,7 +475,6 @@ impl ExposureView {
             if event.strategy_id != sid
                 || event.account_id != fill.account_id
                 || event.instrument_id != id
-                || event.order_side != fill.order_side
                 || !Self::local_execution(cache, event)
                 || (event.reconciliation && !Self::reported(cache, event, inferred_ids))
             {

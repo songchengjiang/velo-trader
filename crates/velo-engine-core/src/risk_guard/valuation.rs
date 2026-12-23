@@ -10,8 +10,8 @@ pub(super) struct FillValuation {
     pub(super) closing_pnl: Decimal,
 }
 
-// A nonzero, exact Cache delta proves the fill was not in the previous
-// projection, even at the same millisecond as a matched account image.
+// The signed quantity is either the verified single change or one proven
+// execution in a batch. The latter may have no aggregate position change.
 fn fill_pnl(fill: &OrderFilled, change: Decimal, mark: Decimal) -> Option<Decimal> {
     if change.is_zero()
         || change.abs() != fill.last_qty.as_decimal()
@@ -56,6 +56,37 @@ impl ExposureView {
             *start += pnl;
             self.peak_equity = Some(self.peak_equity.unwrap_or(*start).max(*start));
         }
+    }
+
+    pub(super) fn has_unsettled_trades(&self) -> bool {
+        self.reset
+            .as_ref()
+            .is_some_and(|reset| !reset.affected.is_empty())
+    }
+
+    pub(super) fn settlement_marks(
+        &self,
+        marks: Option<&HashMap<InstrumentId, Decimal>>,
+    ) -> HashMap<InstrumentId, Decimal> {
+        let (Some(reset), Some(marks)) = (&self.reset, marks) else {
+            return HashMap::new();
+        };
+        reset
+            .affected
+            .iter()
+            .filter_map(|(&(_, id), trade)| {
+                if trade.reference.is_some()
+                    || trade.quantity.is_zero()
+                    || self.net_position_qty.contains_key(&id)
+                {
+                    return None;
+                }
+                marks
+                    .get(&id)
+                    .filter(|&&px| px > Decimal::ZERO)
+                    .map(|&px| (id, px))
+            })
+            .collect()
     }
 
     pub(super) fn value_fill(

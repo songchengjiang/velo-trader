@@ -69,7 +69,7 @@ impl VeloRiskGuard {
         {
             self.review_predecessors(&mut inner, cache, fill, inferred_ids);
         }
-        let verify_fill = live && !inner.recovering() && !fill.reconciliation;
+        let verify_fill = live && !inner.recovering() && (!fill.reconciliation || local_report);
         let check_recovery =
             inner.reconcile_blocking || (inner.awaiting_equity && inner.ledger.pending_reset());
         let separate = if first
@@ -134,13 +134,12 @@ impl VeloRiskGuard {
         let previous_net = view.net_position_qty.get(&id).copied().unwrap_or_default();
         let change = net - previous_net;
         let batch = if (verify_fill || check_recovery)
-            && !change.is_zero()
-            && !view.pending_reset()
+            && (!fill.reconciliation || local_report)
             && matches!(
                 cache.instrument(&id),
                 Some(InstrumentAny::CryptoPerpetual(_))
             ) {
-            view.opening_batch(cache, fill, &owned, change, inferred_ids)
+            view.execution_batch(cache, fill, &owned, change, inferred_ids)
         } else {
             None
         };

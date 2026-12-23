@@ -1440,6 +1440,47 @@ mod account_burst {
     }
 
     #[test]
+    fn a_connected_native_report_applies_the_opening_mark_and_fee_once() {
+        run_position_cases(true, |ctx, _, reported, repeat| {
+            let risk = ctx.risk_gate();
+            let gate = risk.status();
+            let id = order(false).instrument_id;
+            let event = pending_trade(
+                ctx,
+                get_atomic_clock_realtime().get_time_ns(),
+                1,
+                OrderSide::Buy,
+                50_000.,
+                false,
+            );
+            risk.configure(
+                RiskLimitUpdate {
+                    strategy: Some("BUYER-1".into()),
+                    max_daily_loss: Some(10.into()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+            let top = ctx.current_top(id).filter(|q| ctx.fresh_for_valuation(q));
+            let entry = Decimal::from(50_000);
+            let mark = top.map_or(entry, |q| {
+                (q.bid_price.as_decimal() + q.ask_price.as_decimal()) / Decimal::TWO
+            });
+            let pnl = (mark - entry) / Decimal::from(1000) - Decimal::ONE;
+            assert!(ctx.require_current_account().is_ok());
+            post_execution(ctx, &event, reported, if repeat { 2 } else { 1 });
+            let after = risk.status();
+            assert!(!after.recovering);
+            assert_eq!(
+                after.current_equity,
+                Some(gate.current_equity.unwrap() + pnl)
+            );
+            assert_eq!(after.per_strategy["BUYER-1"].daily_pnl, pnl);
+        });
+    }
+
+    #[test]
     fn verified_reports_trip_both_circuits_before_the_rebound() {
         run_position_cases(true, check_intraday_reports::<6, 1, false>);
         run_position_cases(true, check_intraday_reports::<7, 1, false>);
