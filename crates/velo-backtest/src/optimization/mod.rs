@@ -846,6 +846,9 @@ pub fn rank_trials(trials: &mut [TrialReport], metric: OptMetric, use_validate: 
 // derive one from the other by assuming an even distribution across lanes.
 #[derive(Debug, Default, Clone, Serialize)]
 struct Profile {
+    // The Windows host probe overlaps decode. Only the join is additive.
+    cpu_probe_ns: u128,
+    cpu_join_ns: u128,
     compile_ns: u128,
     decode_window_ns: u128,
     parquet_decodes: usize,
@@ -893,6 +896,56 @@ struct DecodedWindow {
     single_file_manifest: Option<serde_json::Value>,
     total_frames: u64,
     _memory: Arc<MemoryLease>,
+}
+
+// Nautilus calls sysinfo::System::refresh_cpu_all in the kernel header
+// even with logging bypassed. On Windows the first call initializes process
+// counters and can stall the entire first wave. Overlap it with decode once,
+// without sharing an engine, strategy, clock or any per-trial state.
+#[cfg(windows)]
+fn decode_first_window(
+    ctx: &OptContext,
+    window: TimeWindow,
+    workers: &WorkerBudget,
+    parallel: bool,
+) -> Result<DecodedWindow, String> {
+    static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    let decode = || decode_window(ctx, window, workers);
+    if !parallel || workers.auto_ceiling < 2 || STARTED.get().is_some() {
+        return decode();
+    }
+    // Never queue behind another job or hold a permit into run_lanes.
+    let Ok(permit) = workers.lanes.try_acquire() else {
+        return decode();
+    };
+    if STARTED.set(()).is_err() {
+        drop(permit);
+        return decode();
+    }
+    thread::scope(|scope| {
+        let probe = thread::Builder::new()
+            .name("opt-cpu-info".into())
+            .spawn_scoped(scope, move || {
+                let _permit = permit;
+                let start = Instant::now();
+                if let Ok(mut system) = sysinfo::System::new() {
+                    system.refresh_cpu_all();
+                }
+                start.elapsed()
+            });
+        let decoded = decode();
+        // Best effort. A missed probe leaves normal kernel setup in charge.
+        let join = Instant::now();
+        if let Ok(handle) = probe
+            && let Ok(duration) = handle.join()
+            && let Some(p) = &ctx.profile
+        {
+            let mut p = p.lock().unwrap();
+            p.cpu_probe_ns = duration.as_nanos();
+            p.cpu_join_ns = join.elapsed().as_nanos();
+        }
+        decoded
+    })
 }
 
 fn decode_window(
@@ -1553,6 +1606,14 @@ pub(crate) fn run_opt(
         stop_flag: Arc::clone(&stop_flag),
     };
 
+    #[cfg(windows)]
+    let decoded_train = decode_first_window(
+        &ctx,
+        windows.train,
+        workers,
+        grid.len() > 1 && args.jobs != Some(1),
+    )?;
+    #[cfg(not(windows))]
     let decoded_train = decode_window(&ctx, windows.train, workers)?;
     let decoded_val = windows
         .validate

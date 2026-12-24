@@ -632,16 +632,19 @@ impl OptSample {
         let worker = ms("worker_ns");
         let compile = ms("compile_ns");
         let decode = ms("decode_window_ns");
+        let join = ms("cpu_join_ns");
         let lanes = ms("lanes_ns");
         let isolate = ms("isolate_ns");
         let replay = ms("replay_ns");
         println!(
-            "[{label}] wall={wall:.3}ms | IPC connect+submit={} | TS compile={} | decode_window={} | lanes={} | CLI/report/other={} | worker sum={worker:.3}ms | JsRuntime::try_new x{}={} | replay={} | worker other={}",
+            "[{label}] wall={wall:.3}ms | IPC connect+submit={} | TS compile={} | decode_window={} | CPU probe (overlapping)={:.3}ms, join={} | lanes={} | CLI/report/other={} | worker sum={worker:.3}ms | JsRuntime::try_new x{}={} | replay={} | worker other={}",
             stage(self.ipc, wall),
             stage(compile, wall),
             stage(decode, wall),
+            ms("cpu_probe_ns"),
+            stage(join, wall),
             stage(lanes, wall),
-            stage(wall - self.ipc - compile - decode - lanes, wall),
+            stage(wall - self.ipc - compile - decode - join - lanes, wall),
             p["isolates"],
             stage(isolate, worker),
             stage(replay, worker),
