@@ -27,6 +27,10 @@ const ROWS: &[FixtureRow] = &[
 ];
 
 fn write_fixture(path: &Path) {
+    write_rows(path, ROWS);
+}
+
+fn write_rows(path: &Path, rows: &[FixtureRow]) {
     let mut levels = ListBuilder::new(ListBuilder::new(StructBuilder::from_fields(
         vec![
             Field::new("px", DataType::Utf8, false),
@@ -36,7 +40,7 @@ fn write_fixture(path: &Path) {
         16,
     )));
     let mut times = Vec::new();
-    for &(time, bids, asks) in ROWS {
+    for &(time, bids, asks) in rows {
         times.push(time);
         for side in [bids, asks] {
             let sides = levels.values();
@@ -69,6 +73,41 @@ fn write_fixture(path: &Path) {
         ArrowWriter::try_new(File::create(path).unwrap(), batch.schema(), None).unwrap();
     writer.write(&batch).unwrap();
     writer.close().unwrap();
+}
+
+#[test]
+fn l2_reuse_preserves_scale_and_counts_and_stops_at_batch_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("memo.parquet");
+    let mut rows = vec![ROWS[1]; 1024];
+    rows[1].1 = &[("2307.00", "0.01000", -1)];
+    rows[2].1 = &[("2307.0", "0.0100", 3)];
+    rows.push((1001, &[("2308.0", "2", 7)], ASKS));
+    rows.push((1002, &[("2308.0", "2x", 7)], ASKS));
+    write_rows(&path, &rows);
+    let mut reader = ReplayReader::open(&path, 1000, 1003).unwrap();
+    let decoder = default_decoder_for_venue("HYPERLIQUID".into()).unwrap();
+    for (i, (_, bids, asks)) in rows[..1025].iter().enumerate() {
+        let frame = reader.next_frame().unwrap().unwrap();
+        assert_eq!(frame.levels, [levels(bids), levels(asks)]);
+        if i == 1 {
+            assert!(
+                decoder
+                    .decode_frame(&frame)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("negative order count")
+            );
+        }
+        if i == 2 {
+            assert_eq!(frame.levels[0][0].px.scale(), 1);
+            assert_eq!(frame.levels[0][0].sz.scale(), 4);
+        }
+    }
+    assert!(matches!(
+        reader.next_frame(),
+        Err(ReplayError::Row { sequence: 1026, .. })
+    ));
 }
 
 fn record_event(out: &mut String, event: Data) {
