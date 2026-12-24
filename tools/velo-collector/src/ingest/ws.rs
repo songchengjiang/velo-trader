@@ -445,10 +445,6 @@ async fn run_single_session(
                                     }
                                 };
                                 let coin = raw.coin.clone();
-                                if raw.time > 0 {
-                                    let lag = now_utc_ms().saturating_sub(raw.time as u64);
-                                    metrics.observe_lag_ms(lag);
-                                }
                                 dispatch_event(
                                     &coin,
                                     CoinEvent::Book(raw),
@@ -472,10 +468,6 @@ async fn run_single_session(
                                 };
                                 for raw in rows {
                                     let coin = raw.coin.clone();
-                                    if raw.time > 0 {
-                                        let lag = now_utc_ms().saturating_sub(raw.time as u64);
-                                        metrics.observe_lag_ms(lag);
-                                    }
                                     dispatch_event(
                                         &coin,
                                         CoinEvent::Trade(raw),

@@ -28,7 +28,7 @@ use crate::{
     storage::publish::{MarketBucketCommit, Publisher, StagedShardFile},
     validate::{
         RawBook, RawTrade, TradeSide, ValidatedBook, ValidatedTrade, canonical_instrument_id,
-        validate_book, validate_trade,
+        now_utc_ms, validate_book, validate_trade,
     },
 };
 
@@ -457,6 +457,8 @@ impl CoinRunner {
                 }
                 self.session_seq = next_seq;
                 self.last_book_ms = Some(book.time_ms);
+                self.metrics
+                    .observe_lag_ms(now_utc_ms().saturating_sub(book.time_ms));
                 self.route_book(book).await?;
             }
             CoinEvent::Trade(raw) => {
@@ -489,6 +491,8 @@ impl CoinRunner {
                 }
                 self.seen_trades.insert(trade.trade_id.clone(), sig);
                 self.last_trade_ms = Some(trade.time_ms);
+                self.metrics
+                    .observe_lag_ms(now_utc_ms().saturating_sub(trade.time_ms));
                 self.route_trade(trade).await?;
             }
         }

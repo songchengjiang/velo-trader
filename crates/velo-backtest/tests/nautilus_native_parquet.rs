@@ -304,12 +304,26 @@ fn velo_backtest_decodes_nautilus_native_depth_and_trades_with_pruning() {
 
 #[test]
 fn loads_exported_velo_collector_pull_dir_with_verify_hash() {
-    let Ok(dir) = std::env::var("VELO_TEST_PULLED_DIR") else {
-        return;
-    };
-    let dataset = Dataset::load_with_options(Path::new(&dir), None, true).unwrap();
-    let (_, batches) = dataset.decode_all_batches(64).unwrap();
-    assert_eq!(batches.len(), 1);
-    // hyperliquid_btc.jsonl has 3 L2 snapshots (3 * 2 = 6 events) + 2 trades = 8 events.
-    assert_eq!(batches[0].data.len(), 8);
+    if let Ok(dir) = std::env::var("VELO_TEST_PULLED_DIR") {
+        let dataset = Dataset::load_with_options(Path::new(&dir), None, true).unwrap();
+        let (_, batches) = dataset.decode_all_batches(64).unwrap();
+        assert_eq!(batches.len(), 1);
+        // hyperliquid_btc.jsonl has 3 L2 snapshots (3 * 2 = 6 events) + 2 trades = 8 events.
+        assert_eq!(batches[0].data.len(), 8);
+    }
+    if let Ok(dir) = std::env::var("VELO_TEST_MAINNET_DIR") {
+        let dataset = Dataset::load_with_options(Path::new(&dir), None, true).unwrap();
+        let (_, batches) = dataset.decode_all_batches(1024).unwrap();
+        let total_events: usize = batches.iter().map(|b| b.data.len()).sum();
+        assert!(dataset.instruments.len() == 3, "expected BTC, ETH, SOL");
+        assert!(total_events > 0, "expected decoded live mainnet events");
+        println!(
+            "REAL MAINNET BACKTEST DECODE OK: instruments={} window=[{}, {}) batches={} total_nautilus_events={}",
+            dataset.instruments.len(),
+            dataset.from,
+            dataset.to,
+            batches.len(),
+            total_events
+        );
+    }
 }
