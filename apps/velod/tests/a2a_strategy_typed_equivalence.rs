@@ -571,7 +571,21 @@ async fn spawn_minimal_mock_http(
                             }
                             json!(state.native_twap.lock().unwrap().slices)
                         }
-                        "userFills" | "userFillsByTime" | "historicalOrders" | "userFunding" => {
+                        "userFillsByTime" => {
+                            let mut plans = state.native_twap.lock().unwrap();
+                            plans.fill_requests.push(req_json.clone());
+                            let start = req_json["startTime"].as_u64().unwrap();
+                            Value::Array(
+                                plans
+                                    .historical_fills
+                                    .iter()
+                                    .filter(|f| f["time"].as_u64().unwrap() >= start)
+                                    .take(2000)
+                                    .cloned()
+                                    .collect(),
+                            )
+                        }
+                        "userFills" | "historicalOrders" | "userFunding" => {
                             json!([])
                         }
                         "twapHistory" => native_twap::history(&state, &req_json["user"]),

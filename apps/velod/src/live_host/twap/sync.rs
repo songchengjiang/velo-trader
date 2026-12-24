@@ -594,9 +594,65 @@ impl LiveNodeContext {
             }
         }
         let mut snapshot = self.prepare_twap_snapshot(history).await?;
+        snapshot.cold_fills = self.cold_twap_fills().await?;
         snapshot.raced = self.execution.twaps.borrow().overlapping_reads != overlaps;
         snapshot.window = window;
         Ok(snapshot)
+    }
+
+    // One account read, limited to markets without an established basis. An
+    // unsuccessful snapshot cannot seed a retry or emergency verification.
+    async fn cold_twap_fills(&self) -> Result<HashMap<String, Rc<ColdWindow>>, CommandError> {
+        let mut starts = HashMap::new();
+        let mut end = get_atomic_clock_realtime().get_time_ms();
+        {
+            let book = self.execution.twaps.borrow();
+            for p in book.progress.values() {
+                let row = &p.highest;
+                if p.archived || book.position_basis.contains_key(&row.coin) {
+                    continue;
+                }
+                for child in &row.slices {
+                    let start = starts.entry(row.coin.clone()).or_insert(child.time);
+                    *start = (*start).min(child.time);
+                    end = end.max(child.time);
+                }
+            }
+        }
+        let mut markets = HashMap::new();
+        for (coin, start) in starts {
+            let inst = self.resolve_instrument(&coin)?;
+            markets.insert(coin, (inst, start));
+        }
+        if markets.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let adapter = self.venue.require_adapter(self.primary_venue)?;
+        let mut fills = venue_query(
+            adapter.query_cold_fills(&markets, end),
+            "exchange_query_timeout",
+            "TWAP historical executions timed out",
+        )
+        .await?;
+        let mut windows = HashMap::new();
+        for (coin, (_, start)) in markets {
+            let mut window = ColdWindow::new(start, end);
+            for row in fills.remove(&coin).unwrap_or_default() {
+                let f = row.execution;
+                let key = FillKey {
+                    oid: f.oid,
+                    time: f.time,
+                    tid: f.tid,
+                    side: f.side,
+                    qty: f.qty,
+                };
+                window
+                    .insert(&coin, key, f.start_position, f.price, row.parent)
+                    .map_err(invalid)?;
+            }
+            windows.insert(coin, Rc::new(window));
+        }
+        Ok(windows)
     }
 
     pub(super) async fn prepare_twap_snapshot(
@@ -674,6 +730,7 @@ impl LiveNodeContext {
             );
         }
         Ok(TwapSnapshot {
+            cold_fills: HashMap::new(),
             raced: false,
             has_progress: {
                 let book = self.execution.twaps.borrow();
@@ -698,14 +755,12 @@ impl LiveNodeContext {
     // Preserve order cumulatives for imported partials. Only surviving real
     // events can match children: a voided inference and its replacement are
     // a single economic fill, even when the cumulative quantity is unchanged.
-    pub(super) fn ordinary_fills(&self, id: InstrumentId) -> Result<OrdinaryFills, String> {
-        self.collect_ordinary(id, None)
-    }
-
-    fn collect_ordinary(
+    pub(super) fn collect_ordinary(
         &self,
         id: InstrumentId,
         final_close: Option<(&PositionBasis, &SubmittedClose)>,
+        coin: &str,
+        cold: Option<&Rc<ColdWindow>>,
     ) -> Result<OrdinaryFills, String> {
         let cache = self.node.cache.borrow();
         let handle = self
@@ -791,6 +846,9 @@ impl LiveNodeContext {
                     side: f.order_side,
                     qty: f.last_qty.as_decimal(),
                 };
+                if let Some(window) = cold {
+                    window.check_execution(coin, key, start, f.last_px.as_decimal())?;
+                }
                 // The timestamp identifies the skewed-clock case only.
                 // It cannot establish which task submitted an order.
                 if let Some((basis, receipt)) = final_close
@@ -812,6 +870,9 @@ impl LiveNodeContext {
             if matched > qty {
                 return Err(format!("Unresolved ordinary fill replacement {cid}"));
             }
+        }
+        if let Some(window) = cold {
+            fills.merge_cold(coin, window)?;
         }
         Ok(fills)
     }
@@ -871,7 +932,7 @@ impl LiveNodeContext {
             }
             net.insert(id, rows.iter().map(|r| r.signed_decimal_qty).sum());
         }
-        let verified = self.verify_twap_net(&net, None, None)?;
+        let verified = self.verify_twap_net(&net, None, None, &snapshot.cold_fills)?;
         snapshot.settled = verified.settled;
         snapshot.certified = verified.certified;
         snapshot.verified_revision = Some(self.execution.execution_revision.get());
@@ -900,7 +961,8 @@ impl LiveNodeContext {
         if book.readers != 0 || observation != book.observation {
             return Err("TWAP progress changed during emergency verification".into());
         }
-        self.verify_twap_net(net, scope, Some(submissions))
+        // Only a committed basis may supply cold evidence during nuke.
+        self.verify_twap_net(net, scope, Some(submissions), &HashMap::new())
             .map(|_| ())
     }
 
@@ -944,6 +1006,7 @@ impl LiveNodeContext {
         net: &HashMap<InstrumentId, Decimal>,
         scope: Option<InstrumentId>,
         submissions: Option<&[SubmittedClose]>,
+        cold_fills: &HashMap<String, Rc<ColdWindow>>,
     ) -> Result<VerifiedNet, String> {
         let emergency = submissions.is_some();
         let scoped_flat = net
@@ -1021,6 +1084,11 @@ impl LiveNodeContext {
         coins.extend(projected.iter().map(|s| s.as_str()));
         for coin in coins {
             let prior = book.position_basis.get(coin);
+            let cold = prior.map_or_else(|| cold_fills.get(coin), |b| b.ordinary.cold.as_ref());
+            let describe = |reason: String| match cold_fills.get(coin) {
+                Some(window) => window.gap(coin, reason),
+                None => reason,
+            };
             let plans: Vec<_> = book
                 .progress
                 .values()
@@ -1041,7 +1109,17 @@ impl LiveNodeContext {
                     return Err(format!("Unconfirmed TWAP {} on {coin}", row.twap_id));
                 }
                 if !p.archived {
-                    children.add(row, local)?;
+                    children.add(row, local).map_err(describe)?;
+                    if let Some(window) = cold {
+                        for (index, child) in row.slices.iter().enumerate() {
+                            window.check_execution(
+                                coin,
+                                FillKey::child(row, index),
+                                child.start_position,
+                                child.price,
+                            )?;
+                        }
+                    }
                 }
             }
             let instrument = self.resolve_instrument(coin).map_err(|e| e.message)?.id();
@@ -1057,9 +1135,14 @@ impl LiveNodeContext {
                     && book.proven_reduction(coin, basis))
                 .then_some((basis, receipt))
             });
-            let mut ordinary = self.collect_ordinary(instrument, final_close)?;
+            let mut ordinary = self.collect_ordinary(instrument, final_close, coin, cold)?;
             children.check_archive(&book, coin, &mut ordinary)?;
-            let replay = children.verify(coin, &mut ordinary, local)?;
+            let replay = children
+                .verify(coin, &mut ordinary, local)
+                .map_err(describe)?;
+            if let Some(window) = cold_fills.get(coin) {
+                window.check_splits(coin, &children)?;
+            }
             if let Some(exit) = ordinary.closing_ioc
                 && let Some((basis, _)) = final_close
                 && (ordinary.executions.len() != basis.ordinary.executions.len() + 1
@@ -1230,14 +1313,19 @@ impl LiveNodeContext {
                     }
                     cumulative
                 }
-                _ if changed => children.complete_replay(coin, replay.as_ref())?.net,
+                _ if changed => {
+                    children
+                        .complete_replay(coin, replay.as_ref())
+                        .map_err(describe)?
+                        .net
+                }
                 _ => actual,
             };
             if actual != expected {
                 if terminal || emergency || local.is_none() {
-                    return Err(format!(
+                    return Err(describe(format!(
                         "TWAP fills not reflected in {coin} position: expected {expected}, observed {actual}, uncovered {delta}"
-                    ));
+                    )));
                 }
                 // Active plans keep their whole hold and the prior basis.
                 continue;

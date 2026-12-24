@@ -1732,6 +1732,87 @@ fn full_summary_keeps_its_certified_end_when_local_submissions_fold() {
 }
 
 #[test]
+fn cold_multiset_subtracts_only_matching_cache_instances() {
+    let key = FillKey::child(&completed(1), 0);
+    let mut window = ColdWindow::new(2001, 2003);
+    let price = Decimal::from(50000);
+    for start in [Decimal::ZERO, key.qty, key.qty] {
+        window.insert("BTC", key, start, price, None).unwrap();
+    }
+    let window = Rc::new(window);
+    let mut fills = OrdinaryFills::default();
+    fills
+        .executions
+        .extend([(key, Decimal::ZERO), (key, Decimal::ZERO)]);
+    fills.trades.insert(key, 2);
+    fills.merge_cold("BTC", &window).unwrap();
+    assert_eq!(fills.cold_net, key.qty * Decimal::TWO);
+    assert_eq!(fills.trades[&key], 4);
+    assert!(fills.totals.is_empty());
+    let mut inconsistent = OrdinaryFills::default();
+    inconsistent.executions.push((
+        FillKey {
+            side: OrderSide::Sell,
+            ..key
+        },
+        key.qty,
+    ));
+    assert!(inconsistent.merge_cold("BTC", &window).is_err());
+    assert!(
+        window
+            .check_execution("BTC", key, key.qty, price + Decimal::ONE)
+            .is_err()
+    );
+}
+
+#[test]
+fn archived_cold_evidence_survives_private_replay_and_new_submission() {
+    with_book(async |ctx, id| {
+        let row = completed(1);
+        let key = FillKey::child(&row, 0);
+        let mut window = ColdWindow::new(key.time, key.time + 1);
+        window
+            .insert("BTC", key, Decimal::ZERO, row.slices[0].price, Some(1))
+            .unwrap();
+        let window = Rc::new(window);
+        let mut first = stage_history(ctx, vec![row]).await.unwrap();
+        first.cold_fills.insert("BTC".into(), window.clone());
+        ctx.verify_twap_positions(&mut first, &image(ctx, id, 2))
+            .unwrap();
+        ctx.apply_twap_snapshot(first);
+        ctx.apply_twap_snapshot(outside_snapshot(ctx, id, 2).await);
+        let book = ctx.execution.twaps.borrow();
+        let basis = &book.position_basis["BTC"];
+        assert!(book.progress[&1].archived);
+        assert_eq!(basis.ordinary.archived_net, key.qty);
+        assert_eq!(basis.ordinary.cold_net, key.qty);
+        assert!(basis.ordinary.totals.is_empty());
+        for tagged in [false, true] {
+            let mut current = OrdinaryFills::default();
+            current.executions.push((key, Decimal::ZERO));
+            current.trades.insert(key, 1);
+            current.totals.insert(ClientOrderId::from("123"), key.qty);
+            if tagged {
+                current.parent_hints.push((key, 1));
+            }
+            current.merge_cold("BTC", &window).unwrap();
+            let mut ledger = SliceLedger::default();
+            ledger.check_archive(&book, "BTC", &mut current).unwrap();
+            ledger.verify("BTC", &mut current, None).unwrap();
+            assert_eq!(current.parent_hints, [(key, 1)]);
+            assert_eq!(current.cold_net, Decimal::ZERO);
+            assert_eq!(basis.ordinary_delta(&current).unwrap(), Decimal::ZERO);
+        }
+        drop(book);
+        let next = ctx
+            .submission_basis(id, "BTC", key.qty, None, key.time + 5)
+            .unwrap();
+        assert!(Rc::ptr_eq(next.ordinary.cold.as_ref().unwrap(), &window));
+        assert!(next.owner.is_none());
+    });
+}
+
+#[test]
 fn archived_ordinary_copy_stays_counted_once_and_new_old_copies_are_rejected() {
     with_book(async |ctx, id| {
         let row = completed(1);
@@ -2486,7 +2567,7 @@ fn an_unresolved_resting_projection_cannot_move_the_archive_endpoint() {
                 side: OrderSide::Buy,
                 qty: projected.last_qty.as_decimal(),
             };
-            let mut now = ctx.ordinary_fills(id).unwrap();
+            let mut now = ctx.collect_ordinary(id, None, "BTC", None).unwrap();
             now.executions.push((real, Decimal::new(3, 3)));
             now.trades.insert(real, 1);
             assert!(ledger.verify("BTC", &mut now, None).is_err());
@@ -2744,7 +2825,7 @@ fn emergency_cannot_infer_a_full_close_from_totals_without_native_fill_evidence(
             .borrow_mut()
             .add_order(order, f.position_id, None, false)
             .unwrap();
-        let now = ctx.ordinary_fills(id).unwrap();
+        let now = ctx.collect_ordinary(id, None, "BTC", None).unwrap();
         assert_eq!(now.totals[&f.client_order_id], -qty.as_decimal());
         assert!(now.executions.is_empty());
         for scope in [Some(id), None] {

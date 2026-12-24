@@ -334,8 +334,125 @@ impl FillKey {
     }
 }
 
+// tid alone is shared by split fills. The start is part of the identity,
+// while direction, size, price and an explicit parent must agree.
+type ExecutionId = (u64, u64, u64, Decimal);
+
+impl FillKey {
+    fn identity(self, start: Decimal) -> ExecutionId {
+        (self.oid, self.time, self.tid, start)
+    }
+}
+
+struct ColdExecution {
+    key: FillKey,
+    price: Decimal,
+    parent: Option<u64>,
+    count: usize,
+}
+
+// Immutable after the cold read. Never synthesize orders or position owners.
+pub(super) struct ColdWindow {
+    from: u64,
+    through: u64,
+    rows: HashMap<ExecutionId, ColdExecution>,
+}
+
+impl ColdWindow {
+    pub(super) fn new(from: u64, through: u64) -> Self {
+        Self {
+            from,
+            through,
+            rows: HashMap::new(),
+        }
+    }
+
+    pub(super) fn gap(&self, coin: &str, reason: impl std::fmt::Display) -> String {
+        format!(
+            "{reason} (verify {coin} executions [{}, {}] ms)",
+            self.from, self.through
+        )
+    }
+
+    pub(super) fn insert(
+        &mut self,
+        coin: &str,
+        key: FillKey,
+        start: Decimal,
+        price: Decimal,
+        parent: Option<u64>,
+    ) -> Result<(), String> {
+        let row = self
+            .rows
+            .entry(key.identity(start))
+            .or_insert(ColdExecution {
+                key,
+                price,
+                parent,
+                count: 0,
+            });
+        if (row.key, row.price, row.parent) != (key, price, parent) {
+            return Err(self.gap(
+                coin,
+                format!(
+                    "Conflicting historical execution at {}, oid {}, tid {}",
+                    key.time, key.oid, key.tid
+                ),
+            ));
+        }
+        row.count += 1;
+        Ok(())
+    }
+
+    // check_parents verifies the parent for each FillKey. Before committing a
+    // cold window also prove the exact starting position of each tagged split.
+    pub(super) fn check_splits(&self, coin: &str, children: &SliceLedger) -> Result<(), String> {
+        let mut counts = HashMap::<_, usize>::new();
+        for &(key, start) in &children.executions {
+            *counts.entry(key.identity(start)).or_default() += 1;
+        }
+        for (id, row) in &self.rows {
+            if let Some(parent) = row.parent
+                && counts.get(id).copied().unwrap_or_default() < row.count
+            {
+                return Err(self.gap(
+                    coin,
+                    format!(
+                        "Missing TWAP split for parent {parent} at {}, oid {}, tid {}, start {}",
+                        row.key.time, row.key.oid, row.key.tid, id.3
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_execution(
+        &self,
+        coin: &str,
+        key: FillKey,
+        start: Decimal,
+        price: Decimal,
+    ) -> Result<(), String> {
+        if let Some(row) = self.rows.get(&key.identity(start))
+            && (row.key != key || row.price != price)
+        {
+            return Err(self.gap(
+                coin,
+                format!(
+                    "Conflicting execution at {}, oid {}, tid {}",
+                    key.time, key.oid, key.tid
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub(super) struct OrdinaryFills {
+    pub(super) cold: Option<Rc<ColdWindow>>,
+    pub(super) cold_net: Decimal,
     pub(super) totals: HashMap<ClientOrderId, Decimal>,
     // Multiset, since split fills may have the same five fields.
     pub(super) trades: HashMap<FillKey, usize>,
@@ -363,6 +480,53 @@ pub(super) struct OrdinaryFills {
 }
 
 impl OrdinaryFills {
+    // The cache remains authoritative for order totals. Count only the excess
+    // historical copies, including when a private replay arrives after archive.
+    pub(super) fn merge_cold(&mut self, coin: &str, cold: &Rc<ColdWindow>) -> Result<(), String> {
+        let mut seen = HashMap::<_, usize>::new();
+        for &(key, start) in &self.executions {
+            let id = key.identity(start);
+            if let Some(row) = cold.rows.get(&id) {
+                if row.key != key {
+                    return Err(cold.gap(
+                        coin,
+                        format!(
+                            "Conflicting cached execution at {}, oid {}, tid {}",
+                            key.time, key.oid, key.tid
+                        ),
+                    ));
+                }
+                *seen.entry(id).or_default() += 1;
+            }
+        }
+        let mut hints = HashMap::<_, usize>::new();
+        for &hint in &self.parent_hints {
+            *hints.entry(hint).or_default() += 1;
+        }
+        for (&id, row) in &cold.rows {
+            let key = row.key;
+            if let Some(parent) = row.parent {
+                // Retain the hint even if the cache already supplied the trade.
+                let hint = (key, parent);
+                let cached = hints.entry(hint).or_default();
+                self.parent_hints
+                    .extend(std::iter::repeat_n(hint, row.count.saturating_sub(*cached)));
+                *cached = cached.saturating_sub(row.count);
+            }
+            let extra = row
+                .count
+                .saturating_sub(seen.get(&id).copied().unwrap_or_default());
+            if extra > 0 {
+                self.executions
+                    .extend(std::iter::repeat_n((key, id.3), extra));
+                *self.trades.entry(key).or_default() += extra;
+                self.cold_net += key.signed() * Decimal::from(extra as u64);
+            }
+        }
+        self.cold = Some(Rc::clone(cold));
+        Ok(())
+    }
+
     pub(super) fn match_opening(&mut self, prior: &Self, coin: &str) -> Result<(), String> {
         let covered = prior.executions.len() - prior.after_opening;
         let mut counts = HashMap::<_, (usize, usize)>::new();
@@ -467,6 +631,7 @@ impl PositionBasis {
             .iter()
             .map(|(cid, qty)| *qty - self.ordinary.totals.get(cid).copied().unwrap_or_default())
             .sum::<Decimal>()
+            + (current.cold_net - self.ordinary.cold_net)
             - (current.overlap - self.ordinary.overlap))
     }
 }

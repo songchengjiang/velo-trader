@@ -47,6 +47,8 @@ pub(super) struct MockPlans {
     pub rows: Option<Vec<(u64, &'static str)>>,
     pub executed: Option<&'static str>,
     pub slices: Vec<Value>,
+    pub historical_fills: Vec<Value>,
+    pub fill_requests: Vec<Value>,
     pub echo_orders: bool,
     pub orders: Vec<Value>,
 }
