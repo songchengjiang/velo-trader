@@ -507,3 +507,20 @@ fn force_during_reconciliation_cancels_without_sending_an_exit() {
         assert_eq!(state.native_twap.lock().unwrap().cancels, 1);
     });
 }
+
+#[test]
+fn summary_only_reduction_cannot_authorize_a_strategy_offset() {
+    with_market(|ctx, state| async move {
+        open_owned(&ctx, &state, "0.008").await;
+        place(&ctx, &state, SELL).await;
+        {
+            let mut p = state.native_twap.lock().unwrap();
+            p.rows = Some(vec![(42, "activated")]);
+            p.executed = Some("0.002");
+        }
+        settle(&ctx, &state, "0.006").await;
+        assert!(state.native_twap.lock().unwrap().slices.is_empty());
+        state.native_twap.lock().unwrap().terminate_on_cancel = true;
+        reject_both(&ctx, &state).await;
+    });
+}

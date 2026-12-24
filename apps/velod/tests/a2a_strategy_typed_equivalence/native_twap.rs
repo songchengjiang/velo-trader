@@ -50,14 +50,35 @@ pub(super) struct MockPlans {
     pub historical_fills: Vec<Value>,
     pub fill_requests: Vec<Value>,
     pub echo_orders: bool,
+    // Opening sampled during the pre-submit history read, before a mock
+    // account update can project the reduction into the venue net.
+    reduction_opening: Option<&'static str>,
     pub orders: Vec<Value>,
 }
 
 pub(super) fn history(state: &MockLiveState, user: &Value) -> Value {
     let plans = &mut *state.native_twap.lock().unwrap();
     let Some(start) = plans.start else {
+        plans.reduction_opening = *state.current_qty.lock().unwrap();
         return json!([]);
     };
+    // In echo mode the default active reduction has one native execution.
+    // Explicit history rows always use exactly the supplied evidence, so a
+    // summary-only fixture can never acquire an implicit slice.
+    if plans.echo_orders
+        && plans.reduction
+        && plans.rows.is_none()
+        && plans.slices.is_empty()
+        && plans.historical_fills.is_empty()
+        && let (Some(size), Some(opening)) = (plans.executed, plans.reduction_opening)
+        && size.parse::<Decimal>().is_ok_and(|qty| qty > Decimal::ZERO)
+    {
+        let fill = json!({"coin":"BTC","side":"A","px":"50000","sz":size,"oid":700,"tid":800,
+            "time":start,"startPosition":opening,"dir":"Close Long","closedPnl":"0",
+            "hash":"0xabc","crossed":true,"fee":"0.01","feeToken":"USDC"});
+        plans.historical_fills.push(fill.clone());
+        plans.slices.push(json!({"twapId":42,"fill":fill}));
+    }
     let reduce = plans.reduction;
     let rows = plans.rows.as_deref().unwrap_or(&[(42, "activated")]);
     let (side, size) = if reduce || plans.non_reducing_sell {
