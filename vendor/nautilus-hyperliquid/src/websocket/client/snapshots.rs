@@ -69,27 +69,32 @@ fn progress(update: impl FnOnce(&mut SnapshotProgress)) {
 
 impl HyperliquidWebSocketClient {
     /// Record one account read, preserving the last WS phase if REST fills gaps.
-    pub async fn observe_snapshot<T>(read: impl Future<Output = T>) -> T {
-        if PROGRESS.try_with(|_| ()).is_ok() {
-            return read.await;
+    pub fn observe_snapshot<T>(read: impl Future<Output = T>) -> impl Future<Output = T> {
+        // The account reader can be nested inside startup, recovery and
+        // command futures. Keep its state out of the caller's stack frame.
+        let read = Box::pin(read);
+        async move {
+            if PROGRESS.try_with(|_| ()).is_ok() {
+                return read.await;
+            }
+            let p = SnapshotProgress {
+                started: Instant::now(),
+                phase: "rest_directory",
+                dex_count: 0,
+                ws_received: 0,
+                rest_backfill: 0,
+                ws_start: None,
+                ws_ms: 0,
+                ws_timeout: None,
+            };
+            PROGRESS
+                .scope(RefCell::new(p), async {
+                    let result = read.await;
+                    PROGRESS.with(|p| log::info!("account snapshot {}", p.borrow()));
+                    result
+                })
+                .await
         }
-        let p = SnapshotProgress {
-            started: Instant::now(),
-            phase: "rest_directory",
-            dex_count: 0,
-            ws_received: 0,
-            rest_backfill: 0,
-            ws_start: None,
-            ws_ms: 0,
-            ws_timeout: None,
-        };
-        PROGRESS
-            .scope(RefCell::new(p), async {
-                let result = read.await;
-                PROGRESS.with(|p| log::info!("account snapshot {}", p.borrow()));
-                result
-            })
-            .await
     }
 
     /// Bound a snapshot without losing progress when its future is dropped.

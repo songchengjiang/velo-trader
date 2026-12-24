@@ -349,7 +349,8 @@ pub async fn execute_kill_switch(
             .replace(Some(HashSet::new()));
     }
     let _reset = Reset(ctx);
-    run_kill_switch_inner(ctx, scope, force_close).await
+    // Keep the joined venue and TWAP futures off the daemon command stack.
+    Box::pin(run_kill_switch_inner(ctx, scope, force_close)).await
 }
 
 // An image belongs to exactly one global sweep. Capture before any await,
@@ -1340,7 +1341,12 @@ async fn collect_close_targets(
     failures: &mut Vec<String>,
     residuals: &mut Vec<NukeResidualPosition>,
 ) -> Vec<CloseTarget> {
-    if ctx.venue.live_execution_enabled
+    // An aborted cancellation must stay unverified. Still read the account
+    // independently after the write, but never retry a failed TWAP window
+    // as part of the same sweep. Submitted closes always need new progress.
+    let aborted_before_close = matches!(&check, CloseCheck::Final([], _)) && !failures.is_empty();
+    if !aborted_before_close
+        && ctx.venue.live_execution_enabled
         && let Some(adapter) = &ctx.venue.adapter
     {
         let progress = timeout_at(deadline, ctx.read_twap_progress(adapter, false)).await;
