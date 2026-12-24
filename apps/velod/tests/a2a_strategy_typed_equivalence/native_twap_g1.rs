@@ -5,6 +5,9 @@ use velo_command::protocol::NukeTaskState;
 #[path = "native_twap_coverage.rs"]
 mod coverage;
 
+#[path = "nuke_dex.rs"]
+mod nuke_dex;
+
 const BUY: &str = "twap buy 0.002 --minutes 5 -s BTC";
 const SELL: &str = "twap sell 0.006 --minutes 5 --reduce-only -s BTC";
 
@@ -4677,6 +4680,7 @@ mod late_cancel {
                 fill_both_legs: std::sync::atomic::AtomicBool::new(false),
                 ioc_time_ms: AtomicU64::new(1_700_000_000_000),
                 next_oid: AtomicU64::new(90_000),
+                dex: MockDexSweep::default(),
                 order_snapshots: AtomicUsize::new(0),
                 missing_order: AtomicUsize::new(0),
                 status_reads: AtomicUsize::new(0),
