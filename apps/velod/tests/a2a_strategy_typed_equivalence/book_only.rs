@@ -14,9 +14,19 @@ enum Case {
     Bracket,
     Strategy,
     Close,
+    CloseExpired(Refresh),
     Force,
     Expired,
     Reconnected,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Refresh {
+    Fresh,
+    FreshAll,
+    Stale,
+    Empty,
+    Cached,
 }
 
 #[test]
@@ -37,6 +47,27 @@ fn ts_market_without_a_synthetic_quote_callback() {
 #[test]
 fn manual_close() {
     exercise(Case::Close);
+}
+
+#[test]
+fn manual_close_refreshes_expired_l2_once_without_a_quote_callback() {
+    exercise(Case::CloseExpired(Refresh::Fresh));
+}
+
+#[test]
+fn manual_close_all_refreshes_expired_l2_once() {
+    exercise(Case::CloseExpired(Refresh::FreshAll));
+}
+
+#[test]
+fn manual_close_rejects_expired_or_empty_rest_books_without_caching() {
+    exercise(Case::CloseExpired(Refresh::Stale));
+    exercise(Case::CloseExpired(Refresh::Empty));
+}
+
+#[test]
+fn manual_close_keeps_static_cached_quotes_without_rest() {
+    exercise(Case::CloseExpired(Refresh::Cached));
 }
 
 #[test]
@@ -137,6 +168,11 @@ async fn run_case(
         );
     }
     match case {
+        Case::CloseExpired(refresh) => {
+            check_expired_close(&ctx, &inst, &state, top, refresh).await?;
+            assert_eq!(telemetry.quotes_seen.load(Ordering::SeqCst), 0);
+            return Ok(());
+        }
         Case::Reduce | Case::Close | Case::Bracket => {
             let line = match case {
                 Case::Reduce => "sell 0.01 --reduce-only",
@@ -203,6 +239,92 @@ async fn run_case(
     assert_eq!(seeded.ts_event, top.ts_event);
     assert_eq!(telemetry.quotes_seen.load(Ordering::SeqCst), 0);
     assert_eq!(state.book_reads.load(Ordering::SeqCst), reads);
+    Ok(())
+}
+
+async fn check_expired_close(
+    ctx: &LiveNodeContext,
+    inst: &InstrumentAny,
+    state: &MockLiveState,
+    top: QuoteTick,
+    refresh: Refresh,
+) -> anyhow::Result<()> {
+    let id = inst.id();
+    let budget = Duration::from_millis(200);
+    ctx.risk_gate().set_price_freshness_budget(Some(budget));
+    tokio::time::sleep(budget + Duration::from_millis(10)).await;
+    assert_eq!(ctx.cached_quote(inst).unwrap_err().code, "quote_stale");
+    assert!(ctx.node.cache.borrow().quote(&id).is_none());
+
+    match refresh {
+        Refresh::Fresh | Refresh::FreshAll => {}
+        Refresh::Cached => ctx.node.cache.borrow_mut().add_quote(top)?,
+        Refresh::Stale | Refresh::Empty => {
+            // Newer than the WS book, but already outside the budget.
+            let mut book = MockLiveState::rest_book(top.ts_event.as_millis() + 1);
+            if matches!(refresh, Refresh::Empty) {
+                book["levels"] = json!([[], []]);
+            }
+            *state.rest_book_override.lock().unwrap() = Some(book);
+        }
+    }
+
+    let reads = state.book_reads.load(Ordering::SeqCst);
+    let all = matches!(refresh, Refresh::FreshAll);
+    let command = Manual::parse_repl(if all { "close --all" } else { "close" }).unwrap();
+    let result = ctx
+        .execute_manual_command(&command, (!all).then_some("BTC"))
+        .await;
+    let cached = matches!(refresh, Refresh::Cached);
+    assert_eq!(
+        state.book_reads.load(Ordering::SeqCst),
+        reads + usize::from(!cached)
+    );
+    if matches!(refresh, Refresh::Stale | Refresh::Empty) {
+        let err = result.unwrap_err();
+        let expected = if matches!(refresh, Refresh::Stale) {
+            "quote_stale"
+        } else {
+            "venue_snapshot_invalid"
+        };
+        assert_eq!(err.code, expected, "{err:?}");
+        let cache = ctx.node.cache.borrow();
+        assert!(cache.quote(&id).is_none());
+        assert_eq!(
+            cache.positions_open_count(None, Some(&id), None, None, None),
+            1
+        );
+        assert!(
+            cache
+                .orders(None, Some(&id), None, None, None)
+                .iter()
+                .all(|o| o.order_type() != OrderType::Market)
+        );
+        return Ok(());
+    }
+
+    match result.unwrap().exchange {
+        Some(ExchangeResult::CloseBatch(batch)) if all => {
+            assert_eq!(batch.items.len(), 1);
+            assert!(!batch.is_incomplete(), "{batch:?}");
+        }
+        Some(ExchangeResult::Order(order)) if !all => assert!(order.reduce_only),
+        other => panic!("unexpected close result: {other:?}"),
+    }
+    wait_for_market_fill(ctx, id).await?;
+    let cache = ctx.node.cache.borrow();
+    assert_eq!(
+        cache.positions_open_count(None, Some(&id), None, None, None),
+        0
+    );
+    assert_eq!(cache.quote_count(&id), 1);
+    let quote = cache.quote(&id).unwrap();
+    if cached {
+        assert_eq!(quote.ts_event, top.ts_event);
+    } else {
+        assert!(quote.ts_event > top.ts_event);
+        assert_eq!(quote.ask_price, Price::from("50000.0"));
+    }
     Ok(())
 }
 

@@ -207,19 +207,8 @@ impl LiveNodeContext {
 
     /// Reads a fresh cached quote when present, otherwise fetches and caches a venue snapshot.
     pub async fn query_quote(&self, instrument: &InstrumentAny) -> Result<QuoteTick, CommandError> {
-        let cached = self.current_top(instrument.id());
-        if let Some(quote) = cached
-            && self
-                .execution
-                .risk_gate
-                .price_freshness_budget()
-                .is_none_or(|b| {
-                    quote_is_fresh(
-                        &quote,
-                        get_atomic_clock_realtime().get_time_ns().as_u64(),
-                        b,
-                    )
-                })
+        if let Some(quote) = self.current_top(instrument.id())
+            && self.fresh_for_valuation(&quote)
         {
             return Ok(quote);
         }
@@ -227,15 +216,26 @@ impl LiveNodeContext {
         // An order's REST fallback can finish after a newer stream update.
         if let Some(newer) = self.current_top(instrument.id())
             && newer.ts_event >= quote.ts_event
+            && self.fresh_for_valuation(&newer)
         {
             return Ok(newer);
+        }
+        // A successful HTTP response can still contain an expired snapshot.
+        // Once cached, it would bypass the book-only guard at submission.
+        if !self.fresh_for_valuation(&quote) {
+            return Err(CommandError::new(
+                "quote_stale",
+                format!(
+                    "Venue quote for {} is stale or future-dated",
+                    instrument.id()
+                ),
+            ));
         }
         let _ = self.node.cache.borrow_mut().add_quote(quote);
         // REST bypasses the market-data bus. Apply its winning snapshot
         // before returning to either order or amendment admission.
         if self.venue.live_execution_enabled
             && quote.instrument_id == instrument.id()
-            && self.fresh_for_valuation(&quote)
             && self.execution.risk_gate.on_quote(&quote)
         {
             self.execution

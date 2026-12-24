@@ -1771,7 +1771,11 @@ impl LiveNodeContext {
                 items.push(item);
                 continue;
             }
-            let cached = self.current_top(id);
+            // Preserve cached quotes for static feeds. A book-only close must
+            // refresh an expired top before seed_market_quote checks it again.
+            let cached = self.current_top(id).filter(|q| {
+                self.node.cache.borrow().quote(&id).is_some() || self.fresh_for_valuation(q)
+            });
             let quote = match cached {
                 Some(q) => Ok(q),
                 None => tokio::select! {
