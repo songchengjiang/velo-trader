@@ -171,6 +171,59 @@ test("TWAP refuses existing plans, positions and ordinary orders before starting
   }
 });
 
+test("TWAP cleanup floors to the market tick and never retries a lost IOC receipt", async () => {
+  let placed = false;
+  const closes = [];
+  const fill = { coin: "BTC", time: Date.now(), oid: 8, tid: 9, px: "47196", side: "B",
+    startPosition: "0", sz: "0.001" };
+  const plan = { twap_id: 7, coin: "BTC", side: "buy", size: "0.0023", minutes: 5,
+    reduce_only: false, randomize: true, status: "terminated", executed_size: fill.sz };
+  const venue = {
+    async get(type) {
+      switch (type) {
+        case "openOrders": case "frontendOpenOrders": return [];
+        case "clearinghouseState": return { assetPositions: placed
+          ? [{ position: { coin: "BTC", szi: fill.sz } }] : [] };
+        case "twapHistory": return placed ? [{ twapId: 7, time: fill.time, status: { status: plan.status },
+          state: { coin: "BTC", side: "B", sz: plan.size, minutes: 5, randomize: true,
+            reduceOnly: false, executedSz: fill.sz } }] : [];
+        case "userTwapSliceFills": return placed ? [{ twapId: 7, fill }] : [];
+        case "userFillsByTime": return placed ? [fill] : [];
+        default: assert.fail(type);
+      }
+    },
+  };
+  const session = {
+    instrument, network: networks.testnet, child: true, async start() {},
+    async command() {
+      return { exitCode: 0, result: { quote: { instrument_id: instrument, bid_price: "47196",
+        ask_price: "47197", ts_event: String(BigInt(Date.now()) * 1000000n) } } };
+    },
+    async query(cmd) {
+      if (cmd === "query status") return { state: "ready", execution_connected: true, account_configured: true };
+      if (cmd === "query risk") return { max_order_notional: 125, max_market_exposure: 125, max_account_exposure: 125 };
+      if (cmd === "query balance") return { balances: [{ currency: "USDC", free: "200" }] };
+      if (cmd === "query instrument") return { instrument, product: "perpetual",
+        price_increment: "0.1", size_increment: "0.00001" };
+      if (cmd === "query positions") return placed ? [{ position: { instrument_id: instrument,
+        quantity: fill.sz, position_side: "long" } }] : [];
+      if (cmd.startsWith("query twap ")) return placed ? [plan] : [];
+      if (cmd.startsWith("twap buy ")) {
+        placed = true;
+        return { ...plan, instrument };
+      }
+      if (cmd.startsWith("cancel twap ")) return { twap_id: 7 };
+      if (cmd.startsWith("limit sell ")) {
+        closes.push(cmd);
+        throw new Error("IOC receipt lost");
+      }
+      assert.fail(cmd);
+    },
+  };
+  await assert.rejects(runTwapTestnet({ session, venue, guard() {}, emit() {} }), /IOC receipt lost/);
+  assert.deepEqual(closes, ["limit sell 0.001 47007.2 -s BTC --tif ioc --reduce-only"]);
+});
+
 test("all checks replacement ID, restart, risk denial, IOC and halted reduction", async () => {
   const f = fixture();
   await f.run();

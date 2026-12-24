@@ -109,10 +109,15 @@ export async function runTwapTestnet({ session, venue, guard, emit, dmsTimeout =
     const { net } = await verifiedNet();
     if (net > 0) {
       assert(!closing, "Unconfirmed close, refusing to retry");
-      await readMarket(session);
+      const { bid, priceStep } = await readMarket(session);
+      // Discount the quoted bid in whole ticks to avoid floating-point drift.
+      const ticks = Math.round(bid / priceStep);
+      assert(Number.isSafeInteger(ticks * 996) && rounded(ticks * priceStep) === bid, "Invalid bid grid");
+      const price = rounded(Math.floor(ticks * 996 / 1000) * priceStep);
+      assert(price > 0, "Invalid close price");
       assert.equal((await verifiedNet()).net, net);
       closing = true;
-      const receipt = await q("close " + net + " -s BTC", "order");
+      const receipt = await q(`limit sell ${net} ${price} -s BTC --tif ioc --reduce-only`, "order");
       const oid = positiveId(receipt.venue_order_id);
       closes.add(oid);
       const row = await waitFor("reduce-only close", async () => {
@@ -122,10 +127,10 @@ export async function runTwapTestnet({ session, venue, guard, emit, dmsTimeout =
       assert(row.order.reduceOnly && row.order.side === "A" && +row.order.origSz === net);
       emit("twap_close", { status: "passed", orders: [{ oid, phase: "twap_close", venueStatus: row.status,
         quantity: net, side: "A", reduceOnly: true, cloid: row.order.cloid }] });
-      closing = false;
     }
     const final = await verifiedNet();
     assert.equal(final.net, 0);
+    closing = false;
     assert.equal((await q("query orders", "orders")).length, 0);
     await waitFor("released reservations", async () => {
       const risk = await q("query risk", "risk_status");
@@ -244,6 +249,6 @@ export async function runTwapTestnet({ session, venue, guard, emit, dmsTimeout =
     assert((await q("halt", "risk_status")).paused);
     await place("reduce", opened);
   } finally {
-    if (plans.size) await settle();
+    if (plans.size && !closing) await settle();
   }
 }
