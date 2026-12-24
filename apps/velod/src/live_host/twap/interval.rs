@@ -222,6 +222,97 @@ impl CoveredInterval {
     }
 }
 
+pub(super) type PositionFillId = (PositionId, ClientOrderId, TradeId);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum CertifiedFillKind {
+    Slice {
+        twap_id: u64,
+        key: FillKey,
+        start_position: Decimal,
+    },
+    Repair {
+        twap_ids: Box<[u64]>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CertifiedTwapFill {
+    pub(super) strategy_id: StrategyId,
+    pub(super) opening_order_id: ClientOrderId,
+    pub(super) signed_qty: Decimal,
+    pub(super) kind: CertifiedFillKind,
+}
+
+pub(super) fn signed_fill(e: &OrderFilled) -> Decimal {
+    let qty = e.last_qty.as_decimal();
+    if e.order_side == OrderSide::Buy {
+        qty
+    } else {
+        -qty
+    }
+}
+
+impl CertifiedTwapFill {
+    pub(super) fn new(p: &Position, e: &OrderFilled, kind: CertifiedFillKind) -> Self {
+        Self {
+            strategy_id: p.strategy_id,
+            opening_order_id: p.opening_order_id,
+            signed_qty: signed_fill(e),
+            kind,
+        }
+    }
+}
+
+impl TwapBook {
+    pub(super) fn certified_event(
+        &self,
+        p: &Position,
+        e: &OrderFilled,
+        order: &OrderAny,
+        reduce_only: bool,
+    ) -> bool {
+        let Some(proof) = self
+            .certified_position_fills
+            .get(&p.instrument_id)
+            .and_then(|entries| entries.get(&(p.id, e.client_order_id, e.trade_id)))
+        else {
+            return false;
+        };
+        let local = |id: &u64| {
+            self.local_ids.contains(id)
+                && !self.conflicts.contains(id)
+                && self
+                    .progress
+                    .get(id)
+                    .is_some_and(|plan| !reduce_only || plan.highest.reduce_only)
+        };
+        if proof.strategy_id != p.strategy_id
+            || proof.opening_order_id != p.opening_order_id
+            || proof.signed_qty != signed_fill(e)
+            || !order.init_event().reconciliation
+        {
+            return false;
+        }
+        match &proof.kind {
+            CertifiedFillKind::Slice { twap_id, key, .. } => {
+                local(twap_id)
+                    && position_repair(order).is_ok_and(|r| r.is_none())
+                    && order.venue_order_id() == Some(e.venue_order_id)
+                    && e.venue_order_id.as_str().parse() == Ok(key.oid)
+                    && e.ts_event.as_millis() == key.time
+                    && e.order_side == key.side
+                    && e.last_qty.as_decimal() == key.qty
+            }
+            CertifiedFillKind::Repair { twap_ids } => {
+                !twap_ids.is_empty()
+                    && twap_ids.iter().all(local)
+                    && position_repair(order).is_ok_and(|r| r == Some(e))
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct ReductionOwner {
     // A verified local parent may still report a late debit after its
@@ -279,10 +370,16 @@ pub(super) fn position_repair(order: &OrderAny) -> Result<Option<&OrderFilled>, 
 impl ReductionOwner {
     // Check every fill both when recording the offset and before routing
     // a close. A real manual fill and a later repair can share one PID.
-    pub(super) fn repair_id(&self, cache: &Cache, p: &Position) -> Option<ClientOrderId> {
+    pub(super) fn repair_id(
+        &self,
+        book: &TwapBook,
+        cache: &Cache,
+        p: &Position,
+    ) -> Option<ClientOrderId> {
         if p.id == self.pid
             || p.strategy_id.as_str() != crate::manual_desk::MANUAL_DESK_STRATEGY_ID
             || p.signed_decimal_qty() != self.adjustment
+            || p.events.iter().map(signed_fill).sum::<Decimal>() != self.adjustment
             || p.opening_order_id != p.events.first()?.client_order_id
         {
             return None;
@@ -295,7 +392,11 @@ impl ReductionOwner {
                 || e.strategy_id != p.strategy_id
                 || e.position_id != Some(p.id)
                 || (e.order_side == OrderSide::Buy) != self.adjustment.is_sign_positive()
-                || position_repair(&order).ok().flatten() != Some(e)
+                || order.account_id() != Some(p.account_id)
+                || order.instrument_id() != p.instrument_id
+                || order.strategy_id() != p.strategy_id
+                || order.order_side() != e.order_side
+                || !book.certified_event(p, e, &order, true)
             {
                 return None;
             }
@@ -314,6 +415,17 @@ pub(super) struct FillKey {
 }
 
 impl FillKey {
+    pub(super) fn native(e: &OrderFilled, tid: u64) -> Option<Self> {
+        let oid = e.venue_order_id.as_str().parse().ok()?;
+        (oid != 0 && tid != 0).then_some(Self {
+            oid,
+            tid,
+            time: e.ts_event.as_millis(),
+            side: e.order_side,
+            qty: e.last_qty.as_decimal(),
+        })
+    }
+
     pub(super) fn child(row: &VenueTwap, index: usize) -> Self {
         let child = &row.slices[index];
         Self {
@@ -341,6 +453,157 @@ type ExecutionId = (u64, u64, u64, Decimal);
 impl FillKey {
     fn identity(self, start: Decimal) -> ExecutionId {
         (self.oid, self.time, self.tid, start)
+    }
+}
+
+// The post-snapshot window must be a subset of known local executions,
+// and contain every new execution needed to reproduce the account image.
+struct ExpectedExecution {
+    price: Decimal,
+    parent: Option<u64>,
+    fresh: bool,
+    cached: bool,
+}
+
+#[derive(Default)]
+pub(super) struct RepairEvidence {
+    expected: HashMap<(FillKey, Decimal), ExpectedExecution>,
+    pub(super) baseline: Decimal,
+    pub(super) before: Decimal,
+    pub(super) actual: Decimal,
+    pub(super) entry: Option<(Decimal, Decimal)>,
+}
+
+impl RepairEvidence {
+    pub(super) fn child(
+        &mut self,
+        key: FillKey,
+        start: Decimal,
+        price: Decimal,
+        id: u64,
+        fresh: bool,
+    ) -> Option<()> {
+        self.expected
+            .insert(
+                (key, start),
+                ExpectedExecution {
+                    price,
+                    parent: Some(id),
+                    fresh,
+                    cached: false,
+                },
+            )
+            .is_none()
+            .then_some(())
+    }
+
+    pub(super) fn cached(
+        &mut self,
+        identity: (FillKey, Decimal),
+        price: Decimal,
+        hint: Option<u64>,
+        reconciliation: bool,
+        prior: bool,
+    ) -> Option<()> {
+        if let Some(child) = self.expected.get_mut(&identity) {
+            if !reconciliation
+                || child.cached
+                || child.price != price
+                || hint.is_some_and(|id| Some(id) != child.parent)
+            {
+                return None;
+            }
+            child.cached = true;
+        } else if !reconciliation && hint.is_none() {
+            self.expected.insert(
+                identity,
+                ExpectedExecution {
+                    price,
+                    parent: None,
+                    fresh: !prior,
+                    cached: true,
+                },
+            );
+        }
+        Some(())
+    }
+
+    pub(super) fn matches(&self, window: &ColdWindow, signed: Decimal) -> bool {
+        let mut timeline = BTreeMap::<u64, HashMap<Decimal, FillKey>>::new();
+        for (id, row) in &window.rows {
+            let start = id.3;
+            let Some(expected) = self.expected.get(&(row.key, start)) else {
+                return false;
+            };
+            if row.count != 1
+                || expected.price != row.price
+                || row.parent.is_some_and(|p| expected.parent != Some(p))
+            {
+                return false;
+            }
+            if expected.fresh
+                && timeline
+                    .entry(row.key.time)
+                    .or_default()
+                    .insert(start, row.key)
+                    .is_some()
+            {
+                return false;
+            }
+        }
+        let mut missing = Decimal::ZERO;
+        let mut notional = Decimal::ZERO;
+        let mut volume = Decimal::ZERO;
+        for (&(key, start), row) in &self.expected {
+            if !row.fresh {
+                continue;
+            }
+            if !window.rows.contains_key(&key.identity(start)) {
+                return false;
+            }
+            if !row.cached {
+                missing += key.signed();
+                let Some(value) = key
+                    .qty
+                    .checked_mul(row.price)
+                    .and_then(|v| notional.checked_add(v))
+                else {
+                    return false;
+                };
+                notional = value;
+                volume += key.qty;
+            }
+        }
+        if missing != signed || signed.is_zero() || self.before + signed != self.actual {
+            return false;
+        }
+        // Same-millisecond rows can arrive in either order. Follow only a
+        // unique path, with cached changes preceding the unprojected suffix.
+        let mut net = self.baseline;
+        let mut repairing = false;
+        for mut group in timeline.into_values() {
+            while !group.is_empty() {
+                let Some(key) = group.remove(&net) else {
+                    return false;
+                };
+                if !self.expected[&(key, net)].cached {
+                    if !repairing && net != self.before {
+                        return false;
+                    }
+                    repairing = true;
+                } else if repairing {
+                    return false;
+                }
+                net += key.signed();
+            }
+        }
+        net == self.actual
+            && self.entry.is_none_or(|(avg, tick)| {
+                volume == signed.abs()
+                    && notional
+                        .checked_div(volume)
+                        .is_some_and(|vwap| (avg - vwap).abs() <= tick)
+            })
     }
 }
 

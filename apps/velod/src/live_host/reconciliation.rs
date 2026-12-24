@@ -425,6 +425,9 @@ impl LiveNodeContext {
         gates
             .check_overfilled_positions(&self.node.cache.borrow(), mass, private)
             .map_err(|e| e.to_string())?;
+        // A fresh REST image may also replace the initial startup image.
+        // Neither cold-start path can grant this session closing authority.
+        let before = (!startup && !starting).then(|| self.before_twap_repairs(&twaps));
         if !startup {
             self.apply_current_snapshot(mass)
                 .map_err(|e| e.to_string())?;
@@ -442,6 +445,19 @@ impl LiveNodeContext {
         // Include ordinary fills recovered by the same account image before
         // attributing any remaining signed change to native plans.
         self.verify_twap_positions(&mut twaps, mass)?;
+        if let Some(before) = before {
+            self.stage_twap_repairs(
+                &mut twaps,
+                mass,
+                before,
+                snapshot.account.ts_event.as_millis(),
+                current,
+            )
+            .await;
+            if !current() || !self.twap_snapshot_current(&twaps) || !twaps.revision_current(self) {
+                return Err("Execution changed during TWAP repair verification".into());
+            }
+        }
         gates.check_reconciled_account(&read, &self.node.cache.borrow())?;
         if !current() {
             return Err("Private stream changed during account verification".into());

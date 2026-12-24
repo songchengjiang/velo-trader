@@ -1143,6 +1143,13 @@ fn project(ctx: &LiveNodeContext, fill: &OrderFilled) {
 
 fn open_projection(ctx: &LiveNodeContext, id: InstrumentId, seq: u64) -> OrderFilled {
     let f = projected_fill(ctx, id, seq);
+    cache_test_limit(ctx, &f, false);
+    project(ctx, &f);
+    f
+}
+
+fn cache_test_limit(ctx: &LiveNodeContext, f: &OrderFilled, claimed: bool) {
+    let id = f.instrument_id;
     let mut order = OrderAny::Limit(LimitOrder::new(
         ctx.trader_id,
         f.strategy_id,
@@ -1170,6 +1177,11 @@ fn open_projection(ctx: &LiveNodeContext, id: InstrumentId, seq: u64) -> OrderFi
         UUID4::new(),
         f.ts_init,
     ));
+    if claimed {
+        let mut init = order.init_event().clone();
+        init.reconciliation = true;
+        order = OrderAny::from_events(vec![OrderEventAny::Initialized(init)]).unwrap();
+    }
     order
         .apply(OrderEventAny::Accepted(OrderAccepted::new(
             ctx.trader_id,
@@ -1191,8 +1203,6 @@ fn open_projection(ctx: &LiveNodeContext, id: InstrumentId, seq: u64) -> OrderFi
         .borrow_mut()
         .add_order(order, None, None, false)
         .unwrap();
-    project(ctx, &f);
-    f
 }
 
 fn close_projection(ctx: &LiveNodeContext, f: &OrderFilled) {
@@ -4220,4 +4230,240 @@ fn rejected_slices_cannot_establish_ownership_or_dispute_independent_fills() {
             assert_eq!(&book.progress[&row.twap_id].highest, row);
         }
     });
+}
+
+#[test]
+fn local_claims_consume_exact_splits_once_and_reject_another_parent() {
+    with_book(async |ctx, id| {
+        seed_local(ctx);
+        let row = completed(1);
+        let key = FillKey::child(&row, 0);
+        let snapshot = certify(ctx, id, vec![row], 2).await;
+        let mut book = ctx.execution.twaps.borrow_mut();
+        // An observed/restored row has no authority, even with exact details.
+        for source in [HoldSource::Observed, HoldSource::Restored] {
+            let hold = TwapHold::external(active(1), pending(id).hold.order, source);
+            book.live.insert(1, hold);
+            assert!(!book.local_ids.contains(&1));
+            assert_eq!(
+                sync::LocalSlices::for_market(&book, &snapshot, "BTC")
+                    .unwrap()
+                    .take(key, Decimal::ZERO, None),
+                None
+            );
+        }
+        book.live.clear();
+        book.local_ids.insert(1);
+        let row = &mut book.progress.get_mut(&1).unwrap().highest;
+        row.slices.push(row.slices[0]);
+        row.executed_quantity *= Decimal::TWO;
+        row.quantity = row.executed_quantity;
+        let mut claims = sync::LocalSlices::for_market(&book, &snapshot, "BTC").unwrap();
+        assert_eq!(claims.take(key, Decimal::ONE, None), None);
+        assert_eq!(claims.take(key, Decimal::ZERO, Some(2)), None);
+        assert_eq!(claims.take(key, Decimal::ZERO, None), Some(1));
+        assert_eq!(claims.take(key, Decimal::ZERO, Some(1)), Some(1));
+        assert_eq!(claims.take(key, Decimal::ZERO, None), None);
+    });
+}
+
+#[test]
+fn position_proof_is_atomic_bound_to_opening_and_survives_archive() {
+    with_book(async |ctx, id| {
+        seed_local(ctx);
+        ctx.execution.twaps.borrow_mut().local_ids.insert(1);
+        let row = completed(1);
+        let key = FillKey::child(&row, 0);
+        let mut first = certify(ctx, id, vec![row.clone()], 2).await;
+        let mut e = projected_fill(ctx, id, 1);
+        e.ts_event = (key.time * 1_000_000).into();
+        e.last_qty = Quantity::from("0.00200");
+        e.strategy_id = StrategyId::from(crate::manual_desk::MANUAL_DESK_STRATEGY_ID);
+        let p = Position::new(&ctx.resolve_instrument("BTC").unwrap(), e.clone());
+        let identity = (p.id, e.client_order_id, e.trade_id);
+        let proof = CertifiedTwapFill::new(
+            &p,
+            &e,
+            CertifiedFillKind::Slice {
+                twap_id: 1,
+                key,
+                start_position: Decimal::ZERO,
+            },
+        );
+        first
+            .certified_fills
+            .insert(id, vec![(identity, proof.clone())]);
+        first.verified_revision = Some(ctx.execution.execution_revision.get() + 1);
+        ctx.apply_twap_snapshot(first);
+        assert!(
+            ctx.execution
+                .twaps
+                .borrow()
+                .certified_position_fills
+                .is_empty()
+        );
+        let mut staged = certify(ctx, id, vec![row], 2).await;
+        staged.certified_fills.insert(id, vec![(identity, proof)]);
+        cache_test_limit(ctx, &e, true);
+        ctx.node
+            .cache
+            .borrow_mut()
+            .add_position_without_order(&p, OmsType::Netting)
+            .unwrap();
+        let verified =
+            |p: &Position| ctx.verified_close_position_owner(&ctx.node.cache.borrow(), p);
+        assert!(!verified(&p));
+        ctx.apply_twap_snapshot(staged);
+        assert!(verified(&p));
+        let mut flip = p.clone();
+        flip.signed_qty = -p.signed_qty;
+        assert!(!verified(&flip));
+        let mut reused = p.clone();
+        reused.opening_order_id = ClientOrderId::from("foreign");
+        assert!(!verified(&reused));
+        let mut archive = certify(ctx, id, vec![], 2).await;
+        outside(&mut archive, None, 100_000_000);
+        ctx.apply_twap_snapshot(archive);
+        assert!(ctx.execution.twaps.borrow().progress[&1].archived);
+        assert!(verified(&p));
+        assert!(!velo_engine_core::risk_guard::verified_position_owner(
+            &ctx.node.cache.borrow(),
+            &p
+        ));
+        // Keep the PID and change only the cached opening cycle.
+        ctx.node
+            .cache
+            .borrow_mut()
+            .update_position(&reused)
+            .unwrap();
+        ctx.execution
+            .twaps
+            .borrow_mut()
+            .prune_position_fills(&ctx.node.cache.borrow());
+        assert!(
+            ctx.execution
+                .twaps
+                .borrow()
+                .certified_position_fills
+                .is_empty()
+        );
+        assert!(!verified(&p));
+    });
+}
+
+#[test]
+fn close_authority_requires_healthy_account_and_complete_market_evidence() {
+    with_book(async |ctx, id| {
+        seed_local(ctx);
+        ctx.apply_twap_snapshot(certify(ctx, id, vec![completed(1)], 2).await);
+        let mut book = ctx.execution.twaps.borrow_mut();
+        assert!(book.close_evidence_current("BTC"));
+        book.invalid_window = Some(1);
+        assert!(!book.close_evidence_current("BTC"));
+        book.invalid_window = None;
+        book.conflicts.insert(2);
+        assert!(!book.close_evidence_current("BTC"));
+        book.conflicts.clear();
+        book.pending = Some(pending(id));
+        assert!(!book.close_evidence_current("BTC"));
+        book.pending = None;
+        book.recovery_cancels.insert(1, RecoveryCancel::Attempted);
+        assert!(!book.close_evidence_current("BTC"));
+        book.recovery_cancels.clear();
+        book.progress.get_mut(&1).unwrap().highest.slices_truncated = true;
+        assert!(!book.close_evidence_current("BTC"));
+        book.progress.get_mut(&1).unwrap().highest.slices_truncated = false;
+        book.progress.get_mut(&1).unwrap().verified_children = 0;
+        assert!(!book.close_evidence_current("BTC"));
+        book.progress.get_mut(&1).unwrap().highest.slices.clear();
+        assert!(!book.close_evidence_current("BTC"));
+        assert!(book.close_evidence_current("ETH"));
+    });
+}
+
+#[test]
+fn optional_history_timeout_commits_account_without_repair_authority() {
+    with_book(async |ctx, id| {
+        seed_local(ctx);
+        let row = completed(1);
+        let key = FillKey::child(&row, 0);
+        let mut snapshot = certify(ctx, id, vec![row], 2).await;
+        let mut evidence = RepairEvidence::default();
+        evidence
+            .child(key, Decimal::ZERO, Decimal::from(50000), 1, true)
+            .unwrap();
+        evidence.actual = key.qty;
+        let mut window = ColdWindow::new(1000, 3000);
+        window
+            .insert("BTC", key, Decimal::ZERO, Decimal::from(50000), Some(1))
+            .unwrap();
+        assert!(evidence.matches(&window, key.qty));
+        let candidate = sync::RepairCandidate {
+            identity: (
+                PositionId::from("P"),
+                ClientOrderId::from("C"),
+                TradeId::from("T"),
+            ),
+            proof: CertifiedTwapFill {
+                strategy_id: StrategyId::from(crate::manual_desk::MANUAL_DESK_STRATEGY_ID),
+                opening_order_id: ClientOrderId::from("C"),
+                signed_qty: key.qty,
+                kind: CertifiedFillKind::Repair {
+                    twap_ids: Box::new([1]),
+                },
+            },
+            from: 1000,
+            through: 3000,
+            evidence,
+        };
+        tokio::time::pause();
+        let result = venue_query(
+            std::future::pending(),
+            "exchange_query_timeout",
+            "TWAP historical executions timed out",
+        )
+        .await;
+        tokio::time::resume();
+        assert_eq!(
+            result.as_ref().err().unwrap().code,
+            "exchange_query_timeout"
+        );
+        snapshot.stage_repair_history(HashMap::from([("BTC".to_owned(), (id, candidate))]), result);
+        ctx.apply_twap_snapshot(snapshot);
+        let book = ctx.execution.twaps.borrow();
+        assert_eq!(book.position_basis["BTC"].net, key.qty);
+        assert!(book.terminal.contains(&1));
+        assert!(book.certified_position_fills.is_empty());
+    });
+}
+
+#[test]
+fn repair_history_links_local_ordinary_prefix_and_uncached_suffix() {
+    let child = FillKey::child(&completed(1), 0);
+    let ordinary = FillKey {
+        oid: 42,
+        time: child.time - 1,
+        ..child
+    };
+    let price = Decimal::from(50_000);
+    let mut evidence = RepairEvidence::default();
+    evidence
+        .cached((ordinary, Decimal::ZERO), price, None, false, false)
+        .unwrap();
+    evidence.child(child, ordinary.qty, price, 1, true).unwrap();
+    evidence.before = ordinary.qty;
+    evidence.actual = ordinary.qty + child.qty;
+    let mut window = ColdWindow::new(1000, 3000);
+    window
+        .insert("BTC", child, ordinary.qty, price, None)
+        .unwrap();
+    assert!(!evidence.matches(&window, child.qty));
+    window
+        .insert("BTC", ordinary, Decimal::ZERO, price, None)
+        .unwrap();
+    assert!(evidence.matches(&window, child.qty));
+    window
+        .insert("BTC", child, ordinary.qty, price, None)
+        .unwrap();
+    assert!(!evidence.matches(&window, child.qty));
 }

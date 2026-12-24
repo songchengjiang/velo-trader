@@ -44,7 +44,10 @@ use super::{
 };
 use crate::{
     manual_desk::{MANUAL_DESK_STRATEGY_ID, ManualActionAck, ManualOrderAck},
-    nuke_manager::{AccountGeneration, CloseTarget, allocate_close_target, read_close_snapshot},
+    nuke_manager::{
+        AccountGeneration, CloseTarget, allocate_close_target, allocate_verified_close_target,
+        read_close_snapshot,
+    },
     order_planner::{OrderPlanner, PlanContext, PlannedSubmission},
 };
 
@@ -1248,7 +1251,7 @@ impl LiveNodeContext {
                 let targets = if net != local {
                     Err(reject("venue and local positions disagree"))
                 } else if let Some((repair, _)) = self.verified_twap_offset(id) {
-                    // Only the proven synthetic debit may cancel an owner
+                    // Only the proven reduce-only debit may cancel an owner
                     // exactly. A real hedge still fails the gross check.
                     if net.is_zero() {
                         return (id, Ok(Vec::new()));
@@ -1270,7 +1273,13 @@ impl LiveNodeContext {
                     positions
                         .iter()
                         .map(|p| {
-                            allocate_close_target(&cache, p, &mut remaining).map_err(|reason| {
+                            allocate_verified_close_target(
+                                &cache,
+                                p,
+                                &mut remaining,
+                                self.verified_close_position_owner(&cache, p),
+                            )
+                            .map_err(|reason| {
                                 reject(&format!("{reason} (owner={}, pid={})", p.strategy_id, p.id))
                             })
                         })
@@ -1541,7 +1550,7 @@ impl LiveNodeContext {
         }) || positions.iter().any(|p| {
             adjustment.is_none_or(|(pid, _)| pid != p.id)
                 && ((p.signed_decimal_qty().is_sign_positive() != (target.side == OrderSide::Buy))
-                    || !velo_engine_core::risk_guard::verified_position_owner(&cache, p))
+                    || !self.verified_close_position_owner(&cache, p))
         }) {
             return Err(CommandError::new(
                 "invalid_close_target",
