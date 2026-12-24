@@ -1069,7 +1069,7 @@ fn cold_history(state: &MockLiveState) -> u64 {
         json!({
             "coin":"BTC","px":"50000","sz":"0.001","side":"A","time":t+1,
             "startPosition":start,"dir":"Close Long","closedPnl":"0","hash":"0xdef",
-            "oid":777,"tid":999,"crossed":true,"fee":"0.01","feeToken":"USDC"
+            "oid":777,"tid":999,"twapId":null,"crossed":true,"fee":"0.01","feeToken":"USDC"
         })
     };
     let mut p = state.native_twap.lock().unwrap();

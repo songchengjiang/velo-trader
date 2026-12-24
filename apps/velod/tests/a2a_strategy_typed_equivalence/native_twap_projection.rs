@@ -263,6 +263,74 @@ fn ordinary_boundaries_must_be_reachable_between_summaries() {
 }
 
 #[test]
+fn cold_projected_partial_can_archive_after_private_identity_replacement() {
+    with_market(|ctx, state| async move {
+        import_limit(&ctx, &state, false, false).await;
+        let t = get_atomic_clock_realtime().get_time_ms() - 2 * 86_400_000;
+        let time = get_atomic_clock_realtime().get_time_ms() - 2;
+        {
+            let mut p = state.native_twap.lock().unwrap();
+            p.start = Some(t);
+            p.rows = Some(vec![(42, "finished")]);
+            p.executed = Some("0.002");
+            p.slices = vec![child(42, 702, false, t + 1, "0")];
+            p.orders[0]["sz"] = json!("0.001");
+            p.historical_fills = vec![
+                json!({
+                    "coin":"BTC","px":"49000","sz":"0.001","side":"B","time":time,
+                    "oid":43,"tid":4301,"startPosition":"0.002","dir":"Open Long","twapId":null,
+                    "closedPnl":"0","hash":"0x43","crossed":false,"fee":"0.01","feeToken":"USDC"
+                }),
+                json!({
+                    "coin":"BTC","px":"50000","sz":"0.003","side":"A","time":time+1,
+                    "oid":777,"tid":987,"startPosition":"0.003","dir":"Close Long","twapId":null,
+                    "closedPnl":"0","hash":"0x777","crossed":true,"fee":"0.01","feeToken":"USDC"
+                }),
+            ];
+        }
+        recover_when_stable(&ctx).await.unwrap();
+        let cid = ClientOrderId::from(CLAIMED);
+        let projection = {
+            let cache = ctx.node.cache.borrow();
+            let order = cache.order(&cid).unwrap();
+            assert_eq!(order.filled_qty().as_decimal(), Decimal::new(1, 3));
+            inferred_reconciliation_trade_ids(&order).unwrap()[0]
+        };
+        private_buy(&ctx, &state, time, "0.002").await;
+        {
+            let mut p = state.native_twap.lock().unwrap();
+            p.rows = Some(vec![]);
+            p.slices.clear();
+        }
+        recover_when_stable(&ctx).await.unwrap();
+        {
+            let cache = ctx.node.cache.borrow();
+            let order = cache.order(&cid).unwrap();
+            assert_eq!(order.trade_ids(), vec![&projection]);
+            assert!(
+                order
+                    .events()
+                    .iter()
+                    .any(|e| matches!(e, OrderEventAny::FillVoided(v)
+                if v.reconciliation && v.is_reopened && v.causation_id.is_some()))
+            );
+        }
+        reconnect_account(&ctx);
+        recover_when_stable(&ctx).await.unwrap();
+        assert!(!ctx.risk_gate().reconcile_blocking());
+        assert_eq!(state.native_twap.lock().unwrap().fill_requests.len(), 1);
+        // A committed archive rejects a later, unexplained net change. An
+        // unverified replacement would have silently left the old plan live.
+        *state.current_qty.lock().unwrap() = Some("0.001");
+        let err = recover_when_stable(&ctx).await.unwrap_err();
+        assert!(
+            err.contains("Cannot verify net after TWAP archive"),
+            "{err}"
+        );
+    });
+}
+
+#[test]
 fn a_real_partial_replaces_only_the_order_projection_and_survives_reconnect() {
     with_market(|ctx, state| async move {
         import_limit(&ctx, &state, false, false).await;

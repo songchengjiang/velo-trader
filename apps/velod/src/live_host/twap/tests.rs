@@ -1732,6 +1732,122 @@ fn full_summary_keeps_its_certified_end_when_local_submissions_fold() {
 }
 
 #[test]
+fn cold_projected_execution_keeps_the_same_net_when_identified() {
+    for tagged in [false, true] {
+        with_book(async |ctx, id| {
+            let f = open_projection(ctx, id, 43);
+            let mut row = completed(1);
+            let qty = f.last_qty.as_decimal();
+            if tagged {
+                row.quantity = qty;
+                row.executed_quantity = qty;
+                row.executed_notional = Decimal::from(50);
+                row.slices[0].qty = qty;
+                row.slices[0].oid = 43;
+            }
+            let (key, start, units) = if tagged {
+                (FillKey::child(&row, 0), Decimal::ZERO, 1)
+            } else {
+                (
+                    FillKey {
+                        oid: 43,
+                        tid: 4301,
+                        time: 2002,
+                        side: f.order_side,
+                        qty,
+                    },
+                    row.quantity,
+                    3,
+                )
+            };
+            let mut window = ColdWindow::new(2001, 2002);
+            window
+                .insert(
+                    "BTC",
+                    key,
+                    start,
+                    f.last_px.as_decimal(),
+                    tagged.then_some(1),
+                )
+                .unwrap();
+            let window = Rc::new(window);
+            let mut snapshot = stage_history(ctx, vec![row.clone()]).await.unwrap();
+            snapshot.cold_fills.insert("BTC".into(), window.clone());
+            ctx.verify_twap_positions(&mut snapshot, &image(ctx, id, units))
+                .unwrap();
+            let basis = &snapshot.settled["BTC"];
+            assert!(basis.ordinary.unresolved_projection);
+            assert_eq!(basis.ordinary.totals[&f.client_order_id], qty);
+            assert_eq!(basis.ordinary.executions, [(key, start)]);
+            assert_eq!(basis.ordinary.cold_net, Decimal::ZERO);
+            let mut real = OrdinaryFills::default();
+            real.totals.insert(f.client_order_id, qty);
+            real.executions.push((key, start));
+            real.trades.insert(key, 1);
+            real.merge_cold(
+                "BTC",
+                &window,
+                HashMap::from([((key.oid, key.side), Decimal::ZERO)]),
+            )
+            .unwrap();
+            let mut ledger = SliceLedger::default();
+            ledger.add(&row, None).unwrap();
+            ledger.verify("BTC", &mut real, None).unwrap();
+            assert_eq!(real.overlap, if tagged { qty } else { Decimal::ZERO });
+            assert_eq!(basis.ordinary_delta(&real).unwrap(), Decimal::ZERO);
+        });
+    }
+}
+
+#[test]
+fn cold_unidentified_twap_child_requires_execution_evidence() {
+    with_book(async |ctx, id| {
+        open_projection(ctx, id, 43);
+        let mut row = completed(1);
+        row.slices[0].oid = 43;
+        let mut snapshot = stage_history(ctx, vec![row]).await.unwrap();
+        snapshot
+            .cold_fills
+            .insert("BTC".into(), Rc::new(ColdWindow::new(2001, 2002)));
+        let err = ctx
+            .verify_twap_positions(&mut snapshot, &image(ctx, id, 2))
+            .unwrap_err();
+        assert!(
+            err.contains("Unresolved TWAP child oid 43") && err.contains("[2001, 2002]"),
+            "{err}"
+        );
+    });
+}
+
+#[test]
+fn cold_history_cannot_exceed_the_projected_order_total() {
+    with_book(async |ctx, id| {
+        let f = open_projection(ctx, id, 43);
+        let key = FillKey {
+            oid: 43,
+            time: 2002,
+            tid: 4301,
+            side: f.order_side,
+            qty: Decimal::new(6, 4),
+        };
+        let mut window = ColdWindow::new(2001, 2002);
+        for start in [Decimal::ZERO, key.qty] {
+            window
+                .insert("BTC", key, start, f.last_px.as_decimal(), None)
+                .unwrap();
+        }
+        let err = ctx
+            .collect_ordinary(id, None, "BTC", Some(&Rc::new(window)))
+            .err()
+            .unwrap();
+        assert!(
+            err.contains("oid 43") && err.contains("[2001, 2002]"),
+            "{err}"
+        );
+    });
+}
+
+#[test]
 fn cold_multiset_subtracts_only_matching_cache_instances() {
     let key = FillKey::child(&completed(1), 0);
     let mut window = ColdWindow::new(2001, 2003);
@@ -1740,12 +1856,25 @@ fn cold_multiset_subtracts_only_matching_cache_instances() {
         window.insert("BTC", key, start, price, None).unwrap();
     }
     let window = Rc::new(window);
+    // One known execution cannot cover two additional historical copies.
+    for unmatched in [Decimal::ZERO, key.qty, key.qty * Decimal::TWO] {
+        let mut cached = OrdinaryFills::default();
+        cached.executions.push((key, Decimal::ZERO));
+        cached.trades.insert(key, 1);
+        let result = cached.merge_cold(
+            "BTC",
+            &window,
+            HashMap::from([((key.oid, key.side), unmatched)]),
+        );
+        assert_eq!(result.is_ok(), unmatched == key.qty * Decimal::TWO);
+        assert_eq!(cached.cold_net, Decimal::ZERO);
+    }
     let mut fills = OrdinaryFills::default();
     fills
         .executions
         .extend([(key, Decimal::ZERO), (key, Decimal::ZERO)]);
     fills.trades.insert(key, 2);
-    fills.merge_cold("BTC", &window).unwrap();
+    fills.merge_cold("BTC", &window, HashMap::new()).unwrap();
     assert_eq!(fills.cold_net, key.qty * Decimal::TWO);
     assert_eq!(fills.trades[&key], 4);
     assert!(fills.totals.is_empty());
@@ -1757,7 +1886,11 @@ fn cold_multiset_subtracts_only_matching_cache_instances() {
         },
         key.qty,
     ));
-    assert!(inconsistent.merge_cold("BTC", &window).is_err());
+    assert!(
+        inconsistent
+            .merge_cold("BTC", &window, HashMap::new())
+            .is_err()
+    );
     assert!(
         window
             .check_execution("BTC", key, key.qty, price + Decimal::ONE)
@@ -1795,7 +1928,13 @@ fn archived_cold_evidence_survives_private_replay_and_new_submission() {
             if tagged {
                 current.parent_hints.push((key, 1));
             }
-            current.merge_cold("BTC", &window).unwrap();
+            current
+                .merge_cold(
+                    "BTC",
+                    &window,
+                    HashMap::from([((key.oid, key.side), Decimal::ZERO)]),
+                )
+                .unwrap();
             let mut ledger = SliceLedger::default();
             ledger.check_archive(&book, "BTC", &mut current).unwrap();
             ledger.verify("BTC", &mut current, None).unwrap();

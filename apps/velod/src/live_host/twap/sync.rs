@@ -769,15 +769,24 @@ impl LiveNodeContext {
             .as_ref()
             .and_then(|a| a.execution_handle());
         let mut fills = OrdinaryFills::default();
+        let mut unmatched = HashMap::<(u64, OrderSide), Decimal>::new();
         for o in cache.orders_refs(None, Some(&id), None, Some(&self.account_id), None) {
             let cid = o.client_order_id();
             if o.is_open() {
                 fills.resting.insert(cid);
             }
-            if o.filled_qty().is_zero() || position_repair(&o)?.is_some() {
+            let qty = o.filled_qty().as_decimal();
+            if !qty.is_zero() && position_repair(&o)?.is_some() {
                 continue;
             }
-            let qty = o.filled_qty().as_decimal();
+            // A cached order with zero fills also bounds historical evidence.
+            let remaining = cold
+                .and_then(|_| o.venue_order_id())
+                .and_then(|oid| oid.as_str().parse::<u64>().ok())
+                .map(|oid| unmatched.entry((oid, o.order_side())).or_default());
+            if qty.is_zero() {
+                continue;
+            }
             fills.totals.insert(
                 cid,
                 if o.order_side() == OrderSide::Buy {
@@ -870,9 +879,12 @@ impl LiveNodeContext {
             if matched > qty {
                 return Err(format!("Unresolved ordinary fill replacement {cid}"));
             }
+            if let Some(remaining) = remaining {
+                *remaining += qty - matched;
+            }
         }
         if let Some(window) = cold {
-            fills.merge_cold(coin, window)?;
+            fills.merge_cold(coin, window, unmatched)?;
         }
         Ok(fills)
     }
@@ -1140,8 +1152,19 @@ impl LiveNodeContext {
             let replay = children
                 .verify(coin, &mut ordinary, local)
                 .map_err(describe)?;
-            if let Some(window) = cold_fills.get(coin) {
+            if prior.is_none()
+                && let Some(window) = cold_fills.get(coin)
+            {
                 window.check_splits(coin, &children)?;
+                for (key, count) in &children.counts {
+                    if ordinary.unidentified.contains(&key.oid)
+                        && ordinary.trades.get(key).copied().unwrap_or_default() < *count
+                    {
+                        return Err(
+                            window.gap(coin, format!("Unresolved TWAP child oid {}", key.oid))
+                        );
+                    }
+                }
             }
             if let Some(exit) = ordinary.closing_ioc
                 && let Some((basis, _)) = final_close

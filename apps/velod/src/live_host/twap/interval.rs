@@ -480,9 +480,14 @@ pub(super) struct OrdinaryFills {
 }
 
 impl OrdinaryFills {
-    // The cache remains authoritative for order totals. Count only the excess
-    // historical copies, including when a private replay arrives after archive.
-    pub(super) fn merge_cold(&mut self, coin: &str, cold: &Rc<ColdWindow>) -> Result<(), String> {
+    // Cold evidence can supply missing identities for projected quantities.
+    // Only orders absent from the cache contribute additional net exposure.
+    pub(super) fn merge_cold(
+        &mut self,
+        coin: &str,
+        cold: &Rc<ColdWindow>,
+        mut unmatched: HashMap<(u64, OrderSide), Decimal>,
+    ) -> Result<(), String> {
         let mut seen = HashMap::<_, usize>::new();
         for &(key, start) in &self.executions {
             let id = key.identity(start);
@@ -517,10 +522,25 @@ impl OrdinaryFills {
                 .count
                 .saturating_sub(seen.get(&id).copied().unwrap_or_default());
             if extra > 0 {
+                let copies = Decimal::from(extra as u64);
+                if let Some(remaining) = unmatched.get_mut(&(key.oid, key.side)) {
+                    let qty = key.qty * copies;
+                    if qty > *remaining {
+                        return Err(cold.gap(
+                            coin,
+                            format!(
+                                "Historical fills exceed cached quantity for oid {} at {}, tid {}",
+                                key.oid, key.time, key.tid
+                            ),
+                        ));
+                    }
+                    *remaining -= qty;
+                } else {
+                    self.cold_net += key.signed() * copies;
+                }
                 self.executions
                     .extend(std::iter::repeat_n((key, id.3), extra));
                 *self.trades.entry(key).or_default() += extra;
-                self.cold_net += key.signed() * Decimal::from(extra as u64);
             }
         }
         self.cold = Some(Rc::clone(cold));
