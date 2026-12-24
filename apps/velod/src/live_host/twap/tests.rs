@@ -2058,6 +2058,8 @@ fn consecutive_folded_summaries_preserve_both_sides_of_a_round_trip() {
         ctx.apply_twap_snapshot(outside_snapshot(ctx, id, 0).await);
         let book = ctx.execution.twaps.borrow();
         assert!(book.position_basis["BTC"].local.is_none());
+        assert!(book.progress[&2].archived);
+        assert!(!book.close_evidence_current("BTC"));
         assert!(
             book.position_basis["BTC"]
                 .folded

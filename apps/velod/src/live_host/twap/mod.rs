@@ -277,11 +277,16 @@ impl PlanProgress {
     }
 
     fn complete_children(&self) -> bool {
+        // Archiving a settled summary is safe for the net ledger, but the
+        // archive itself cannot supply evidence of missing executions.
+        let quantity: Decimal = if self.archived {
+            self.archived_claims.iter().map(|(key, _)| key.qty).sum()
+        } else {
+            self.highest.slices.iter().map(|s| s.qty).sum()
+        };
         !self.contradictory
-            && (self.archived
-                || (!self.highest.slices_truncated
-                    && self.highest.slices.iter().map(|s| s.qty).sum::<Decimal>()
-                        == self.highest.executed_quantity))
+            && !self.highest.slices_truncated
+            && quantity == self.highest.executed_quantity
     }
 
     fn needs_verification(&self) -> bool {
@@ -993,7 +998,6 @@ impl TwapBook {
             archived += usize::from(p.archived);
             let row = &p.highest;
             if self.terminal.contains(&id)
-                && p.complete_children()
                 && certified.contains_key(&row.coin)
                 && self.position_basis.get(&row.coin).is_some_and(|basis| {
                     // A resting inference is in the account total but has
