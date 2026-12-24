@@ -2,6 +2,7 @@
 
 mod twap;
 
+pub use nautilus_hyperliquid::{velo::AccountSnapshot, websocket::HyperliquidWebSocketClient};
 pub use twap::{VenueTwap, VenueTwapRequest};
 
 use std::{
@@ -47,7 +48,7 @@ use nautilus_model::{
     data::QuoteTick,
     enums::{AccountType, OmsType, OrderSide, OrderType, TimeInForce},
     events::AccountState,
-    identifiers::{AccountId, InstrumentId, Symbol, Venue},
+    identifiers::{AccountId, ClientId, InstrumentId, Symbol, Venue},
     instruments::{Instrument, InstrumentAny},
     reports::{FillReport, OrderStatusReport},
     types::{Currency, Money, Price, Quantity},
@@ -65,6 +66,14 @@ use crate::{
     credentials::{AccountProfile, VenueCredentials, VenueEnvironment},
     error::{VenueError, VenueResult},
 };
+
+/// Fresh data for a single sweep. Only the DEX names carry over to a
+/// post-action read, never the balances, positions or orders.
+pub struct OrderSweep {
+    pub orders: Vec<VenueOpenOrder>,
+    pub builders: Vec<String>,
+    pub image: Option<Box<AccountSnapshot>>,
+}
 
 /// Zero disables scheduleCancel. A positive timeout requires venue confirmation.
 pub const DEFAULT_DMS_TIMEOUT_SECS: u64 = 0;
@@ -735,17 +744,35 @@ impl HyperliquidAdapter {
         instruments: &[InstrumentAny],
         scope: Option<InstrumentId>,
     ) -> VenueResult<Vec<VenueOpenOrder>> {
+        HyperliquidWebSocketClient::observe_snapshot(self.query_order_sweep(
+            instruments,
+            scope,
+            None,
+        ))
+        .await
+        .map(|sweep| sweep.orders)
+    }
+
+    // Only a global force-close needs the account image. Never delay a
+    // cancellation for balance/position parsing or require it to succeed.
+    pub async fn query_order_sweep(
+        &self,
+        instruments: &[InstrumentAny],
+        scope: Option<InstrumentId>,
+        close_client: Option<ClientId>,
+    ) -> VenueResult<OrderSweep> {
         let handle = self.require_exec_handle()?;
+        let started = get_atomic_clock_realtime().get_time_ns();
         // One REST request per builder DEX exhausts the shared budget before an
         // emergency sweep can finish. Use the same reader as account recovery.
         // Only actual snapshots count. Backfill every missing DEX over REST.
-        let (mut snapshots, gaps) = if let Some(id) = scope {
+        let (mut snapshots, states, gaps) = if let Some(id) = scope {
             let inst = instruments
                 .iter()
                 .find(|i| i.id() == id)
                 .ok_or_else(|| invalid_snapshot(format!("Missing instrument {id}")))?;
             let dex = perp_dex_from_coin(inst.raw_symbol().as_str());
-            (BTreeMap::new(), vec![dex])
+            (BTreeMap::new(), BTreeMap::new(), vec![dex])
         } else {
             let dexes = self.refresh_perp_dexs(instruments).await?;
             let names: Vec<_> = dexes.iter().filter_map(Option::as_deref).collect();
@@ -753,9 +780,14 @@ impl HyperliquidAdapter {
                 .ws_client
                 .account_snapshots(&handle.account_address, &names)
                 .await;
-            let missing = missing_order_snapshots(dexes, states.into_keys(), &rows);
-            (rows, missing)
+            let missing = missing_order_snapshots(dexes, states.keys().cloned(), &rows);
+            (rows, states, missing)
         };
+        // Default open orders always come from REST, not a missing WS reply.
+        HyperliquidWebSocketClient::snapshot_backfill(
+            snapshots.len() + gaps.len(),
+            gaps.iter().flatten().count(),
+        );
         let by_coin: HashMap<ustr::Ustr, &InstrumentAny> = instruments
             .iter()
             .map(|i| (i.raw_symbol().inner(), i))
@@ -781,6 +813,31 @@ impl HyperliquidAdapter {
             let (dex, payload) = res?;
             snapshots.insert(dex, payload);
         }
+        let builders = snapshots.keys().flatten().cloned().collect();
+        if scope.is_none()
+            && let Some(client_id) = close_client
+            && snapshots.iter().all(|(dex, rows)| {
+                states.contains_key(dex) && rows.as_array().is_some_and(Vec::is_empty)
+            })
+        {
+            let image = handle
+                .http_client
+                .execution_snapshot_from_sweep(
+                    &handle.account_address,
+                    &handle.ws_client,
+                    client_id,
+                    started,
+                    snapshots,
+                    states,
+                )
+                .await
+                .map_err(|e| invalid_snapshot(format!("venue_positions_incomplete: {e}")))?;
+            return Ok(OrderSweep {
+                orders: Vec::new(),
+                builders,
+                image: Some(Box::new(image)),
+            });
+        }
         let (mut seen, mut all_orders) = (HashMap::new(), Vec::new());
         for (dex, payload) in snapshots {
             all_orders.extend(parse_frontend_open_orders(
@@ -791,7 +848,11 @@ impl HyperliquidAdapter {
             )?);
         }
         all_orders.retain(|order| scope.is_none_or(|id| order.instrument_id == id));
-        Ok(all_orders)
+        Ok(OrderSweep {
+            orders: all_orders,
+            builders,
+            image: None,
+        })
     }
 
     pub async fn cancel_venue_order(

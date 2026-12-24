@@ -21,7 +21,7 @@ use clap::Parser;
 use tokio::sync::oneshot;
 use velo_command::{
     command::{Command, StratCmd, split_repl_args},
-    protocol::{CommandError, Environment, ExchangeResult, Reply, Request},
+    protocol::{CommandError, Environment, ExchangeResult, NukeTaskState, Reply, Request},
     strategy::STRATEGY_STOP_TIMEOUT,
     strategy_workspace::{resolve_workdir, strategy_names},
 };
@@ -413,6 +413,11 @@ async fn execute_one_command(
                 *selected = Some(info.instrument.to_string());
             }
             let incomplete_error = match &result.exchange {
+                Some(ExchangeResult::Nuke(r))
+                    if r.state != NukeTaskState::CompletedLatched || r.verified_at_ms.is_none() =>
+                {
+                    Some("Nuke did not complete verification")
+                }
                 Some(ExchangeResult::CancelBatch(b))
                     if b.rejected > 0 || b.unknown > 0 || b.not_sent > 0 =>
                 {
