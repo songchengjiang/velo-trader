@@ -925,7 +925,7 @@ async fn run_kill_switch_inner(
             scope,
             generation,
             Instant::now() + VENUE_QUERY_TIMEOUT,
-            CloseCheck::Initial(&sweep),
+            CloseCheck::Initial(&mut sweep),
             &mut failure_reasons,
             &mut residual_positions,
         )
@@ -1327,7 +1327,7 @@ pub(crate) fn allocate_close_target(
 }
 
 enum CloseCheck<'a> {
-    Initial(&'a CancelSweep),
+    Initial(&'a mut CancelSweep),
     Final(&'a [SubmittedClose], &'a [String]),
 }
 
@@ -1336,7 +1336,7 @@ async fn collect_close_targets(
     scope: Option<InstrumentId>,
     generation: AccountGeneration,
     deadline: Instant,
-    check: CloseCheck<'_>,
+    mut check: CloseCheck<'_>,
     failures: &mut Vec<String>,
     residuals: &mut Vec<NukeResidualPosition>,
 ) -> Vec<CloseTarget> {
@@ -1345,11 +1345,16 @@ async fn collect_close_targets(
     {
         let progress = timeout_at(deadline, ctx.read_twap_progress(adapter, false)).await;
         match progress {
-            Ok(Ok(rows)) if scope.is_none() && rows.iter().any(VenueTwap::is_active) => {
-                failures.push("active TWAP during position verification".into());
-                return Vec::new();
+            Ok(Ok(rows)) => {
+                // An older activation can replay after a confirmed terminal.
+                // Force a fresh image, then let the TWAP ledger distinguish
+                // replay from an active plan or contradictory evidence.
+                if let CloseCheck::Initial(sweep) = &mut check
+                    && rows.iter().any(VenueTwap::is_active)
+                {
+                    sweep.stamp = None;
+                }
             }
-            Ok(Ok(_)) => {}
             Ok(Err(e)) => {
                 failures.push(format!("TWAP progress unavailable: {e}"));
                 return Vec::new();
@@ -1361,9 +1366,9 @@ async fn collect_close_targets(
         }
     }
     let observation = ctx.twap_observation();
-    let (image, builders) = match check {
+    let (image, builders) = match &check {
         CloseCheck::Initial(sweep) => (sweep.reusable(ctx), sweep.builders.as_slice()),
-        CloseCheck::Final(_, builders) => (None, builders),
+        CloseCheck::Final(_, builders) => (None, *builders),
     };
     let read = match image {
         Some((_, image)) => validate_close_snapshot(ctx, scope, image, true).map(Some),
