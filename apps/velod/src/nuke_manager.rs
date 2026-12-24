@@ -38,7 +38,10 @@ use velo_engine_core::{
     order_planner::{OrderPlanner, PlanContext, PlannedSubmission},
 };
 use velo_storage::{AuditEvent, AuditRecord};
-use velo_venues::{HyperliquidAdapter, VenueTwap};
+use velo_venues::{
+    HyperliquidAdapter, VenueTwap,
+    hyperliquid::{AccountSnapshot, HyperliquidWebSocketClient},
+};
 
 use crate::live_host::LiveNodeContext;
 
@@ -346,21 +349,57 @@ pub async fn execute_kill_switch(
             .replace(Some(HashSet::new()));
     }
     let _reset = Reset(ctx);
-    run_kill_switch_inner(ctx, scope, force_close).await
+    // Keep the joined venue and TWAP futures off the daemon command stack.
+    Box::pin(run_kill_switch_inner(ctx, scope, force_close)).await
+}
+
+// An image belongs to exactly one global sweep. Capture before any await,
+// including participant freezes and the concurrent TWAP discovery.
+#[derive(Clone, Copy, PartialEq)]
+struct SweepStamp {
+    generation: AccountGeneration,
+    private_revision: u64,
+    twap_observation: u64,
+}
+
+impl SweepStamp {
+    fn capture(ctx: &LiveNodeContext) -> Option<Self> {
+        let handle = ctx.venue.adapter.as_ref()?.execution_handle()?;
+        Some(Self {
+            generation: AccountGeneration::capture(ctx),
+            private_revision: handle.gates.private_revision(),
+            twap_observation: ctx.twap_observation(),
+        })
+    }
+
+    fn current(self, ctx: &LiveNodeContext) -> bool {
+        self.generation.current(ctx) && Some(self) == Self::capture(ctx)
+    }
 }
 
 #[derive(Default)]
 struct CancelSweep {
+    stamp: Option<SweepStamp>,
+    image: Option<Box<AccountSnapshot>>,
+    builders: Vec<String>,
     seen_venue_ids: HashSet<(InstrumentId, VenueOrderId)>,
     sent_without_venue_id: HashSet<ClientOrderId>,
     orders: Vec<NukeOrderSummary>,
 }
 impl CancelSweep {
+    fn reusable(&self, ctx: &LiveNodeContext) -> Option<(SweepStamp, &AccountSnapshot)> {
+        let stamp = self.stamp?;
+        let image = self.image.as_deref()?;
+        (self.orders.is_empty() && stamp.current(ctx)).then_some((stamp, image))
+    }
+
     fn dispatch(&mut self, ctx: &LiveNodeContext, scope: Option<InstrumentId>) -> bool {
         let Self {
             seen_venue_ids,
             sent_without_venue_id,
             orders: canceled_orders,
+            stamp,
+            ..
         } = self;
         let mut by_inst = HashMap::<InstrumentId, Vec<CancelOrder>>::new();
         let ts_now = get_atomic_clock_realtime().get_time_ns();
@@ -370,6 +409,9 @@ impl CancelSweep {
             || !cache
                 .orders_inflight(None, scope.as_ref(), None, None, None)
                 .is_empty();
+        if unresolved {
+            *stamp = None;
+        }
         for o in open {
             let fresh = match o.venue_order_id() {
                 Some(vid) => seen_venue_ids.insert((o.instrument_id(), vid)),
@@ -438,9 +480,12 @@ impl CancelSweep {
     ) {
         // Reading every DEX can take longer than a cancel ACK. Keep the
         // original deadline for orders already sent, even during discovery.
-        let read = timeout_at(
+        let client = self
+            .stamp
+            .map(|_| ClientId::from(ctx.primary_venue.as_str()));
+        let read = HyperliquidWebSocketClient::snapshot_until(
             Instant::now() + VENUE_QUERY_TIMEOUT,
-            adapter.query_scoped_open_orders(instruments, scope),
+            adapter.query_order_sweep(instruments, scope, client),
         );
         tokio::pin!(read);
         let result = tokio::select! {
@@ -453,7 +498,10 @@ impl CancelSweep {
             }
         };
         match result {
-            Ok(Ok(venue_orders)) => {
+            Ok(Ok(sweep)) => {
+                self.builders = sweep.builders;
+                self.image = sweep.image;
+                let venue_orders = sweep.orders;
                 let cancel_deadline = Instant::now() + CANCEL_CONFIRM_WAIT;
                 let inst_map: HashMap<_, _> = instruments.iter().map(|i| (i.id(), i)).collect();
                 if venue_orders.iter().any(|o| {
@@ -511,7 +559,7 @@ impl CancelSweep {
                 }
             }
             Ok(Err(e)) => failure_reasons.push(format!("venue_open_orders_failed: {e}")),
-            Err(_) => failure_reasons.push("venue_open_orders_timeout".to_owned()),
+            Err(detail) => failure_reasons.push(format!("venue_open_orders_timeout: {detail}")),
         }
     }
 }
@@ -764,6 +812,11 @@ async fn run_kill_switch_inner(
         failure_reasons.push(STALE_ACCOUNT.into());
     }
 
+    let mut sweep = CancelSweep::default();
+    if force_close && scope.is_none() && ctx.venue.live_execution_enabled {
+        sweep.stamp = SweepStamp::capture(ctx);
+    }
+
     // A pending submission can become visible only after the venue sweep.
     let twap_pending = ctx.cancel_pending_twap(scope);
     let tracked_twaps = ctx.tracked_twap_ids(scope);
@@ -782,7 +835,12 @@ async fn run_kill_switch_inner(
                 .map(|e| format!("freeze {}: {e}", participant.participant)),
         );
     }
-    let mut sweep = CancelSweep::default();
+    let participant_canceled = frozen_participants
+        .iter()
+        .any(|p| p.canceled_pending_count != 0);
+    if participant_canceled || twap_pending || !tracked_twaps.is_empty() {
+        sweep.stamp = None;
+    }
     // Local cancellations and native TWAP cancellations start immediately.
     let cancel_deadline = Instant::now()
         + if force_close {
@@ -861,13 +919,14 @@ async fn run_kill_switch_inner(
         failure_reasons.push("cancel confirmation timed out".into());
     }
     let mut submitted_closes = Vec::new();
+    let mut verified_empty = None;
     if force_close && failure_reasons.is_empty() {
         let targets = collect_close_targets(
             ctx,
             scope,
             generation,
             Instant::now() + VENUE_QUERY_TIMEOUT,
-            None,
+            CloseCheck::Initial(&mut sweep),
             &mut failure_reasons,
             &mut residual_positions,
         )
@@ -879,6 +938,11 @@ async fn run_kill_switch_inner(
         if sweep.dispatch(ctx, scope) {
             failure_reasons.push("new order during position verification".into());
         }
+        if targets.is_empty() && failure_reasons.is_empty() {
+            verified_empty = sweep.reusable(ctx).map(|(stamp, _)| stamp);
+        }
+        // Any subsequent verification must fetch a new image.
+        sweep.image = None;
         for (idx, target) in targets.into_iter().enumerate() {
             if failure_reasons.len() != market_failures || !generation.current(ctx) {
                 if failure_reasons.len() == market_failures {
@@ -995,15 +1059,20 @@ async fn run_kill_switch_inner(
         }
     }
 
-    // Even a zero-target sweep can race a late slice. Re-read progress
-    // before the final position image, including after partial execution.
-    if force_close && (failure_reasons.is_empty() || !close_attempts.is_empty()) {
+    // No action and no new observation since a fully verified empty sweep.
+    // Every write (including a TWAP cancellation) requires a fresh final image.
+    let acted = participant_canceled || !sweep.orders.is_empty() || !close_attempts.is_empty();
+    if force_close
+        && (acted
+            || (failure_reasons.is_empty()
+                && !verified_empty.is_some_and(|stamp| stamp.current(ctx))))
+    {
         for target in collect_close_targets(
             ctx,
             scope,
             generation,
             Instant::now() + VENUE_QUERY_TIMEOUT,
-            Some(&submitted_closes),
+            CloseCheck::Final(&submitted_closes, &sweep.builders),
             &mut failure_reasons,
             &mut residual_positions,
         )
@@ -1147,6 +1216,17 @@ pub(crate) async fn read_close_snapshot(
     deadline: Instant,
     require_cancelled: bool,
 ) -> Result<Option<CloseSnapshot>, String> {
+    read_close_snapshot_including(ctx, scope, generation, deadline, require_cancelled, &[]).await
+}
+
+async fn read_close_snapshot_including(
+    ctx: &LiveNodeContext,
+    scope: Option<InstrumentId>,
+    generation: AccountGeneration,
+    deadline: Instant,
+    require_cancelled: bool,
+    builders: &[String],
+) -> Result<Option<CloseSnapshot>, String> {
     if !generation.current(ctx) {
         return Err(STALE_ACCOUNT.into());
     }
@@ -1160,17 +1240,26 @@ pub(crate) async fn read_close_snapshot(
         .and_then(|a| a.execution_handle())
         .ok_or("missing execution client")?;
     let revision = handle.gates.private_revision();
-    let snapshot = timeout_at(
+    let snapshot = HyperliquidWebSocketClient::snapshot_until(
         deadline,
-        handle.reconnect_snapshot(ClientId::from(ctx.primary_venue.as_str())),
+        handle.verify_execution_snapshot(ClientId::from(ctx.primary_venue.as_str()), builders),
     )
     .await
-    .map_err(|_| "venue_positions_timeout")?
+    .map_err(|detail| format!("venue_positions_timeout: {detail}"))?
     .map_err(|e| format!("venue_positions_incomplete: {e}"))?;
-    let mass = snapshot.mass;
     if !generation.current(ctx) || revision != handle.gates.private_revision() {
         return Err("account_generation or private stream changed during verification".into());
     }
+    validate_close_snapshot(ctx, scope, &snapshot, require_cancelled).map(Some)
+}
+
+fn validate_close_snapshot(
+    ctx: &LiveNodeContext,
+    scope: Option<InstrumentId>,
+    snapshot: &AccountSnapshot,
+    require_cancelled: bool,
+) -> Result<CloseSnapshot, String> {
+    let mass = &snapshot.mass;
     if mass.venue != ctx.primary_venue
         || mass.account_id != ctx.account_id
         || snapshot.account.account_id != ctx.account_id
@@ -1198,7 +1287,7 @@ pub(crate) async fn read_close_snapshot(
             }
         }
     }
-    Ok(Some(CloseSnapshot { net, orders }))
+    Ok(CloseSnapshot { net, orders })
 }
 
 // A reconstructed trade may route to the manual desk without being owned
@@ -1252,21 +1341,40 @@ pub(crate) fn allocate_verified_close_target(
     })
 }
 
+enum CloseCheck<'a> {
+    Initial(&'a mut CancelSweep),
+    Final(&'a [SubmittedClose], &'a [String]),
+}
+
 async fn collect_close_targets(
     ctx: &LiveNodeContext,
     scope: Option<InstrumentId>,
     generation: AccountGeneration,
     deadline: Instant,
-    final_submissions: Option<&[SubmittedClose]>,
+    mut check: CloseCheck<'_>,
     failures: &mut Vec<String>,
     residuals: &mut Vec<NukeResidualPosition>,
 ) -> Vec<CloseTarget> {
-    if ctx.venue.live_execution_enabled
+    // An aborted cancellation must stay unverified. Still read the account
+    // independently after the write, but never retry a failed TWAP window
+    // as part of the same sweep. Submitted closes always need new progress.
+    let aborted_before_close = matches!(&check, CloseCheck::Final([], _)) && !failures.is_empty();
+    if !aborted_before_close
+        && ctx.venue.live_execution_enabled
         && let Some(adapter) = &ctx.venue.adapter
     {
         let progress = timeout_at(deadline, ctx.read_twap_progress(adapter, false)).await;
         match progress {
-            Ok(Ok(_)) => {}
+            Ok(Ok(rows)) => {
+                // An older activation can replay after a confirmed terminal.
+                // Force a fresh image, then let the TWAP ledger distinguish
+                // replay from an active plan or contradictory evidence.
+                if let CloseCheck::Initial(sweep) = &mut check
+                    && rows.iter().any(VenueTwap::is_active)
+                {
+                    sweep.stamp = None;
+                }
+            }
             Ok(Err(e)) => {
                 failures.push(format!("TWAP progress unavailable: {e}"));
                 return Vec::new();
@@ -1278,7 +1386,17 @@ async fn collect_close_targets(
         }
     }
     let observation = ctx.twap_observation();
-    let venue = match read_close_snapshot(ctx, scope, generation, deadline, true).await {
+    let (image, builders) = match &check {
+        CloseCheck::Initial(sweep) => (sweep.reusable(ctx), sweep.builders.as_slice()),
+        CloseCheck::Final(_, builders) => (None, *builders),
+    };
+    let read = match image {
+        Some((_, image)) => validate_close_snapshot(ctx, scope, image, true).map(Some),
+        None => {
+            read_close_snapshot_including(ctx, scope, generation, deadline, true, builders).await
+        }
+    };
+    let venue = match read {
         Ok(snapshot) => snapshot,
         Err(reason) => {
             failures.push(reason);
@@ -1287,9 +1405,11 @@ async fn collect_close_targets(
     };
     let net = venue.as_ref().map(|v| &v.net);
     if let Some(net) = net {
-        let verified = match final_submissions {
-            None => ctx.verify_nuke_twaps(net, scope, observation),
-            Some(sent) => ctx.verify_nuke_with_submissions(net, scope, observation, sent),
+        let verified = match check {
+            CloseCheck::Initial(_) => ctx.verify_nuke_twaps(net, scope, observation),
+            CloseCheck::Final(sent, _) => {
+                ctx.verify_nuke_with_submissions(net, scope, observation, sent)
+            }
         };
         if let Err(reason) = verified {
             failures.push(reason);

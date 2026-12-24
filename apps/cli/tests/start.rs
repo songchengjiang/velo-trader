@@ -173,6 +173,74 @@ fn removed_flags_and_invalid_start_args_fail_before_touching_service() {
     }
 }
 
+#[tokio::test]
+async fn nuke_prints_the_report_and_only_verified_completion_succeeds() {
+    for (i, (state, verified, success)) in [
+        ("halted_for_manual_review", None, false),
+        ("canceling", None, false),
+        ("completed_latched", None, false),
+        ("completed_latched", Some(2), true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let cli = Cli::new(&format!("nuke-{i}"));
+        let report: velo_command::protocol::NukeReport =
+            serde_json::from_value(serde_json::json!({
+                "task_id":"nuke-check","account_id":"a","state":state,"latched":true,
+                "created_at_ms":1,"updated_at_ms":2,"verified_at_ms":verified,
+                "force_close_all":true,"scope":{"kind":"all"},
+                "failure_reasons":if i==0 { vec!["venue_positions_timeout"] } else { vec![] }
+            }))
+            .unwrap();
+        let exchange = ExchangeResult::Nuke(report.clone());
+        let expected = serde_json::to_value(&exchange).unwrap();
+        let (server, _) = mock_daemon(
+            &cli,
+            Environment::Paper,
+            false,
+            Duration::ZERO,
+            move |req, simulated| Reply::CommandResult {
+                simulated,
+                result: CommandResult {
+                    command: req.command,
+                    limit: None,
+                    quote: None,
+                    market_estimate: None,
+                    exchange: Some(ExchangeResult::Nuke(report.clone())),
+                },
+            },
+        );
+        for json in [false, true] {
+            let mut cmd = cli.command();
+            cmd.args(["--no-autostart", "--environment", "paper"]);
+            if json {
+                cmd.arg("--json");
+            }
+            let output =
+                tokio::task::spawn_blocking(move || cmd.arg("nuke --force").output().unwrap())
+                    .await
+                    .unwrap();
+            assert_eq!(output.status.success(), success, "{output:?}");
+            let text = String::from_utf8(output.stdout).unwrap();
+            if json {
+                let result: serde_json::Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(result["exchange"], expected);
+            } else {
+                assert_eq!(text.starts_with("velo: incomplete"), !success, "{text}");
+                assert!(
+                    text.contains("nuke-check") && text.contains("latched=true"),
+                    "{text}"
+                );
+                if i == 0 {
+                    assert!(text.contains("venue_positions_timeout"), "{text}");
+                }
+            }
+        }
+        server.abort();
+    }
+}
+
 fn risk_reply(request: Request, simulated: bool) -> Reply {
     Reply::CommandResult {
         simulated,

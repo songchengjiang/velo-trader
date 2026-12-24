@@ -154,6 +154,7 @@ pub struct ReplayReader {
     pub(crate) control: DecodeControl,
     reader: ParquetRecordBatchReader,
     batch: Option<RecordBatch>,
+    levels: Box<[LevelMemo; 2]>,
     cols: BookColIdx,
     row: usize,
     sequence: u64,
@@ -302,6 +303,7 @@ impl ReplayReader {
             control: DecodeControl::default(),
             reader,
             batch: None,
+            levels: Box::default(),
             cols,
             row: 0,
             sequence: skipped_leading,
@@ -354,6 +356,7 @@ impl ReplayReader {
                     break;
                 };
                 self.batch = Some(batch.map_err(|e| ReplayError::Batch(e.to_string()))?);
+                self.levels.fill_with(Default::default);
                 self.row = 0;
                 continue;
             }
@@ -394,21 +397,34 @@ impl ReplayReader {
                 .downcast_ref::<ListArray>()
                 .filter(|a| a.is_valid(row))
                 .ok_or_else(|| err("levels must be a list"))?;
-            let sides_arr = levels_col.value(row);
-            let sides = sides_arr
+            // Index the child buffers in place. Slicing two StructArrays per
+            // frame would allocate new arrays for every child column.
+            let offsets = levels_col.value_offsets();
+            let start = offsets[row] as usize;
+            let sides = levels_col
+                .values()
                 .as_any()
                 .downcast_ref::<ListArray>()
-                .filter(|a| a.len() == 2 && a.null_count() == 0)
+                .filter(|a| {
+                    offsets[row + 1] as usize == start + 2
+                        && a.is_valid(start)
+                        && a.is_valid(start + 1)
+                })
                 .ok_or_else(|| err("levels must contain a bid list and an ask list"))?;
-            let (bids, asks) = (sides.value(0), sides.value(1));
+            let offsets = sides.value_offsets();
+            let bids = offsets[start] as usize..offsets[start + 1] as usize;
+            let asks = bids.end..offsets[start + 2] as usize;
             // Check nested lengths before materializing a potentially very deep book.
             self.control.admit(
                 bids.len()
                     .saturating_add(asks.len())
                     .saturating_mul(size_of::<nautilus_model::data::OrderBookDelta>()),
             )?;
-            let bids = decode_side(bids.as_ref(), cols, &self.control).map_err(err)?;
-            let asks = decode_side(asks.as_ref(), cols, &self.control).map_err(err)?;
+            let levels = sides.values().as_ref();
+            let bids =
+                decode_side(levels, bids, cols, &self.control, &mut self.levels[0]).map_err(err)?;
+            let asks =
+                decode_side(levels, asks, cols, &self.control, &mut self.levels[1]).map_err(err)?;
             return Ok(Some(Frame {
                 sequence,
                 time_ms: time,
@@ -457,42 +473,69 @@ fn resolve_book_cols(schema: &Schema) -> Option<BookColIdx> {
     })
 }
 
+// Only retain indices into the current immutable Arrow batch. The common
+// top 20 levels get a bounded fast path, deeper books still parse in full.
+type LevelMemo = [Option<(usize, Decimal, Decimal)>; 20];
+
 fn decode_side(
     array: &dyn Array,
+    rows: std::ops::Range<usize>,
     cols: BookColIdx,
     control: &DecodeControl,
+    memo: &mut LevelMemo,
 ) -> Result<Vec<Level>, &'static str> {
+    let valid = |a: &dyn Array| {
+        a.nulls()
+            .is_none_or(|mask| mask.slice(rows.start, rows.len()).null_count() == 0)
+    };
     let lvls = array
         .as_any()
         .downcast_ref::<StructArray>()
-        .filter(|a| a.null_count() == 0)
+        .filter(|a| valid(*a))
         .ok_or("each level must be a struct")?;
     let px = lvls
         .column(cols.px)
         .as_any()
         .downcast_ref::<StringArray>()
-        .filter(|a| a.null_count() == 0)
+        .filter(|a| valid(*a))
         .ok_or("px must be a decimal string")?;
     let sz = lvls
         .column(cols.sz)
         .as_any()
         .downcast_ref::<StringArray>()
-        .filter(|a| a.null_count() == 0)
+        .filter(|a| valid(*a))
         .ok_or("sz must be a decimal string")?;
     let n = lvls
         .column(cols.n)
         .as_any()
         .downcast_ref::<Int32Array>()
-        .filter(|a| a.null_count() == 0)
+        .filter(|a| valid(*a))
         .ok_or("n must be an int32")?;
-    let mut out = Vec::with_capacity(lvls.len());
-    for row in 0..lvls.len() {
-        if row > 0 && row.is_multiple_of(1024) {
+    let mut out = Vec::with_capacity(rows.len());
+    for (depth, row) in rows.enumerate() {
+        if depth > 0 && depth.is_multiple_of(1024) {
             control.check().map_err(|_| "cancelled")?;
         }
+        // Reuse only fully parsed, byte-identical strings. Order count is
+        // independent and must always be read from the current row.
+        let (price, size) = match memo.get(depth) {
+            Some(Some((i, price, size)))
+                if px.value(row) == px.value(*i) && sz.value(row) == sz.value(*i) =>
+            {
+                (*price, *size)
+            }
+            _ => {
+                let price = decimal(px.value(row)).map_err(|_| "invalid px decimal")?;
+                let size = decimal(sz.value(row)).map_err(|_| "invalid sz decimal")?;
+                if let Some(slot) = memo.get_mut(depth) {
+                    *slot = Some((row, price, size));
+                }
+                (price, size)
+            }
+        };
         out.push(Level {
-            px: decimal(px.value(row)).map_err(|_| "invalid px decimal")?,
-            sz: decimal(sz.value(row)).map_err(|_| "invalid sz decimal")?,
+            px: price,
+            sz: size,
             n: n.value(row),
         });
     }

@@ -309,6 +309,15 @@ fn run_headless_backtest_json(args: &[&str]) -> Value {
     serde_json::from_slice(&out.stdout).expect("valid JSON from velo bt run --json")
 }
 
+#[derive(Default)]
+struct MockDexSweep {
+    builders: AtomicUsize,
+    rounds: AtomicUsize,
+    messages: AtomicUsize,
+    residual_round: AtomicUsize,
+    stall_builder: std::sync::atomic::AtomicBool,
+}
+
 struct MockLiveState {
     settlement: tokio::sync::watch::Sender<Value>,
     btc_quote: tokio::sync::watch::Sender<(u64, u64)>,
@@ -321,6 +330,7 @@ struct MockLiveState {
     fill_both_legs: std::sync::atomic::AtomicBool,
     ioc_time_ms: AtomicU64,
     next_oid: AtomicU64,
+    dex: MockDexSweep,
     order_snapshots: AtomicUsize,
     missing_order: AtomicUsize,
     status_reads: AtomicUsize,
@@ -335,6 +345,47 @@ struct MockLiveState {
 }
 
 impl MockLiveState {
+    fn clearinghouse(&self, qty: Option<&str>) -> Value {
+        json!({
+            "assetPositions": match qty {
+                None | Some("0") => json!([]),
+                Some(qty) => json!([{"type":"oneWay", "position":{
+                    "coin":"BTC", "szi":qty, "entryPx":*self.entry_price.lock().unwrap(),
+                    "positionValue": match qty.trim_start_matches('-') {
+                        "0.001" => "50",
+                        "0.0015" => "75",
+                        "0.004" => "200",
+                        "0.006" => "300",
+                        "0.008" => "400",
+                        "0.010" => "500",
+                        "0.01165" => "582.5",
+                        _ => "100",
+                    },
+                    "unrealizedPnl":"0", "returnOnEquity":"0", "marginUsed":"20",
+                    "leverage":{"type":"cross","value":5},
+                    "cumFunding":{"allTime":"0","sinceOpen":"0","sinceChange":"0"}
+                }}]),
+            },
+            "crossMaintenanceMarginUsed": "0.0",
+            "crossMarginSummary": {
+                "accountValue": "100000.0",
+                "totalMarginUsed": "0.0",
+                "totalNtlPos": "0.0",
+                "totalRawUsd": "100000.0"
+            },
+            "marginSummary": {
+                "accountValue": "100000.0",
+                "totalMarginUsed": "0.0",
+                "totalNtlPos": "0.0",
+                "totalRawUsd": "100000.0"
+            },
+            "time": if self.fill_both_legs.load(Ordering::Acquire) {
+                nautilus_core::time::get_atomic_clock_realtime().get_time_ms()
+            } else { 1_700_000_000_000u64 },
+            "withdrawable": "100000.0"
+        })
+    }
+
     fn rest_book(time_ms: u64) -> Value {
         json!({
             "coin": "BTC",
@@ -402,6 +453,13 @@ async fn spawn_minimal_mock_http(
                 let body_bytes = &buf[end..buf.len().min(end + content_len)];
                 let req_json: Value = serde_json::from_slice(body_bytes).unwrap_or(Value::Null);
                 let req_type = req_json.get("type").and_then(Value::as_str).unwrap_or("");
+                if state.dex.stall_builder.load(Ordering::Acquire)
+                    && req_json["dex"] == "d1"
+                    && req_type == "frontendOpenOrders"
+                {
+                    let _ = stream.read(&mut tmp).await;
+                    return;
+                }
                 match req_type {
                     "l2Book" => {
                         state.book_reads.fetch_add(1, Ordering::Relaxed);
@@ -469,45 +527,17 @@ async fn spawn_minimal_mock_http(
                             "universe": []
                         }),
                         "spotMetaAndAssetCtxs" => json!([{ "universe": [], "tokens": [] }, []]),
-                        "perpDexs" => json!([null]),
-                        "clearinghouseState" => json!({
-                            "assetPositions": match *state.current_qty.lock().unwrap() {
-                                None | Some("0") => json!([]),
-                                Some(qty) => json!([{"type":"oneWay", "position":{
-                                    "coin":"BTC", "szi":qty, "entryPx":*state.entry_price.lock().unwrap(),
-                                    "positionValue": match qty.trim_start_matches('-') {
-                                        "0.001" => "50",
-                                        "0.0015" => "75",
-                                        "0.004" => "200",
-                                        "0.006" => "300",
-                                        "0.008" => "400",
-                                        "0.010" => "500",
-                                        "0.01165" => "582.5",
-                                        _ => "100",
-                                    },
-                                    "unrealizedPnl":"0", "returnOnEquity":"0", "marginUsed":"20",
-                                    "leverage":{"type":"cross","value":5},
-                                    "cumFunding":{"allTime":"0","sinceOpen":"0","sinceChange":"0"}
-                                }}]),
-                            },
-                            "crossMaintenanceMarginUsed": "0.0",
-                            "crossMarginSummary": {
-                                "accountValue": "100000.0",
-                                "totalMarginUsed": "0.0",
-                                "totalNtlPos": "0.0",
-                                "totalRawUsd": "100000.0"
-                            },
-                            "marginSummary": {
-                                "accountValue": "100000.0",
-                                "totalMarginUsed": "0.0",
-                                "totalNtlPos": "0.0",
-                                "totalRawUsd": "100000.0"
-                            },
-                            "time": if state.fill_both_legs.load(Ordering::Acquire) {
-                                nautilus_core::time::get_atomic_clock_realtime().get_time_ms()
-                            } else { 1_700_000_000_000u64 },
-                            "withdrawable": "100000.0"
-                        }),
+                        "perpDexs" => Value::Array(
+                            std::iter::once(Value::Null)
+                                .chain(
+                                    (0..state.dex.builders.load(Ordering::Acquire))
+                                        .map(|i| json!({"name":format!("d{i}")})),
+                                )
+                                .collect(),
+                        ),
+                        "clearinghouseState" => {
+                            state.clearinghouse(*state.current_qty.lock().unwrap())
+                        }
                         "activeAssetData" => json!({
                             "user": "0x0000000000000000000000000000000000000001",
                             "coin": "BTC",
@@ -736,6 +766,12 @@ async fn spawn_minimal_mock_ws(
                         "subscribe" | "unsubscribe" => {
                             let sub = val.get("subscription").cloned().unwrap_or(Value::Null);
                             let sub_type = sub.get("type").and_then(Value::as_str).unwrap_or("");
+                            let builders = state.dex.builders.load(Ordering::Acquire);
+                            if builders > 0
+                                && matches!(sub_type, "openOrders" | "allDexsClearinghouseState")
+                            {
+                                state.dex.messages.fetch_add(1, Ordering::Relaxed);
+                            }
                             let ack = json!({
                                 "channel": "subscriptionResponse",
                                 "data": { "method": val["method"], "subscription": sub }
@@ -755,6 +791,36 @@ async fn spawn_minimal_mock_ws(
                             }
                             if sub_type == "clearinghouseState" {
                                 account_user = sub.get("user").cloned();
+                            }
+                            if builders > 0 && sub_type == "openOrders" {
+                                if state.dex.stall_builder.load(Ordering::Acquire)
+                                    && sub["dex"] == "d1"
+                                {
+                                    continue; // Subscription ACK alone cannot establish emptiness.
+                                }
+                                let snap = json!({"channel":"openOrders","data":{
+                                    "user":sub["user"],"dex":sub["dex"],"orders":[] }});
+                                ws.send(Message::text(snap.to_string())).await.unwrap();
+                            }
+                            if sub_type == "allDexsClearinghouseState" && builders > 0 {
+                                let round = state.dex.rounds.fetch_add(1, Ordering::SeqCst) + 1;
+                                let qty =
+                                    if round == state.dex.residual_round.load(Ordering::Acquire) {
+                                        Some("0.001")
+                                    } else if !state.native_twap.lock().unwrap().exits.is_empty() {
+                                        None
+                                    } else {
+                                        *state.current_qty.lock().unwrap()
+                                    };
+                                let mut rows = vec![json!(["", state.clearinghouse(qty)])];
+                                rows.extend(
+                                    (0..builders)
+                                        .map(|i| json!([format!("d{i}"),{"assetPositions":[]}])),
+                                );
+                                let snap = json!({"channel":sub_type,"data":{
+                                    "user":sub["user"],"clearinghouseStates":rows}});
+                                ws.send(Message::text(snap.to_string())).await.unwrap();
+                                continue;
                             }
                             if sub_type == "allDexsClearinghouseState" {
                                 let user = sub
@@ -833,6 +899,10 @@ async fn spawn_minimal_mock_ws(
                                         plans.rows = Some(vec![(42, "terminated")]);
                                     }
                                     json!({"type":"twapCancel", "data":{"status":"success"}})
+                                }
+                                "cancel" if state.dex.builders.load(Ordering::Acquire) != 0 => {
+                                    state.native_twap.lock().unwrap().orders.clear();
+                                    json!({"type":"cancel","data":{"statuses":["success"]}})
                                 }
                                 "modify" if state.fill_both_legs.load(Ordering::Acquire) => {
                                     let (first, reply, last) = amend_overfill::replace(
@@ -1334,6 +1404,7 @@ async fn mock_host(
         fill_both_legs: std::sync::atomic::AtomicBool::new(false),
         ioc_time_ms: AtomicU64::new(1_700_000_000_000),
         next_oid: AtomicU64::new(90_000),
+        dex: MockDexSweep::default(),
         order_snapshots: AtomicUsize::new(0),
         missing_order: AtomicUsize::new(0),
         status_reads: AtomicUsize::new(0),

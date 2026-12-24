@@ -2,10 +2,11 @@
 
 //! Current-state reconciliation for the account-wide Hyperliquid execution client.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::{Context, ensure};
 use futures_util::{StreamExt, TryStreamExt, stream};
+use nautilus_core::UnixNanos;
 use nautilus_model::{
     data::MarkPriceUpdate, identifiers::ClientId, reports::ExecutionMassStatus, types::Price,
 };
@@ -17,9 +18,31 @@ use super::{
     parse_order_status_report_from_basic, perp_dex_from_activity_coin,
 };
 use crate::{
-    http::parse::parse_asset_position_status_report, velo::AccountSnapshot,
+    http::parse::parse_asset_position_status_report,
+    velo::{AccountSnapshot, HyperliquidExecutionHandle},
     websocket::client::HyperliquidWebSocketClient,
 };
+
+type DexRows = BTreeMap<Option<String>, serde_json::Value>;
+
+impl HyperliquidExecutionHandle {
+    /// Reread the union of the current directory and all builders discovered
+    /// by this sweep. A DEX dropping out of the directory cannot certify it flat.
+    pub async fn verify_execution_snapshot(
+        &self,
+        client_id: ClientId,
+        required: &[String],
+    ) -> anyhow::Result<AccountSnapshot> {
+        HyperliquidWebSocketClient::observe_snapshot(self.http_client.execution_snapshot(
+            &self.account_address,
+            &self.ws_client,
+            client_id,
+            required,
+            None,
+        ))
+        .await
+    }
+}
 
 impl HyperliquidHttpClient {
     // The activity window cannot establish that a named DEX has no resting orders.
@@ -30,11 +53,60 @@ impl HyperliquidHttpClient {
         ws: &HyperliquidWebSocketClient,
         client_id: ClientId,
     ) -> anyhow::Result<AccountSnapshot> {
+        HyperliquidWebSocketClient::observe_snapshot(self.execution_snapshot(
+            user,
+            ws,
+            client_id,
+            &[],
+            None,
+        ))
+        .await
+    }
+
+    /// Complete an order-free discovery round through the same validation as
+    /// reconnect. The directory is rechecked even if the WS rows look complete.
+    pub async fn execution_snapshot_from_sweep(
+        &self,
+        user: &str,
+        ws: &HyperliquidWebSocketClient,
+        client_id: ClientId,
+        started: UnixNanos,
+        orders: DexRows,
+        states: DexRows,
+    ) -> anyhow::Result<AccountSnapshot> {
+        ensure!(
+            orders.contains_key(&None)
+                && orders
+                    .values()
+                    .all(|v| v.as_array().is_some_and(Vec::is_empty)),
+            "Expected a complete empty order sweep"
+        );
+        HyperliquidWebSocketClient::snapshot_account_phase();
+        self.execution_snapshot(user, ws, client_id, &[], Some((started, orders, states)))
+            .await
+    }
+
+    async fn execution_snapshot(
+        &self,
+        user: &str,
+        ws: &HyperliquidWebSocketClient,
+        client_id: ClientId,
+        required: &[String],
+        sweep: Option<(UnixNanos, DexRows, DexRows)>,
+    ) -> anyhow::Result<AccountSnapshot> {
         let account = self.account_id.context("Account ID not set")?;
-        let ts = self.clock.get_time_ns();
+        let ts = sweep
+            .as_ref()
+            .map_or_else(|| self.clock.get_time_ns(), |s| s.0);
         let (directory, default_orders, spot) = tokio::try_join!(
             self.inner.load_perp_dexs(),
-            self.info_frontend_open_orders(user),
+            async {
+                if sweep.is_some() {
+                    Ok(None)
+                } else {
+                    self.info_frontend_open_orders(user).await.map(Some)
+                }
+            },
             self.info_spot_clearinghouse_state(user),
         )?;
         ensure!(
@@ -49,11 +121,26 @@ impl HyperliquidHttpClient {
             );
         }
 
-        let names: Vec<_> = dexes.iter().filter_map(Option::as_deref).collect();
-        let (mut orders, mut states) = ws.account_snapshots(user, &names).await;
-        orders.insert(None, default_orders);
+        dexes.extend(required.iter().cloned().map(Some));
+        let fresh_read = sweep.is_none();
+        let (mut orders, mut states) = if let Some((_, orders, states)) = sweep {
+            dexes.extend(orders.keys().cloned());
+            ensure!(
+                dexes
+                    .iter()
+                    .all(|dex| orders.contains_key(dex) && states.contains_key(dex)),
+                "DEX directory changed or incomplete sweep"
+            );
+            (orders, states)
+        } else {
+            let names: Vec<_> = dexes.iter().filter_map(Option::as_deref).collect();
+            let (mut orders, states) = ws.account_snapshots(user, &names).await;
+            orders.insert(None, default_orders.context("Missing default open orders")?);
+            (orders, states)
+        };
         dexes.extend(states.keys().cloned());
         // A subscription ACK is not an empty account. Backfill only missing responses.
+        let dex_count = dexes.len();
         let gaps: Vec<_> = dexes
             .into_iter()
             .filter_map(|dex| {
@@ -62,6 +149,9 @@ impl HyperliquidHttpClient {
                 (missing_orders || missing_state).then_some((dex, missing_orders, missing_state))
             })
             .collect();
+        if fresh_read {
+            HyperliquidWebSocketClient::snapshot_backfill(dex_count, gaps.len());
+        }
         let mut pending = stream::iter(gaps)
             .map(|(dex, missing_orders, missing_state)| async move {
                 let rows = if missing_orders {
@@ -92,6 +182,7 @@ impl HyperliquidHttpClient {
             }
         }
 
+        HyperliquidWebSocketClient::snapshot_account_phase();
         let mut reports = Vec::new();
         let mut oids = AHashSet::new();
         let mut cids = AHashSet::new();
