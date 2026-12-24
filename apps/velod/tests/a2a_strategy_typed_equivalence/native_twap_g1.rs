@@ -4689,6 +4689,7 @@ mod late_cancel {
                 rest_book_override: Mutex::default(),
                 charge_taker: std::sync::atomic::AtomicBool::new(false),
                 fill_both_legs: std::sync::atomic::AtomicBool::new(false),
+                clearinghouse_time_ms: Mutex::default(),
                 ioc_time_ms: AtomicU64::new(1_700_000_000_000),
                 next_oid: AtomicU64::new(90_000),
                 dex: MockDexSweep::default(),

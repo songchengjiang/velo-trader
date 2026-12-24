@@ -617,15 +617,15 @@ struct ColdExecution {
 // Immutable after the cold read. Never synthesize orders or position owners.
 pub(super) struct ColdWindow {
     from: u64,
-    through: u64,
+    through: Option<u64>,
     rows: HashMap<ExecutionId, ColdExecution>,
 }
 
 impl ColdWindow {
-    pub(super) fn new(from: u64, through: u64) -> Self {
+    pub(super) fn new(from: u64, through: impl Into<Option<u64>>) -> Self {
         Self {
             from,
-            through,
+            through: through.into(),
             rows: HashMap::new(),
         }
     }
@@ -633,7 +633,9 @@ impl ColdWindow {
     pub(super) fn gap(&self, coin: &str, reason: impl std::fmt::Display) -> String {
         format!(
             "{reason} (verify {coin} executions [{}, {}] ms)",
-            self.from, self.through
+            self.from,
+            self.through
+                .map_or_else(|| "latest".to_owned(), |ms| ms.to_string())
         )
     }
 

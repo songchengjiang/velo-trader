@@ -99,6 +99,19 @@ impl TwapSnapshot {
     }
 }
 
+// Check the same identity before consuming a slice and again on close.
+pub(super) fn matches_position_order(p: &Position, e: &OrderFilled, order: &OrderAny) -> bool {
+    order.client_order_id() == e.client_order_id
+        && order.account_id() == Some(e.account_id)
+        && order.instrument_id() == e.instrument_id
+        && order.strategy_id() == e.strategy_id
+        && order.order_side() == e.order_side
+        && e.account_id == p.account_id
+        && e.instrument_id == p.instrument_id
+        && e.strategy_id == p.strategy_id
+        && e.position_id.is_none_or(|pid| pid == p.id)
+}
+
 impl LiveNodeContext {
     pub(in crate::live_host) fn verified_close_position_owner(
         &self,
@@ -131,14 +144,7 @@ impl LiveNodeContext {
                 return false;
             };
             if !seen.insert((e.client_order_id, e.trade_id))
-                || e.account_id != p.account_id
-                || order.account_id() != Some(p.account_id)
-                || e.instrument_id != p.instrument_id
-                || order.instrument_id() != p.instrument_id
-                || e.strategy_id != p.strategy_id
-                || order.strategy_id() != p.strategy_id
-                || e.order_side != order.order_side()
-                || e.position_id.is_some_and(|id| id != p.id)
+                || !matches_position_order(p, e, &order)
             {
                 return false;
             }
@@ -206,6 +212,7 @@ impl LiveNodeContext {
                     };
                     if !order.init_event().reconciliation
                         || !position_repair(&order).is_ok_and(|r| r.is_none())
+                        || !matches_position_order(&p, e, &order)
                         || order.venue_order_id() != Some(e.venue_order_id)
                     {
                         continue;
@@ -239,16 +246,33 @@ impl LiveNodeContext {
 // A previous failed attempt must never turn into a fresh repair on retry.
 #[derive(Default)]
 pub(in crate::live_host) struct BeforeRepairs {
-    positions: HashMap<InstrumentId, Decimal>,
+    positions: HashMap<InstrumentId, BeforePosition>,
     events: HashSet<PositionFillId>,
     orders: HashSet<ClientOrderId>,
+}
+
+struct BeforePosition {
+    net: Decimal,
+    exchange_ms: Option<u64>,
+}
+
+impl BeforePosition {
+    // A new plan can bound a flat opening, but cannot bound the lifetime
+    // of a position which could already have been replaced in the gap.
+    fn repair_start(&self, prior: Decimal, fresh_ms: u64) -> Option<u64> {
+        let from = match self.exchange_ms {
+            Some(t) => t.min(fresh_ms),
+            None if self.net.is_zero() && prior.is_zero() => fresh_ms,
+            None => return None,
+        };
+        (from != 0).then_some(from)
+    }
 }
 
 pub(super) struct RepairCandidate {
     pub(super) identity: PositionFillId,
     pub(super) proof: CertifiedTwapFill,
     pub(super) from: u64,
-    pub(super) through: u64,
     pub(super) evidence: RepairEvidence,
 }
 
@@ -283,6 +307,14 @@ impl LiveNodeContext {
         let book = self.execution.twaps.borrow();
         let cache = self.node.cache.borrow();
         let mut before = BeforeRepairs::default();
+        let Some(handle) = self
+            .venue
+            .adapter
+            .as_ref()
+            .and_then(|a| a.execution_handle())
+        else {
+            return before;
+        };
         for plan in book.progress.values() {
             let row = &plan.highest;
             if plan.delta().is_zero() || !snapshot.local_parent(&book, row.twap_id) {
@@ -295,17 +327,40 @@ impl LiveNodeContext {
             if before.positions.contains_key(&id) {
                 continue;
             }
+            let watermark = book
+                .clearinghouse_times_ns
+                .get(&id)
+                .map(|ns| ns / 1_000_000)
+                .filter(|&ms| ms != 0);
+            let mut exchange_ms = watermark;
+            let mut anchored = true;
             let mut net = Decimal::ZERO;
             for p in cache.positions_open_refs(None, Some(&id), None, Some(&self.account_id), None)
             {
                 net += p.signed_decimal_qty();
-                before.events.extend(
-                    p.events
-                        .iter()
-                        .map(|e| (p.id, e.client_order_id, e.trade_id)),
-                );
+                // Synthetic repair/projection events can carry the host clock.
+                // Only native identities establish an exchange timestamp. A
+                // later fill alone cannot anchor an unobserved opening.
+                let mut native_opening = false;
+                for e in &p.events {
+                    before.events.insert((p.id, e.client_order_id, e.trade_id));
+                    if handle
+                        .native_fill_boundary(e)
+                        .is_some_and(|(tid, _, _)| tid != 0)
+                    {
+                        let ms = e.ts_event.as_millis();
+                        native_opening |= e.client_order_id == p.opening_order_id;
+                        exchange_ms = Some(exchange_ms.map_or(ms, |t| t.min(ms)));
+                    }
+                }
+                anchored &= watermark.is_some() || native_opening;
             }
-            before.positions.insert(id, net);
+            if !anchored {
+                continue;
+            }
+            before
+                .positions
+                .insert(id, BeforePosition { net, exchange_ms });
             before.orders.extend(
                 cache
                     .orders_refs(None, Some(&id), None, Some(&self.account_id), None)
@@ -328,9 +383,11 @@ impl LiveNodeContext {
         let id = inst.id();
         let coin = inst.raw_symbol();
         let coin = coin.as_str();
-        let local_before = *before.positions.get(&id)?;
+        let position = before.positions.get(&id)?;
+        let local_before = position.net;
         let prior = book.position_basis.get(coin)?;
-        let actual = snapshot.settled.get(coin)?.net;
+        let settled = snapshot.settled.get(coin)?;
+        let actual = settled.net;
         let desk = StrategyId::from(crate::manual_desk::MANUAL_DESK_STRATEGY_ID);
         let positions =
             cache.positions_open_refs(None, Some(&id), Some(&desk), Some(&self.account_id), None);
@@ -354,18 +411,10 @@ impl LiveNodeContext {
             return None;
         }
 
-        let anchor = prior
-            .local
-            .as_ref()
-            .map(|b| b.latest())
-            .or_else(|| prior.folded.as_ref().map(|b| &b.opening))?;
-        let mut from = book
-            .verified_at_ms
-            .get(coin)
-            .copied()
-            .unwrap_or_default()
-            .max(anchor.at_ms);
-        let mut through = 0;
+        if prior.local.is_none() && prior.folded.is_none() {
+            return None;
+        }
+        let mut fresh_ms = u64::MAX;
         let mut evidence = RepairEvidence::default();
         let mut parents = BTreeSet::new();
         let mut delta = Decimal::ZERO;
@@ -387,8 +436,7 @@ impl LiveNodeContext {
             for (i, (key, start)) in child_claims(row).enumerate() {
                 let fresh = i >= plan.verified_children;
                 if fresh {
-                    from = from.min(key.time);
-                    through = through.max(key.time);
+                    fresh_ms = fresh_ms.min(key.time).min(row.started_at_ms);
                     parents.insert(parent);
                     change += key.signed();
                 }
@@ -399,11 +447,19 @@ impl LiveNodeContext {
             }
             delta += change;
         }
-        if from == 0 || delta.is_zero() {
+        if delta.is_zero() {
             return None;
         }
         let handle = self.venue.adapter.as_ref()?.execution_handle()?;
         let prior_fills: HashSet<_> = prior.ordinary.executions.iter().copied().collect();
+        // collect_ordinary only emits exchange-bound fill identities. Include
+        // new ordinary executions before filtering the cache by the window.
+        for execution in &settled.ordinary.executions {
+            if !prior_fills.contains(execution) {
+                fresh_ms = fresh_ms.min(execution.0.time);
+            }
+        }
+        let from = position.repair_start(prior.net, fresh_ms)?;
         for order in cache.orders_refs(None, Some(&id), None, Some(&self.account_id), None) {
             let ids = order.trade_ids();
             for event in order.events() {
@@ -458,7 +514,6 @@ impl LiveNodeContext {
             identity: (p.id, e.client_order_id, e.trade_id),
             proof: CertifiedTwapFill::new(p, e, kind),
             from,
-            through,
             evidence,
         })
     }
@@ -468,7 +523,6 @@ impl LiveNodeContext {
         snapshot: &mut TwapSnapshot,
         mass: &ExecutionMassStatus,
         before: BeforeRepairs,
-        account_ms: u64,
         current: impl Fn() -> bool,
     ) {
         if snapshot.raced || before.positions.is_empty() {
@@ -476,7 +530,6 @@ impl LiveNodeContext {
         }
         let mut markets = HashMap::new();
         let mut candidates = HashMap::new();
-        let mut end = account_ms.max(get_atomic_clock_realtime().get_time_ms());
         let reports = mass.position_reports();
         for (coin, market) in &snapshot.certified {
             let id = market.instrument;
@@ -493,11 +546,12 @@ impl LiveNodeContext {
             let Some(candidate) = self.repair_candidate(snapshot, &before, &inst, avg) else {
                 continue;
             };
-            end = end.max(candidate.through);
             markets.insert(coin.clone(), (inst, candidate.from));
             candidates.insert(coin.clone(), (id, candidate));
         }
-        let history = self.read_fill_windows(markets, end).await;
+        // Read through the exchange's latest fill *after* clearinghouseState.
+        // A host-clock cap could conceal a wash following the last local slice.
+        let history = Box::pin(self.read_fill_windows(markets, None)).await;
         if current() && self.twap_snapshot_current(snapshot) && snapshot.revision_current(self) {
             snapshot.stage_repair_history(candidates, history);
         }
@@ -1125,13 +1179,13 @@ impl LiveNodeContext {
             let inst = self.resolve_instrument(&coin)?;
             markets.insert(coin, (inst, start));
         }
-        self.read_fill_windows(markets, end).await
+        self.read_fill_windows(markets, Some(end)).await
     }
 
     async fn read_fill_windows(
         &self,
         markets: HashMap<String, (InstrumentAny, u64)>,
-        end: u64,
+        end: Option<u64>,
     ) -> Result<HashMap<String, Rc<ColdWindow>>, CommandError> {
         if markets.is_empty() {
             return Ok(HashMap::new());
@@ -1252,7 +1306,7 @@ impl LiveNodeContext {
             settled: HashMap::new(),
             certified: HashMap::new(),
             certified_fills: HashMap::new(),
-            verified_at_ms: 0,
+            clearinghouse_times_ns: HashMap::new(),
             verified_revision: None,
             window: None,
         })
@@ -1468,7 +1522,6 @@ impl LiveNodeContext {
         let verified = self.verify_twap_net(&net, None, None, &snapshot.cold_fills)?;
         snapshot.settled = verified.settled;
         snapshot.certified = verified.certified;
-        snapshot.verified_at_ms = mass.ts_init.as_millis();
         self.stage_position_slices(snapshot);
         snapshot.verified_revision = Some(self.execution.execution_revision.get());
         Ok(())
@@ -1970,6 +2023,7 @@ impl LiveNodeContext {
             let cache = self.node.cache.borrow();
             book.prune_position_fills(&cache);
             if !snapshot.raced && snapshot.verified_revision.is_some() {
+                book.clearinghouse_times_ns = snapshot.clearinghouse_times_ns;
                 for (id, entries) in snapshot.certified_fills {
                     book.certified_position_fills
                         .entry(id)
@@ -1977,8 +2031,6 @@ impl LiveNodeContext {
                         .extend(entries);
                 }
                 for (coin, basis) in &mut snapshot.settled {
-                    book.verified_at_ms
-                        .insert(coin.clone(), snapshot.verified_at_ms);
                     if let Some(proof) = basis.owner.as_mut() {
                         let id = snapshot.certified[coin].instrument;
                         proof.last_repair = cache

@@ -77,7 +77,8 @@ pub(super) struct TwapBook {
     local_ids: HashSet<u64>,
     // Session-only close authority. Never persisted or used by risk attribution.
     certified_position_fills: HashMap<InstrumentId, HashMap<PositionFillId, CertifiedTwapFill>>,
-    verified_at_ms: HashMap<String, u64>,
+    // Exchange time of the preceding committed non-flat image, per market.
+    clearinghouse_times_ns: HashMap<InstrumentId, u64>,
     // This book belongs to one execution account. The venue ID and
     // immutable plan identity must agree across all reads on that account.
     progress: HashMap<u64, PlanProgress>,
@@ -807,7 +808,7 @@ pub(super) struct TwapSnapshot {
     settled: HashMap<String, PositionBasis>,
     certified: HashMap<String, CertifiedCoin>,
     certified_fills: HashMap<InstrumentId, Vec<(PositionFillId, CertifiedTwapFill)>>,
-    verified_at_ms: u64,
+    pub(super) clearinghouse_times_ns: HashMap<InstrumentId, u64>,
     verified_revision: Option<u64>,
     window: Option<SliceWindow>,
 }

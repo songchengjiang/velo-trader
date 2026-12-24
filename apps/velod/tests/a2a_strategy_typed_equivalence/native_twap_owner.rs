@@ -157,7 +157,6 @@ async fn reject_both(ctx: &LiveNodeContext, state: &MockLiveState) {
 
 #[derive(Clone, Copy)]
 enum Gap {
-    Wash,
     Cap,
     Missing,
     WrongParent,
@@ -168,7 +167,6 @@ enum Gap {
 #[test]
 fn incomplete_or_external_repair_history_restores_ready_without_close_authority() {
     for gap in [
-        Gap::Wash,
         Gap::Cap,
         Gap::Missing,
         Gap::WrongParent,
@@ -177,22 +175,11 @@ fn incomplete_or_external_repair_history_restores_ready_without_close_authority(
     ] {
         with_market(move |ctx, state| async move {
             place(&ctx, &state, BUY).await;
-            // Let the entire simulated interval elapse before exposing it.
-            // The background recovery wakes as soon as the connection returns.
-            tokio::time::sleep(Duration::from_millis(12)).await;
             let mut fill = publish(&state, false, "0", "0.002", false);
             let t = fill["time"].as_u64().unwrap();
             {
                 let mut p = state.native_twap.lock().unwrap();
                 match gap {
-                    Gap::Wash => {
-                        // Same final net and entry price, different owner.
-                        p.historical_fills.push(fill);
-                        p.historical_fills
-                            .push(child(91, 712, true, t + 1, "0.002")["fill"].clone());
-                        p.historical_fills
-                            .push(child(92, 713, false, t + 2, "0")["fill"].clone());
-                    }
                     Gap::Cap => {
                         p.historical_fills.push(fill);
                         p.historical_fills
@@ -217,15 +204,162 @@ fn incomplete_or_external_repair_history_restores_ready_without_close_authority(
                 if matches!(gap, Gap::Cap) {
                     assert!(p.fill_requests.len() >= 5);
                 }
-                if matches!(gap, Gap::Wash) {
-                    let req = &p.fill_requests[0];
-                    assert!(req["endTime"].as_u64().unwrap() >= t + 2);
-                    assert!((1..=t).contains(&req["startTime"].as_u64().unwrap()));
-                }
             }
             // A second account publication cannot claim an old repair.
             settle(&ctx, &state, "0.002").await;
             reject_both(&ctx, &state).await;
+        });
+    }
+}
+
+#[test]
+fn slow_host_cannot_hide_a_wash_after_the_last_native_slice() {
+    for wash in [false, true] {
+        with_market(move |ctx, state| async move {
+            place(&ctx, &state, BUY).await;
+            let mut fill = publish(&state, false, "0", "0.002", false);
+            let start = state.native_twap.lock().unwrap().starts[&42];
+            let t = start + 60_000;
+            *state.clearinghouse_time_ms.lock().unwrap() = Some(t + 3);
+            {
+                let mut p = state.native_twap.lock().unwrap();
+                fill["time"] = json!(t);
+                p.slices[0]["fill"] = fill.clone();
+                p.history_offset_ms = Some(t + 3 - start);
+                p.historical_fills.push(fill);
+                if wash {
+                    // Same final net and entry price, different owner.
+                    p.historical_fills
+                        .push(child(91, 712, true, t + 1, "0.002")["fill"].clone());
+                    p.historical_fills
+                        .push(child(92, 713, false, t + 2, "0")["fill"].clone());
+                }
+            }
+            reconnect_account(&ctx);
+            settle(&ctx, &state, "0.002").await;
+            assert!(get_atomic_clock_realtime().get_time_ms() < t);
+            {
+                let p = state.native_twap.lock().unwrap();
+                let req = &p.fill_requests[0];
+                assert!(req.get("endTime").is_none(), "{req}");
+                assert_eq!(req["startTime"], start);
+            }
+            if wash {
+                settle(&ctx, &state, "0.002").await;
+                reject_both(&ctx, &state).await;
+            } else {
+                close(&ctx, &state, "close -s BTC", Decimal::new(2, 3)).await;
+            }
+        });
+    }
+}
+
+#[test]
+fn fast_host_cannot_hide_a_wash_of_existing_exposure_before_the_slice() {
+    for wash in [false, true] {
+        with_market(move |ctx, state| async move {
+            state.native_twap.lock().unwrap().echo_orders = true;
+            let opened = get_atomic_clock_realtime().get_time_ms() - 5_000;
+            let oid = state.next_oid.load(Ordering::Relaxed);
+            signed_limit_at(&ctx, &state, "0", opened).await;
+            *state.clearinghouse_time_ms.lock().unwrap() = Some(opened + 1);
+            settle(&ctx, &state, "0.001").await;
+            place(&ctx, &state, BUY).await;
+            let start = {
+                let mut p = state.native_twap.lock().unwrap();
+                let start = p.starts[&42] - 800;
+                p.starts.insert(42, start);
+                start
+            };
+            let mut fill = publish(&state, false, "0.001", "0.002", false);
+            let t = start + 400;
+            *state.clearinghouse_time_ms.lock().unwrap() = Some(t + 1);
+            {
+                let mut p = state.native_twap.lock().unwrap();
+                fill["time"] = json!(t);
+                p.slices[0]["fill"] = fill.clone();
+                p.history_offset_ms = Some(401);
+                let mut opening = child(0, oid, false, opened, "0")["fill"].clone();
+                opening["tid"] = json!(oid);
+                opening["sz"] = json!("0.001");
+                p.historical_fills.push(opening);
+                if wash {
+                    for (oid, sell, at, qty) in [
+                        (712, true, start + 1, "0.001"),
+                        (713, false, start + 2, "0"),
+                    ] {
+                        let mut external = child(91, oid, sell, at, qty)["fill"].clone();
+                        external["sz"] = json!("0.001");
+                        p.historical_fills.push(external);
+                    }
+                }
+                p.historical_fills.push(fill);
+            }
+            assert!(t < get_atomic_clock_realtime().get_time_ms());
+            reconnect_account(&ctx);
+            settle(&ctx, &state, "0.003").await;
+            {
+                let p = state.native_twap.lock().unwrap();
+                let req = &p.fill_requests[0];
+                assert_eq!(req["startTime"], opened);
+                assert!(req.get("endTime").is_none(), "{req}");
+            }
+            if wash {
+                reject_both(&ctx, &state).await;
+            } else {
+                close(&ctx, &state, "close -s BTC", Decimal::new(3, 3)).await;
+            }
+        });
+    }
+}
+
+#[test]
+fn second_repair_needs_the_previous_exchange_image_for_a_synthetic_opening() {
+    for has_time in [true, false] {
+        with_market(move |ctx, state| async move {
+            place(&ctx, &state, BUY).await;
+            let opening = publish(&state, false, "0", "0.002", false);
+            let watermark = if has_time {
+                opening["time"].as_u64().unwrap()
+            } else {
+                0
+            };
+            *state.clearinghouse_time_ms.lock().unwrap() = Some(watermark);
+            state
+                .native_twap
+                .lock()
+                .unwrap()
+                .historical_fills
+                .push(opening);
+            settle(&ctx, &state, "0.002").await;
+            state.native_twap.lock().unwrap().rows = Some(vec![]);
+            place(&ctx, &state, BUY).await;
+            {
+                let mut p = state.native_twap.lock().unwrap();
+                let t = p.starts[&43] + 1;
+                let second = child(43, 712, false, t, "0.002");
+                p.rows = Some(vec![(43, "terminated")]);
+                p.historical_fills.push(second["fill"].clone());
+                p.slices.push(second);
+                *state.clearinghouse_time_ms.lock().unwrap() = Some(t + 1);
+            }
+            reconnect_account(&ctx);
+            settle(&ctx, &state, "0.004").await;
+            {
+                let p = state.native_twap.lock().unwrap();
+                if has_time {
+                    assert_eq!(p.fill_requests[1]["startTime"], watermark);
+                } else {
+                    // Neither the synthetic event nor this new image may fill
+                    // the missing exchange boundary of the previous exposure.
+                    assert_eq!(p.fill_requests.len(), 1);
+                }
+            }
+            if has_time {
+                close(&ctx, &state, "close -s BTC", Decimal::new(4, 3)).await;
+            } else {
+                reject_both(&ctx, &state).await;
+            }
         });
     }
 }

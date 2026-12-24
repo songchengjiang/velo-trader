@@ -4270,6 +4270,34 @@ fn local_claims_consume_exact_splits_once_and_reject_another_parent() {
 }
 
 #[test]
+fn slice_claim_requires_matching_order_and_position_identity() {
+    with_book(async |ctx, id| {
+        let e = projected_fill(ctx, id, 1);
+        cache_test_limit(ctx, &e, true);
+        let cache = ctx.node.cache.borrow();
+        let order = cache.order(&e.client_order_id).unwrap();
+        let instrument = ctx.resolve_instrument("BTC").unwrap();
+        let matches = |fill: &OrderFilled| {
+            let p = Position::new(&instrument, e.clone());
+            sync::matches_position_order(&p, fill, &order)
+        };
+        assert!(matches(&e));
+        let mut changed = e.clone();
+        changed.account_id = nautilus_model::identifiers::AccountId::from("HYPERLIQUID-OTHER");
+        assert!(!matches(&changed));
+        changed = e.clone();
+        changed.instrument_id = InstrumentId::from("ETH-USD-PERP.HYPERLIQUID");
+        assert!(!matches(&changed));
+        changed = e.clone();
+        changed.strategy_id = StrategyId::from("S-OTHER");
+        assert!(!matches(&changed));
+        changed = e.clone();
+        changed.order_side = OrderSide::Sell;
+        assert!(!matches(&changed));
+    });
+}
+
+#[test]
 fn position_proof_is_atomic_bound_to_opening_and_survives_archive() {
     with_book(async |ctx, id| {
         seed_local(ctx);
@@ -4295,8 +4323,16 @@ fn position_proof_is_atomic_bound_to_opening_and_survives_archive() {
         first
             .certified_fills
             .insert(id, vec![(identity, proof.clone())]);
+        first.clearinghouse_times_ns.insert(id, 1_234_000_000);
         first.verified_revision = Some(ctx.execution.execution_revision.get() + 1);
         ctx.apply_twap_snapshot(first);
+        assert!(
+            ctx.execution
+                .twaps
+                .borrow()
+                .clearinghouse_times_ns
+                .is_empty()
+        );
         assert!(
             ctx.execution
                 .twaps
@@ -4305,6 +4341,7 @@ fn position_proof_is_atomic_bound_to_opening_and_survives_archive() {
                 .is_empty()
         );
         let mut staged = certify(ctx, id, vec![row], 2).await;
+        staged.clearinghouse_times_ns.insert(id, 2_345_000_000);
         staged.certified_fills.insert(id, vec![(identity, proof)]);
         cache_test_limit(ctx, &e, true);
         ctx.node
@@ -4316,6 +4353,10 @@ fn position_proof_is_atomic_bound_to_opening_and_survives_archive() {
             |p: &Position| ctx.verified_close_position_owner(&ctx.node.cache.borrow(), p);
         assert!(!verified(&p));
         ctx.apply_twap_snapshot(staged);
+        assert_eq!(
+            ctx.execution.twaps.borrow().clearinghouse_times_ns[&id],
+            2_345_000_000
+        );
         assert!(verified(&p));
         let mut flip = p.clone();
         flip.signed_qty = -p.signed_qty;
@@ -4415,7 +4456,6 @@ fn optional_history_timeout_commits_account_without_repair_authority() {
                 },
             },
             from: 1000,
-            through: 3000,
             evidence,
         };
         tokio::time::pause();

@@ -328,6 +328,7 @@ struct MockLiveState {
     rest_book_override: Mutex<Option<Value>>,
     charge_taker: std::sync::atomic::AtomicBool,
     fill_both_legs: std::sync::atomic::AtomicBool,
+    clearinghouse_time_ms: Mutex<Option<u64>>,
     ioc_time_ms: AtomicU64,
     next_oid: AtomicU64,
     dex: MockDexSweep,
@@ -379,9 +380,13 @@ impl MockLiveState {
                 "totalNtlPos": "0.0",
                 "totalRawUsd": "100000.0"
             },
-            "time": if self.fill_both_legs.load(Ordering::Acquire) {
-                nautilus_core::time::get_atomic_clock_realtime().get_time_ms()
-            } else { 1_700_000_000_000u64 },
+            "time": self.clearinghouse_time_ms.lock().unwrap().unwrap_or_else(|| {
+                if self.fill_both_legs.load(Ordering::Acquire) {
+                    nautilus_core::time::get_atomic_clock_realtime().get_time_ms()
+                } else {
+                    1_700_000_000_000u64
+                }
+            }),
             "withdrawable": "100000.0"
         })
     }
@@ -618,11 +623,14 @@ async fn spawn_minimal_mock_http(
                             let mut plans = state.native_twap.lock().unwrap();
                             plans.fill_requests.push(req_json.clone());
                             let start = req_json["startTime"].as_u64().unwrap();
+                            let end = req_json["endTime"].as_u64().unwrap_or(u64::MAX);
                             Value::Array(
                                 plans
                                     .historical_fills
                                     .iter()
-                                    .filter(|f| f["time"].as_u64().unwrap() >= start)
+                                    .filter(|f| {
+                                        (start..=end).contains(&f["time"].as_u64().unwrap())
+                                    })
                                     .take(2000)
                                     .cloned()
                                     .collect(),
@@ -1402,6 +1410,7 @@ async fn mock_host(
         rest_book_override: Mutex::default(),
         charge_taker: std::sync::atomic::AtomicBool::new(false),
         fill_both_legs: std::sync::atomic::AtomicBool::new(false),
+        clearinghouse_time_ms: Mutex::default(),
         ioc_time_ms: AtomicU64::new(1_700_000_000_000),
         next_oid: AtomicU64::new(90_000),
         dex: MockDexSweep::default(),

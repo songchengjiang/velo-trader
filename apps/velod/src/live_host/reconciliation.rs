@@ -132,7 +132,7 @@ impl LiveNodeContext {
             return Ok(());
         }
         self.execution.risk_gate.set_reconcile_blocking(true);
-        let result = self.sync_reconciled_account().await;
+        let result = Box::pin(self.sync_reconciled_account()).await;
         // A verified account image can still leave a missing, ambiguous
         // ACK candidate. Never reopen risk until all observed active IDs
         // are accounted for, including ones absent from the latest history.
@@ -310,7 +310,9 @@ impl LiveNodeContext {
         let revision = self.execution.execution_revision.get();
         let private = gates.private_revision();
         // A plan's terminal event must precede the position snapshot that releases its hold.
-        let mut twaps = self.twap_snapshot().await.map_err(|e| e.message)?;
+        let mut twaps = Box::pin(self.twap_snapshot())
+            .await
+            .map_err(|e| e.message)?;
         let initial = initial.filter(|_| !twaps.needs_fresh_positions());
         let current = || {
             let state = gates.connection.state();
@@ -324,7 +326,7 @@ impl LiveNodeContext {
         let (mut snapshot, startup) = match initial {
             Some((source, snapshot)) if source == private => (snapshot, true),
             _ => {
-                let collected = timeout(VENUE_QUERY_TIMEOUT, async {
+                let collect = async {
                     let mut snapshot = handle
                         .reconnect_snapshot(ClientId::from(self.primary_venue.as_str()))
                         .await?;
@@ -373,10 +375,11 @@ impl LiveNodeContext {
                     }
                     snapshot.mass.add_order_reports(terminals);
                     Ok::<_, anyhow::Error>(snapshot)
-                })
-                .await
-                .map_err(|_| "Account snapshot timed out")?
-                .map_err(|e| format!("Account snapshot failed: {e:#}"))?;
+                };
+                let collected = timeout(VENUE_QUERY_TIMEOUT, Box::pin(collect))
+                    .await
+                    .map_err(|_| "Account snapshot timed out")?
+                    .map_err(|e| format!("Account snapshot failed: {e:#}"))?;
                 (collected, false)
             }
         };
@@ -446,14 +449,7 @@ impl LiveNodeContext {
         // attributing any remaining signed change to native plans.
         self.verify_twap_positions(&mut twaps, mass)?;
         if let Some(before) = before {
-            self.stage_twap_repairs(
-                &mut twaps,
-                mass,
-                before,
-                snapshot.account.ts_event.as_millis(),
-                current,
-            )
-            .await;
+            Box::pin(self.stage_twap_repairs(&mut twaps, mass, before, current)).await;
             if !current() || !self.twap_snapshot_current(&twaps) || !twaps.revision_current(self) {
                 return Err("Execution changed during TWAP repair verification".into());
             }
@@ -524,6 +520,9 @@ impl LiveNodeContext {
         }
         // Keep the previous reservations intact on every failed verification.
         // Opening risk remains blocked until this commit returns.
+        // AccountSnapshot records clearinghouseState.time per non-flat market.
+        // Publish it only with this verified image, never as its own lower bound.
+        twaps.clearinghouse_times_ns = snapshot.liquidation_times_ns;
         self.apply_twap_snapshot(twaps);
         // The venue timestamps the request before HTTP. Only this successful
         // publication establishes the completion day, even if TWAP still blocks.
