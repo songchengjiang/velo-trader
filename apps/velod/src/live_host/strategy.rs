@@ -168,6 +168,7 @@ impl LiveNodeContext {
                         1,
                     )?;
                     self.with_strategy_bridge(strategy_id, &risk, |b| {
+                        self.seed_market_quote(std::slice::from_ref(&order))?;
                         b.submit_strategy_order_ff(order, pos_id, None, params)
                             .map_err(|e| CommandError::new("order_submit_failed", e.to_string()))
                     })?;
@@ -193,6 +194,7 @@ impl LiveNodeContext {
                         orders.len(),
                     )?;
                     self.with_strategy_bridge(strategy_id, &risk, |b| {
+                        self.seed_market_quote(&orders)?;
                         b.submit_strategy_order_list_ff(orders, pos_id, None, params)
                             .map_err(|e| CommandError::new("order_submit_failed", e.to_string()))
                     })?;

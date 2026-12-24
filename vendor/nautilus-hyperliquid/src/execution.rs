@@ -10848,6 +10848,41 @@ mod tests {
         assert_eq!(failure, CommandFailure::not_sent("timeout"));
     }
 
+    #[test]
+    fn cancel_failures_preserve_command_causation_and_leave_ambiguous_pending() {
+        let (emitter, mut rx) = test_emitter();
+        let entry = cancel_entry("O-CANCEL-FAILURE", false);
+        let ts = get_atomic_clock_realtime().get_time_ns();
+
+        super::emit_cancel_failure(&emitter, &entry, CommandFailure::not_sent("offline"), ts);
+        let ExecutionEvent::Order(OrderEventAny::CancelDenied(denied)) = rx.try_recv().unwrap()
+        else {
+            panic!("Expected local cancel denial");
+        };
+        assert_eq!(denied.causation_id, Some(entry.command_id));
+        assert_eq!(denied.client_order_id, entry.client_order_id);
+        assert_eq!(denied.reason.as_str(), "offline");
+        assert!(rx.is_empty());
+
+        super::emit_cancel_failure(
+            &emitter,
+            &entry,
+            CommandFailure::VenueRejected("rejected".into()),
+            ts,
+        );
+        let ExecutionEvent::Order(OrderEventAny::CancelRejected(rejected)) = rx.try_recv().unwrap()
+        else {
+            panic!("Expected venue cancel rejection");
+        };
+        assert_eq!(rejected.causation_id, Some(entry.command_id));
+        assert_eq!(rejected.client_order_id, entry.client_order_id);
+        assert_eq!(rejected.reason.as_str(), "rejected");
+        assert!(rx.is_empty());
+
+        super::emit_cancel_failure(&emitter, &entry, CommandFailure::ambiguous("timeout"), ts);
+        assert!(rx.is_empty());
+    }
+
     #[rstest]
     #[tokio::test]
     #[ignore = "live testnet rejection proof with disposable unfunded signer"]
@@ -10932,7 +10967,7 @@ mod tests {
                 assert_eq!(event.account_id, Some(AccountId::from("HYPERLIQUID-001")));
                 assert_eq!(event.ts_event, ts);
                 assert!(!event.reconciliation);
-                assert_eq!(event.causation_id, None);
+                assert_eq!(event.causation_id, Some(entry.command_id));
                 assert!(rx.try_recv().is_err());
             }
         }

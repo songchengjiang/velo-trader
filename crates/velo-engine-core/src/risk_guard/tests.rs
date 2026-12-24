@@ -1159,6 +1159,36 @@ fn flat_after_unattributed_round_trip() {
 }
 
 #[test]
+fn drawdown_breach_displays_tiny_losses_and_respects_the_exact_limit() {
+    let mut ledger = ExposureView::default();
+    ledger.peak_equity = Some(Decimal::from(100));
+    for (loss, limit, expected) in [
+        ("0.0000364", "0.000001", Some("0.0000364")),
+        ("0.004999", "0.004999", Some("0.004999")),
+        ("0.00499899", "0.004999", None),
+        ("1.2345678", "1.234567", Some("1.234568")),
+        ("5", "5.0000", Some("5.00")),
+    ] {
+        let cfg = PersistedRiskConfig {
+            max_drawdown_pct: Some(Decimal::from_str_exact(limit).unwrap()),
+            ..Default::default()
+        };
+        ledger.current_equity = Some(Decimal::from(100) - Decimal::from_str_exact(loss).unwrap());
+        let breach = policy::check_drawdown_breach(&cfg, &ledger);
+        if let Some(display) = expected {
+            let (code, message) = breach.unwrap();
+            assert_eq!(code, "max_drawdown_pct");
+            assert!(
+                message.starts_with(&format!("Drawdown {display}% ")),
+                "{message}"
+            );
+        } else {
+            assert!(breach.is_none());
+        }
+    }
+}
+
+#[test]
 fn enforces_halt_daily_loss_and_drawdown_auto_halt() {
     let gate = VeloRiskGuard::in_memory_with_config(PersistedRiskConfig {
         max_daily_loss: Some(Decimal::from(500)),

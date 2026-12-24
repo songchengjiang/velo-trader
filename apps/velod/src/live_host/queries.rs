@@ -7,11 +7,12 @@ use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
     accounts::{Account, AccountAny},
     data::QuoteTick,
-    enums::PositionSide,
+    enums::{OrderType, PositionSide},
     events::AccountState,
     identifiers::InstrumentId,
     instruments::{Instrument, InstrumentAny},
     orderbook::OrderBook,
+    orders::{Order, OrderAny},
     reports::{FillReport, OrderStatusReport, PositionStatusReport},
     types::Quantity,
 };
@@ -105,7 +106,7 @@ impl LiveNodeContext {
         ))
     }
 
-    pub(super) fn current_top(&self, id: InstrumentId) -> Option<QuoteTick> {
+    pub(crate) fn current_top(&self, id: InstrumentId) -> Option<QuoteTick> {
         let cache = self.node.cache.borrow();
         let gate = self.venue.market_gate.as_ref().map(|g| g.state());
         let current =
@@ -125,6 +126,46 @@ impl LiveNodeContext {
                     .map(|b| (b, received))
             });
         best_top(quote, book)
+    }
+
+    /// Nautilus reads Bid/Ask from Cache.quote, not the managed L2 book.
+    /// Re-read the current generation at dispatch, even for later close legs.
+    /// Never publish this snapshot as a new market event.
+    pub(crate) fn seed_market_quote(&self, orders: &[OrderAny]) -> Result<(), CommandError> {
+        for order in orders {
+            if !matches!(
+                order.order_type(),
+                OrderType::Market | OrderType::MarketToLimit
+            ) {
+                continue;
+            }
+            let id = order.instrument_id();
+            {
+                let cache = self.node.cache.borrow();
+                if cache.quote(&id).is_some() || !cache.has_order_book(&id) {
+                    continue;
+                }
+            }
+            let top = self.current_top(id).ok_or_else(|| {
+                CommandError::new(
+                    "quote_unavailable",
+                    format!("No current two-sided book for {id}"),
+                )
+            })?;
+            if !self.fresh_for_valuation(&top) {
+                return Err(CommandError::new(
+                    "quote_stale",
+                    format!("Book for {id} is stale or future-dated"),
+                ));
+            }
+            self.node.cache.borrow_mut().add_quote(top).map_err(|err| {
+                CommandError::new(
+                    "quote_unavailable",
+                    format!("Cannot cache book for {id}: {err}"),
+                )
+            })?;
+        }
+        Ok(())
     }
 
     /// Read the newest local BBO or managed top without issuing a REST request.

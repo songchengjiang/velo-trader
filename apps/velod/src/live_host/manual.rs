@@ -740,6 +740,7 @@ impl LiveNodeContext {
         self.check_manual_opening(order.is_reduce_only())?;
         let pos_id = self.resolve_reduce_only_position_id(&order);
         with_manual_desk(|desk| {
+            self.seed_market_quote(std::slice::from_ref(&order))?;
             desk.submit_manual_order(order, pos_id, None, params)
                 .map_err(|e| CommandError::new("order_submit_failed", e.to_string()))
         })
@@ -755,6 +756,7 @@ impl LiveNodeContext {
             .first()
             .and_then(|o| self.resolve_reduce_only_position_id(o));
         with_manual_desk(|desk| {
+            self.seed_market_quote(&orders)?;
             desk.submit_manual_order_list(orders, pos_id, None, params)
                 .map_err(|e| CommandError::new("order_submit_failed", e.to_string()))
         })
@@ -1624,7 +1626,8 @@ impl LiveNodeContext {
         }
         // This shared helper only routes a validated PID to its owner.
         // It neither starts an emergency sweep nor changes trading state.
-        self.submit_emergency_close_order(order, target.position_id, params)
+        self.seed_market_quote(std::slice::from_ref(&order))
+            .and_then(|()| self.submit_emergency_close_order(order, target.position_id, params))
             .inspect_err(|_| release_risk_orders(&self.execution.risk_gate, &risk))?;
         let unknown = |detail| {
             CommandError::new(
@@ -1768,7 +1771,7 @@ impl LiveNodeContext {
                 items.push(item);
                 continue;
             }
-            let cached = self.node.cache.borrow().quote(&id).copied();
+            let cached = self.current_top(id);
             let quote = match cached {
                 Some(q) => Ok(q),
                 None => tokio::select! {

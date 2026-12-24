@@ -261,6 +261,19 @@ pub(super) fn check_single_notional(
     }
     Ok(())
 }
+
+fn format_drawdown(dd: Decimal, limit: Decimal) -> String {
+    // Keep at least three significant digits for sub-percent losses. A limit
+    // on this decimal grid cannot exceed the displayed value after rounding.
+    let magnitude = dd.mantissa().unsigned_abs().checked_ilog10().unwrap_or(0);
+    let scale = (dd.scale() + 2)
+        .saturating_sub(magnitude)
+        .max(2)
+        .max(limit.normalize().scale())
+        .min(Decimal::MAX_SCALE);
+    format!("{:.*}", scale as usize, dd.round_dp(scale))
+}
+
 pub(super) fn check_drawdown_breach(
     cfg: &PersistedRiskConfig,
     ledger: &ExposureView,
@@ -284,7 +297,10 @@ pub(super) fn check_drawdown_breach(
         if dd >= m {
             return Some((
                 "max_drawdown_pct",
-                format!("Drawdown {dd:.2}% breached max_drawdown_pct {m}%; trading auto-halted"),
+                format!(
+                    "Drawdown {}% breached max_drawdown_pct {m}%; trading auto-halted",
+                    format_drawdown(dd, m)
+                ),
             ));
         }
     }

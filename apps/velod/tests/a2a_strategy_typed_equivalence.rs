@@ -67,6 +67,8 @@ use velod::{
 
 #[path = "a2a_strategy_typed_equivalence/amend_overfill.rs"]
 mod amend_overfill;
+#[path = "a2a_strategy_typed_equivalence/book_only.rs"]
+mod book_only;
 #[path = "phase4/job_control.rs"]
 mod job_control;
 #[path = "a2a_strategy_typed_equivalence/live_valuation.rs"]
