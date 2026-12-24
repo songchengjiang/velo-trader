@@ -627,6 +627,9 @@ pub struct HyperliquidFill {
         deserialize_with = "crate::common::fills::exact_decimal"
     )]
     pub fee: Decimal,
+    /// Native TWAP parent, validated by the account reconciliation adapter.
+    #[serde(default, rename = "twapId")]
+    pub twap_id: Option<serde_json::Value>,
     /// Official venue trade identifier from `userFills`.
     #[serde(default)]
     pub tid: u64,

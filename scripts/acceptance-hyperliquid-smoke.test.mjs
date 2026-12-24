@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readMarket, runTestnet } from "./acceptance-hyperliquid-smoke.mjs";
-import { runTwapTestnet } from "./acceptance-hyperliquid-twap.mjs";
+import { runTwapTestnet, twapClosePrice } from "./acceptance-hyperliquid-twap.mjs";
 import { networks, requireOnlineBuild, runMode, Session } from "./acceptance-hyperliquid-testnet.mjs";
 
 const instrument = "BTC-USD-PERP.HYPERLIQUID";
@@ -168,6 +168,106 @@ test("TWAP refuses existing plans, positions and ordinary orders before starting
     const session = { network: networks.testnet, start: async () => { starts++; } };
     await assert.rejects(runTwapTestnet({ session, venue }), error);
     assert.equal(starts, 0);
+  }
+});
+
+test("TWAP IOC floors to the market tick and the five-significant-figure grid", () => {
+  for (const [bid, step, expected] of [
+    [47196, 0.1, 47007],
+    [123456, 0.1, 122962],
+    [10040, 0.1, 9999.8],
+    [9876.5, 0.01, 9836.9],
+    [9876.5, 0.25, 9836.5],
+    [0.12345, 0.00001, 0.12295],
+    [47195, 5, 47005],
+    [47000, 0.1, 46812],
+  ]) assert.equal(twapClosePrice(bid, step), expected);
+  assert.throws(() => twapClosePrice(47196.01, 0.1), /Invalid bid grid/);
+  assert.throws(() => twapClosePrice(0.1, 0.1), /Invalid close price/);
+});
+
+async function twapCleanup({ rejection, invalidQuote = false } = {}) {
+  let placed = false;
+  let closeQuotes = 0;
+  let closed = false;
+  const events = [], closes = [];
+  const fill = { coin: "BTC", time: Date.now(), oid: 8, tid: 9, px: "47196", side: "B",
+    startPosition: "0", sz: "0.001" };
+  const plan = { twap_id: 7, coin: "BTC", side: "buy", size: "0.0023", minutes: 5,
+    reduce_only: false, randomize: true, status: "terminated", executed_size: fill.sz };
+  const close = { ...fill, time: fill.time + 1, oid: 10, tid: 11, side: "A", startPosition: fill.sz, px: "47000" };
+  const venue = {
+    async order(oid) {
+      assert.equal(oid, String(close.oid));
+      return { status: "filled", order: { reduceOnly: true, side: "A", origSz: fill.sz } };
+    },
+    async get(type) {
+      switch (type) {
+        case "openOrders": case "frontendOpenOrders": return [];
+        case "clearinghouseState": return { assetPositions: placed && !closed
+          ? [{ position: { coin: "BTC", szi: fill.sz } }] : [] };
+        case "twapHistory": return placed ? [{ twapId: 7, time: fill.time, status: { status: plan.status },
+          state: { coin: "BTC", side: "B", sz: plan.size, minutes: 5, randomize: true,
+            reduceOnly: false, executedSz: fill.sz } }] : [];
+        case "userTwapSliceFills": return placed ? [{ twapId: 7, fill }] : [];
+        case "userFillsByTime": return closed ? [fill, close] : placed ? [fill] : [];
+        default: assert.fail(type);
+      }
+    },
+  };
+  const session = {
+    instrument, network: networks.testnet, child: true, async start() {},
+    async command() {
+      if (placed) closeQuotes++;
+      const bid = closeQuotes > 1 ? "47000" : closeQuotes && invalidQuote ? "47196.01" : "47196";
+      return { exitCode: 0, result: { quote: { instrument_id: instrument, bid_price: bid,
+        ask_price: "47197", ts_event: String(BigInt(Date.now()) * 1000000n) } } };
+    },
+    async query(cmd) {
+      if (cmd === "query status") return { state: "ready", execution_connected: true, account_configured: true };
+      if (cmd === "query risk") return { max_order_notional: 125, max_market_exposure: 125, max_account_exposure: 125 };
+      if (cmd === "query balance") return { balances: [{ currency: "USDC", free: "200" }] };
+      if (cmd === "query instrument") return { instrument, product: "perpetual",
+        price_increment: "0.1", size_increment: "0.00001" };
+      if (cmd === "query orders") return [];
+      if (cmd === "query positions") return placed && !closed ? [{ position: { instrument_id: instrument,
+        quantity: fill.sz, position_side: "long" } }] : [];
+      if (cmd.startsWith("query twap ")) return placed ? [plan] : [];
+      if (cmd.startsWith("twap buy ")) {
+        placed = true;
+        return { ...plan, instrument };
+      }
+      if (cmd.startsWith("cancel twap ")) return { twap_id: 7 };
+      if (cmd.startsWith("limit sell ")) {
+        closes.push(cmd);
+        if (rejection && closes.length === 1) throw Object.assign(new Error(rejection), { code: rejection });
+        if (closeQuotes === 1) throw new Error("IOC receipt lost");
+        closed = true;
+        return { venue_order_id: close.oid };
+      }
+      assert.fail(cmd);
+    },
+  };
+  const expected = invalidQuote ? /Invalid bid grid/ : rejection ? { code: rejection } : /IOC receipt lost/;
+  await assert.rejects(runTwapTestnet({ session, venue, guard() {}, emit: name => events.push(name) }), expected);
+  const canCleanUp = invalidQuote || rejection === "order_rejected" || rejection === "invalid_input";
+  assert.equal(events.includes("twap_flat"), canCleanUp);
+  return closes;
+}
+
+test("TWAP cleanup never retries a lost IOC receipt or an unknown outcome", async () => {
+  for (const rejection of [undefined, "order_outcome_unknown"]) {
+    assert.deepEqual(await twapCleanup({ rejection }), ["limit sell 0.001 47007 -s BTC --tif ioc --reduce-only"]);
+  }
+});
+
+test("TWAP cleanup refreshes the quote after failed preflight or a definite rejection", async () => {
+  const fresh = "limit sell 0.001 46812 -s BTC --tif ioc --reduce-only";
+  assert.deepEqual(await twapCleanup({ invalidQuote: true }), [fresh]);
+  for (const rejection of ["invalid_input", "order_rejected"]) {
+    assert.deepEqual(await twapCleanup({ rejection }), [
+      "limit sell 0.001 47007 -s BTC --tif ioc --reduce-only", fresh,
+    ]);
   }
 });
 

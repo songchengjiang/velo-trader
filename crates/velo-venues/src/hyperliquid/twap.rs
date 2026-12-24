@@ -10,7 +10,7 @@ use nautilus_core::time::get_atomic_clock_realtime;
 use nautilus_hyperliquid::{
     common::enums::{HyperliquidInfoRequestType, HyperliquidTwapStatus},
     http::{
-        models::{HyperliquidExchangeAction, HyperliquidExchangeTwapRequest},
+        models::{HyperliquidExchangeAction, HyperliquidExchangeTwapRequest, HyperliquidFill},
         query::{InfoRequest, InfoRequestParams, OpenOrdersParams},
     },
     velo::HyperliquidExecutionHandle,
@@ -23,7 +23,7 @@ use nautilus_hyperliquid::{
 use nautilus_model::{
     enums::OrderSide,
     instruments::{Instrument, InstrumentAny},
-    types::Quantity,
+    types::{Price, Quantity},
 };
 use rust_decimal::Decimal;
 use serde_json::Value;
@@ -137,7 +137,158 @@ impl VenueTwap {
     }
 }
 
+/// Read-only execution evidence. A parent hint never establishes a parent by itself.
+pub struct ColdFill {
+    pub execution: VenueTwapSlice,
+    pub parent: Option<u64>,
+}
+
+const FILL_PAGE_SIZE: usize = 2_000;
+const MAX_FILL_PAGES: usize = 10;
+// The account-wide retention cap applies before market filtering.
+const FILL_HISTORY_LIMIT: usize = 10_000;
+
+fn checked_cold_fill(row: Value, inst: &InstrumentAny) -> Result<ColdFill, String> {
+    let fill: HyperliquidFill =
+        serde_json::from_value(row).map_err(|e| format!("Malformed historical execution: {e}"))?;
+    let parent = fill
+        .twap_id
+        .map(|value| {
+            value
+                .as_u64()
+                .or_else(|| value.as_str()?.parse().ok())
+                .filter(|&id| id > 0)
+                .ok_or_else(|| format!("Invalid twapId at {} for oid {}", fill.time, fill.oid))
+        })
+        .transpose()?;
+    let exact_size = |size: Decimal| {
+        Quantity::from_decimal_dp(size, inst.size_precision()).is_ok_and(|q| q.as_decimal() == size)
+    };
+    if fill.time == 0
+        || fill.oid == 0
+        || fill.tid == 0
+        || fill.sz <= Decimal::ZERO
+        || fill.px <= Decimal::ZERO
+        || !exact_size(fill.sz)
+        || !exact_size(fill.start_position.abs())
+        || !Price::from_decimal_dp(fill.px, inst.price_precision())
+            .is_ok_and(|price| price.as_decimal() == fill.px)
+    {
+        return Err(format!(
+            "Invalid historical execution or precision on {} at {}, oid {}, tid {}",
+            fill.coin, fill.time, fill.oid, fill.tid
+        ));
+    }
+    Ok(ColdFill {
+        parent,
+        execution: VenueTwapSlice {
+            oid: fill.oid,
+            time: fill.time,
+            tid: fill.tid,
+            side: fill.side.into(),
+            qty: fill.sz,
+            start_position: fill.start_position,
+            price: fill.px,
+        },
+    })
+}
+
 impl HyperliquidAdapter {
+    /// Read one fixed inclusive account window. Defer the entire last millisecond
+    /// of a full page, requiring its multiset to reappear in the next response.
+    /// No partial result or trade-ID registry mutation on a failed read.
+    pub async fn query_cold_fills(
+        &self,
+        markets: &HashMap<String, (InstrumentAny, u64)>,
+        end: u64,
+    ) -> VenueResult<HashMap<String, Vec<ColdFill>>> {
+        let Some(min_start) = markets.values().map(|(_, start)| *start).min() else {
+            return Ok(HashMap::new());
+        };
+        let gap = |from, reason: &str| {
+            invalid_snapshot(format!(
+                "TWAP fill gap in userFillsByTime [{from}, {end}] ms: {reason}"
+            ))
+        };
+        if min_start == 0
+            || markets.iter().any(|(coin, (inst, start))| {
+                inst.id().venue != self.venue()
+                    || inst.raw_symbol().as_str() != coin
+                    || *start > end
+            })
+        {
+            return Err(gap(min_start, "invalid market or time range"));
+        }
+        let handle = self.require_exec_handle()?;
+        let mut cursor = min_start;
+        let mut fills = HashMap::<String, Vec<ColdFill>>::new();
+        let mut boundary = HashMap::<Value, usize>::new();
+        let mut total = 0;
+        for _ in 0..MAX_FILL_PAGES {
+            // The vendor constructor explicitly sets aggregateByTime=false.
+            let request =
+                InfoRequest::user_fills_by_time(&handle.account_address, cursor, Some(end));
+            let response = handle
+                .send_info_request_raw(&request)
+                .await
+                .map_err(map_transport_error)?;
+            let Value::Array(page) = response else {
+                return Err(gap(cursor, "malformed page"));
+            };
+            if page.len() > FILL_PAGE_SIZE {
+                return Err(gap(cursor, "oversized page"));
+            }
+            let full = page.len() == FILL_PAGE_SIZE;
+            let mut last = cursor;
+            for row in &page {
+                let time = row["time"]
+                    .as_u64()
+                    .filter(|t| (cursor..=end).contains(t))
+                    .ok_or_else(|| gap(cursor, "invalid or out-of-range time"))?;
+                last = last.max(time);
+                if time == cursor
+                    && let Some(count) = boundary.get_mut(row)
+                {
+                    *count = count.saturating_sub(1);
+                }
+            }
+            if boundary.values().any(|&count| count != 0) || (full && last == cursor) {
+                return Err(gap(cursor, "truncated or inconsistent page boundary"));
+            }
+            boundary.clear();
+            for row in page {
+                let time = row["time"].as_u64().expect("checked timestamp");
+                if full && time == last {
+                    *boundary.entry(row).or_default() += 1;
+                    continue;
+                }
+                total += 1;
+                if total >= FILL_HISTORY_LIMIT {
+                    return Err(gap(
+                        min_start,
+                        "account history may be truncated at 10000 fills",
+                    ));
+                }
+                let coin = row["coin"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| gap(cursor, "missing market"))?;
+                let Some((inst, start)) = markets.get(coin) else {
+                    continue;
+                };
+                if time >= *start {
+                    let rows = fills.entry(coin.to_owned()).or_default();
+                    rows.push(checked_cold_fill(row, inst).map_err(|e| gap(cursor, &e))?);
+                }
+            }
+            if !full {
+                return Ok(fills);
+            }
+            cursor = last;
+        }
+        Err(gap(cursor, "truncated at page limit"))
+    }
+
     pub async fn submit_twap(
         &self,
         instrument: &InstrumentAny,

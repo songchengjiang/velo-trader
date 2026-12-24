@@ -1053,6 +1053,275 @@ fn discontinuous_same_ms_fills_cannot_verify_a_flat_account() {
     });
 }
 
+// Two old terminal parents, separated by a split ordinary close absent
+// from the current order image. Both halves share oid, time and tid.
+fn cold_history(state: &MockLiveState) -> u64 {
+    let t = get_atomic_clock_realtime().get_time_ms() - 2 * 86_400_000;
+    let entry = |id: u64, time: u64| {
+        json!({
+            "coin":"BTC","px":"50000","sz":"0.002","side":"B","time":time,
+            "startPosition":"0","dir":"Open Long","closedPnl":"0","hash":"0xabc",
+            "oid":id+100,"tid":id+200,"crossed":true,"fee":"0.01","feeToken":"USDC",
+            "twapId":id
+        })
+    };
+    let close = |start: &str| {
+        json!({
+            "coin":"BTC","px":"50000","sz":"0.001","side":"A","time":t+1,
+            "startPosition":start,"dir":"Close Long","closedPnl":"0","hash":"0xdef",
+            "oid":777,"tid":999,"twapId":null,"crossed":true,"fee":"0.01","feeToken":"USDC"
+        })
+    };
+    let mut p = state.native_twap.lock().unwrap();
+    p.start = Some(t - 100);
+    p.starts.insert(43, t + 2);
+    p.rows = Some(vec![(43, "finished"), (42, "finished")]);
+    p.executed = Some("0.002");
+    p.slices = vec![
+        json!({"twapId":42, "fill":entry(42,t)}),
+        json!({"twapId":43, "fill":entry(43,t+2)}),
+    ];
+    p.historical_fills = vec![
+        entry(42, t),
+        close("0.001"),
+        close("0.002"),
+        entry(43, t + 2),
+    ];
+    *state.current_qty.lock().unwrap() = Some("0.002");
+    t
+}
+
+#[test]
+fn cold_history_pages_split_close_then_survives_archive_and_reconnect() {
+    run_isolated_local_test(|| async {
+        let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
+        let t = cold_history(&state);
+        {
+            let mut p = state.native_twap.lock().unwrap();
+            // The first page ends between the two halves of the same execution.
+            p.historical_fills.splice(
+                1..1,
+                (0..1998).map(|id| json!({"coin":"ETH", "time":t, "oid":id})),
+            );
+        }
+        host.run_hosted(move |ctx| async move {
+            ready(&ctx).await;
+            {
+                let mut p = state.native_twap.lock().unwrap();
+                assert_eq!(p.fill_requests.len(), 2);
+                assert_eq!(p.fill_requests[0]["startTime"], t);
+                assert_eq!(p.fill_requests[1]["startTime"], t + 1);
+                assert_eq!(p.fill_requests[0]["endTime"], p.fill_requests[1]["endTime"]);
+                assert!(
+                    p.fill_requests
+                        .iter()
+                        .all(|r| r["aggregateByTime"] == false)
+                );
+                p.historical_fills.clear();
+                p.rows = Some(vec![(43, "finished")]);
+                p.slices.remove(0);
+            }
+            recover_when_stable(&ctx).await.unwrap();
+            {
+                let mut p = state.native_twap.lock().unwrap();
+                p.rows = Some(vec![]);
+                p.slices.clear();
+            }
+            recover_when_stable(&ctx).await.unwrap();
+            let handle = ctx
+                .venue
+                .adapter
+                .as_ref()
+                .unwrap()
+                .execution_handle()
+                .unwrap();
+            handle.gates.mark_disconnected();
+            handle.gates.mark_connected();
+            handle.gates.mark_recovery_ready();
+            recover_when_stable(&ctx).await.unwrap();
+            assert!(!ctx.risk_gate().reconcile_blocking());
+            assert_eq!(state.native_twap.lock().unwrap().fill_requests.len(), 2);
+            assert!(
+                ctx.node
+                    .cache
+                    .borrow()
+                    .order(&ClientOrderId::from("777"))
+                    .is_none()
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+        http.abort();
+        ws.abort();
+    });
+}
+
+#[test]
+fn cold_history_rejects_unobserved_parent_even_when_net_matches() {
+    run_isolated_local_test(|| async {
+        let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
+        host.run_hosted(move |ctx| async move {
+            ready(&ctx).await;
+            cold_history(&state);
+            state.native_twap.lock().unwrap().historical_fills[1]["twapId"] = json!("88");
+            let err = recover_when_stable(&ctx).await.unwrap_err();
+            assert!(
+                err.contains("parent 88") && err.contains("oid 777"),
+                "{err}"
+            );
+            assert!(ctx.risk_gate().reconcile_blocking());
+            assert_eq!(
+                open_limit(&ctx, "0.002").await.unwrap_err(),
+                "recovery_in_progress"
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+        http.abort();
+        ws.abort();
+    });
+}
+
+#[test]
+fn cold_history_is_not_a_teardown_receipt_for_nuke() {
+    run_isolated_local_test(|| async {
+        let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
+        host.run_hosted(move |ctx| async move {
+            ready(&ctx).await;
+            let t = cold_history(&state);
+            *state.current_qty.lock().unwrap() = None;
+            // A normal cold read could link the two parents and the final
+            // close. Emergency verification must not import that evidence.
+            {
+                let mut p = state.native_twap.lock().unwrap();
+                let mut exit = p.historical_fills[2].clone();
+                exit["oid"] = json!(778);
+                exit["time"] = json!(t + 3);
+                exit["sz"] = json!("0.002");
+                p.historical_fills.push(exit);
+            }
+            let report = ctx
+                .nuke_manager()
+                .execute_nuke(true, true, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                report.state,
+                NukeTaskState::HaltedForManualReview,
+                "{report:?}"
+            );
+            assert!(report.close_attempts.is_empty() && report.verified_at_ms.is_none());
+            assert!(
+                report
+                    .failure_reasons
+                    .iter()
+                    .any(|s| s.contains("TWAP fill gap")),
+                "{report:?}"
+            );
+            assert!(state.native_twap.lock().unwrap().fill_requests.is_empty());
+            Ok(())
+        })
+        .await
+        .unwrap();
+        http.abort();
+        ws.abort();
+    });
+}
+
+#[test]
+fn cold_history_rejects_invalid_conflicting_truncated_or_missing_evidence() {
+    run_isolated_local_test(|| async {
+        let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
+        host.run_hosted(move |ctx| async move {
+            ready(&ctx).await;
+            let t = cold_history(&state);
+            let rows = state.native_twap.lock().unwrap().historical_fills.clone();
+            for (field, value, expected) in [
+                ("twapId", json!("x"), "Invalid twapId"),
+                ("twapId", json!(0), "Invalid twapId"),
+                ("px", json!("0"), "precision"),
+                ("px", json!("50000.01"), "precision"),
+                ("startPosition", json!("0.001001"), "precision"),
+                ("sz", json!("0.000001"), "precision"),
+            ] {
+                let mut changed = rows.clone();
+                changed[1][field] = value;
+                state.native_twap.lock().unwrap().historical_fills = changed;
+                let err = recover_when_stable(&ctx).await.unwrap_err();
+                assert!(
+                    err.contains(expected) && err.contains(&t.to_string()),
+                    "{err}"
+                );
+                assert!(ctx.risk_gate().reconcile_blocking());
+            }
+            let mut conflict = rows.clone();
+            conflict.push(rows[1].clone());
+            conflict[4]["sz"] = json!("0.0005");
+            for (bad, expected) in [
+                (conflict, "Conflicting historical execution"),
+                (vec![rows[0].clone(); 2000], "truncated"),
+                (vec![rows[0].clone(), rows[3].clone()], "TWAP fill gap"),
+            ] {
+                state.native_twap.lock().unwrap().historical_fills = bad;
+                let err = recover_when_stable(&ctx).await.unwrap_err();
+                assert!(
+                    err.contains(expected) && err.contains(&t.to_string()),
+                    "{err}"
+                );
+                assert!(ctx.risk_gate().reconcile_blocking());
+            }
+            state.native_twap.lock().unwrap().historical_fills = rows;
+            *state.current_qty.lock().unwrap() = None;
+            let err = recover_when_stable(&ctx).await.unwrap_err();
+            assert!(
+                err.contains("expected 0.002") && err.contains(&t.to_string()),
+                "{err}"
+            );
+            assert!(ctx.risk_gate().reconcile_blocking());
+            *state.current_qty.lock().unwrap() = Some("0.002");
+            recover_when_stable(&ctx).await.unwrap();
+            assert!(!ctx.risk_gate().reconcile_blocking());
+            Ok(())
+        })
+        .await
+        .unwrap();
+        http.abort();
+        ws.abort();
+    });
+}
+
+#[test]
+fn cold_history_account_retention_cap_applies_before_market_filtering() {
+    run_isolated_local_test(|| async {
+        let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
+        host.run_hosted(move |ctx| async move {
+            ready(&ctx).await;
+            let t = cold_history(&state);
+            // A complete BTC path cannot establish that the retained account
+            // history starts early enough when the response reaches the cap.
+            state
+                .native_twap
+                .lock()
+                .unwrap()
+                .historical_fills
+                .extend((4_u64..10000).map(|i| json!({"coin":"ETH", "time":t+i})));
+            let err = recover_when_stable(&ctx).await.unwrap_err();
+            assert!(
+                err.contains("truncated at 10000") && err.contains(&t.to_string()),
+                "{err}"
+            );
+            assert!(ctx.risk_gate().reconcile_blocking());
+            Ok(())
+        })
+        .await
+        .unwrap();
+        http.abort();
+        ws.abort();
+    });
+}
+
 #[test]
 fn cold_gap_needs_the_intervening_trade_and_the_updated_net() {
     delayed_ordinary(false);

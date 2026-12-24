@@ -781,6 +781,7 @@ struct CertifiedCoin {
 }
 
 pub(super) struct TwapSnapshot {
+    cold_fills: HashMap<String, Rc<ColdWindow>>,
     raced: bool,
     has_progress: bool,
     history: Vec<VenueTwap>,

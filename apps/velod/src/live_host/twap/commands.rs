@@ -481,12 +481,12 @@ impl LiveNodeContext {
         owner: Option<ReductionOwner>,
         at_ms: u64,
     ) -> Result<PositionBasis, CommandError> {
-        let mut ordinary = self
-            .ordinary_fills(id)
-            .map_err(|e| CommandError::new("recovery_in_progress", e))?;
         let book = self.execution.twaps.borrow();
         let mut children = SliceLedger::default();
         let basis = book.position_basis.get(coin);
+        let mut ordinary = self
+            .collect_ordinary(id, None, coin, basis.and_then(|b| b.ordinary.cold.as_ref()))
+            .map_err(|e| CommandError::new("recovery_in_progress", e))?;
         let folded = basis.and_then(PositionBasis::folded_anchor);
         let prior = basis.and_then(|b| b.local.as_ref()).or(folded.as_ref());
         // Re-anchor only after the fresh history and opening gate have

@@ -10,6 +10,27 @@ const positiveId = (v) => {
   return String(v);
 };
 
+export function twapClosePrice(bid, priceStep) {
+  // Perpetuals have at most six decimals. Discount in integer units so a
+  // floating-point rounding error cannot move an exact bid down another tick.
+  const scale = 1_000_000;
+  const units = Math.round(bid * scale);
+  const tick = Math.round(priceStep * scale);
+  assert(Number.isSafeInteger(units * 996) && units > 0 && units / scale === bid &&
+    Number.isSafeInteger(tick) && tick > 0 && tick / scale === priceStep && units % tick === 0,
+    "Invalid bid grid");
+  const discounted = Math.floor(units * 996 / 1000);
+  // Five significant figures for fractional prices. Integers are unrestricted.
+  const sigTick = 10 ** Math.min(6, Math.max(0, String(discounted).length - 5));
+  // Use the least common multiple so non-decimal ticks also stay on both grids.
+  let a = tick, b = sigTick;
+  while (b) [a, b] = [b, a % b];
+  const step = tick / a * sigTick;
+  const price = Math.floor(discounted / step) * step / scale;
+  assert(price > 0, "Invalid close price");
+  return price;
+}
+
 function latest(rows) {
   const map = new Map();
   for (const row of rows) {
@@ -109,10 +130,18 @@ export async function runTwapTestnet({ session, venue, guard, emit, dmsTimeout =
     const { net } = await verifiedNet();
     if (net > 0) {
       assert(!closing, "Unconfirmed close, refusing to retry");
-      await readMarket(session);
+      const { bid, priceStep } = await readMarket(session);
+      const price = twapClosePrice(bid, priceStep);
+      const command = `limit sell ${net} ${price} -s BTC --tif ioc --reduce-only`;
       assert.equal((await verifiedNet()).net, net);
+      const request = q(command, "order");
       closing = true;
-      const receipt = await q("close " + net + " -s BTC", "order");
+      const receipt = await request.catch((error) => {
+        // Only a definite refusal permits finally to recheck exposure and quote.
+        // A lost acknowledgement may already represent a filled order.
+        if (error?.code === "invalid_input" || error?.code === "order_rejected") closing = false;
+        throw error;
+      });
       const oid = positiveId(receipt.venue_order_id);
       closes.add(oid);
       const row = await waitFor("reduce-only close", async () => {
@@ -122,10 +151,10 @@ export async function runTwapTestnet({ session, venue, guard, emit, dmsTimeout =
       assert(row.order.reduceOnly && row.order.side === "A" && +row.order.origSz === net);
       emit("twap_close", { status: "passed", orders: [{ oid, phase: "twap_close", venueStatus: row.status,
         quantity: net, side: "A", reduceOnly: true, cloid: row.order.cloid }] });
-      closing = false;
     }
     const final = await verifiedNet();
     assert.equal(final.net, 0);
+    closing = false;
     assert.equal((await q("query orders", "orders")).length, 0);
     await waitFor("released reservations", async () => {
       const risk = await q("query risk", "risk_status");
@@ -244,6 +273,6 @@ export async function runTwapTestnet({ session, venue, guard, emit, dmsTimeout =
     assert((await q("halt", "risk_status")).paused);
     await place("reduce", opened);
   } finally {
-    if (plans.size) await settle();
+    if (plans.size && !closing) await settle();
   }
 }
