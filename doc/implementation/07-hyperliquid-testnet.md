@@ -6,13 +6,21 @@
 
 当前在线测试请直接使用[当前版本在线验收](#当前版本在线验收)。下方旧版接线和交易语法记录仅供历史对照。
 
-## 公开行情模拟
+## [历史归档] 公开行情模拟
 
 `velod --environment testnet` 使用 NautilusTrader 0.69.0 的 Hyperliquid 适配器，通过测试网公开 HTTP API 加载市场目录和规格，并通过官方 WebSocket 订阅 BTC 永续的最优买卖报价。`process_ready` 表示本地命令端点已就绪，`market_data_ready` 表示已收到可用 BTC 报价。连接失败时服务输出 `market_data_unavailable` 并重试。WebSocket 适配器处理重连与重订阅，BTC 报价收到后保留 30 秒。其他品种在行情查询或市价委托需要报价时读取公共盘口，BTC 缓存报价不可用时也可读取该盘口。[测试网 WebSocket](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/websocket) · [BBO 订阅规则](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/websocket/subscriptions)
 
 在同一环境的 CLI 中用 `use BTC` 选中 BTC 永续，再运行 `query quote`。行情表显示品种、买卖报价及数量和纳秒级行情时间戳。`buy 500$` 和 `sell 0.01` 显示市价估算表，采用买入卖一价或卖出买一价估算数量和名义金额。`velod` 将报价和估算分别记录为 JSON 的 `result.quote` 和 `result.market_estimate`。行情缺失时，这些命令返回 `market_data_unavailable`。市价估算在本地完成，也无需账户凭据。[启动命令及示例](../../README.md#hyperliquid-测试网行情模拟)
 
-## 选择市场
+## [历史归档] 选择市场
+
+下表对照[当前命令定义](../../crates/velo-command/src/command.rs)。表后保留旧版行为和示例，仅供追溯。
+
+| 旧写法 | 现行 CLI | 用途 |
+| --- | --- | --- |
+| `query instruments 1` | `query instruments --page <N>` | 页码从 1 开始，省略 `--page` 查看首页 |
+| `for <symbol>` | `--symbol <SYMBOL>` 或 `-s <SYMBOL>` | 仅用于支持品种筛选的命令，如 `query positions -s BTC` |
+| `cancel all for ETH` | `cancel-all -s ETH` | 撤销指定品种的挂单 |
 
 测试网目录以 Hyperliquid 当时发布的数据为准。`query instruments [页码]` 将标准永续和 HIP-3 永续排在现货前面，默认查看第 1 页，每页最多 50 项。表格中的 `Symbol` 是交易所原生代码，例如标准永续 `BTC`、HIP-3 的 `dex:coin` 或部分现货的 `@编号`。使用实际列出的代码，场所没有发布的市场会返回不可用。[Hyperliquid 资产 ID](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/asset-ids)
 
@@ -22,7 +30,13 @@ CLI 默认以未选品种的状态启动。这时可以运行 `query instruments
 
 未选品种时，`query balance` 返回账户余额概览。选中品种或用 `for <symbol>` 指定品种时，现货和结果市场显示钱包币种余额，永续市场显示相应的保证金或抵押品余额。HIP-3 的余额来源也取决于账户的抵押模式。现货和结果资产的持有量通过买卖调整。`close`、`protect`、`reduce`、随单保护、杠杆、保证金操作及资金费查询适用于永续市场。
 
-## 测试网委托与查询
+## [历史归档] 测试网委托与查询
+
+| 旧写法 | 现行 CLI | 适用范围 |
+| --- | --- | --- |
+| `velod --environment testnet --execute` | `velo start --environment testnet` 默认只读，仅在获准交易时追加 `--live` | [服务启动参数](../../apps/velod/src/main.rs)已移除 `--execute`。下文 Node.js 验收脚本仍有独立的 `--execute` 开关 |
+| `query history` | `query fills` 查询最近成交，`query orders` 查询当前挂单，`query order <ORDER_ID>` 按 OID 或 CLOID 查单 | 没有等价的全部委托历史命令 |
+| `query history for BTC` | `query fills -s BTC` 或 `query orders -s BTC` | 按品种查成交或挂单，单笔查单只接受订单号 |
 
 在仓库根目录的本地 `.env` 中填写已获授权的测试网 API 钱包私钥 `HYPERLIQUID_TESTNET_PK` 和实际交易账户的公开地址 `HYPERLIQUID_ACCOUNT_ADDRESS`。从该目录通过 `velod --environment testnet --execute` 开启测试网委托。服务每次启动都会读取当前目录的 `.env`，已设置的同名进程环境变量优先。CLI 用 `--environment testnet` 连接服务。普通 `testnet` 和 `paper` 启动方式执行模拟。[启动步骤](../../README.md#hyperliquid-测试网下单) · [Hyperliquid API 钱包](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/nonces-and-api-wallets)
 
@@ -183,7 +197,7 @@ node scripts/acceptance-hyperliquid-testnet.mjs --verify-evidence <acceptance.js
 
 当前脚本不再调用已移除的 `--connect`、`query pending` 或旧版订单日志。保护单、跨品种、主网高级场景不在本次自动验收范围内。此前的验收记录仅用于历史对照。
 
-### 2026-12-17 紧急停止测试网验收
+### [历史归档] 2026-12-17 紧急停止测试网验收
 
 通过隔离的测试网服务和真实 CLI 验证。所有轮次共复核 27 个常规订单编号、5 个 TWAP 计划和 24 笔成交。最终 BTC、ETH 均空仓，无挂单、触发单或活动 TWAP。原始回执和只读复核结果见本地 `target/hl-nuke/`，这些用例单独执行，未加入默认验收。
 
@@ -198,7 +212,7 @@ node scripts/acceptance-hyperliquid-testnet.mjs --verify-evidence <acceptance.js
 
 全账户挂单发现复用对账的 WebSocket 快照，REST 补查缺失市场。撤单确认和账户快照读取分别计时。紧急停止返回的成交量反映当时已知的情况，不能据此认定已经空仓。收到 `halted_for_manual_review` 后先查成交、实际持仓和活动计划。
 
-### 2026-12-17 原生 TWAP CLI 测试网验收
+### [历史归档] 2026-12-17 原生 TWAP CLI 测试网验收
 
 通过 CLI 在 BTC 永续上提交四个 5 分钟计划。每笔买入按 108 测试 USDC 换算，卖出按实际持仓数量执行。
 
@@ -211,7 +225,7 @@ node scripts/acceptance-hyperliquid-testnet.mjs --verify-evidence <acceptance.js
 
 计划 `21534` 的成交部分由只减仓订单 `67326869287` 平仓。共核对 20 笔成交，最终无持仓、挂单或活动计划。交易所记录与四个计划和一笔平仓单均匹配。本地回执与独立复核结果保存在 `target/hl-acceptance-1RjZvP/` 下的 `acceptance.json` 和 `verification.json`。
 
-### 2026-12-06 测试网闭环结果
+### [历史归档] 2026-12-06 测试网闭环结果
 
 - BTC 永续限价单 `66618119380` 挂单后重启 `velod`，按原 CLOID 查回同一 OID，随后确认撤销。
 - 原生 TWAP `21191` 获场所受理，随后撤销。历史状态为 `terminated`，成交量为 0 BTC。

@@ -67,6 +67,8 @@ use velod::{
 
 #[path = "a2a_strategy_typed_equivalence/amend_overfill.rs"]
 mod amend_overfill;
+#[path = "a2a_strategy_typed_equivalence/book_only.rs"]
+mod book_only;
 #[path = "phase4/job_control.rs"]
 mod job_control;
 #[path = "a2a_strategy_typed_equivalence/live_valuation.rs"]
@@ -314,6 +316,7 @@ struct MockLiveState {
     btc_l2_subscriptions: AtomicUsize,
     btc_mark: tokio::sync::watch::Sender<u64>,
     book_reads: AtomicUsize,
+    rest_book_override: Mutex<Option<Value>>,
     charge_taker: std::sync::atomic::AtomicBool,
     fill_both_legs: std::sync::atomic::AtomicBool,
     ioc_time_ms: AtomicU64,
@@ -332,6 +335,17 @@ struct MockLiveState {
 }
 
 impl MockLiveState {
+    fn rest_book(time_ms: u64) -> Value {
+        json!({
+            "coin": "BTC",
+            "time": time_ms,
+            "levels": [
+                [{"px": "49999.0", "sz": "5.00000", "n": 1}],
+                [{"px": "50000.0", "sz": "5.00000", "n": 1}]
+            ]
+        })
+    }
+
     fn btc_tick(&self, ask: u64, send_bbo: bool) {
         let frame = (
             ask,
@@ -502,17 +516,16 @@ async fn spawn_minimal_mock_http(
                             "availableToTrade": ["100000.0", "100000.0"],
                             "markPx": "50000.0"
                         }),
-                        "l2Book" => json!({
-                            "coin": "BTC",
-                            "time": std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .unwrap()
-                                .as_millis() as u64,
-                            "levels": [
-                                [{"px": "49999.0", "sz": "5.00000", "n": 1}],
-                                [{"px": "50000.0", "sz": "5.00000", "n": 1}]
-                            ]
-                        }),
+                        "l2Book" => state
+                            .rest_book_override
+                            .lock()
+                            .unwrap()
+                            .clone()
+                            .unwrap_or_else(|| {
+                                MockLiveState::rest_book(
+                                    nautilus_core::time::get_atomic_clock_realtime().get_time_ms(),
+                                )
+                            }),
                         "spotClearinghouseState" => json!({ "balances": [] }),
                         "userAbstraction" => {
                             // AccountSnapshot has collected both orders and positions by now.
@@ -1316,6 +1329,7 @@ async fn mock_host(
         btc_l2_subscriptions: AtomicUsize::new(0),
         btc_mark: tokio::sync::watch::channel(50_000).0,
         book_reads: AtomicUsize::new(0),
+        rest_book_override: Mutex::default(),
         charge_taker: std::sync::atomic::AtomicBool::new(false),
         fill_both_legs: std::sync::atomic::AtomicBool::new(false),
         ioc_time_ms: AtomicU64::new(1_700_000_000_000),

@@ -1345,7 +1345,7 @@ fn submit_reduce_only_close(
     owner: StrategyId,
     position_id: PositionId,
 ) -> Result<ClientOrderId, CommandError> {
-    let quote = ctx.node.cache.borrow().quote(&inst.id()).copied();
+    let quote = ctx.current_top(inst.id());
     let cmd = Command::Close {
         amount: None,
         symbol: Some(inst.id().to_string()),
@@ -1376,6 +1376,7 @@ fn submit_reduce_only_close(
         ),
     };
     let cid = order.client_order_id();
+    ctx.seed_market_quote(std::slice::from_ref(&order))?;
     ctx.submit_emergency_close_order(order, position_id, params)?;
     Ok(cid)
 }

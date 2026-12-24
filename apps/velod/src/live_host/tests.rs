@@ -3045,6 +3045,73 @@ fn effective_reconcile_grace_respects_budgets() {
 }
 
 #[test]
+fn market_quote_seed_rechecks_the_connection_after_order_planning() {
+    use crate::order_planner::{OrderPlanner, PlanContext, PlannedSubmission};
+    use nautilus_model::{data::BookOrder, enums::BookType, orderbook::OrderBook};
+
+    let _lock = LIVE_NODE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let rt = Builder::new_current_thread().enable_all().build().unwrap();
+    let _runtime = rt.enter();
+    let venue = HyperliquidAdapter::venue_id();
+    let mut host = LiveNodeHost::build_paper(
+        TraderId::from("TRADER-RECONNECT"),
+        venue,
+        Money::from("10000 USDC"),
+        true,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let ctx = &mut host.ctx;
+    let decoder = velo_venues_core::default_decoder_for_venue(venue).unwrap();
+    let inst = decoder.instrument();
+    let id = inst.id();
+    let gate = OrderGate::new(velo_venues::OrderDenial::MarketDisconnected);
+    ctx.venue.market_gate = Some(gate.clone());
+    gate.open(gate.state().generation);
+    let clock = get_atomic_clock_realtime();
+    let ts = clock.get_time_ns();
+    let mut book = OrderBook::new(id, BookType::L2_MBP);
+    for (side, px) in [(OrderSide::Buy, "49999.0"), (OrderSide::Sell, "50000.0")] {
+        book.add(
+            BookOrder::new(side, Price::from(px), Quantity::from("1.00000"), 0),
+            0,
+            0,
+            ts,
+        );
+    }
+    ctx.node.cache.borrow_mut().add_order_book(book).unwrap();
+    ctx.market.book_receipts.borrow_mut().insert(id, (ts, ts));
+    let PlannedSubmission::Single { order, .. } = OrderPlanner::plan_command(
+        &Command::parse_repl("market sell 0.01 --reduce-only").unwrap(),
+        &PlanContext {
+            trader_id: ctx.trader_id,
+            strategy_id: StrategyId::from("MANUAL-001"),
+            instrument: inst,
+            quote: Some(ctx.cached_quote(inst).unwrap()),
+            mark_price: None,
+            available_quote_balance: None,
+            open_position_qty: None,
+            ts_init: ts,
+        },
+    )
+    .unwrap() else {
+        panic!("expected a single market order");
+    };
+    gate.close();
+    gate.open(gate.state().generation);
+    assert!(gate.state().opened_ns > ts.as_u64());
+    assert_eq!(
+        ctx.seed_market_quote(&[order]).unwrap_err().code,
+        "quote_unavailable"
+    );
+    assert!(ctx.node.cache.borrow().quote(&id).is_none());
+}
+
+#[test]
 fn strategy_order_amend_batch_fail_fast_without_http_fallback_when_quote_missing_or_stale() {
     let _lock = LIVE_NODE_TEST_LOCK
         .lock()

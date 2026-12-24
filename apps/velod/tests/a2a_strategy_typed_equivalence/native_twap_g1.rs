@@ -4672,6 +4672,7 @@ mod late_cancel {
                 btc_l2_subscriptions: AtomicUsize::new(0),
                 btc_mark: tokio::sync::watch::channel(50_000).0,
                 book_reads: AtomicUsize::new(0),
+                rest_book_override: Mutex::default(),
                 charge_taker: std::sync::atomic::AtomicBool::new(false),
                 fill_both_legs: std::sync::atomic::AtomicBool::new(false),
                 ioc_time_ms: AtomicU64::new(1_700_000_000_000),

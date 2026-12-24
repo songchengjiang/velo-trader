@@ -7,11 +7,12 @@ use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
     accounts::{Account, AccountAny},
     data::QuoteTick,
-    enums::PositionSide,
+    enums::{OrderType, PositionSide},
     events::AccountState,
     identifiers::InstrumentId,
     instruments::{Instrument, InstrumentAny},
     orderbook::OrderBook,
+    orders::{Order, OrderAny},
     reports::{FillReport, OrderStatusReport, PositionStatusReport},
     types::Quantity,
 };
@@ -105,7 +106,7 @@ impl LiveNodeContext {
         ))
     }
 
-    pub(super) fn current_top(&self, id: InstrumentId) -> Option<QuoteTick> {
+    pub(crate) fn current_top(&self, id: InstrumentId) -> Option<QuoteTick> {
         let cache = self.node.cache.borrow();
         let gate = self.venue.market_gate.as_ref().map(|g| g.state());
         let current =
@@ -125,6 +126,46 @@ impl LiveNodeContext {
                     .map(|b| (b, received))
             });
         best_top(quote, book)
+    }
+
+    /// Nautilus reads Bid/Ask from Cache.quote, not the managed L2 book.
+    /// Re-read the current generation at dispatch, even for later close legs.
+    /// Never publish this snapshot as a new market event.
+    pub(crate) fn seed_market_quote(&self, orders: &[OrderAny]) -> Result<(), CommandError> {
+        for order in orders {
+            if !matches!(
+                order.order_type(),
+                OrderType::Market | OrderType::MarketToLimit
+            ) {
+                continue;
+            }
+            let id = order.instrument_id();
+            {
+                let cache = self.node.cache.borrow();
+                if cache.quote(&id).is_some() || !cache.has_order_book(&id) {
+                    continue;
+                }
+            }
+            let top = self.current_top(id).ok_or_else(|| {
+                CommandError::new(
+                    "quote_unavailable",
+                    format!("No current two-sided book for {id}"),
+                )
+            })?;
+            if !self.fresh_for_valuation(&top) {
+                return Err(CommandError::new(
+                    "quote_stale",
+                    format!("Book for {id} is stale or future-dated"),
+                ));
+            }
+            self.node.cache.borrow_mut().add_quote(top).map_err(|err| {
+                CommandError::new(
+                    "quote_unavailable",
+                    format!("Cannot cache book for {id}: {err}"),
+                )
+            })?;
+        }
+        Ok(())
     }
 
     /// Read the newest local BBO or managed top without issuing a REST request.
@@ -166,19 +207,8 @@ impl LiveNodeContext {
 
     /// Reads a fresh cached quote when present, otherwise fetches and caches a venue snapshot.
     pub async fn query_quote(&self, instrument: &InstrumentAny) -> Result<QuoteTick, CommandError> {
-        let cached = self.current_top(instrument.id());
-        if let Some(quote) = cached
-            && self
-                .execution
-                .risk_gate
-                .price_freshness_budget()
-                .is_none_or(|b| {
-                    quote_is_fresh(
-                        &quote,
-                        get_atomic_clock_realtime().get_time_ns().as_u64(),
-                        b,
-                    )
-                })
+        if let Some(quote) = self.current_top(instrument.id())
+            && self.fresh_for_valuation(&quote)
         {
             return Ok(quote);
         }
@@ -186,15 +216,26 @@ impl LiveNodeContext {
         // An order's REST fallback can finish after a newer stream update.
         if let Some(newer) = self.current_top(instrument.id())
             && newer.ts_event >= quote.ts_event
+            && self.fresh_for_valuation(&newer)
         {
             return Ok(newer);
+        }
+        // A successful HTTP response can still contain an expired snapshot.
+        // Once cached, it would bypass the book-only guard at submission.
+        if !self.fresh_for_valuation(&quote) {
+            return Err(CommandError::new(
+                "quote_stale",
+                format!(
+                    "Venue quote for {} is stale or future-dated",
+                    instrument.id()
+                ),
+            ));
         }
         let _ = self.node.cache.borrow_mut().add_quote(quote);
         // REST bypasses the market-data bus. Apply its winning snapshot
         // before returning to either order or amendment admission.
         if self.venue.live_execution_enabled
             && quote.instrument_id == instrument.id()
-            && self.fresh_for_valuation(&quote)
             && self.execution.risk_gate.on_quote(&quote)
         {
             self.execution
