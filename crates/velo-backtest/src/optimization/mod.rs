@@ -10,6 +10,7 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering},
     },
     thread,
+    time::Instant,
 };
 
 use crate::execution::host::{
@@ -148,6 +149,9 @@ pub struct OptArgs {
     pub sim: SimArgs,
     #[arg(long)]
     pub json: bool,
+    /// Benchmark diagnostics are deliberately excluded from regular reports.
+    #[arg(long, hide = true, requires = "json")]
+    pub profile: bool,
 }
 
 fn positive_u64(s: &str) -> Result<u64, &'static str> {
@@ -788,6 +792,8 @@ pub struct OptReport<'a> {
     pub calmar_methodology: CalmarMethodology,
     pub trials: &'a [TrialReport],
     pub top_trials: Vec<&'a TrialReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile: Option<Profile>,
 }
 
 fn cmp_opt_f64_desc(a: Option<f64>, b: Option<f64>) -> Ordering {
@@ -836,7 +842,25 @@ pub fn rank_trials(trials: &mut [TrialReport], metric: OptMetric, use_validate: 
     }
 }
 
+// Wall times and summed worker times have different denominators. Never
+// derive one from the other by assuming an even distribution across lanes.
+#[derive(Debug, Default, Clone, Serialize)]
+struct Profile {
+    // The Windows host probe overlaps decode. Only the join is additive.
+    cpu_probe_ns: u128,
+    cpu_join_ns: u128,
+    compile_ns: u128,
+    decode_window_ns: u128,
+    parquet_decodes: usize,
+    lanes_ns: u128,
+    worker_ns: u128,
+    isolates: usize,
+    isolate_ns: u128,
+    replay_ns: u128,
+}
+
 struct OptContext {
+    profile: Option<Arc<Mutex<Profile>>>,
     history: Arc<JobHistory>,
     strategy_path: PathBuf,
     strategy_name: String,
@@ -874,7 +898,70 @@ struct DecodedWindow {
     _memory: Arc<MemoryLease>,
 }
 
+// Nautilus calls sysinfo::System::refresh_cpu_all in the kernel header
+// even with logging bypassed. On Windows the first call initializes process
+// counters and can stall the entire first wave. Overlap it with decode once,
+// without sharing an engine, strategy, clock or any per-trial state.
+#[cfg(windows)]
+fn decode_first_window(
+    ctx: &OptContext,
+    window: TimeWindow,
+    workers: &WorkerBudget,
+    parallel: bool,
+) -> Result<DecodedWindow, String> {
+    static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    let decode = || decode_window(ctx, window, workers);
+    if !parallel || workers.auto_ceiling < 2 || STARTED.get().is_some() {
+        return decode();
+    }
+    // Never queue behind another job or hold a permit into run_lanes.
+    let Ok(permit) = workers.lanes.try_acquire() else {
+        return decode();
+    };
+    if STARTED.set(()).is_err() {
+        drop(permit);
+        return decode();
+    }
+    thread::scope(|scope| {
+        let probe = thread::Builder::new()
+            .name("opt-cpu-info".into())
+            .spawn_scoped(scope, move || {
+                let _permit = permit;
+                let start = Instant::now();
+                if let Ok(mut system) = sysinfo::System::new() {
+                    system.refresh_cpu_all();
+                }
+                start.elapsed()
+            });
+        let decoded = decode();
+        // Best effort. A missed probe leaves normal kernel setup in charge.
+        let join = Instant::now();
+        if let Ok(handle) = probe
+            && let Ok(duration) = handle.join()
+            && let Some(p) = &ctx.profile
+        {
+            let mut p = p.lock().unwrap();
+            p.cpu_probe_ns = duration.as_nanos();
+            p.cpu_join_ns = join.elapsed().as_nanos();
+        }
+        decoded
+    })
+}
+
 fn decode_window(
+    ctx: &OptContext,
+    window: TimeWindow,
+    workers: &WorkerBudget,
+) -> Result<DecodedWindow, String> {
+    let start = Instant::now();
+    let result = load_window(ctx, window, workers);
+    if let Some(p) = &ctx.profile {
+        p.lock().unwrap().decode_window_ns += start.elapsed().as_nanos();
+    }
+    result
+}
+
+fn load_window(
     ctx: &OptContext,
     window: TimeWindow,
     workers: &WorkerBudget,
@@ -967,6 +1054,9 @@ fn decode_window(
             instrument.id(),
             ctx.chunk_frames,
             |reader, memory| {
+                if let Some(p) = &ctx.profile {
+                    p.lock().unwrap().parquet_decodes += 1;
+                }
                 let mut batcher =
                     StreamingDataBatcher::new_incremental(reader, decoder, ctx.chunk_frames);
                 let mut active = Vec::new();
@@ -1031,6 +1121,7 @@ fn run_in_memory_window(
     if ctx.stop_flag.load(AtomicOrdering::Acquire) {
         return Err("cancelled".to_owned());
     }
+    let worker_start = Instant::now();
     if decoded.total_frames == 0 {
         return Err("window contained zero market frames".to_owned());
     }
@@ -1165,7 +1256,7 @@ fn run_in_memory_window(
         Some(ctx.history.meter()),
     )
     .map_err(|e| format!("Failed to start trial {trial_id}: {e}"))?;
-    let (final_status, snapshot) = handle.finish();
+    let (final_status, snapshot, replay) = handle.finish_timed();
     if ctx.stop_flag.load(AtomicOrdering::Acquire) {
         return Err("cancelled".to_owned());
     }
@@ -1234,6 +1325,11 @@ fn run_in_memory_window(
     if decoded.source.record_ledger {
         metrics.ledger = Some(snapshot.ledger);
         metrics.attribution = serde_json::to_value(&snapshot.attribution).ok();
+    }
+    if let Some(p) = &ctx.profile {
+        let mut p = p.lock().unwrap();
+        p.worker_ns += worker_start.elapsed().as_nanos();
+        p.replay_ns += replay.as_nanos();
     }
     Ok(metrics)
 }
@@ -1460,14 +1556,29 @@ pub(crate) fn run_opt(
         .unwrap_or("strategy")
         .to_owned();
 
+    let source = velo_ts_runtime::read_source(staged.source.path())?;
+    let start = Instant::now();
+    let mut prepared =
+        velo_ts_runtime::runtime::PreparedStrategy::compile(staged.source.path(), &source)?;
+    let profile = args.profile.then(|| {
+        Arc::new(Mutex::new(Profile {
+            compile_ns: start.elapsed().as_nanos(),
+            ..Default::default()
+        }))
+    });
+    if let Some(p) = profile.clone() {
+        prepared = prepared.with_isolate_observer(move |elapsed| {
+            let mut p = p.lock().unwrap();
+            p.isolates += 1;
+            p.isolate_ns += elapsed.as_nanos();
+        });
+    }
     let ctx = OptContext {
+        profile,
         history: JobHistory::new(grid_memory),
         strategy_path: strategy_path.clone(),
         strategy_name,
-        prepared: velo_ts_runtime::runtime::PreparedStrategy::compile(
-            staged.source.path(),
-            &velo_ts_runtime::read_source(staged.source.path())?,
-        )?,
+        prepared,
         staged: Arc::new(staged),
         strategy_hash,
         input_path: input_path.clone(),
@@ -1495,6 +1606,14 @@ pub(crate) fn run_opt(
         stop_flag: Arc::clone(&stop_flag),
     };
 
+    #[cfg(windows)]
+    let decoded_train = decode_first_window(
+        &ctx,
+        windows.train,
+        workers,
+        grid.len() > 1 && args.jobs != Some(1),
+    )?;
+    #[cfg(not(windows))]
     let decoded_train = decode_window(&ctx, windows.train, workers)?;
     let decoded_val = windows
         .validate
@@ -1508,6 +1627,7 @@ pub(crate) fn run_opt(
     let total = grid.len();
     let results: Vec<Mutex<Option<TrialReport>>> = (0..total).map(|_| Mutex::new(None)).collect();
     let next_idx = AtomicUsize::new(0);
+    let lanes_start = Instant::now();
     let Some(jobs) = workers.run_lanes(args.jobs, total, lane, &stop_flag, || {
         loop {
             if ctx.stop_flag.load(AtomicOrdering::Acquire) || ctx.history.check().is_err() {
@@ -1555,6 +1675,9 @@ pub(crate) fn run_opt(
         return Ok(130);
     }
 
+    if let Some(p) = &ctx.profile {
+        p.lock().unwrap().lanes_ns += lanes_start.elapsed().as_nanos();
+    }
     // All train/validate workers are joined. Unpin these before loading holdout.
     drop((decoded_train, decoded_val));
     ctx.history.check()?;
@@ -1599,6 +1722,7 @@ pub(crate) fn run_opt(
                 let outcomes: Vec<Mutex<Option<Result<WindowMetrics, String>>>> =
                     (0..count).map(|_| Mutex::new(None)).collect();
                 let next_pos = AtomicUsize::new(0);
+                let lanes_start = Instant::now();
                 let completed =
                     workers.run_lanes(args.jobs, count.min(jobs), lane, &stop_flag, || {
                         loop {
@@ -1616,6 +1740,9 @@ pub(crate) fn run_opt(
                                 Some(run_in_memory_window(&ctx, &decoded_h, params, *id));
                         }
                     })?;
+                if let Some(p) = &ctx.profile {
+                    p.lock().unwrap().lanes_ns += lanes_start.elapsed().as_nanos();
+                }
                 if completed.is_none() {
                     return Ok(130);
                 }
@@ -1677,6 +1804,7 @@ pub(crate) fn run_opt(
     };
 
     let report = OptReport {
+        profile: ctx.profile.as_ref().map(|p| p.lock().unwrap().clone()),
         status: status.to_owned(),
         strategy: strategy_path.display().to_string(),
         parquet: input_path.display().to_string(),
@@ -1713,6 +1841,9 @@ pub(crate) fn run_opt(
     }
     Ok(exit_code)
 }
+
+#[cfg(test)]
+mod isolation;
 
 #[cfg(test)]
 mod tests {

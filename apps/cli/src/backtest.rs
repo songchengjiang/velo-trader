@@ -60,6 +60,7 @@ async fn submit(args: Vec<String>) -> io::Result<i32> {
     #[cfg(not(windows))]
     let stop = tokio::signal::ctrl_c();
     tokio::pin!(stop);
+    let ipc_start = std::env::var_os("VELO_BENCH_IPC").map(|_| Instant::now());
     let info = tokio::select! {
         signal = &mut stop => {
             signal?;
@@ -85,6 +86,7 @@ async fn submit(args: Vec<String>) -> io::Result<i32> {
     )
     .await
     .map_err(io::Error::other)??;
+    let connected = ipc_start.map(|t| t.elapsed());
     let export = args.iter().enumerate().find_map(|(i, a)| {
         if a == "--export-trades" {
             args.get(i + 1).map(PathBuf::from)
@@ -109,12 +111,19 @@ async fn submit(args: Vec<String>) -> io::Result<i32> {
         args,
         cwd: std::env::current_dir()?,
     };
+    let sending = connected.map(|_| Instant::now());
     send(
         &mut stream,
         &IpcRequest::Backtest(req),
         Instant::now() + FRAME_TIMEOUT,
     )
     .await?;
+    if let (Some(connect), Some(send)) = (connected, sending) {
+        eprintln!(
+            "bench_ipc_submit_ns={}",
+            (connect + send.elapsed()).as_nanos()
+        );
+    }
     let (reader, writer) = tokio::io::split(stream);
     receive(reader, writer, stop, job_id, output, DRAIN_TIMEOUT).await
 }

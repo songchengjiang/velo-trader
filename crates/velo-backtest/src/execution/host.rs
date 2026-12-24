@@ -319,6 +319,7 @@ pub struct BacktestSnapshot {
 const NO_TIME_MS: u64 = u64::MAX;
 
 struct BacktestAtomicProgress {
+    replay: std::sync::OnceLock<std::time::Duration>,
     frames: AtomicU64,
     time_ms: AtomicU64,
 }
@@ -326,6 +327,7 @@ struct BacktestAtomicProgress {
 impl BacktestAtomicProgress {
     fn new() -> Self {
         Self {
+            replay: Default::default(),
             frames: AtomicU64::new(0),
             time_ms: AtomicU64::new(NO_TIME_MS),
         }
@@ -493,10 +495,21 @@ impl BacktestHostHandle {
     }
     /// Move the finished ledger and fills to the exporter without duplicating them.
     #[must_use]
-    pub fn finish(mut self) -> (BacktestRunStatus, BacktestSnapshot) {
+    pub fn finish(self) -> (BacktestRunStatus, BacktestSnapshot) {
+        let (status, snapshot, _) = self.finish_timed();
+        (status, snapshot)
+    }
+
+    pub(crate) fn finish_timed(
+        mut self,
+    ) -> (BacktestRunStatus, BacktestSnapshot, std::time::Duration) {
         let status = self.wait_blocking();
         let snapshot = std::mem::take(&mut *self.snapshot.lock().unwrap());
-        (status, snapshot)
+        (
+            status,
+            snapshot,
+            self.progress.replay.get().copied().unwrap_or_default(),
+        )
     }
     pub fn request_stop_nonblocking(&self) {
         self.stop_flag.store(true, Ordering::SeqCst);
@@ -959,6 +972,7 @@ fn run_engine_thread(
         None => Ok(()),
     };
 
+    let replay_start = std::time::Instant::now();
     // Indicator-only pre-roll before active trading window.
     let warmup = (|| -> anyhow::Result<()> {
         while let Some(batch) = batcher.next_warmup_batch()? {
@@ -1100,6 +1114,7 @@ fn run_engine_thread(
         run_error = Some(err);
     }
     was_stopped |= stop_flag.load(Ordering::Acquire);
+    let _ = progress.replay.set(replay_start.elapsed());
     // Record an earlier replay error before shutdown can re-enter a driver.
     if let Some(err) = &run_error {
         first_error.get_or_init(|| err.to_string());

@@ -70,11 +70,26 @@ fn transpiled_sdk() -> Result<String, String> {
 
 /// Immutable output for one staged entry module. Imports still resolve in each isolate.
 #[derive(Clone)]
-pub struct PreparedStrategy(Arc<str>);
+pub struct PreparedStrategy {
+    source: Arc<str>,
+    on_isolate: Option<Arc<dyn Fn(std::time::Duration) + Send + Sync>>,
+}
 
 impl PreparedStrategy {
     pub fn compile(path: &Path, source: &str) -> Result<Self, String> {
-        transpile(path, source, true).map(|s| Self(s.into()))
+        Ok(Self {
+            source: transpile(path, source, true)?.into(),
+            on_isolate: None,
+        })
+    }
+
+    /// Observe JsRuntime construction only. No handle or strategy data leaves the isolate.
+    pub fn with_isolate_observer(
+        mut self,
+        observe: impl Fn(std::time::Duration) + Send + Sync + 'static,
+    ) -> Self {
+        self.on_isolate = Some(Arc::new(observe));
+        self
     }
 }
 
@@ -572,7 +587,7 @@ impl TsStrategyCore {
         ),
         String,
     > {
-        let source = prepared.0.clone();
+        let source = prepared.source.clone();
         let sdk = transpiled_sdk()?;
         let heap_limit_bytes = guard_config
             .as_ref()
@@ -583,6 +598,10 @@ impl TsStrategyCore {
                 .as_ref()
                 .map_or(DEFAULT_BUFFER_LIMIT_BYTES, |c| c.buffer_limit_bytes),
         );
+        let start = prepared
+            .on_isolate
+            .as_ref()
+            .map(|_| std::time::Instant::now());
         let raw_runtime = JsRuntime::try_new(RuntimeOptions {
             module_loader: Some(Rc::new(StrategyLoader { sdk, indicators })),
             extensions: vec![strategy_ops::init()],
@@ -594,6 +613,9 @@ impl TsStrategyCore {
             ..Default::default()
         })
         .map_err(|e| e.to_string())?;
+        if let (Some(observe), Some(start)) = (&prepared.on_isolate, start) {
+            observe(start.elapsed());
+        }
         let mut runtime =
             GuardedJsRuntime::new(raw_runtime, guard_config.as_ref(), budget.clone())?;
         let (
