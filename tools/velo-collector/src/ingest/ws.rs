@@ -1,0 +1,583 @@
+//! Multi-connection Hyperliquid public WebSocket pool with shared IP rate budgets,
+//! strict subscription ACK gating, heartbeat monitoring, full-jitter backoff, and
+//! non-blocking backpressure sealing.
+
+use std::{
+    collections::{BTreeMap, HashMap, HashSet, hash_map::DefaultHasher},
+    hash::{Hash, Hasher},
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
+
+use anyhow::{Context, Result, bail};
+use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
+use tokio::{
+    sync::{Mutex, mpsc::error::TrySendError, watch},
+    time::Instant,
+};
+use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tracing::{info, warn};
+
+use crate::{
+    config::WsConfig,
+    ingest::http_client::ensure_rustls_provider,
+    metrics::Metrics,
+    storage::writer::{CoinEvent, CoinPipelineHandle, ControlCmd},
+    validate::{RawBook, RawTrade, now_utc_ms},
+};
+
+const MAX_WS_FRAME_BYTES: usize = 4 * 1024 * 1024;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const RECONNECT_BASE_BACKOFF: Duration = Duration::from_millis(250);
+const RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(30);
+
+pub struct TokenBucket {
+    capacity: f64,
+    refill_per_sec: f64,
+    state: Mutex<(f64, Instant)>,
+}
+
+impl TokenBucket {
+    pub fn per_minute(rate_per_min: u32) -> Self {
+        let cap = f64::from(rate_per_min.max(1));
+        Self {
+            capacity: cap,
+            refill_per_sec: cap / 60.0,
+            state: Mutex::new((cap, Instant::now())),
+        }
+    }
+
+    pub async fn acquire(&self, weight: u32) {
+        let need = f64::from(weight.max(1));
+        loop {
+            let sleep_dur = {
+                let mut guard = self.state.lock().await;
+                let now = Instant::now();
+                let dt = now.duration_since(guard.1).as_secs_f64();
+                if dt > 0.0 {
+                    guard.0 = (guard.0 + dt * self.refill_per_sec).min(self.capacity);
+                    guard.1 = now;
+                }
+                if guard.0 >= need {
+                    guard.0 -= need;
+                    return;
+                }
+                let deficit = need - guard.0;
+                Duration::from_secs_f64((deficit / self.refill_per_sec).max(0.01))
+            };
+            tokio::time::sleep(sleep_dur).await;
+        }
+    }
+}
+
+pub struct WsRateBudget {
+    pub connections: TokenBucket,
+    pub messages: TokenBucket,
+}
+
+impl WsRateBudget {
+    pub fn new(cfg: &WsConfig) -> Self {
+        Self {
+            connections: TokenBucket::per_minute(cfg.conn_per_min),
+            messages: TokenBucket::per_minute(cfg.msg_per_min),
+        }
+    }
+}
+
+/// Deterministic coin sharding across `<= max_connections` WebSocket connections.
+/// All channels (`l2Book`, `trades`) for a coin stay pinned to the same connection.
+pub fn shard_coins(
+    coins: &[String],
+    max_connections: usize,
+    max_subs_per_conn: usize,
+) -> Vec<Vec<String>> {
+    let mut sorted = coins.to_vec();
+    sorted.sort();
+    let max_coins_per_conn = (max_subs_per_conn / 2).max(1);
+    let min_conns = sorted.len().div_ceil(max_coins_per_conn).max(1);
+    let num_conns = min_conns
+        .min(max_connections.max(1))
+        .min(sorted.len().max(1));
+    let mut groups: Vec<Vec<String>> = vec![Vec::new(); num_conns];
+    for (idx, coin) in sorted.into_iter().enumerate() {
+        groups[idx % num_conns].push(coin);
+    }
+    groups.retain(|g| !g.is_empty());
+    groups
+}
+
+/// Spawns all sharded WebSocket connection tasks and returns their join handles.
+pub fn spawn_ws_pool(
+    ws_url: String,
+    ws_cfg: WsConfig,
+    handles: BTreeMap<String, CoinPipelineHandle>,
+    metrics: Arc<Metrics>,
+    shutdown: watch::Receiver<bool>,
+) -> Vec<tokio::task::JoinHandle<()>> {
+    ensure_rustls_provider();
+    let coins: Vec<String> = handles.keys().cloned().collect();
+    let groups = shard_coins(&coins, ws_cfg.max_connections, ws_cfg.max_subs_per_conn);
+    metrics
+        .ws_expected_conns
+        .store(groups.len() as u64, Ordering::Release);
+
+    let budget = Arc::new(WsRateBudget::new(&ws_cfg));
+    let mut tasks = Vec::with_capacity(groups.len());
+
+    for (conn_id, group_coins) in groups.into_iter().enumerate() {
+        let mut group_handles = HashMap::with_capacity(group_coins.len());
+        for c in &group_coins {
+            if let Some(h) = handles.get(c) {
+                group_handles.insert(c.clone(), h.clone());
+            }
+        }
+        let url = ws_url.clone();
+        let cfg = ws_cfg.clone();
+        let budget = Arc::clone(&budget);
+        let metrics = Arc::clone(&metrics);
+        let shutdown = shutdown.clone();
+        tasks.push(tokio::spawn(async move {
+            run_ws_connection(
+                conn_id,
+                url,
+                cfg,
+                group_coins,
+                group_handles,
+                budget,
+                metrics,
+                shutdown,
+            )
+            .await;
+        }));
+    }
+    tasks
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_ws_connection(
+    conn_id: usize,
+    ws_url: String,
+    cfg: WsConfig,
+    coins: Vec<String>,
+    handles: HashMap<String, CoinPipelineHandle>,
+    budget: Arc<WsRateBudget>,
+    metrics: Arc<Metrics>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut attempt: u32 = 0;
+    loop {
+        if *shutdown.borrow() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() { break; }
+            }
+            _ = budget.connections.acquire(1) => {}
+        }
+        if *shutdown.borrow() {
+            break;
+        }
+
+        let outcome = run_single_session(
+            conn_id,
+            &ws_url,
+            &cfg,
+            &coins,
+            &handles,
+            &budget,
+            &metrics,
+            &mut shutdown,
+        )
+        .await;
+
+        if *shutdown.borrow() {
+            break;
+        }
+
+        let (reason, reset_backoff) = match outcome {
+            Ok(SessionExit::Shutdown) => break,
+            Ok(SessionExit::Fault { reason, was_active }) => (reason, was_active),
+            Err(err) => {
+                warn!(conn_id, error = %err, "WS connection failed");
+                ("ws_disconnect".to_owned(), false)
+            }
+        };
+
+        // Fault-seal every coin assigned to this connection so gaps are explicitly recorded.
+        for h in handles.values() {
+            let _ = h
+                .ctrl_tx
+                .send(ControlCmd::FaultSeal {
+                    reason: reason.clone(),
+                })
+                .await;
+        }
+        metrics.ws_reconnects.fetch_add(1, Ordering::Relaxed);
+
+        if reset_backoff {
+            attempt = 0;
+        }
+        let delay = full_jitter_backoff(attempt, RECONNECT_BASE_BACKOFF, RECONNECT_MAX_BACKOFF);
+        attempt = attempt.saturating_add(1);
+        warn!(conn_id, reason = %reason, backoff_ms = delay.as_millis() as u64, "reconnecting WS");
+
+        tokio::select! {
+            biased;
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() { break; }
+            }
+            _ = tokio::time::sleep(delay) => {}
+        }
+    }
+}
+
+enum SessionExit {
+    Shutdown,
+    Fault { reason: String, was_active: bool },
+}
+
+#[derive(Deserialize)]
+struct WireEnvelope {
+    channel: String,
+    #[serde(default)]
+    data: serde_json::Value,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_single_session(
+    conn_id: usize,
+    ws_url: &str,
+    cfg: &WsConfig,
+    coins: &[String],
+    handles: &HashMap<String, CoinPipelineHandle>,
+    budget: &WsRateBudget,
+    metrics: &Metrics,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<SessionExit> {
+    let connect_fut = connect_async(ws_url);
+    let (ws_stream, _) = tokio::select! {
+        biased;
+        _ = shutdown.changed() => {
+            if *shutdown.borrow() { return Ok(SessionExit::Shutdown); }
+            return Ok(SessionExit::Fault { reason: "ws_disconnect".into(), was_active: false });
+        }
+        res = tokio::time::timeout(CONNECT_TIMEOUT, connect_fut) => {
+            res.context("WS connect timeout")?.context("WS handshake failed")?
+        }
+    };
+
+    let (mut sink, mut stream) = ws_stream.split();
+    let mut pending: HashSet<(String, String)> = HashSet::with_capacity(coins.len() * 2);
+    for coin in coins {
+        for ch in ["l2Book", "trades"] {
+            budget.messages.acquire(1).await;
+            let payload = serde_json::json!({
+                "method": "subscribe",
+                "subscription": { "type": ch, "coin": coin }
+            })
+            .to_string();
+            sink.send(Message::Text(payload.into()))
+                .await
+                .context("failed to send subscribe frame")?;
+            pending.insert((ch.to_owned(), coin.clone()));
+        }
+    }
+
+    let ack_deadline = Instant::now() + Duration::from_secs(cfg.subscribe_ack_timeout_secs);
+    let ping_interval = Duration::from_secs(cfg.ping_interval_secs);
+    let pong_timeout = Duration::from_secs(cfg.pong_timeout_secs);
+    let mut next_ping = Instant::now() + ping_interval;
+    let mut pong_due: Option<(Instant, Instant)> = None; // (sent_at, due_at)
+    let mut active = false;
+    let mut draining_coins: HashSet<String> = HashSet::new();
+
+    struct ActiveGuard<'a> {
+        metrics: &'a Metrics,
+        active: bool,
+    }
+    impl Drop for ActiveGuard<'_> {
+        fn drop(&mut self) {
+            if self.active {
+                self.metrics.ws_active_conns.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+    }
+    let mut active_guard = ActiveGuard {
+        metrics,
+        active: false,
+    };
+
+    loop {
+        let next_deadline = {
+            let mut d = next_ping;
+            if !active && ack_deadline < d {
+                d = ack_deadline;
+            }
+            if let Some((_, due)) = pong_due
+                && due < d
+            {
+                d = due;
+            }
+            d
+        };
+
+        tokio::select! {
+            biased;
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    let _ = sink.send(Message::Close(None)).await;
+                    return Ok(SessionExit::Shutdown);
+                }
+            }
+            _ = tokio::time::sleep_until(next_deadline) => {
+                let now = Instant::now();
+                if !active && now >= ack_deadline {
+                    warn!(conn_id, missing = pending.len(), "WS subscription ACK timed out");
+                    return Ok(SessionExit::Fault {
+                        reason: "ws_subscribe_failed".into(),
+                        was_active: false,
+                    });
+                }
+                if let Some((_, due)) = pong_due
+                    && now >= due
+                {
+                    warn!(conn_id, "WS heartbeat pong timed out");
+                    return Ok(SessionExit::Fault {
+                        reason: "ws_pong_timeout".into(),
+                        was_active: active,
+                    });
+                }
+                if now >= next_ping {
+                    budget.messages.acquire(1).await;
+                    if let Err(err) = sink.send(Message::Text(r#"{"method":"ping"}"#.into())).await {
+                        warn!(conn_id, error = %err, "failed to send WS ping");
+                        return Ok(SessionExit::Fault {
+                            reason: "ws_disconnect".into(),
+                            was_active: active,
+                        });
+                    }
+                    let sent = Instant::now();
+                    pong_due = Some((sent, sent + pong_timeout));
+                    next_ping = sent + ping_interval;
+                }
+            }
+            msg = stream.next() => {
+                let Some(msg) = msg else {
+                    return Ok(SessionExit::Fault {
+                        reason: "ws_disconnect".into(),
+                        was_active: active,
+                    });
+                };
+                let msg = match msg {
+                    Ok(m) => m,
+                    Err(err) => {
+                        warn!(conn_id, error = %err, "WS read error");
+                        return Ok(SessionExit::Fault {
+                            reason: "ws_disconnect".into(),
+                            was_active: active,
+                        });
+                    }
+                };
+                match msg {
+                    Message::Text(text) => {
+                        if text.len() > MAX_WS_FRAME_BYTES {
+                            warn!(conn_id, bytes = text.len(), "WS frame exceeds 4 MiB cap");
+                            return Ok(SessionExit::Fault {
+                                reason: "ws_protocol_error".into(),
+                                was_active: active,
+                            });
+                        }
+                        let env: WireEnvelope = match serde_json::from_str(&text) {
+                            Ok(e) => e,
+                            Err(err) => {
+                                warn!(conn_id, error = %err, "malformed WS JSON frame");
+                                return Ok(SessionExit::Fault {
+                                    reason: "ws_protocol_error".into(),
+                                    was_active: active,
+                                });
+                            }
+                        };
+                        match env.channel.as_str() {
+                            "pong" => {
+                                if let Some((sent, _)) = pong_due.take() {
+                                    let rtt = sent.elapsed().as_millis() as u64;
+                                    metrics.ws_last_rtt_ms.store(rtt, Ordering::Relaxed);
+                                }
+                            }
+                            "subscriptionResponse" => {
+                                let method = env.data.get("method").and_then(|v| v.as_str());
+                                let sub = env.data.get("subscription");
+                                let sub_type = sub.and_then(|s| s.get("type")).and_then(|v| v.as_str());
+                                let sub_coin = sub.and_then(|s| s.get("coin")).and_then(|v| v.as_str());
+                                if method == Some("subscribe")
+                                    && let (Some(t), Some(c)) = (sub_type, sub_coin)
+                                {
+                                    pending.remove(&(t.to_owned(), c.to_owned()));
+                                    if !active && pending.is_empty() {
+                                        active = true;
+                                        active_guard.active = true;
+                                        metrics.ws_active_conns.fetch_add(1, Ordering::AcqRel);
+                                        info!(conn_id, coins = coins.len(), "WS subscriptions confirmed; stream active");
+                                    }
+                                }
+                            }
+                            "error" => {
+                                warn!(conn_id, data = %env.data, "upstream WS error frame");
+                                let reason = if active { "ws_disconnect" } else { "ws_subscribe_failed" };
+                                return Ok(SessionExit::Fault {
+                                    reason: reason.into(),
+                                    was_active: active,
+                                });
+                            }
+                            "l2Book" => {
+                                if !active {
+                                    continue;
+                                }
+                                let raw: RawBook = match serde_json::from_value(env.data) {
+                                    Ok(b) => b,
+                                    Err(err) => {
+                                        warn!(conn_id, error = %err, "invalid l2Book frame");
+                                        metrics.frames_rejected.fetch_add(1, Ordering::Relaxed);
+                                        continue;
+                                    }
+                                };
+                                let coin = raw.coin.clone();
+                                if raw.time > 0 {
+                                    let lag = now_utc_ms().saturating_sub(raw.time as u64);
+                                    metrics.observe_lag_ms(lag);
+                                }
+                                dispatch_event(
+                                    &coin,
+                                    CoinEvent::Book(raw),
+                                    handles,
+                                    cfg.channel_capacity,
+                                    &mut draining_coins,
+                                    metrics,
+                                );
+                            }
+                            "trades" => {
+                                if !active {
+                                    continue;
+                                }
+                                let rows: Vec<RawTrade> = match serde_json::from_value(env.data) {
+                                    Ok(r) => r,
+                                    Err(err) => {
+                                        warn!(conn_id, error = %err, "invalid trades frame");
+                                        metrics.frames_rejected.fetch_add(1, Ordering::Relaxed);
+                                        continue;
+                                    }
+                                };
+                                for raw in rows {
+                                    let coin = raw.coin.clone();
+                                    if raw.time > 0 {
+                                        let lag = now_utc_ms().saturating_sub(raw.time as u64);
+                                        metrics.observe_lag_ms(lag);
+                                    }
+                                    dispatch_event(
+                                        &coin,
+                                        CoinEvent::Trade(raw),
+                                        handles,
+                                        cfg.channel_capacity,
+                                        &mut draining_coins,
+                                        metrics,
+                                    );
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    Message::Ping(payload) => {
+                        let _ = sink.send(Message::Pong(payload)).await;
+                    }
+                    Message::Pong(_) => {}
+                    Message::Close(_) => {
+                        return Ok(SessionExit::Fault {
+                            reason: "ws_disconnect".into(),
+                            was_active: active,
+                        });
+                    }
+                    Message::Binary(_) | Message::Frame(_) => {
+                        bail!("unexpected binary WS frame");
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn dispatch_event(
+    coin: &str,
+    event: CoinEvent,
+    handles: &HashMap<String, CoinPipelineHandle>,
+    capacity: usize,
+    draining_coins: &mut HashSet<String>,
+    metrics: &Metrics,
+) {
+    let Some(handle) = handles.get(coin) else {
+        return;
+    };
+    if draining_coins.contains(coin) {
+        // Resume only after downstream backlog drops below 25% of capacity.
+        let free = handle.data_tx.capacity();
+        if free * 4 >= capacity * 3 {
+            draining_coins.remove(coin);
+        } else {
+            return;
+        }
+    }
+    match handle.data_tx.try_send(event) {
+        Ok(()) => {
+            metrics.frames_received.fetch_add(1, Ordering::Relaxed);
+            let depth = capacity.saturating_sub(handle.data_tx.capacity()) as u64;
+            metrics.observe_queue_depth(depth);
+        }
+        Err(TrySendError::Full(_)) => {
+            metrics
+                .backpressure_overflows
+                .fetch_add(1, Ordering::Relaxed);
+            draining_coins.insert(coin.to_owned());
+            let _ = handle.ctrl_tx.try_send(ControlCmd::FaultSeal {
+                reason: "backpressure_overflow".to_owned(),
+            });
+            warn!(
+                coin,
+                "bounded queue overflow; sealed session with explicit gap"
+            );
+        }
+        Err(TrySendError::Closed(_)) => {}
+    }
+}
+
+fn full_jitter_backoff(attempt: u32, base: Duration, cap: Duration) -> Duration {
+    let max_ms = (base.as_millis() as u64)
+        .saturating_mul(1u64 << attempt.min(16))
+        .min(cap.as_millis() as u64);
+    if max_ms == 0 {
+        return Duration::ZERO;
+    }
+    let mut hasher = DefaultHasher::new();
+    attempt.hash(&mut hasher);
+    now_utc_ms().hash(&mut hasher);
+    std::process::id().hash(&mut hasher);
+    Duration::from_millis((hasher.finish() % max_ms).max(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coin_sharding_is_deterministic_and_bounded() {
+        let coins: Vec<String> = (0..10).map(|i| format!("COIN{i}")).collect();
+        let groups = shard_coins(&coins, 2, 150);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].len(), 10);
+
+        let groups2 = shard_coins(&coins, 4, 10); // max 5 coins/conn -> 2 conns
+        assert_eq!(groups2.len(), 2);
+        assert_eq!(groups2[0].len() + groups2[1].len(), 10);
+    }
+}

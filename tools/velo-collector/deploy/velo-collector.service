@@ -1,0 +1,26 @@
+[Unit]
+Description=Velo Hyperliquid Market Data Collector & HTTP v1 Distributor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=velo-collector
+Group=velo-collector
+WorkingDirectory=/var/lib/velo-collector
+Environment=RUST_LOG=info
+# Optional Bearer auth token for /v1/* endpoints:
+# EnvironmentFile=/etc/velo-collector/secrets.env
+ExecStart=/usr/local/bin/velo-collector run --config /etc/velo-collector/config.toml --log-format json
+Restart=always
+RestartSec=3
+KillSignal=SIGTERM
+TimeoutStopSec=15
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/velo-collector
+
+[Install]
+WantedBy=multi-user.target

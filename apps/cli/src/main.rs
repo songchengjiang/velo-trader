@@ -1,6 +1,7 @@
 mod aliases;
 mod backtest;
 mod daemon;
+mod data;
 mod indicators;
 mod output;
 mod strategy_watch;
@@ -42,7 +43,7 @@ const NUKE_CLI_TIMEOUT: Duration =
     name = "velo",
     version,
     about = "Velo HFT command-line interface and interactive REPL",
-    after_help = "Lifecycle Commands:\n  start     Start or attach to velod and open an interactive REPL (velo start [OPTIONS])\n  stop      Gracefully stop the local velod daemon (velo stop [--environment <ENV>])\n  status    Show the local velod daemon status (velo status [--environment <ENV>])\n  backtest  Run headless backtest or optimizer (alias: bt; velo bt <run|opt> [OPTIONS])\n  help      Show typed trading command grammar (velo help [COMMAND])"
+    after_help = "Lifecycle Commands:\n  start     Start or attach to velod and open an interactive REPL (velo start [OPTIONS])\n  stop      Gracefully stop the local velod daemon (velo stop [--environment <ENV>])\n  status    Show the local velod daemon status (velo status [--environment <ENV>])\n  backtest  Run headless backtest or optimizer (alias: bt; velo bt <run|opt> [OPTIONS])\n  data      List and pull historical market data from a velo-collector endpoint (velo data <ls|pull>)\n  help      Show typed trading command grammar (velo help [COMMAND])"
 )]
 pub(crate) struct Options {
     #[arg(long)]
@@ -67,6 +68,18 @@ pub(crate) struct Options {
 }
 
 fn main() -> ExitCode {
+    match try_data_passthrough(env::args_os().skip(1)) {
+        Ok(Some(code)) => {
+            let _ = io::stdout().flush();
+            let _ = io::stderr().flush();
+            std::process::exit(code);
+        }
+        Ok(None) => {}
+        Err(error) => {
+            eprintln!("velo: {error}");
+            return ExitCode::FAILURE;
+        }
+    }
     match try_backtest_passthrough(env::args_os().skip(1)) {
         Ok(Some(code)) => {
             let _ = io::stdout().flush();
@@ -117,6 +130,18 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn try_data_passthrough(
+    mut args: impl Iterator<Item = OsString>,
+) -> Result<Option<i32>, Box<dyn Error>> {
+    let Some(first) = args.next() else {
+        return Ok(None);
+    };
+    if first != "data" {
+        return Ok(None);
+    }
+    Ok(Some(data::run(args)?))
 }
 
 fn try_backtest_passthrough(

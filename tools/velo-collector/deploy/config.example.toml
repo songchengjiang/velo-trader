@@ -1,0 +1,31 @@
+# Example production configuration for Linux server deployment
+out = "/var/lib/velo-collector/data"
+coins = ["BTC", "ETH", "SOL", "HYPE"]
+rotate_secs = 900
+funding_history = true
+retention_days = 30
+min_free_disk_mb = 4096
+status_interval_secs = 30
+# Optional Bearer token read from environment variable:
+# token_env = "VELO_COLLECTOR_TOKEN"
+
+[ws]
+max_connections = 2
+max_subs_per_conn = 150
+max_total_subs = 600
+channel_capacity = 4096
+conn_per_min = 10
+msg_per_min = 600
+rest_weight_per_min = 400
+ping_interval_secs = 20
+pong_timeout_secs = 10
+subscribe_ack_timeout_secs = 15
+rollover_grace_ms = 2000
+
+[http]
+listen = "127.0.0.1:8080"
+max_connections = 256
+max_concurrent_downloads = 64
+per_ip_max_conns = 8
+per_ip_rps = 30
+expose_metrics = false
