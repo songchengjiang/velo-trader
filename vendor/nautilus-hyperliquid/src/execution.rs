@@ -4478,8 +4478,17 @@ impl HyperliquidExecutionClient {
                             reconnect_generation += 1;
 
                             let window = RecoveryWindow {
-                                ts_start: recovery_window
-                                    .map_or(ts_last_report, |window| window.ts_start),
+                                // The startup image already accounts for earlier sessions.
+                                // Keep the overlap inside this stream, including the first
+                                // millisecond of bootstrap. Reopened gaps keep their floor.
+                                ts_start: recovery_window.map_or_else(
+                                    || {
+                                        ts_last_report
+                                            .saturating_sub(RECONNECT_RECOVERY_MARGIN)
+                                            .max(ts_start)
+                                    },
+                                    |window| window.ts_start,
+                                ),
                                 generation: reconnect_generation,
                             };
 
@@ -4771,7 +4780,7 @@ async fn next_execution_event(
             let reports = reconnect_reports_from_history(
                 fills,
                 orders,
-                window.ts_start.saturating_sub(RECONNECT_RECOVERY_MARGIN),
+                window.ts_start,
                 ws_client,
                 http_client,
                 dispatch_state,
@@ -4944,14 +4953,14 @@ async fn fetch_reconnect_reports_after_confirm(
     http_client: &HyperliquidHttpClient,
     dispatch_state: &WsDispatchState,
     account_address: &str,
-    ts_last_report: UnixNanos,
+    ts_start: UnixNanos,
 ) -> anyhow::Result<Vec<ExecutionReport>> {
     let (orders, fills) = read_history(http_client, account_address).await?;
 
     reconnect_reports_from_history(
         fills,
         orders,
-        ts_last_report.saturating_sub(RECONNECT_RECOVERY_MARGIN),
+        ts_start,
         ws_client,
         http_client,
         dispatch_state,
@@ -7050,7 +7059,7 @@ mod tests {
     use std::{
         cell::{Cell, RefCell},
         rc::Rc,
-        sync::Arc,
+        sync::{Arc, atomic::AtomicBool},
         time::Duration,
     };
 
@@ -11082,8 +11091,12 @@ mod tests {
     }
 
     #[rstest]
+    #[case::bootstrap_only(false)]
+    #[case::fresh_process_after_flat_round_trip(true)]
     #[tokio::test]
-    async fn test_reconnect_recovers_fills_during_account_bootstrap() {
+    async fn test_reconnect_recovers_fills_during_account_bootstrap(
+        #[case] previous_session: bool,
+    ) {
         let frames: Value = load_test_data("ws_account_states.json");
         let time = frames["perp"]["data"]["clearinghouseState"]["time"]
             .as_u64()
@@ -11093,7 +11106,10 @@ mod tests {
         let app = Router::new()
             .route("/info", post(bootstrap_info))
             .route("/ws", get(bootstrap_ws))
-            .with_state(clock);
+            .with_state((
+                clock,
+                previous_session.then(|| Arc::new(AtomicBool::new(false))),
+            ));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -11154,12 +11170,30 @@ mod tests {
         assert_eq!(fill.last_qty.as_decimal(), Decimal::new(1, 3));
         assert_eq!(fill.last_px.as_decimal(), Decimal::from(100_000));
         assert_eq!(fill.ts_event, ts_start);
+        if previous_session {
+            // Wait for an explicit second-read marker, not a quiet socket.
+            // Any old fill replayed on this pass would sort before it.
+            let next_oid = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let ExecutionEvent::Report(EngineExecutionReport::Fill(fill)) = receiver
+                        .recv()
+                        .await
+                        .expect("execution event channel closed")
+                    {
+                        break fill.venue_order_id;
+                    }
+                }
+            })
+            .await
+            .expect("missing follow-up fill");
+            assert_eq!(next_oid, VenueOrderId::from("102"));
+        }
         client.disconnect().await.unwrap();
         server.abort();
     }
 
     async fn bootstrap_info(
-        State(clock): State<&'static AtomicTime>,
+        State((clock, previous_session)): State<(&'static AtomicTime, Option<Arc<AtomicBool>>)>,
         Json(request): Json<Value>,
     ) -> Json<Value> {
         let frames: Value = load_test_data("ws_account_states.json");
@@ -11176,7 +11210,35 @@ mod tests {
                     .as_u64()
                     .unwrap();
                 let fill = btc_user_fill(101, "0xabc", time, "0x0000000000000000000000000000000a");
-                serde_json::to_value(vec![fill]).unwrap()
+                // A new dispatch state has no trade IDs from the previous process.
+                // Both legs are inside the 30s overlap and would precede OID 101.
+                if let Some(follow_up) = previous_session {
+                    let fill = if follow_up.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        btc_user_fill(102, "0xabd", time + 1, "0x0000000000000000000000000000000d")
+                    } else {
+                        fill
+                    };
+                    let mut open = btc_user_fill(
+                        67_792_945_362,
+                        "0xa1",
+                        time - 9000,
+                        "0x0000000000000000000000000000000b",
+                    );
+                    open.sz = Decimal::new(23, 5);
+                    let mut close = btc_user_fill(
+                        67_792_950_285,
+                        "0xa2",
+                        time - 2000,
+                        "0x0000000000000000000000000000000c",
+                    );
+                    close.sz = open.sz;
+                    close.start_position = open.sz;
+                    close.side = crate::common::enums::HyperliquidSide::Sell;
+                    close.dir = crate::common::enums::HyperliquidFillDirection::CloseLong;
+                    serde_json::to_value(vec![fill, close, open]).unwrap()
+                } else {
+                    serde_json::to_value(vec![fill]).unwrap()
+                }
             }
             _ => Value::Array(vec![]),
         };

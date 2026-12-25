@@ -952,7 +952,7 @@ impl LiveNodeContext {
         let mut history = self.read_native_history(adapter).await?;
         self.record_twap_evidence(&history);
         if notify {
-            self.request_sync_if_changed(&history);
+            self.notify_query_progress(&history);
         } else {
             self.guard_unclaimed_twaps();
         }
@@ -1083,12 +1083,16 @@ impl LiveNodeContext {
         })?;
         let disputed = self.record_slice_claims(claims);
         let mut book = self.execution.twaps.borrow_mut();
+        let before = book.observation;
         for row in history.iter().chain(&retained) {
             // A valid sibling can still confirm its own cancellation.
             // Never merge the disputed assignment into either parent.
             if !disputed.contains(&row.twap_id) {
                 book.observe_slices(row);
             }
+        }
+        if book.observation != before {
+            book.slice_read = None;
         }
         if !book.conflicts.is_empty() {
             drop(book);
@@ -1100,6 +1104,15 @@ impl LiveNodeContext {
             cutoff,
             get_atomic_clock_realtime().get_time_ms(),
         ))
+    }
+
+    // An uncovered parent still needs verification on every identical
+    // query until the current account read commits. Evidence writers and
+    // failed reads already invalidate that read when the facts change.
+    pub(super) fn notify_query_progress(&self, history: &[VenueTwap]) {
+        if !self.execution.risk_gate.reconcile_pending() {
+            self.request_sync_if_changed(history);
+        }
     }
 
     pub(super) fn request_sync_if_changed(&self, history: &[VenueTwap]) {
@@ -1669,15 +1682,82 @@ impl LiveNodeContext {
         Ok(())
     }
 
-    // Nuke can validate the same evidence without releasing a reservation
-    // or mutating the reconciliation basis. Last account sync remains authoritative.
+    // An emergency image may arrive before the first account sync. Commit
+    // only direct local fills backed by this image. Never bind a pending
+    // parent, infer a repair, release holds or prune history during nuke.
     pub(crate) fn verify_nuke_twaps(
         &self,
         net: &HashMap<InstrumentId, Decimal>,
         scope: Option<InstrumentId>,
         observation: u64,
     ) -> Result<(), String> {
-        self.verify_nuke_with_submissions(net, scope, observation, &[])
+        let verified = self.verify_emergency_net(net, scope, observation, &[])?;
+        if self.is_nuke_in_progress() && !verified.settled.is_empty() {
+            self.commit_direct_nuke_fills(verified);
+        }
+        Ok(())
+    }
+
+    fn commit_direct_nuke_fills(&self, verified: VerifiedNet) {
+        let mut snapshot = TwapSnapshot {
+            settled: verified.settled,
+            certified: verified.certified,
+            ..Default::default()
+        };
+        self.stage_position_slices(&mut snapshot);
+        let mut book = self.execution.twaps.borrow_mut();
+        if book.unconfirmed_count() != 0 || book.has_unclaimed_active() {
+            return;
+        }
+        let cache = self.node.cache.borrow();
+        for (coin, basis) in snapshot.settled {
+            let id = snapshot.certified[&coin].instrument;
+            let Some(entries) = snapshot.certified_fills.remove(&id) else {
+                continue;
+            };
+            let positions =
+                cache.positions_open_refs(None, Some(&id), None, Some(&self.account_id), None);
+            let [position] = positions.as_slice() else {
+                continue;
+            };
+            if position.signed_decimal_qty() != basis.net || basis.net.is_zero() {
+                continue;
+            }
+            // No summary credit. Each new unit must match a distinct native
+            // execution on this position from an acknowledged local parent.
+            let mut matched = HashMap::<u64, Decimal>::new();
+            for (_, proof) in &entries {
+                if let CertifiedFillKind::Slice { twap_id, .. } = proof.kind {
+                    *matched.entry(twap_id).or_default() += proof.signed_qty;
+                }
+            }
+            if !book
+                .progress
+                .iter()
+                .filter(|(_, p)| p.highest.coin == coin)
+                .all(|(parent, p)| {
+                    p.complete_children()
+                        && (!p.needs_verification() || book.local_ids.contains(parent))
+                        && matched.get(parent).copied().unwrap_or_default() == p.delta()
+                })
+            {
+                continue;
+            }
+            for p in book
+                .progress
+                .values_mut()
+                .filter(|p| p.highest.coin == coin)
+            {
+                p.covered = p.highest.executed_quantity;
+                p.verified_children = p.highest.slices.len();
+            }
+            book.certified_position_fills
+                .entry(id)
+                .or_default()
+                .extend(entries);
+            book.position_basis.insert(coin, basis);
+            book.observation += 1;
+        }
     }
 
     pub(crate) fn verify_nuke_with_submissions(
@@ -1687,13 +1767,23 @@ impl LiveNodeContext {
         observation: u64,
         submissions: &[SubmittedClose],
     ) -> Result<(), String> {
+        self.verify_emergency_net(net, scope, observation, submissions)
+            .map(|_| ())
+    }
+
+    fn verify_emergency_net(
+        &self,
+        net: &HashMap<InstrumentId, Decimal>,
+        scope: Option<InstrumentId>,
+        observation: u64,
+        submissions: &[SubmittedClose],
+    ) -> Result<VerifiedNet, String> {
         let book = self.execution.twaps.borrow();
         if book.readers != 0 || observation != book.observation {
             return Err("TWAP progress changed during emergency verification".into());
         }
         // Only a committed basis may supply cold evidence during nuke.
         self.verify_twap_net(net, scope, Some(submissions), &HashMap::new())
-            .map(|_| ())
     }
 
     pub(crate) fn uncovered_twaps(&self, scope: Option<InstrumentId>) -> Vec<String> {

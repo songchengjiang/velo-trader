@@ -918,6 +918,29 @@ async fn run_kill_switch_inner(
     {
         failure_reasons.push("cancel confirmation timed out".into());
     }
+    // A confirmed cancel can overtake the account sync of a direct WS
+    // opening. Verify after the cancel, without ever sending a close here.
+    if !force_close && failure_reasons.is_empty() && !ctx.uncovered_twaps(scope).is_empty() {
+        let observation = ctx.twap_observation();
+        let image = read_close_snapshot_including(
+            ctx,
+            scope,
+            generation,
+            Instant::now() + VENUE_QUERY_TIMEOUT,
+            true,
+            &sweep.builders,
+        )
+        .await;
+        match image {
+            Ok(Some(image)) => {
+                if let Err(reason) = ctx.verify_nuke_twaps(&image.net, scope, observation) {
+                    failure_reasons.push(reason);
+                }
+            }
+            Ok(None) => {}
+            Err(reason) => failure_reasons.push(reason),
+        }
+    }
     let mut submitted_closes = Vec::new();
     let mut verified_empty = None;
     if force_close && failure_reasons.is_empty() {

@@ -811,6 +811,7 @@ struct CertifiedCoin {
     ordinary_image: Option<(Decimal, OrdinaryFills)>,
 }
 
+#[derive(Default)]
 pub(super) struct TwapSnapshot {
     cold_fills: HashMap<String, Rc<ColdWindow>>,
     raced: bool,

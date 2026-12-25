@@ -62,6 +62,7 @@ export async function runTwapTestnet({ session, venue, guard, emit, dmsTimeout =
   const current = async (id) => (await q("query twap " + id + " -s BTC", "twap_history"))
     .find((row) => String(row.twap_id) === id);
   const plans = new Set();
+  const pending = new Set();
   const closes = new Set();
   const canceled = new Set();
   const startTime = Date.now() - 3000;
@@ -81,6 +82,8 @@ export async function runTwapTestnet({ session, venue, guard, emit, dmsTimeout =
     assert(held.length <= 1 && held.every(p => p.coin === "BTC" && Number(p.szi) > 0), "Foreign position");
     const active = [...twaps].filter(([, row]) => !terminal(row)).map(([id]) => id);
     assert(active.every(id => plans.has(id)), "Unrelated active TWAP");
+    // An absent history row does not confirm a cancel, even after its ACK.
+    for (const id of pending) if (twaps.has(id) && terminal(twaps.get(id))) pending.delete(id);
     return { size: Number(held[0]?.szi ?? 0), active };
   };
   const slices = async () => (await venue.get("userTwapSliceFills"))
@@ -88,7 +91,7 @@ export async function runTwapTestnet({ session, venue, guard, emit, dmsTimeout =
   // A stale local position, unknown execution or unrelated account activity must never be closed.
   const verifiedNet = () => waitFor("venue fills and cached position to agree", async () => {
     const state = await snapshot();
-    if (state.active.length) return false;
+    if (state.active.length || pending.size) return false;
     const fills = new Map();
     const add = (f) => fills.set([f.coin, f.oid, f.tid, f.startPosition, f.sz, f.px].join("/"), f);
     for (const r of await slices()) {
@@ -116,14 +119,26 @@ export async function runTwapTestnet({ session, venue, guard, emit, dmsTimeout =
 
   async function cancel(id, legacy = false) {
     assert(plans.has(id) && !canceled.has(id));
-    canceled.add(id);
     const ack = await q((legacy ? "cancel twap " : "twap cancel ") + id + " -s BTC", "twap_cancel");
     assert.equal(String(ack.twap_id), id);
+    canceled.add(id);
     emit("twap_cancel_ack", { twapId: id });
   }
 
-  async function settle() {
+  async function settle(cleanup = false) {
     if (!session.child || session.exit) await session.start();
+    if (cleanup) {
+      // The public info endpoint may be the reason the run stopped. Use
+      // only our placement ACKs for cancellation before any public read.
+      for (const id of pending) {
+        if (canceled.has(id)) continue;
+        try {
+          await cancel(id);
+        } catch {
+          emit("twap_cancel_unconfirmed", { twapId: id });
+        }
+      }
+    }
     const state = await snapshot();
     for (const id of state.active) if (!canceled.has(id)) await cancel(id);
     await ready();
@@ -178,6 +193,7 @@ export async function runTwapTestnet({ session, venue, guard, emit, dmsTimeout =
     const id = positiveId(ack.twap_id);
     assert(!baseline.has(id) && !plans.has(id), "Missing a new plan ID");
     plans.add(id);
+    pending.add(id);
     emit("twap_placed", { mode, ...ack });
     const size = +ack.size;
     assert(ack.instrument === session.instrument && ack.minutes === 5 && ack.reduce_only === reduce
@@ -219,6 +235,7 @@ export async function runTwapTestnet({ session, venue, guard, emit, dmsTimeout =
     }, canceled.has(id) ? 20 : 48, canceled.has(id) ? 900 : 8500);
     const seen = (await history()).get(id);
     assert(seen && terminal(seen) && seen.status.status === done.status);
+    pending.delete(id);
     const st = seen.state;
     assert(st.coin === "BTC" && st.side === (reduce ? "A" : "B") && st.reduceOnly === reduce
       && +st.sz === size && +st.minutes === 5 && st.randomize === ack.randomize);
@@ -261,6 +278,7 @@ export async function runTwapTestnet({ session, venue, guard, emit, dmsTimeout =
   assert.equal((await verifiedNet()).net, 0);
   const baseline = await q("query twap -s BTC", "twap_history");
   emit("twap_preflight", { recentPlans: baseline.length, maxNotional: 125, flat: true });
+  let failure;
   try {
     await place("immediate");
     await settle();
@@ -272,7 +290,22 @@ export async function runTwapTestnet({ session, venue, guard, emit, dmsTimeout =
     assert.equal((await verifiedNet()).net, opened);
     assert((await q("halt", "risk_status")).paused);
     await place("reduce", opened);
+  } catch (error) {
+    failure = error;
+    throw error;
   } finally {
-    if (plans.size && !closing) await settle();
+    if (plans.size) {
+      try {
+        assert(!closing, "Unconfirmed close, refusing to retry");
+        await settle(true);
+      } catch (error) {
+        emit("twap_cleanup_unverified", {
+          pendingTwaps: [...pending], closeUnconfirmed: closing,
+          warning: "Active TWAPs or residual BTC exposure may remain. Verify the account manually.",
+        });
+        // Keep the original run error (including its CLI code) when both fail.
+        if (!failure) throw error;
+      }
+    }
   }
 }

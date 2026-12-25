@@ -186,11 +186,13 @@ test("TWAP IOC floors to the market tick and the five-significant-figure grid", 
   assert.throws(() => twapClosePrice(0.1, 0.1), /Invalid close price/);
 });
 
-async function twapCleanup({ rejection, invalidQuote = false } = {}) {
+async function twapCleanup({ rejection, invalidQuote = false, rateLimit } = {}) {
   let placed = false;
   let closeQuotes = 0;
   let closed = false;
   const events = [], closes = [];
+  const cleanup = [], warnings = [];
+  const first429 = new Error("Public testnet info query returned HTTP 429");
   const fill = { coin: "BTC", time: Date.now(), oid: 8, tid: 9, px: "47196", side: "B",
     startPosition: "0", sz: "0.001" };
   const plan = { twap_id: 7, coin: "BTC", side: "buy", size: "0.0023", minutes: 5,
@@ -202,6 +204,11 @@ async function twapCleanup({ rejection, invalidQuote = false } = {}) {
       return { status: "filled", order: { reduceOnly: true, side: "A", origSz: fill.sz } };
     },
     async get(type) {
+      if (placed && rateLimit) {
+        cleanup.push(type);
+        if (cleanup.length === 1) throw first429;
+        if (rateLimit !== "once") throw new Error("HTTP 429 during cleanup");
+      }
       switch (type) {
         case "openOrders": case "frontendOpenOrders": return [];
         case "clearinghouseState": return { assetPositions: placed && !closed
@@ -237,23 +244,59 @@ async function twapCleanup({ rejection, invalidQuote = false } = {}) {
         placed = true;
         return { ...plan, instrument };
       }
-      if (cmd.startsWith("cancel twap ")) return { twap_id: 7 };
+      if (cmd.startsWith("cancel twap ")) {
+        if (rateLimit) await venue.get("twapHistory");
+        return { twap_id: 7 };
+      }
+      if (cmd === "twap cancel 7 -s BTC") {
+        cleanup.push(cmd);
+        if (rateLimit === "both") throw new Error("Cancel unavailable");
+        return { twap_id: 7 };
+      }
       if (cmd.startsWith("limit sell ")) {
         closes.push(cmd);
         if (rejection && closes.length === 1) throw Object.assign(new Error(rejection), { code: rejection });
-        if (closeQuotes === 1) throw new Error("IOC receipt lost");
+        if (closeQuotes === 1 && !rateLimit) throw new Error("IOC receipt lost");
         closed = true;
         return { venue_order_id: close.oid };
       }
       assert.fail(cmd);
     },
   };
+  if (rateLimit) {
+    await assert.rejects(runTwapTestnet({ session, venue, guard() {}, emit(name, data) {
+      events.push(name);
+      if (name === "twap_cleanup_unverified") warnings.push(data);
+    } }), error => error === first429);
+    assert.deepEqual(cleanup.slice(0, 3), ["twapHistory", "twap cancel 7 -s BTC", "clearinghouseState"]);
+    assert.equal(events.includes("twap_cancel_ack"), rateLimit !== "both");
+    assert.equal(events.includes("twap_cancel_unconfirmed"), rateLimit === "both");
+    if (rateLimit === "once") {
+      assert.deepEqual(warnings, []);
+      assert(events.includes("twap_flat"));
+      return closes;
+    }
+    assert.deepEqual(warnings.map(w => w.pendingTwaps), [["7"]]);
+    assert.match(warnings[0].warning, /residual BTC exposure/);
+    assert(!events.includes("twap_flat"));
+    return closes;
+  }
   const expected = invalidQuote ? /Invalid bid grid/ : rejection ? { code: rejection } : /IOC receipt lost/;
   await assert.rejects(runTwapTestnet({ session, venue, guard() {}, emit: name => events.push(name) }), expected);
   const canCleanUp = invalidQuote || rejection === "order_rejected" || rejection === "invalid_input";
   assert.equal(events.includes("twap_flat"), canCleanUp);
   return closes;
 }
+
+test("TWAP cleanup attempts cancellation before rate-limited public reads and reports residual risk", async () => {
+  for (const rateLimit of ["info", "both"]) {
+    assert.deepEqual(await twapCleanup({ rateLimit }), []);
+  }
+});
+
+test("TWAP cleanup verifies the residual and sends one reduce-only IOC when info recovers", async () => {
+  assert.deepEqual(await twapCleanup({ rateLimit: "once" }), ["limit sell 0.001 47007 -s BTC --tif ioc --reduce-only"]);
+});
 
 test("TWAP cleanup never retries a lost IOC receipt or an unknown outcome", async () => {
   for (const rejection of [undefined, "order_outcome_unknown"]) {

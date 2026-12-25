@@ -150,14 +150,22 @@ fn ws_first_slice_cancel_ready_and_force_or_direct_force() {
             ));
             assert_eq!(state.native_twap.lock().unwrap().account_reads, reads);
             assert!(!ctx.risk_gate().reconcile_blocking());
-            settle(&ctx, &state, "0.001").await;
+            // No intervening account reconciliation before either command.
+            *state.current_qty.lock().unwrap() = Some("0.001");
             if cancel {
                 let id = ctx.resolve_instrument("BTC").unwrap().id();
-                ctx.nuke_manager()
+                let report = ctx
+                    .nuke_manager()
                     .execute_nuke(false, false, Some(id))
                     .await
                     .unwrap();
-                settle(&ctx, &state, "0.001").await;
+                assert_eq!(report.state, CompletedLatched, "{report:?}");
+                assert!(report.close_attempts.is_empty());
+                assert!(state.native_twap.lock().unwrap().exits.is_empty());
+                assert_eq!(
+                    ctx.recovery_status().state,
+                    velo_command::protocol::RecoveryState::Ready
+                );
             }
             force(&ctx, &state, Decimal::new(1, 3)).await;
             assert_eq!(state.native_twap.lock().unwrap().cancels, 1);
@@ -225,8 +233,39 @@ fn external_ws_twap_opens_without_authorizing_either_exit() {
         }
         push_fill(&ctx, &state, slice["fill"].clone()).await;
         assert_direct_open(&ctx, Decimal::new(2, 3), 1);
+        *state.current_qty.lock().unwrap() = Some("0.002");
+        assert_halted(&ctx, &state).await;
         settle(&ctx, &state, "0.002").await;
         reject_both(&ctx, &state).await;
+    });
+}
+
+#[test]
+fn immediate_cancel_cannot_cover_a_direct_slice_with_a_stale_venue_net() {
+    with_market(|ctx, state| async move {
+        place(&ctx, &state, BUY).await;
+        let fill = publish(&state, false, "0", "0.001", true);
+        push_fill(&ctx, &state, fill).await;
+        assert_direct_open(&ctx, Decimal::new(1, 3), 1);
+        let id = ctx.resolve_instrument("BTC").unwrap().id();
+        let report = ctx
+            .nuke_manager()
+            .execute_nuke(false, false, Some(id))
+            .await
+            .unwrap();
+        assert_eq!(
+            report.state,
+            NukeTaskState::HaltedForManualReview,
+            "{report:?}"
+        );
+        assert!(
+            report
+                .failure_reasons
+                .iter()
+                .any(|r| r.contains("uncovered 0.001"))
+        );
+        assert!(report.close_attempts.is_empty());
+        assert_halted(&ctx, &state).await;
     });
 }
 
@@ -993,6 +1032,38 @@ fn paired_http_read_rejects_changed_position_terms() {
         .unwrap_err();
         assert!(error.contains("Default positions changed"), "{error}");
         assert!(ctx.risk_gate().reconcile_blocking());
+    });
+}
+
+#[test]
+fn paired_queries_during_reconnect_preserve_uncommitted_first_slice() {
+    with_market_mode(true, |ctx, state| async move {
+        place(&ctx, &state, BUY).await;
+        let fill = publish(&state, false, "0", "0.001", true);
+        push_fill(&ctx, &state, fill).await;
+        assert_direct_open(&ctx, Decimal::new(1, 3), 1);
+        *state.current_qty.lock().unwrap() = Some("0.001");
+        reconnect_account(&ctx);
+        let reads = state.native_twap.lock().unwrap().account_reads;
+        during_account_read(&ctx, &state, async {
+            let query = Command::parse_repl("query twap 42 -s BTC").unwrap();
+            for _ in 0..3 {
+                let (left, right) = tokio::join!(
+                    ctx.execute_manual_command(&query, None),
+                    ctx.execute_manual_command(&query, None)
+                );
+                for reply in [left, right] {
+                    let Some(ExchangeResult::TwapHistory(rows)) = reply.unwrap().exchange else {
+                        panic!("missing parent")
+                    };
+                    assert_eq!(rows[0].executed_size, Decimal::new(1, 3));
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(state.native_twap.lock().unwrap().account_reads, reads + 1);
+        assert!(!ctx.risk_gate().reconcile_blocking());
     });
 }
 

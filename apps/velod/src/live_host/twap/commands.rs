@@ -400,7 +400,7 @@ impl LiveNodeContext {
             "TWAP progress query timed out",
         )
         .await?;
-        self.request_sync_if_changed(&history);
+        self.notify_query_progress(&history);
         Ok(history
             .into_iter()
             .filter(|r| {
