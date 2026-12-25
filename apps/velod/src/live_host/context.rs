@@ -536,7 +536,7 @@ impl LiveNodeContext {
 impl super::VenueRuntime {
     // Simulation has no external connection or recovery gate. When a gate is
     // present its generation must have its own reconciled account snapshot.
-    pub(super) fn account_snapshot_current(&self) -> bool {
+    pub(crate) fn account_snapshot_current(&self) -> bool {
         self.opening_gate
             .as_ref()
             .is_none_or(|g| g.account_snapshot_current())

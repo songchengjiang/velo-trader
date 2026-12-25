@@ -109,7 +109,11 @@ fn opposing_totals_alone_never_verify_force_even_without_targets() {
             );
             assert_halted(&ctx, &state).await;
             if !owned {
+                // The failed force left an unretired terminal plan. Its
+                // missing detail has to pass reconciliation before retry.
+                assert!(ctx.risk_gate().reconcile_blocking());
                 details(&state, time, "0.002");
+                ctx.reconcile_account_recovery().await.unwrap();
                 let report = manager.execute_nuke(true, true, None).await.unwrap();
                 assert_eq!(report.state, NukeTaskState::CompletedLatched, "{report:?}");
                 assert!(report.verified_at_ms.is_some());
@@ -687,6 +691,7 @@ fn verified_summary_intervals_connect_only_their_own_endpoints() {
             reconnect_account(&ctx);
             for add in [vec![], vec![all[1].clone()], all] {
                 state.native_twap.lock().unwrap().slices.extend(add);
+                refill_query_budget().await;
                 query_account_twaps(&ctx).await;
                 let res = ctx.reconcile_account_recovery().await;
                 assert_eq!(res.is_err(), gap, "{res:?}");
@@ -743,6 +748,7 @@ fn cumulative_projections_match_complete_compensations_across_reports() {
                     reconnect_account(&ctx);
                 }
                 if pass == 2 {
+                    refill_query_budget().await;
                     query_account_twaps(&ctx).await;
                 }
                 let res = ctx.reconcile_account_recovery().await;
@@ -772,4 +778,12 @@ fn cumulative_projections_match_complete_compensations_across_reports() {
             }
         });
     }
+}
+
+// These are independent evidence windows. Refill the normal query bucket
+// using the virtual clock, preserving the emergency reserve.
+async fn refill_query_budget() {
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(12)).await;
+    tokio::time::resume();
 }

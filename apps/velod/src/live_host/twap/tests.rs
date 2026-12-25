@@ -765,7 +765,7 @@ fn unknown_ack_reuses_original_reservation_until_verified_terminal_snapshot() {
                 verify(1);
             }
             let terminal = stage_history(ctx, vec![end.clone()]).await.unwrap();
-            assert!(terminal.needs_fresh_positions());
+            assert!(terminal.needs_fresh_positions(0));
             verify(1);
             ctx.apply_twap_snapshot(terminal);
             verify(0);
@@ -4508,4 +4508,28 @@ fn repair_history_links_local_ordinary_prefix_and_uncached_suffix() {
         .insert("BTC", child, ordinary.qty, price, None)
         .unwrap();
     assert!(!evidence.matches(&window, child.qty));
+}
+
+#[tokio::test(start_paused = true)]
+async fn verified_local_retirement_commits_book_and_reservation_together() {
+    let mut book = TwapBook::default();
+    let guard =
+        VeloRiskGuard::in_memory_with_config(velo_storage::PersistedRiskConfig::default()).unwrap();
+    let hold = pending(InstrumentId::from("BTC-USD-PERP.HYPERLIQUID")).hold;
+    guard.admit(std::slice::from_ref(&hold.order)).unwrap();
+    let row = completed(1);
+    book.live.insert(1, hold);
+    book.local_ids.insert(1);
+    book.observe(&[row.clone_without_slices()]);
+    book.observe_slices(&row);
+    book.retire_verified_local("BTC", &guard);
+    assert_eq!(guard.status().open_orders_count, 1);
+    assert!(book.live.contains_key(&1));
+    let plan = book.progress.get_mut(&1).unwrap();
+    plan.covered = row.executed_quantity;
+    plan.verified_children = plan.highest.slices.len();
+    book.retire_verified_local("BTC", &guard);
+    assert!(book.live.is_empty() && book.terminal.contains(&1));
+    assert!(!book.changed(&[row]));
+    assert_eq!(guard.status().open_orders_count, 0);
 }

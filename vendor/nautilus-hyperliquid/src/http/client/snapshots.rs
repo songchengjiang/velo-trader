@@ -292,21 +292,30 @@ impl HyperliquidHttpClient {
         // The sweep may span several mark ticks. Never combine its initial
         // spot balance with a later perp valuation on a funded account.
         let spot = if mode.uses_spot_collateral() && has_positions {
-            let (fresh_spot, perp) = tokio::try_join!(
-                self.info_spot_clearinghouse_state(user),
-                self.info_clearinghouse_state(user),
-            )?;
-            ensure!(
-                perp.get("error").is_none() && perp["assetPositions"].is_array(),
-                "Incomplete paired clearinghouse state"
-            );
-            let fresh: ClearinghouseState = serde_json::from_value(perp)?;
-            ensure!(
-                position_terms(&default_state) == position_terms(&fresh),
-                "Default positions changed during paired account read, retrying"
-            );
-            default_state = fresh;
-            fresh_spot
+            let mut retries = 0;
+            loop {
+                let fresh_spot = self.info_spot_clearinghouse_state(user).await?;
+                let perp = self.info_clearinghouse_state(user).await?;
+                ensure!(
+                    perp.get("error").is_none() && perp["assetPositions"].is_array(),
+                    "Incomplete paired clearinghouse state"
+                );
+                let fresh: ClearinghouseState = serde_json::from_value(perp)?;
+                ensure!(
+                    position_terms(&default_state) == position_terms(&fresh),
+                    "Default positions changed during paired account read, retrying"
+                );
+                let stable = total_upnl(&default_state) == total_upnl(&fresh);
+                default_state = fresh;
+                if stable {
+                    break fresh_spot;
+                }
+                ensure!(
+                    retries < 2,
+                    "Unstable uPnL across three paired account reads"
+                );
+                retries += 1;
+            }
         } else {
             spot
         };
@@ -346,6 +355,14 @@ impl HyperliquidHttpClient {
             liquidation_times_ns,
         })
     }
+}
+
+fn total_upnl(state: &ClearinghouseState) -> Decimal {
+    state
+        .asset_positions
+        .iter()
+        .map(|r| r.position.unrealized_pnl)
+        .sum()
 }
 
 fn position_terms(state: &ClearinghouseState) -> Vec<(ustr::Ustr, Decimal, Option<Decimal>)> {

@@ -15,6 +15,7 @@ use tokio::{
     time::{Instant, timeout},
 };
 use velo_storage::{AuditEvent, AuditRecord};
+use velo_venues::hyperliquid::{StartupPhase, StartupProgress};
 
 use crate::{manual_desk::MANUAL_DESK_STRATEGY_ID, risk_guard::VeloRiskGuard};
 
@@ -128,6 +129,10 @@ fn subscribe_order_audit_and_equity(
             .execution
             .execution_revision
             .set(ctx_fill.execution.execution_revision.get().wrapping_add(1));
+        ctx_fill.execution.nuke_state.order_changed.notify_one();
+        if matches!(event, OrderEventAny::Filled(_)) {
+            ctx_fill.execution.nuke_state.fill_changed.notify_one();
+        }
         ctx_fill.observe_fault_order(event);
         match event {
             OrderEventAny::Submitted(e) => {
@@ -466,24 +471,17 @@ fn spawn_ready_watcher(
     ready_ctx: LiveNodeContext,
     cancel_rx: watch::Receiver<bool>,
     initial_ready_tx: watch::Sender<bool>,
+    mut running: watch::Receiver<bool>,
+    startup: StartupProgress,
 ) -> WatcherGuard {
     let risk = ready_ctx.execution.risk_gate.clone();
     let run = async move {
-        let (mut changes, manual_sid, mut claimed) = (
-            None,
-            StrategyId::from(MANUAL_DESK_STRATEGY_ID),
-            HashSet::new(),
-        );
-        loop {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-            claim_new_instruments(&ready_ctx, manual_sid, &mut claimed);
-            let state = ready_ctx.node.node_handle.state();
-            if state != NodeState::Running {
-                if is_stopping(state) {
-                    break;
-                }
-                continue;
-            }
+        let changes;
+        if running.wait_for(|v| *v).await.is_err() {
+            return std::future::pending().await;
+        }
+        startup.enter(StartupPhase::HostReconciling);
+        {
             let recovery_lease = ready_ctx
                 .venue
                 .recovery_gate
@@ -509,21 +507,20 @@ fn spawn_ready_watcher(
                 .risk_gate
                 .sync_to_risk_engine(&ready_ctx.node.risk_engine);
 
-            let mut pending_reconcile = if ready_ctx.venue.live_execution_enabled {
+            if ready_ctx.venue.live_execution_enabled {
                 let grace = compute_effective_reconcile_grace(
                     ready_ctx.timeouts.initial_reconcile_grace,
                     ready_ctx.timeouts.startup_deadline,
                     Instant::now(),
                 );
-                let mut fut = Box::pin(ready_ctx.reconcile_account_recovery());
-                if grace.is_zero() {
-                    Some(fut)
-                } else {
-                    timeout(grace, &mut fut).await.is_err().then_some(fut)
+                if timeout(grace, Box::pin(ready_ctx.reconcile_account_recovery()))
+                    .await
+                    .is_err()
+                {
+                    startup.fail("HostReconciling account verification timed out");
+                    return std::future::pending().await;
                 }
-            } else {
-                None
-            };
+            }
             if !ready_ctx.execution.risk_gate.reconcile_blocking()
                 && let Some((gate, generation)) = recovery_lease
             {
@@ -533,10 +530,6 @@ fn spawn_ready_watcher(
             if supervision_tests::close_ready() {
                 drop(initial_ready_tx);
                 return std::future::pending().await;
-            }
-            initial_ready_tx.send_replace(true);
-            if let Some(fut) = pending_reconcile.take() {
-                let _ = fut.await;
             }
             // Bounded exponential-backoff recovery retry until reconciliation succeeds.
             if ready_ctx.venue.live_execution_enabled {
@@ -567,7 +560,8 @@ fn spawn_ready_watcher(
                     gate.open(generation);
                 }
             }
-            break;
+            startup.enter(StartupPhase::Ready);
+            initial_ready_tx.send_replace(true);
         }
         if ready_ctx.venue.live_execution_enabled && ready_ctx.venue.adapter.is_some() {
             tokio::select! {
@@ -582,6 +576,13 @@ fn spawn_ready_watcher(
     #[cfg(test)]
     let run = supervision_tests::watcher(run);
     WatcherGuard::spawn(run, cancel_rx, risk)
+}
+
+// A due state transition must not depend on a timer wheel tick.
+async fn wait_until_due(deadline: Instant) {
+    if deadline > Instant::now() {
+        tokio::time::sleep_until(deadline).await;
+    }
 }
 
 async fn monitor_live_account(
@@ -604,6 +605,8 @@ async fn monitor_live_account(
     let mut dirty_rx = risk.subscribe_reconcile_dirty();
     let mut retry_at = Instant::now();
     let mut verify_at = None;
+    let mut nuke = ctx.execution.nuke_state.subscribe();
+    let idle = ctx.execution.twaps.borrow().non_query_readers_idle.clone();
     let mut freshness = tokio::time::interval(Duration::from_secs(1));
     freshness.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     while ctx.is_running() {
@@ -611,6 +614,12 @@ async fn monitor_live_account(
         // A failed reconciliation may have just refreshed the engine state.
         ctx.observe_valuation_overflow();
         let pending = risk.reconcile_pending();
+        let reading = {
+            let book = ctx.execution.twaps.borrow();
+            book.readers != book.query_readers
+        };
+        let emergency = *nuke.borrow_and_update();
+        let busy = pending && ctx.execution.reconcile_lock.inner.try_lock().is_err();
         tokio::select! {
             biased;
             changed = changes.changed() => {
@@ -634,11 +643,22 @@ async fn monitor_live_account(
                 retry_at = Instant::now();
             }
             _ = freshness.tick() => ctx.execution.risk_gate.refresh_liquidation_freshness(),
-            () = handle.gates.account_activity.notified(), if !pending && verify_at.is_none() => {
-                // Allow private fills and account messages to arrive in either order.
-                verify_at = Some(Instant::now() + Duration::from_millis(200));
+            () = ctx.execution.reconcile_lock.released.notified(), if busy => { retry_at=Instant::now(); }
+            _=nuke.changed()=>{retry_at=Instant::now();}
+            ()=idle.notified(), if reading && pending=>{retry_at=Instant::now();}
+            () = handle.gates.account_activity.notified(), if !pending => {
+                let key=(gate.state().generation,handle.gates.private_revision());
+                let delayed=handle.gates.opening.account_snapshot_current() && handle.gates.position_discrepancy_pending(&ctx.node.cache.borrow(),ctx.account_id,ctx.primary_venue);
+                let now=Instant::now();
+                if !delayed || verify_at.is_none_or(|(old,_)|old!=key) {
+                    verify_at=Some((key,if delayed {now+Duration::from_millis(200)}else{now}));
+                }
             }
-            () = tokio::time::sleep_until(verify_at.unwrap_or_else(Instant::now)), if verify_at.is_some() => {
+            ()=ctx.execution.nuke_state.fill_changed.notified(), if verify_at.is_some() => {
+                if !handle.gates.position_discrepancy_pending(&ctx.node.cache.borrow(),ctx.account_id,ctx.primary_venue)
+                   && let Some((_,at))=&mut verify_at { *at=Instant::now(); }
+            }
+            () = wait_until_due(verify_at.map(|(_,at)|at).unwrap_or_else(Instant::now)), if verify_at.is_some() => {
                 verify_at = None;
                 if !pending && gate.state().ready
                     && (ctx.execution.risk_gate.reconcile_blocking()
@@ -655,20 +675,9 @@ async fn monitor_live_account(
                     ctx.execution.risk_gate.update_liquidation_snapshot(update.prices, update.marks, update.ts_ns);
                 }
             }
-            () = tokio::time::sleep_until(retry_at), if pending && gate.state().ready => {
+            () = wait_until_due(retry_at), if pending && gate.state().ready && !reading && !emergency && !busy => {
                 if !ctx.is_running() { break; }
-                // A foreground recovery may itself have sent this wakeup.
-                // Never queue the watcher ahead of its caller's next read.
-                // The watermarks retain any outstanding work across retries.
-                // A history query can signal after reading parent totals
-                // and still be awaiting slices. Such a snapshot cannot commit.
-                if ctx.execution.twaps.borrow().readers != 0
-                    || ctx.execution.reconcile_lock.try_lock().is_err()
-                {
-                    retry_at = Instant::now() + Duration::from_millis(200);
-                    continue;
-                }
-                if ctx.is_nuke_in_progress() || ctx.reconcile_account_recovery_if_needed().await.is_err() {
+                if ctx.reconcile_account_recovery_if_needed().await.is_err() {
                     retry_at = Instant::now() + backoff;
                     backoff = (backoff * 2).min(Duration::from_secs(3));
                 } else {
@@ -762,6 +771,7 @@ pub struct HostedLiveNode {
     gate: VeloRiskGuard,
     shutdown: watch::Sender<bool>,
     initial_ready_rx: watch::Receiver<bool>,
+    startup_rx: watch::Receiver<StartupPhase>,
     phase: Rc<Cell<HostPhase>>,
     node_task: Option<tokio::task::JoinHandle<anyhow::Result<ExitSentinel>>>,
 }
@@ -778,30 +788,51 @@ impl HostedLiveNode {
         ctx: &LiveNodeContext,
         max_wait: Duration,
     ) -> anyhow::Result<()> {
-        // Only the watcher can publish readiness, after Running and the
-        // reconciliation grace period. Losing its sender is never a join.
-        let ready = timeout(max_wait, self.initial_ready_rx.wait_for(|ready| *ready))
-            .await
-            .map(|value| value.map(|_| ()));
-        let result = match ready {
-            Err(_) => Err(anyhow::anyhow!(
-                "Timed out waiting for LiveNode startup reconciliation"
-            )),
-            Ok(Err(_)) => Err(anyhow::anyhow!(
-                "LiveNode readiness channel closed during startup"
-            )),
-            Ok(Ok(_))
-                if self.phase.get() == HostPhase::Failed
-                    || !ctx.is_running()
-                    || self.initial_ready_rx.has_changed().is_err()
-                    || self
-                        .node_task
-                        .as_ref()
-                        .is_none_or(tokio::task::JoinHandle::is_finished) =>
-            {
-                Err(anyhow::anyhow!("LiveNode stopped before startup completed"))
+        let deadline = (Instant::now() + max_wait).min(
+            ctx.timeouts
+                .startup_deadline
+                .unwrap_or_else(|| Instant::now() + max_wait),
+        );
+        let result = loop {
+            let stage = self.startup_rx.borrow_and_update().clone();
+            let budget = match &stage {
+                StartupPhase::Failed { phase, error } => {
+                    break Err(anyhow::anyhow!(
+                        "LiveNode startup failed phase={phase}: {error}"
+                    ));
+                }
+                StartupPhase::HostReconciling | StartupPhase::StartupReconciling => {
+                    Duration::from_secs(15)
+                }
+                _ => Duration::from_secs(20),
+            };
+            let Some(task) = self.node_task.as_mut() else {
+                break Err(anyhow::anyhow!("Missing LiveNode task phase={stage:?}"));
+            };
+            tokio::select! {
+                biased;
+                joined=task=>{
+                    self.node_task=None;
+                    let cause=match joined {
+                        Ok(Err(e))=>format!("{e:#}"),
+                        Err(e)=>e.to_string(),
+                        Ok(Ok(_))=>"node stopped".to_string(),
+                    };
+                    break Err(anyhow::anyhow!("LiveNode exited phase={stage:?}: {cause}"));
+                }
+                changed=self.startup_rx.changed(), if !matches!(stage,StartupPhase::Ready)=>{
+                    if changed.is_err(){break Err(anyhow::anyhow!("Startup channel closed phase={stage:?}"));}
+                }
+                ready=self.initial_ready_rx.wait_for(|v|*v)=>{
+                    if ready.is_err() || self.phase.get()==HostPhase::Failed || !ctx.is_running(){
+                        break Err(anyhow::anyhow!("LiveNode readiness channel closed phase={stage:?}"));
+                    }
+                    break Ok(());
+                }
+                ()=tokio::time::sleep_until(deadline.min(Instant::now()+budget))=>{
+                    break Err(anyhow::anyhow!("LiveNode timed out phase={stage:?}"));
+                }
             }
-            Ok(Ok(_)) => Ok(()),
         };
         if result.is_err() {
             ctx.execution.risk_gate.fail_live_session();
@@ -877,7 +908,18 @@ impl LiveNodeHost {
         mut self,
         unexpected_exit: Option<ExitSender>,
     ) -> (LiveNodeContext, HostedLiveNode) {
+        self.ctx
+            .timeouts
+            .startup_deadline
+            .get_or_insert_with(|| Instant::now() + Duration::from_secs(40));
         let ctx = self.ctx.clone();
+        let startup = ctx
+            .venue
+            .adapter
+            .as_ref()
+            .map(|a| a.startup_progress())
+            .unwrap_or_default();
+        let startup_rx = startup.subscribe();
         let stop_handle = ctx.node.node_handle.clone();
         let (shutdown, mut requested) = watch::channel(false);
         let (ready_tx, initial_ready_rx) = watch::channel(false);
@@ -894,7 +936,14 @@ impl LiveNodeHost {
             // The host owns global subscriptions through the final node event.
             let subscriptions = subscribe_order_audit_and_equity(&self.ctx);
             let (cancel, cancelled) = watch::channel(false);
-            let mut watcher = spawn_ready_watcher(self.ctx.clone(), cancelled.clone(), ready_tx);
+            let (running, started) = watch::channel(false);
+            let mut watcher = spawn_ready_watcher(
+                self.ctx.clone(),
+                cancelled.clone(),
+                ready_tx,
+                started,
+                startup.clone(),
+            );
             let monitor = self.ctx.clone().monitor_fault_orders();
             #[cfg(test)]
             let monitor = supervision_tests::monitor(monitor);
@@ -907,6 +956,27 @@ impl LiveNodeHost {
                     Box::pin(std::panic::AssertUnwindSafe(run).catch_unwind().map(|res| {
                         res.unwrap_or_else(|_| Err(anyhow::anyhow!("LiveNode panicked")))
                     }));
+                // The upstream handle has no watch channel. Observe the state
+                // immediately after the node's own poll, without a timer.
+                let handle = exit.stop.clone();
+                let claim_ctx = self.ctx.clone();
+                let manual_sid = StrategyId::from(MANUAL_DESK_STRATEGY_ID);
+                let mut claimed = HashSet::new();
+                let mut signalled = false;
+                let mut node = Box::pin(std::future::poll_fn(move |cx| {
+                    let result = node.as_mut().poll(cx);
+                    if !signalled {
+                        // Instruments arrive during connect. The upstream startup
+                        // reconciliation resolves external order claims *before*
+                        // Running; waiting until Ready would lose the desk PID.
+                        claim_new_instruments(&claim_ctx, manual_sid, &mut claimed);
+                        if handle.state() == NodeState::Running {
+                            signalled = true;
+                            running.send_replace(true);
+                        }
+                    }
+                    result
+                }));
                 let mut done = false;
                 // A completed task wins over concurrent shutdown. No child
                 // receives cancellation until the cause has been recorded.
@@ -922,6 +992,7 @@ impl LiveNodeHost {
                     res = requested.changed() => res.map_err(anyhow::Error::from),
                 };
                 if let Err(err) = &result {
+                    startup.fail(format!("{err:#}"));
                     exit.fail(&format!("{err:#}"));
                 }
                 let deadline = exit.gate.live_drain_deadline();
@@ -975,6 +1046,7 @@ impl LiveNodeHost {
                 gate,
                 shutdown,
                 initial_ready_rx,
+                startup_rx,
                 phase,
                 node_task: Some(node_task),
             },

@@ -380,6 +380,12 @@ impl WsDispatchState {
     }
 
     /// Marks a tracked order as awaiting its submission POST response.
+    pub(crate) fn needs_history(&self) -> bool {
+        !self.pending_submissions.is_empty()
+            || !self.order_contexts.is_empty()
+            || !self.pending_corrective.is_empty()
+    }
+
     pub fn mark_submission_pending(&self, client_order_id: ClientOrderId) {
         self.pending_submissions.insert(client_order_id);
     }

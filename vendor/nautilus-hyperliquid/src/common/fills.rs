@@ -86,7 +86,8 @@ struct Binding {
     id: TradeId,
     terms: Terms,
     cloid: Option<String>,
-    // Optional WS metadata only. Never changes dispatch or deduplication.
+    // Only the current raw WS row can establish opening authority.
+    opening_verified: bool,
     twap_id: Option<u64>,
 }
 
@@ -106,6 +107,7 @@ macro_rules! add_fill {
             report: FillReport,
             size_precision: u8,
             twap_id: Option<u64>,
+            opening_verified: bool,
         ) {
             if fill.sz <= Decimal::ZERO
                 || fill.px <= Decimal::ZERO
@@ -141,6 +143,7 @@ macro_rules! add_fill {
                 },
                 cloid: fill.cloid.as_deref().map(str::to_ascii_lowercase),
                 twap_id,
+                opening_verified,
             };
             self.rows.push((key, binding, report));
         }
@@ -152,13 +155,14 @@ impl FillBatch {
     add_fill!(ws_row, WsFillData);
 
     pub(crate) fn http(&mut self, fill: &HyperliquidFill, report: FillReport, size_precision: u8) {
-        self.http_row(fill, report, size_precision, None);
+        self.http_row(fill, report, size_precision, None, false);
     }
 
     pub(crate) fn ws_with_parent(
         &mut self,
         fill: &WsFillData,
         parent_twap_id: Option<u64>,
+        opening_verified: bool,
         report: FillReport,
         size_precision: u8,
     ) {
@@ -173,7 +177,13 @@ impl FillBatch {
             self.reject(fill.oid);
             return;
         }
-        self.ws_row(fill, report, size_precision, parent_twap_id.or(inner));
+        self.ws_row(
+            fill,
+            report,
+            size_precision,
+            parent_twap_id.or(inner),
+            parent_twap_id.is_some() && opening_verified,
+        );
     }
 
     pub(crate) fn reject(&mut self, oid: u64) {
@@ -414,6 +424,14 @@ impl FillIds {
     }
 
     pub(crate) fn resolve(&self, batch: FillBatch) -> (Vec<FillReport>, bool) {
+        let (rows, complete) = self.resolve_with_proof(batch);
+        (
+            rows.into_iter().map(|(report, _)| report).collect(),
+            complete,
+        )
+    }
+
+    pub(crate) fn resolve_with_proof(&self, batch: FillBatch) -> (Vec<(FillReport, bool)>, bool) {
         let FillBatch { rows, mut invalid } = batch;
         if rows.is_empty() {
             return (Vec::new(), invalid.is_empty());
@@ -448,7 +466,7 @@ impl FillIds {
                 });
             }
             report.trade_id = bound.id;
-            reports.push(report);
+            reports.push((report, candidate.opening_verified));
         }
         for (key, binding) in staged {
             if !invalid.contains(&key.oid) {
@@ -461,7 +479,7 @@ impl FillIds {
         }
         // Preserve row alignment for strict raw/parsed checks. Economic
         // consumers count the resolved ID once, after validating totals.
-        reports.retain(|report| !invalid.contains(&report.venue_order_id));
+        reports.retain(|(report, _)| !invalid.contains(&report.venue_order_id));
         if !invalid.is_empty() {
             log::warn!(
                 "Deferring conflicting or inexact fills for {} orders",

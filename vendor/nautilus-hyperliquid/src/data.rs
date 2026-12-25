@@ -582,12 +582,19 @@ impl HyperliquidDataClient {
         // a pass that fetched before the bootstrap must not apply over its universe
         let _update_guard = self.instrument_update_lock.lock().await;
 
-        let snapshot = self
+        let (snapshot, metas, dexes) = self
             .http_client
-            .request_instruments_with_statuses()
+            .bootstrap_metadata(&self.velo_gates.startup_progress)
             .await
             .context("failed to fetch instruments during bootstrap")?;
         let instruments = snapshot.instruments;
+        let progress = &self.velo_gates.startup_progress;
+        if matches!(
+            *progress.subscribe().borrow(),
+            crate::velo::StartupPhase::DataMetaFetching { .. }
+        ) {
+            *progress.instruments.lock() = Some(instruments.clone());
+        }
 
         cache_instruments(
             &instruments,
@@ -597,7 +604,14 @@ impl HyperliquidDataClient {
             &self.ws_client,
         );
         self.instrument_status.lock().store(snapshot.statuses);
-        rebuild_all_dex_asset_ctxs_mapping(&self.http_client, &self.ws_client).await;
+        let mapping = self
+            .http_client
+            .dex_mapping(&metas, Some(&dexes))
+            .into_iter()
+            .map(|(dex, ids)| (Ustr::from(dex.as_str()), ids))
+            .collect();
+        self.ws_client
+            .cache_all_dex_asset_ctxs_instrument_ids(mapping);
 
         log::debug!(
             "Bootstrapped {} instruments with {} coin mappings",
@@ -1023,12 +1037,16 @@ impl DataClient for HyperliquidDataClient {
                 ws_client.begin_shutdown();
             });
 
+        *self.velo_gates.subscriptions.write() = Some(self.ws_client.subscription_state());
         register_hyperliquid_custom_data();
 
         let instruments = self
             .bootstrap_instruments()
             .await
-            .inspect_err(|e| log::error!("Hyperliquid market data bootstrap failed: {e:#}"))
+            .inspect_err(|e| {
+                self.velo_gates.startup_progress.fail(format!("{e:#}"));
+                log::error!("Hyperliquid market data bootstrap failed: {e:#}");
+            })
             .context("failed to bootstrap instruments")?;
 
         for instrument in instruments {
@@ -1037,6 +1055,9 @@ impl DataClient for HyperliquidDataClient {
             }
         }
 
+        self.velo_gates
+            .startup_progress
+            .enter(crate::velo::StartupPhase::DataWsConnecting);
         let session_result = async {
             self.spawn_ws()
                 .await
@@ -1049,6 +1070,7 @@ impl DataClient for HyperliquidDataClient {
         .await;
 
         if let Err(e) = session_result {
+            self.velo_gates.startup_progress.fail(format!("{e:#}"));
             if let Err(teardown_error) = self.teardown_partial_connect().await {
                 return Err(e.context(format!(
                     "Hyperliquid data startup teardown failed: {teardown_error}"
@@ -1057,6 +1079,9 @@ impl DataClient for HyperliquidDataClient {
             return Err(e);
         }
 
+        self.velo_gates
+            .startup_progress
+            .enter(crate::velo::StartupPhase::DataConnected);
         self.is_connected.store(true, Ordering::Relaxed);
         setup_guard.disarm();
         log::info!("Connected: client_id={}", self.client_id);

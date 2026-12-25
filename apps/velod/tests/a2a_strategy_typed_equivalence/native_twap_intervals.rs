@@ -71,7 +71,8 @@ fn flat_after_two_cuts(start: &'static str, valid: bool) {
                 assert_eq!(result.is_ok(), valid, "{result:?}");
                 assert_eq!(gate.reconcile_blocking(), !valid);
                 if !valid {
-                    assert!(result.unwrap_err().contains("TWAP fill gap"));
+                    let error = result.unwrap_err();
+                    assert!(error.contains("TWAP fill gap"), "{error}");
                     assert_eq!(
                         open_limit(&ctx, "0.002").await.unwrap_err(),
                         "recovery_in_progress"
@@ -88,12 +89,23 @@ fn flat_after_two_cuts(start: &'static str, valid: bool) {
                 let result = ctx.reconcile_account_recovery().await;
                 assert_eq!(result.is_ok(), valid, "{result:?}");
                 if !valid {
-                    assert!(result.unwrap_err().contains("TWAP fill gap"));
+                    let error = result.unwrap_err();
+                    assert!(error.contains("TWAP fill gap"), "{error}");
                 }
             }
-            for _ in 0..2 {
-                check_force(&ctx, valid, direct).await;
+            check_force(&ctx, valid, direct).await;
+            if direct {
+                // The late child was seen for the first time by force. No
+                // local position exists to certify it in the emergency path.
+                assert!(gate.reconcile_blocking());
+                let recovery = ctx.reconcile_account_recovery().await;
+                if valid {
+                    recovery.unwrap();
+                } else {
+                    assert!(recovery.unwrap_err().contains("TWAP fill gap"));
+                }
             }
+            check_force(&ctx, valid, false).await;
             assert_eq!(gate.status().total_open_notional, Decimal::ZERO);
             assert!(state.native_twap.lock().unwrap().exits.is_empty());
         });
@@ -192,6 +204,7 @@ fn out_of_order_partial_details_keep_each_parent_quantity_at_its_own_cut() {
             .enumerate()
             {
                 state.native_twap.lock().unwrap().slices = rows;
+                refill_query_budget().await;
                 query_account_twaps(&ctx).await;
                 reconnect_account(&ctx);
                 let result = ctx.reconcile_account_recovery().await;

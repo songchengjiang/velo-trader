@@ -162,6 +162,13 @@ fn cancellation_or_concurrent_change_invalidates_the_sweep() {
                                 .mark_disconnected();
                         } else {
                             state.dex.builders.store(1, Ordering::Release);
+                            // A new venue fact invalidates the sweep. Concurrent
+                            // reads of the same empty history do not.
+                            {
+                                let mut plans = state.native_twap.lock().unwrap();
+                                plans.start = Some(1_699_999_999_000);
+                                plans.rows = Some(vec![(77, "terminated")]);
+                            }
                             query_account_twaps(&ctx).await;
                         }
                         resume.send(()).unwrap();

@@ -417,7 +417,12 @@ async fn execute_one_command(
             }
             let incomplete_error = match &result.exchange {
                 Some(ExchangeResult::Nuke(r))
-                    if r.state != NukeTaskState::CompletedLatched || r.verified_at_ms.is_none() =>
+                    if r.state != NukeTaskState::CompletedLatched
+                        || r.verified_at_ms.is_none()
+                        || (r.force_close_all
+                            && (r.position_verification
+                                != velo_command::protocol::NukePositionVerification::VerifiedFlat
+                                || !r.residual_positions.is_empty())) =>
                 {
                     Some("Nuke did not complete verification")
                 }

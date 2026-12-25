@@ -142,6 +142,16 @@ export function verifyStreamEvidence(evidence) {
   }
 }
 
+// Cancellation alone makes no flatness claim. Legacy force replies lack proof.
+export function verifyNukeResult(report) {
+  if (!report.force_close_all) return;
+  if (report.position_verification === "verified_with_residuals") {
+    throw new Error("交易所仍有持仓");
+  }
+  assert.equal(report.position_verification, "verified_flat", "残仓尚未核实，交易所可能仍有持仓");
+  assert.deepEqual(report.residual_positions, [], "强平回执与残仓明细矛盾");
+}
+
 export class Session {
   constructor(bin, cwd, env, network, instrument = market) {
     this.bin = bin;
@@ -290,6 +300,7 @@ export class Session {
       throw error;
     }
     assert.equal(reply.simulated, false, `CLI reply must come from ${this.network.name} execution`);
+    if (reply.result?.exchange?.kind === "nuke") verifyNukeResult(reply.result.exchange.data);
     return { result: reply.result, exitCode, stdout: output.stdout };
   }
 

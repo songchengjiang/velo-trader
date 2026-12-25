@@ -18,6 +18,7 @@ import {
   resolveCancelTargets,
   resolveVenueInfoUrl,
   verifyStreamEvidence,
+  verifyNukeResult,
 } from "./acceptance-hyperliquid-testnet.mjs";
 
 const TEST_USER = "0x0000000000000000000000000000000000000001";
@@ -702,4 +703,14 @@ test("reduce-only NETTING rejections fail live and saved evidence checks", () =>
   for (const nettingOpenErrors of [1, -1, "0", null, false]) {
     assert.throws(() => verifyStreamEvidence({ wsDecodeErrors: 0, nettingOpenErrors }), /Cannot open NETTING position/);
   }
+});
+
+test("force requires positive flat verification even with an empty residual list", () => {
+  const report = { force_close_all: true, residual_positions: [] };
+  for (const position_verification of [undefined, "not_applicable", "unverified"]) {
+    assert.throws(() => verifyNukeResult({ ...report, position_verification }), /残仓尚未核实/);
+  }
+  assert.throws(() => verifyNukeResult({ ...report, position_verification: "verified_with_residuals" }), /仍有持仓/);
+  verifyNukeResult({ ...report, position_verification: "verified_flat" });
+  verifyNukeResult({ ...report, force_close_all: false, position_verification: "not_applicable" });
 });

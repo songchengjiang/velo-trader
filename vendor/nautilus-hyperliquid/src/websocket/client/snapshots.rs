@@ -76,6 +76,10 @@ struct SnapshotProgress {
     rest_backfill: usize,
     ws_start: Option<Instant>,
     ws_ms: u128,
+    pre_ws_rest_ms: Option<u128>,
+    rate_limit_wait: Duration,
+    waiting: usize,
+    wait_start: Option<Instant>,
     ws_timeout: Option<&'static str>,
 }
 
@@ -85,14 +89,18 @@ impl std::fmt::Display for SnapshotProgress {
             .ws_start
             .map_or(self.ws_ms, |t| t.elapsed().as_millis());
         let rest_ms = self.started.elapsed().as_millis().saturating_sub(ws_ms);
+        let pre = self.pre_ws_rest_ms.unwrap_or(rest_ms);
+        let post = rest_ms.saturating_sub(pre);
         write!(
             f,
-            "phase={} dex_count={} ws_received={} rest_backfill={} ws_ms={ws_ms} rest_ms={rest_ms} ws_timeout={}",
+            "phase={} dex_count={} ws_received={} rest_backfill={} ws_ms={ws_ms} rest_ms={rest_ms} ws_timeout={} pre_ws_rest_ms={pre} post_ws_rest_ms={post} rate_limit_wait_ms={}",
             self.phase,
             self.dex_count,
             self.ws_received,
             self.rest_backfill,
-            self.ws_timeout.unwrap_or("none")
+            self.ws_timeout.unwrap_or("none"),
+            (self.rate_limit_wait + self.wait_start.map_or(Duration::ZERO, |t| t.elapsed()))
+                .as_millis()
         )
     }
 }
@@ -101,7 +109,32 @@ fn progress(update: impl FnOnce(&mut SnapshotProgress)) {
     let _ = PROGRESS.try_with(|p| update(&mut p.borrow_mut()));
 }
 
+// Concurrent REST requests can queue together. Count their union once,
+// including a partially elapsed wait when the snapshot watchdog fires.
+struct RateWait;
+
+impl Drop for RateWait {
+    fn drop(&mut self) {
+        progress(|p| {
+            p.waiting = p.waiting.saturating_sub(1);
+            if p.waiting == 0
+                && let Some(start) = p.wait_start.take()
+            {
+                p.rate_limit_wait += start.elapsed();
+            }
+        });
+    }
+}
+
 impl HyperliquidWebSocketClient {
+    pub(crate) fn rate_wait() -> impl Drop {
+        progress(|p| {
+            p.waiting += 1;
+            p.wait_start.get_or_insert_with(Instant::now);
+        });
+        RateWait
+    }
+
     /// Record one account read, preserving the last WS phase if REST fills gaps.
     pub fn observe_snapshot<T>(read: impl Future<Output = T>) -> impl Future<Output = T> {
         // The account reader can be nested inside startup, recovery and
@@ -119,11 +152,15 @@ impl HyperliquidWebSocketClient {
                 rest_backfill: 0,
                 ws_start: None,
                 ws_ms: 0,
+                pre_ws_rest_ms: None,
+                rate_limit_wait: Duration::ZERO,
+                waiting: 0,
+                wait_start: None,
                 ws_timeout: None,
             };
             PROGRESS
                 .scope(RefCell::new(p), async {
-                    let result = read.await;
+                    let result = crate::http::rate_limits::critical(read).await;
                     PROGRESS.with(|p| log::info!("account snapshot {}", p.borrow()));
                     result
                 })
@@ -159,6 +196,19 @@ impl HyperliquidWebSocketClient {
     pub(crate) fn snapshot_account_phase() {
         progress(|p| p.phase = "rest_account");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn snapshot_counts_overlapping_rate_wait_once_even_on_timeout() {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let result = HyperliquidWebSocketClient::snapshot_until(deadline, async {
+        let _first = HyperliquidWebSocketClient::rate_wait();
+        let _other = HyperliquidWebSocketClient::rate_wait();
+        std::future::pending::<Result<(), String>>().await
+    })
+    .await;
+    let detail = result.unwrap_err();
+    assert!(detail.contains("rate_limit_wait_ms=1000"), "{detail}");
 }
 
 pub(super) struct AccountReader {
@@ -239,6 +289,7 @@ impl HyperliquidWebSocketClient {
         Self::observe_snapshot(async {
             progress(|p| {
                 p.dex_count = order_dexes.len() + 1;
+                p.pre_ws_rest_ms = Some(p.started.elapsed().as_millis());
                 p.ws_start = Some(Instant::now());
                 p.phase = "ws_reader";
             });
@@ -314,7 +365,10 @@ impl AccountReader {
         // Debit the same shared message key exactly once, before the socket
         // write, so a timeout can distinguish throttling from transport delay.
         progress(|p| p.phase = "ws_rate_limit");
-        limits.acquire_message().await;
+        {
+            let _wait = HyperliquidWebSocketClient::rate_wait();
+            limits.acquire_message().await;
+        }
         progress(|p| p.phase = "ws_send");
         client.send_text(payload.to_string(), None).await.is_ok()
     }

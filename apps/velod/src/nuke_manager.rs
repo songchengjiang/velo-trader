@@ -25,12 +25,13 @@ use nautilus_model::{
     orders::Order,
 };
 use rust_decimal::Decimal;
-use tokio::time::{Instant, sleep, timeout_at};
+use tokio::time::{Instant, timeout_at};
 use velo_command::{
     command::Command,
     protocol::{
-        CommandError, NukeCloseAttempt, NukeOrderSummary, NukeParticipantSummary, NukeReport,
-        NukeResidualPosition, NukeScope, NukeStatusSummary, NukeTaskState,
+        CommandError, NukeCloseAttempt, NukeOrderSummary, NukeParticipantSummary,
+        NukePositionVerification, NukeReport, NukeResidualPosition, NukeScope, NukeStatusSummary,
+        NukeTaskState,
     },
 };
 use velo_engine_core::{
@@ -73,13 +74,96 @@ impl AccountGeneration {
         }
     }
 
-    pub(crate) fn current(self, ctx: &LiveNodeContext) -> bool {
-        self == Self::capture(ctx) && ctx.require_current_account().is_ok()
+    pub(crate) fn current(self, ctx: &LiveNodeContext) -> Result<(), StaleAccountReason> {
+        let now = Self::capture(ctx);
+        if self.connection != now.connection {
+            return Err(StaleAccountReason::ConnectionGenerationChanged {
+                before: self.connection,
+                after: now.connection,
+            });
+        }
+        if self.recovery != now.recovery {
+            return Err(StaleAccountReason::RecoveryGenerationChanged {
+                before: self.recovery,
+                after: now.recovery,
+            });
+        }
+        if ctx.venue.live_execution_enabled {
+            if let Some(gate) = &ctx.venue.connection_gate
+                && !gate.state().ready
+            {
+                return Err(StaleAccountReason::ExecutionDisconnected {
+                    generation: gate.state().generation,
+                });
+            }
+            if let Some(gate) = &ctx.venue.recovery_gate
+                && !gate.state().ready
+            {
+                return Err(StaleAccountReason::RecoveryNotReady {
+                    generation: gate.state().generation,
+                });
+            }
+        }
+        ctx.require_current_account()
+            .map_err(|_| StaleAccountReason::ReconciliationPending {
+                generation: now.connection,
+                snapshot_current: ctx.venue.account_snapshot_current(),
+                last_reconcile_error: ctx.execution.last_reconcile_error.borrow().clone(),
+            })
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum StaleAccountReason {
+    ConnectionGenerationChanged {
+        before: Option<u64>,
+        after: Option<u64>,
+    },
+    RecoveryGenerationChanged {
+        before: Option<u64>,
+        after: Option<u64>,
+    },
+    ExecutionDisconnected {
+        generation: u64,
+    },
+    RecoveryNotReady {
+        generation: u64,
+    },
+    ReconciliationPending {
+        generation: Option<u64>,
+        snapshot_current: bool,
+        last_reconcile_error: Option<String>,
+    },
+}
+impl std::fmt::Display for StaleAccountReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "account_generation: ")?;
+        match self {
+            Self::ConnectionGenerationChanged { before, after } => {
+                write!(f, "connection_generation changed {before:?} -> {after:?}")
+            }
+            Self::RecoveryGenerationChanged { before, after } => {
+                write!(f, "recovery_generation changed {before:?} -> {after:?}")
+            }
+            Self::ExecutionDisconnected { generation } => {
+                write!(f, "execution disconnected generation={generation}")
+            }
+            Self::RecoveryNotReady { generation } => {
+                write!(f, "recovery not ready generation={generation}")
+            }
+            Self::ReconciliationPending {
+                generation,
+                snapshot_current,
+                last_reconcile_error,
+            } => write!(
+                f,
+                "reconciliation pending generation={generation:?} snapshot_current={snapshot_current} last_reconcile_error={last_reconcile_error:?}"
+            ),
+        }
     }
 }
 
 const UNCONFIRMED_TWAP: &str = "TWAP submission in flight or outcome unknown";
-const STALE_ACCOUNT: &str = "account_generation changed or awaiting reconciliation";
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct EmergencyFreezeSummary {
@@ -114,7 +198,10 @@ pub(crate) struct NukeManagerState {
     latest_report: RefCell<Option<NukeReport>>,
     report_generation: Cell<AccountGeneration>,
     deferred_removals: RefCell<Option<HashSet<StrategyId>>>,
-    in_progress: Cell<bool>,
+    in_progress_tx: tokio::sync::watch::Sender<bool>,
+    pub(crate) nuke_epoch: Cell<u64>,
+    pub(crate) order_changed: tokio::sync::Notify,
+    pub(crate) fill_changed: tokio::sync::Notify,
 }
 impl NukeManagerState {
     pub(crate) fn new() -> Self {
@@ -132,7 +219,14 @@ impl NukeManagerState {
         }
     }
     pub(crate) fn is_in_progress(&self) -> bool {
-        self.in_progress.get()
+        *self.in_progress_tx.borrow()
+    }
+    fn transition(&self, active: bool) {
+        self.nuke_epoch.set(self.nuke_epoch.get().wrapping_add(1));
+        self.in_progress_tx.send_replace(active);
+    }
+    pub(crate) fn subscribe(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.in_progress_tx.subscribe()
     }
     pub(crate) fn blocks_opening(&self) -> bool {
         self.is_in_progress()
@@ -254,8 +348,8 @@ impl NukeManagerState {
             return;
         }
         report.updated_at_ms = now_ms();
-        if !self.report_generation.get().current(ctx) {
-            report.failure_reasons.push(STALE_ACCOUNT.into());
+        if let Err(reason) = self.report_generation.get().current(ctx) {
+            report.failure_reasons.push(reason.to_string());
             report.state = NukeTaskState::HaltedForManualReview;
             return;
         }
@@ -332,8 +426,8 @@ pub async fn execute_kill_switch(
         fn drop(&mut self) {
             let state = &self.0.execution.nuke_state;
             state.finish_removals(self.0, &mut Vec::new());
-            state.in_progress.set(false);
-            self.0.guard_unclaimed_twaps();
+            self.0.finish_nuke_twaps();
+            state.transition(false);
         }
     }
     // Invalidate queued resumes under the gate lock before publishing the
@@ -341,7 +435,7 @@ pub async fn execute_kill_switch(
     ctx.execution
         .risk_gate
         .latch_emergency(&ctx.node.risk_engine);
-    ctx.execution.nuke_state.in_progress.set(true);
+    ctx.execution.nuke_state.transition(true);
     if force_close {
         ctx.execution
             .nuke_state
@@ -350,7 +444,7 @@ pub async fn execute_kill_switch(
     }
     let _reset = Reset(ctx);
     // Keep the joined venue and TWAP futures off the daemon command stack.
-    Box::pin(run_kill_switch_inner(ctx, scope, force_close)).await
+    velo_venues::hyperliquid::critical(run_kill_switch_inner(ctx, scope, force_close)).await
 }
 
 // An image belongs to exactly one global sweep. Capture before any await,
@@ -373,7 +467,7 @@ impl SweepStamp {
     }
 
     fn current(self, ctx: &LiveNodeContext) -> bool {
-        self.generation.current(ctx) && Some(self) == Self::capture(ctx)
+        self.generation.current(ctx).is_ok() && Some(self) == Self::capture(ctx)
     }
 }
 
@@ -748,11 +842,16 @@ async fn cancel_twaps(
                 }
                 break Ok(());
             };
-            let pause = Duration::from_millis(200);
-            if Instant::now() + pause >= deadline {
+            let Some(handle) = adapter.execution_handle() else {
+                break Err(format!("unconfirmed cancellation of TWAP {id}"));
+            };
+            // The watchdog covers a missing private event. A receipt alone
+            // never establishes a terminal plan.
+            let until = (Instant::now() + Duration::from_secs(1)).min(deadline);
+            let _ = timeout_at(until, handle.gates.twap_cancel_activity.notified()).await;
+            if Instant::now() >= deadline {
                 break Err(format!("unconfirmed cancellation of TWAP {id}"));
             }
-            sleep(pause).await;
         };
         // Even a rejected history or slice read can prove a contradiction,
         // including for an item that a previous poll appeared to confirm.
@@ -808,8 +907,8 @@ async fn run_kill_switch_inner(
     let started_ms = now_ms();
     let mut failure_reasons = Vec::new();
     let generation = AccountGeneration::capture(ctx);
-    if !generation.current(ctx) {
-        failure_reasons.push(STALE_ACCOUNT.into());
+    if let Err(reason) = generation.current(ctx) {
+        failure_reasons.push(reason.to_string());
     }
 
     let mut sweep = CancelSweep::default();
@@ -892,11 +991,7 @@ async fn run_kill_switch_inner(
     }
 
     let (mut close_attempts, mut residual_positions) = (Vec::new(), Vec::new());
-    let deadline = if force_close {
-        cancel_deadline
-    } else {
-        Instant::now() + Duration::from_millis(100)
-    };
+    let deadline = cancel_deadline;
     // A Submitted order is not in orders_open yet. Re-scan after every yield;
     // a replacement with a new venue ID must receive a new cancel too.
     let unresolved = loop {
@@ -904,8 +999,12 @@ async fn run_kill_switch_inner(
         if !pending || Instant::now() >= deadline {
             break pending;
         }
-        sleep(Duration::from_millis(10).min(deadline.saturating_duration_since(Instant::now())))
-            .await;
+        if timeout_at(deadline, ctx.execution.nuke_state.order_changed.notified())
+            .await
+            .is_err()
+        {
+            break sweep.dispatch(ctx, scope);
+        }
     };
     if twap_pending || ctx.twap_in_flight() {
         failure_reasons.push(UNCONFIRMED_TWAP.into());
@@ -943,8 +1042,9 @@ async fn run_kill_switch_inner(
     }
     let mut submitted_closes = Vec::new();
     let mut verified_empty = None;
+    let mut verified_positions = false;
     if force_close && failure_reasons.is_empty() {
-        let targets = collect_close_targets(
+        let (targets, verified) = collect_close_targets(
             ctx,
             scope,
             generation,
@@ -954,6 +1054,7 @@ async fn run_kill_switch_inner(
             &mut residual_positions,
         )
         .await;
+        verified_positions = verified;
         // Ownership is market-local. A rejected market is recorded with
         // its residual, but cannot veto an independently proven market.
         // Account-wide verification errors return no targets at all.
@@ -967,10 +1068,12 @@ async fn run_kill_switch_inner(
         // Any subsequent verification must fetch a new image.
         sweep.image = None;
         for (idx, target) in targets.into_iter().enumerate() {
-            if failure_reasons.len() != market_failures || !generation.current(ctx) {
-                if failure_reasons.len() == market_failures {
-                    failure_reasons.push(STALE_ACCOUNT.into());
-                }
+            if failure_reasons.len() == market_failures
+                && let Err(reason) = generation.current(ctx)
+            {
+                failure_reasons.push(reason.to_string());
+            }
+            if failure_reasons.len() != market_failures {
                 residual_positions.push(target.residual());
                 continue;
             }
@@ -1038,7 +1141,12 @@ async fn run_kill_switch_inner(
                         .is_none_or(|o| !o.is_closed())
                 })
             {
-                sleep(Duration::from_millis(25)).await;
+                if timeout_at(deadline, ctx.execution.nuke_state.order_changed.notified())
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
             }
             let cache = ctx.node.cache.borrow();
             for sent in &submitted_closes {
@@ -1090,7 +1198,7 @@ async fn run_kill_switch_inner(
             || (failure_reasons.is_empty()
                 && !verified_empty.is_some_and(|stamp| stamp.current(ctx))))
     {
-        for target in collect_close_targets(
+        let (remaining, verified) = collect_close_targets(
             ctx,
             scope,
             generation,
@@ -1099,8 +1207,9 @@ async fn run_kill_switch_inner(
             &mut failure_reasons,
             &mut residual_positions,
         )
-        .await
-        {
+        .await;
+        verified_positions = verified;
+        for target in remaining {
             failure_reasons.push(format!("residual position on {}", target.inst.id()));
             residual_positions.push(target.residual());
         }
@@ -1109,8 +1218,11 @@ async fn run_kill_switch_inner(
     ctx.execution
         .nuke_state
         .finish_removals(ctx, &mut failure_reasons);
-    if !generation.current(ctx) && !failure_reasons.iter().any(|e| e == STALE_ACCOUNT) {
-        failure_reasons.push(STALE_ACCOUNT.into());
+    if let Err(reason) = generation.current(ctx) {
+        verified_positions = false;
+        if !failure_reasons.contains(&reason.to_string()) {
+            failure_reasons.push(reason.to_string());
+        }
     }
     if ctx.twap_in_flight() && !failure_reasons.iter().any(|r| r == UNCONFIRMED_TWAP) {
         failure_reasons.push(UNCONFIRMED_TWAP.into());
@@ -1173,6 +1285,17 @@ async fn run_kill_switch_inner(
 
     let finished_ms = now_ms();
     let report = NukeReport {
+        position_verification: if !force_close {
+            NukePositionVerification::NotApplicable
+        } else if !verified_positions || pending {
+            NukePositionVerification::Unverified
+        } else if !residual_positions.is_empty() {
+            NukePositionVerification::VerifiedWithResiduals
+        } else if failure_reasons.is_empty() {
+            NukePositionVerification::VerifiedFlat
+        } else {
+            NukePositionVerification::Unverified
+        },
         task_id: format!("nuke-{started_ms}"),
         account_id: ctx.account_id.to_string(),
         state: if pending && failure_reasons.is_empty() {
@@ -1250,9 +1373,7 @@ async fn read_close_snapshot_including(
     require_cancelled: bool,
     builders: &[String],
 ) -> Result<Option<CloseSnapshot>, String> {
-    if !generation.current(ctx) {
-        return Err(STALE_ACCOUNT.into());
-    }
+    generation.current(ctx).map_err(|e| e.to_string())?;
     if !ctx.venue.live_execution_enabled || ctx.venue.adapter.is_none() {
         return Ok(None); // Paper or offline test node.
     }
@@ -1270,8 +1391,9 @@ async fn read_close_snapshot_including(
     .await
     .map_err(|detail| format!("venue_positions_timeout: {detail}"))?
     .map_err(|e| format!("venue_positions_incomplete: {e}"))?;
-    if !generation.current(ctx) || revision != handle.gates.private_revision() {
-        return Err("account_generation or private stream changed during verification".into());
+    generation.current(ctx).map_err(|e| e.to_string())?;
+    if revision != handle.gates.private_revision() {
+        return Err("account_generation: private stream changed during verification".into());
     }
     validate_close_snapshot(ctx, scope, &snapshot, require_cancelled).map(Some)
 }
@@ -1377,7 +1499,7 @@ async fn collect_close_targets(
     mut check: CloseCheck<'_>,
     failures: &mut Vec<String>,
     residuals: &mut Vec<NukeResidualPosition>,
-) -> Vec<CloseTarget> {
+) -> (Vec<CloseTarget>, bool) {
     // An aborted cancellation must stay unverified. Still read the account
     // independently after the write, but never retry a failed TWAP window
     // as part of the same sweep. Submitted closes always need new progress.
@@ -1400,11 +1522,11 @@ async fn collect_close_targets(
             }
             Ok(Err(e)) => {
                 failures.push(format!("TWAP progress unavailable: {e}"));
-                return Vec::new();
+                return (Vec::new(), false);
             }
             Err(_) => {
                 failures.push("TWAP progress timed out".into());
-                return Vec::new();
+                return (Vec::new(), false);
             }
         }
     }
@@ -1423,7 +1545,7 @@ async fn collect_close_targets(
         Ok(snapshot) => snapshot,
         Err(reason) => {
             failures.push(reason);
-            return Vec::new();
+            return (Vec::new(), false);
         }
     };
     let net = venue.as_ref().map(|v| &v.net);
@@ -1436,13 +1558,14 @@ async fn collect_close_targets(
         };
         if let Err(reason) = verified {
             failures.push(reason);
-            return Vec::new();
+            return (Vec::new(), false);
         }
     }
     if net.is_none() && !ctx.uncovered_twaps(scope).is_empty() {
         failures.push("No venue image to verify TWAP execution".into());
-        return Vec::new();
+        return (Vec::new(), false);
     }
+    residuals.clear();
     let mut targets = Vec::new();
     for (id, group) in ctx.close_targets(scope, net, true) {
         match group {
@@ -1491,7 +1614,7 @@ async fn collect_close_targets(
             }
         }
     }
-    targets
+    (targets, !aborted_before_close)
 }
 
 fn submit_reduce_only_close(

@@ -80,6 +80,7 @@ fn repeated_submissions_cannot_erase_a_missing_sale_before_a_flat_read() {
                     );
                 }
             }
+            refill_query_budget().await;
             bridge(&state, time, child(41, 921, true, time + 1, "0"), "0.002");
             query_account_twaps(&ctx).await;
             settle_twice(&ctx, true).await;

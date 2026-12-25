@@ -42,7 +42,7 @@ use crate::{
     reporting::{Report, Reporter, report},
 };
 
-const NODE_STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
+const NODE_STARTUP_TIMEOUT: Duration = Duration::from_secs(40);
 
 #[derive(Parser)]
 #[command(version, about = "Run the local Velo trading service")]

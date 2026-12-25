@@ -44,6 +44,12 @@ fn every_child_needs_its_own_venue_start_even_when_the_net_is_flat() {
                     }
                 } else {
                     assert_eq!(report.state, NukeTaskState::CompletedLatched);
+                    if attempt == 0 {
+                        // A flat endpoint has no direct position fills to
+                        // retire the local parent under the emergency latch.
+                        assert!(ctx.risk_gate().reconcile_blocking());
+                        ctx.reconcile_account_recovery().await.unwrap();
+                    }
                 }
             }
             assert!(state.native_twap.lock().unwrap().exits.is_empty());

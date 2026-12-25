@@ -26,7 +26,7 @@ use velo_command::{
 
 use crate::output;
 
-pub const DAEMON_READY_TIMEOUT: Duration = Duration::from_secs(25);
+pub const DAEMON_READY_TIMEOUT: Duration = Duration::from_secs(45);
 pub const DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(35);
 const INITIAL_BACKOFF: Duration = Duration::from_millis(25);
 const MAX_BACKOFF: Duration = Duration::from_millis(100);

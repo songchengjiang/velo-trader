@@ -85,7 +85,9 @@ fn exercise(case: Case) {
     run_isolated_local_test(move || async move {
         let (host, dir, http, ws, state) =
             mock_host(None, false, None, None, true, BookFeedMode::Compact).await;
-        host.run_hosted(move |ctx| run_case(ctx, case, dir, state))
+        // Host shutdown must finish persisting risk before TempDir drops.
+        let strategy_dir = dir.path().to_owned();
+        host.run_hosted(move |ctx| run_case(ctx, case, strategy_dir, state))
             .await
             .unwrap();
         http.abort();
@@ -96,7 +98,7 @@ fn exercise(case: Case) {
 async fn run_case(
     ctx: LiveNodeContext,
     case: Case,
-    dir: TempDir,
+    dir: std::path::PathBuf,
     state: Arc<MockLiveState>,
 ) -> anyhow::Result<()> {
     ctx.wait_until_running(Duration::from_secs(5)).await?;
@@ -196,7 +198,7 @@ async fn run_case(
             }
         }
         Case::Strategy => {
-            let trade = ts_market(dir.path(), id, &mailbox).await;
+            let trade = ts_market(&dir, id, &mailbox).await;
             ctx.dispatch_strategy_trade_fire_and_forget(sid, &trade, &inst)
                 .unwrap();
         }

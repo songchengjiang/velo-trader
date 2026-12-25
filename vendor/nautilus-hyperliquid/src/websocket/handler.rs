@@ -338,6 +338,7 @@ pub(super) struct FeedHandler {
     out_tx: tokio::sync::mpsc::UnboundedSender<NautilusWsMessage>,
     account_id: Option<AccountId>,
     subscriptions: SubscriptionState,
+    pub(super) subscription_change: Arc<tokio::sync::Notify>,
     all_mids_data_types: AllMidsDataTypeCache,
     post_router: Arc<PostRouter>,
     rate_limits: Arc<WebSocketRateLimits>,
@@ -401,6 +402,7 @@ impl FeedHandler {
             out_tx,
             account_id,
             subscriptions,
+            subscription_change: Arc::default(),
             all_mids_data_types: AllMidsDataTypeCache::default(),
             post_router,
             rate_limits,
@@ -705,7 +707,7 @@ impl FeedHandler {
                                         self.confirm_compact_request(&data.subscription, &data.method);
                                         let key = subscription_response_key(&data.subscription, &self.subscriptions);
                                         match data.method.as_str() {
-                                            "subscribe" => self.subscriptions.confirm_subscribe(&key),
+                                            "subscribe" => { self.subscriptions.confirm_subscribe(&key); self.subscription_change.notify_waiters(); },
                                             "unsubscribe" => {
                                                 let was_pending = self
                                                     .subscriptions
@@ -713,6 +715,7 @@ impl FeedHandler {
                                                     .iter()
                                                     .any(|topic| topic == &key);
                                                 self.subscriptions.confirm_unsubscribe(&key);
+                self.subscription_change.notify_waiters();
 
                                                 if was_pending {
                                                     self.rate_limits.release_subscription(
@@ -1019,6 +1022,7 @@ impl FeedHandler {
                 log::error!("Cannot subscribe to {key}: {e}");
                 self.subscriptions.mark_unsubscribe(&key);
                 self.subscriptions.confirm_unsubscribe(&key);
+                self.subscription_change.notify_waiters();
                 continue;
             }
 
@@ -1100,6 +1104,7 @@ impl FeedHandler {
             {
                 self.subscriptions.mark_unsubscribe(&key);
                 self.subscriptions.confirm_unsubscribe(&key);
+                self.subscription_change.notify_waiters();
                 return Err(HyperliquidWsError::ClientError(e));
             }
         }
@@ -1434,9 +1439,6 @@ impl FeedHandler {
         user_fills: &mut UserFills,
     ) -> Option<NautilusWsMessage> {
         let mut batch = crate::common::fills::FillBatch::default();
-        // resolve can canonicalize trade IDs and drops invalid OIDs wholesale.
-        // Keep the wire proof in row order per OID, independent of trade aliases.
-        let mut openings = AHashMap::<_, std::collections::VecDeque<bool>>::new();
         for (fill, parent) in fills {
             let Some(instrument) = instruments.get(&fill.coin) else {
                 batch.reject(fill.oid);
@@ -1449,13 +1451,13 @@ impl FeedHandler {
                         let key = Ustr::from(&cloid.to_ascii_lowercase());
                         report.client_order_id = cloid_cache.lock().get(&key).copied();
                     }
-                    if parent.is_some_and(|id| id > 0) {
-                        openings
-                            .entry(report.venue_order_id)
-                            .or_default()
-                            .push_back(is_verified_opening_twap_slice(fill));
-                    }
-                    batch.ws_with_parent(fill, parent, report, instrument.size_precision());
+                    batch.ws_with_parent(
+                        fill,
+                        parent,
+                        is_verified_opening_twap_slice(fill),
+                        report,
+                        instrument.size_precision(),
+                    );
                 }
                 Err(_) => {
                     batch.reject(fill.oid);
@@ -1464,22 +1466,10 @@ impl FeedHandler {
             }
         }
 
-        let (reports, _) = user_fills.ids.resolve(batch);
-        if openings.is_empty() {
-            let reports: Vec<_> = reports
-                .into_iter()
-                .filter(|r| user_fills.seen.insert(r.trade_id))
-                .map(ExecutionReport::Fill)
-                .collect();
-            return (!reports.is_empty()).then_some(NautilusWsMessage::ExecutionReports(reports));
-        }
+        let (reports, _) = user_fills.ids.resolve_with_proof(batch);
         let mut groups = AHashMap::<_, usize>::new();
         let mut ordered: Vec<(bool, Vec<FillReport>)> = Vec::new();
-        for report in reports {
-            let opening = openings
-                .get_mut(&report.venue_order_id)
-                .and_then(|rows| rows.pop_front())
-                .unwrap_or(false);
+        for (report, opening) in reports {
             if !user_fills.seen.insert(report.trade_id) {
                 continue;
             }

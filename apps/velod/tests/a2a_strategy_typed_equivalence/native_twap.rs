@@ -11,6 +11,14 @@ use velod::live_host::LiveNodeContext;
 
 #[derive(Default)]
 pub(super) struct MockPlans {
+    pub startup_stall: Option<&'static str>,
+    pub startup_entered: Arc<tokio::sync::Notify>,
+    pub metas: usize,
+    pub history_reads: usize,
+    pub slice_reads: usize,
+    pub history_barrier: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    pub mark_jump: Option<usize>,
+    pub transfer: bool,
     pub history_field: Option<(&'static str, Value)>,
     history_updates: std::collections::HashMap<u64, (&'static str, u64)>,
     pub history_row: Option<(usize, u64, &'static str)>,
@@ -24,6 +32,11 @@ pub(super) struct MockPlans {
     pub executed_by_id: std::collections::HashMap<u64, &'static str>,
     pub exits: Vec<Decimal>,
     pub fill_next_limit: bool,
+    // Arm the next slice barrier only once the exchange has seen a cancel.
+    pub post_cancel_pause: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
     pub slice_pause: Option<(
         tokio::sync::oneshot::Sender<()>,
         tokio::sync::oneshot::Receiver<()>,

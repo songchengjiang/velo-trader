@@ -201,7 +201,7 @@ impl LedgerFingerprint {
 #[derive(Clone, Debug)]
 pub struct AccountSnapshot {
     pub(crate) ledger_basis: LedgerFingerprint,
-    pub(crate) clearinghouse_ns: u64,
+    pub clearinghouse_ns: u64,
     pub mass: ExecutionMassStatus,
     pub account: AccountState,
     pub equity: Decimal,
@@ -921,9 +921,72 @@ mod valuation_tests {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum StartupPhase {
+    #[default]
+    Booting,
+    DataMetaFetching {
+        step: &'static str,
+    },
+    DataWsConnecting,
+    DataConnected,
+    ExecConnecting,
+    ExecConnected,
+    StartupReconciling,
+    HostReconciling,
+    Ready,
+    Failed {
+        phase: String,
+        error: String,
+    },
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct StartupProgress {
+    phase: tokio::sync::watch::Sender<StartupPhase>,
+    since: Arc<parking_lot::Mutex<Option<std::time::Instant>>>,
+    // One handoff within the paired data/execution clients. Asset indices
+    // travel in InstrumentAny.info; merge_instruments restores those too.
+    pub(crate) instruments: Arc<parking_lot::Mutex<Option<Vec<InstrumentAny>>>>,
+}
+
+impl StartupProgress {
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<StartupPhase> {
+        self.phase.subscribe()
+    }
+    pub fn enter(&self, next: StartupPhase) {
+        self.phase.send_if_modified(|current| {
+            if matches!(current, StartupPhase::Failed { .. } | StartupPhase::Ready)
+                || *current == next
+            {
+                return false;
+            }
+            let now = std::time::Instant::now();
+            let elapsed_ms = self
+                .since
+                .lock()
+                .replace(now)
+                .map_or(0, |t| now.duration_since(t).as_millis());
+            log::info!(
+                "startup previous={current:?} phase={next:?} elapsed_ms={elapsed_ms} attempt=1"
+            );
+            *current = next;
+            true
+        });
+    }
+    pub fn fail(&self, error: impl std::fmt::Display) {
+        let phase = format!("{:?}", *self.phase.borrow());
+        self.enter(StartupPhase::Failed {
+            phase,
+            error: error.to_string(),
+        });
+    }
+}
+
 /// Shared safety gates governing order submission and cancellations on one execution client.
 #[derive(Clone, Debug)]
 pub struct HyperliquidExecutionGates {
+    pub startup_progress: StartupProgress,
     /// Open only while the execution WebSocket transport is active.
     pub connection: OrderGate,
     /// Open only after startup/reconnect reconciliation has completed.
@@ -935,6 +998,8 @@ pub struct HyperliquidExecutionGates {
     pub account_activity: Arc<tokio::sync::Notify>,
     /// Wake only the TWAP history reader. Coalesce bursts of private transitions.
     pub twap_activity: Arc<tokio::sync::Notify>,
+    pub twap_cancel_activity: Arc<tokio::sync::Notify>,
+    pub(crate) reconciled: Arc<tokio::sync::watch::Sender<Option<u64>>>,
     /// Latest account equity in USDC. Unified spot USDC already includes perp uPnL.
     pub latest_equity_usdc: Arc<RwLock<Option<Decimal>>>,
     /// Tracks whether Hyperliquid `scheduleCancel` (DMS) was successfully armed in this session.
@@ -1001,11 +1066,14 @@ impl HyperliquidExecutionGates {
         let correction_gate = OrderGate::new(OrderDenial::Recovering);
         correction_gate.open(correction_gate.state().generation);
         Self {
+            startup_progress: StartupProgress::default(),
             connection: OrderGate::new(OrderDenial::Disconnected),
             recovery: OrderGate::new(OrderDenial::Recovering),
             opening,
             account_activity: Arc::default(),
             twap_activity: Arc::default(),
+            twap_cancel_activity: Arc::default(),
+            reconciled: Arc::default(),
             latest_equity_usdc: Arc::new(RwLock::new(None)),
             dms_armed: Arc::new(AtomicBool::new(false)),
             dms_rearm: Arc::default(),
@@ -1174,6 +1242,16 @@ impl HyperliquidExecutionGates {
         Ok(())
     }
 
+    /// Local emission stamp of the private ledger evidence awaiting verification.
+    #[must_use]
+    pub fn private_ledger_stamp(&self) -> Option<UnixNanos> {
+        self.position_check
+            .read()
+            .ledger_basis
+            .as_ref()
+            .map(|(time, _)| *time)
+    }
+
     pub fn valuation_overflow(&self) -> bool {
         self.position_check.read().valuation_overflow
     }
@@ -1236,6 +1314,44 @@ impl HyperliquidExecutionGates {
             (connection.ready && connection.generation == check.generation)
                 .then_some((equity, snapshot)),
         )
+    }
+
+    pub(crate) fn note_mark_only(&self, state: &crate::http::models::ClearinghouseState) {
+        let conn = self.connection.state();
+        let mut pending = self.position_check.write();
+        if !conn.ready
+            || self.connection.state().generation != conn.generation
+            || pending.last_time.is_some_and(|(generation, time)| {
+                generation == conn.generation && state.time.is_none_or(|t| t < time)
+            })
+        {
+            return;
+        }
+        let check = PositionCheck::from_state(
+            state,
+            conn.generation,
+            self.private_revision(),
+            LedgerFingerprint::default(),
+        );
+        pending.liquidations = Some(Arc::new(check));
+        self.account_activity.notify_one();
+    }
+
+    pub fn position_discrepancy_pending(
+        &self,
+        cache: &Cache,
+        account: AccountId,
+        venue: Venue,
+    ) -> bool {
+        self.position_check
+            .read()
+            .discrepancy
+            .as_ref()
+            .is_some_and(|check| {
+                check.generation == self.connection.state().generation
+                    && check.revision == self.private_revision()
+                    && !check.matches_cache(cache, account, venue, None)
+            })
     }
 
     pub fn take_position_discrepancy(
@@ -1437,6 +1553,7 @@ impl HyperliquidExecutionGates {
         pending.positions = None;
         pending.discrepancy = None;
         pending.conflict_generation = None;
+        self.reconciled.send_replace(Some(read.generation));
         Ok(())
     }
 
@@ -2028,6 +2145,8 @@ impl Default for HyperliquidExecutionVeloConfig {
 /// Market-data health gates for [`crate::data::HyperliquidDataClient`].
 #[derive(Clone, Debug)]
 pub struct HyperliquidDataGates {
+    pub(crate) subscriptions: Arc<RwLock<Option<nautilus_network::websocket::SubscriptionState>>>,
+    pub startup_progress: StartupProgress,
     /// Global market-data WebSocket readiness gate.
     pub market: OrderGate,
     /// Per-instrument freshness gates (closed on stale stream or disconnect, opened on fresh data).
@@ -2043,10 +2162,20 @@ impl Default for HyperliquidDataGates {
 }
 
 impl HyperliquidDataGates {
+    pub fn quote_confirmed(&self, coin: &str) -> bool {
+        self.subscriptions.read().as_ref().is_some_and(|s| {
+            s.confirmed()
+                .get(&ustr::Ustr::from("bbo"))
+                .is_some_and(|coins| coins.contains(&ustr::Ustr::from(coin)))
+        })
+    }
+
     /// Creates a new data gate tracker (initially closed until connected).
     #[must_use]
     pub fn new() -> Self {
         Self {
+            startup_progress: StartupProgress::default(),
+            subscriptions: Arc::default(),
             market: OrderGate::new(OrderDenial::MarketDisconnected),
             instruments: Arc::new(DashMap::new()),
             connected: Arc::new(AtomicBool::new(false)),

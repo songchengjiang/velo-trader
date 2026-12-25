@@ -45,7 +45,7 @@ async fn push_fill(ctx: &LiveNodeContext, state: &MockLiveState, fill: Value) {
             {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::task::yield_now().await;
         }
     })
     .await
@@ -69,6 +69,10 @@ async fn force(ctx: &LiveNodeContext, state: &MockLiveState, expected: Decimal) 
     assert!(
         report.verified_at_ms.is_some() && report.residual_positions.is_empty(),
         "{report:?}"
+    );
+    assert_eq!(
+        report.position_verification,
+        velo_command::protocol::NukePositionVerification::VerifiedFlat
     );
     assert_eq!(report.close_attempts.len(), 1, "{report:?}");
     assert_eq!(report.close_attempts[0].requested_qty, expected);
@@ -972,7 +976,7 @@ fn exact_b_mark_drift_converges_in_one_read() {
             assert_eq!(state.native_twap.lock().unwrap().account_reads, reads + 1);
             assert_eq!(
                 state.spot_reads.load(Ordering::Acquire) - spots,
-                if unified { 2 } else { 0 }
+                if unified { 3 } else { 0 }
             );
             assert!(!ctx.risk_gate().reconcile_blocking());
             close(&ctx, &state, "close -s BTC", Decimal::new(2, 3)).await;
@@ -987,12 +991,34 @@ fn unified_deposits_funding_and_token_transfers_block_verification() {
             place(&ctx, &state, BUY).await;
             publish(&state, false, "0", "0.002", false);
             settle(&ctx, &state, "0.002").await;
+            let handle = ctx
+                .venue
+                .adapter
+                .as_ref()
+                .unwrap()
+                .execution_handle()
+                .unwrap();
+            let gates = &handle.gates;
+            let wait_for_image = |previous| async move {
+                timeout(Duration::from_secs(3), async {
+                    while gates
+                        .private_ledger_stamp()
+                        .is_none_or(|now| Some(now) == previous)
+                    {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+            };
+            let before = handle.gates.private_ledger_stamp();
             // Seed a non-flat private image before sending a spot-only update.
             state
                 .settlement
                 .send_replace(state.clearinghouse(Some("0.002")));
-            tokio::time::sleep(Duration::from_millis(60)).await;
+            wait_for_image(before).await;
             let error = during_account_read(&ctx, &state, async {
+                let stamp=handle.gates.private_ledger_stamp();
                 let mut spot = MockLiveState::spot(match change {
                     "deposit" => "100001",
                     "funding" => "99999.999999",
@@ -1008,7 +1034,7 @@ fn unified_deposits_funding_and_token_transfers_block_verification() {
                     frames.push(json!({"channel":"clearinghouseState","data":{"dex":"","clearinghouseState":perp}}));
                 }
                 state.settlement.send_replace(Value::Array(frames));
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                wait_for_image(stamp).await;
             }).await.unwrap_err();
             assert!(
                 error.contains("Account ledger changed during snapshot"),
@@ -1049,8 +1075,8 @@ fn paired_queries_during_reconnect_preserve_uncommitted_first_slice() {
             let query = Command::parse_repl("query twap 42 -s BTC").unwrap();
             for _ in 0..3 {
                 let (left, right) = tokio::join!(
-                    ctx.execute_manual_command(&query, None),
-                    ctx.execute_manual_command(&query, None)
+                    Box::pin(ctx.execute_manual_command(&query, None)),
+                    Box::pin(ctx.execute_manual_command(&query, None))
                 );
                 for reply in [left, right] {
                     let Some(ExchangeResult::TwapHistory(rows)) = reply.unwrap().exchange else {
@@ -1151,7 +1177,7 @@ fn concurrent_polls_after_ready_do_not_reopen_a_verified_child_on_lagging_histor
         assert_eq!(state.dex.rounds.load(Ordering::Acquire), 1);
         let gate = ctx.venue.market_gate.as_ref().unwrap();
         gate.close();
-        gate.open(gate.state().generation);
+
         let quote = ctx
             .execute_manual_command(&Command::parse_repl("query quote -s BTC").unwrap(), None)
             .await
@@ -1159,6 +1185,7 @@ fn concurrent_polls_after_ready_do_not_reopen_a_verified_child_on_lagging_histor
             .quote
             .unwrap();
         assert_eq!(quote.ask_price.as_decimal(), Decimal::from(50_000));
+        gate.open(gate.state().generation);
         close(&ctx, &state, "close -s BTC", Decimal::new(1, 3)).await;
         assert_eq!(state.dex.rounds.load(Ordering::Acquire), 2);
         assert_eq!(state.dex.messages.load(Ordering::Acquire), 2 * 299);
@@ -1323,6 +1350,401 @@ fn recovery_queued_after_cancel_cannot_share_the_pre_cancel_read() {
         .await;
         assert!(old.is_err());
         assert!(ctx.risk_gate().reconcile_blocking());
+        next.await.unwrap();
+        assert_eq!(state.native_twap.lock().unwrap().account_reads, reads + 2);
+        assert!(!ctx.risk_gate().reconcile_blocking());
+    });
+}
+
+fn pause_history(state: &MockLiveState) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+    let pair = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    state.native_twap.lock().unwrap().history_barrier = Some(pair.clone());
+    pair
+}
+
+async fn first_slice(ctx: &LiveNodeContext, state: &MockLiveState) {
+    place(ctx, state, BUY).await;
+    let fill = publish(state, false, "0", "0.001", true);
+    push_fill(ctx, state, fill).await;
+    *state.current_qty.lock().unwrap() = Some("0.001");
+}
+
+#[test]
+fn nuke_ordinary_retires_verified_terminal_local_twap_before_ready() {
+    for seconds in [0, 6, 60] {
+        with_market(move |ctx, state| async move {
+            first_slice(&ctx, &state).await;
+            let id = ctx.resolve_instrument("BTC").unwrap().id();
+            let report = ctx
+                .nuke_manager()
+                .execute_nuke(false, false, Some(id))
+                .await
+                .unwrap();
+            assert_eq!(report.state, CompletedLatched, "{report:?}");
+            assert_eq!(ctx.risk_gate().status().open_orders_count, 0);
+            assert_eq!(
+                ctx.recovery_status().state,
+                velo_command::protocol::RecoveryState::Ready
+            );
+            let reads = state.native_twap.lock().unwrap().history_reads;
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(seconds)).await;
+            tokio::task::yield_now().await;
+            tokio::time::resume();
+            assert_eq!(state.native_twap.lock().unwrap().history_reads, reads);
+            force(&ctx, &state, Decimal::new(1, 3)).await;
+        });
+    }
+}
+
+#[test]
+fn concurrent_query_twaps_coalesce_singleflight_http() {
+    with_market(|ctx, state| async move {
+        place(&ctx, &state, BUY).await;
+        let counts = || {
+            let p = state.native_twap.lock().unwrap();
+            (p.history_reads, p.slice_reads)
+        };
+        let (history, slices) = counts();
+        let (entered, release) = pause_history(&state);
+        let cmd = Command::parse_repl("query twap 42").unwrap();
+        let query = || {
+            Box::pin(async {
+                format!(
+                    "{:?}",
+                    ctx.execute_manual_command(&cmd, None).await.unwrap()
+                )
+            })
+        };
+        let (a, b, c, d, e, f, g, h, i, j, ()) = tokio::join!(
+            query(),
+            query(),
+            query(),
+            query(),
+            query(),
+            query(),
+            query(),
+            query(),
+            query(),
+            query(),
+            async {
+                entered.notified().await;
+                release.notify_one();
+            }
+        );
+        assert!(a.contains("42"));
+        for answer in [b, c, d, e, f, g, h, i, j] {
+            assert_eq!(answer, a);
+        }
+        assert_eq!(counts(), (history + 1, slices + 1));
+    });
+}
+
+#[test]
+fn concurrent_query_twap_cannot_abort_nuke_emergency_verification() {
+    with_market(|ctx, state| async move {
+        first_slice(&ctx, &state).await;
+        let id = ctx.resolve_instrument("BTC").unwrap().id();
+        let report = ctx
+            .nuke_manager()
+            .execute_nuke(false, false, Some(id))
+            .await
+            .unwrap();
+        assert_eq!(report.state, CompletedLatched, "{report:?}");
+        let (entered, release) = pause_history(&state);
+        let cmd = Command::parse_repl("query twap 42").unwrap();
+        let (reply, ()) = tokio::join!(ctx.execute_manual_command(&cmd, None), async {
+            entered.notified().await;
+            force(&ctx, &state, Decimal::new(1, 3)).await;
+            release.notify_one();
+        });
+        reply.unwrap();
+    });
+}
+
+#[test]
+fn stale_background_twap_poll_cannot_interrupt_in_flight_nuke_force() {
+    with_market(|ctx, state| async move {
+        first_slice(&ctx, &state).await;
+        let (entered, release) = pause_history(&state);
+        let handle = ctx
+            .venue
+            .adapter
+            .as_ref()
+            .unwrap()
+            .execution_handle()
+            .unwrap();
+        handle.gates.twap_activity.notify_one();
+        timeout(Duration::from_secs(4), entered.notified())
+            .await
+            .unwrap();
+        let (started, proceed) = pause_history(&state);
+        tokio::join!(force(&ctx, &state, Decimal::new(1, 3)), async {
+            started.notified().await;
+            release.notify_one();
+            tokio::task::yield_now().await;
+            proceed.notify_one();
+        });
+    });
+}
+
+#[test]
+fn twap_activity_during_nuke_is_latched_not_dropped() {
+    with_market(|ctx, state| async move {
+        let (entered, release) = pause_history(&state);
+        let manager = ctx.nuke_manager();
+        let handle = ctx
+            .venue
+            .adapter
+            .as_ref()
+            .unwrap()
+            .execution_handle()
+            .unwrap();
+        let (report, ()) = tokio::join!(manager.execute_nuke(true, false, None), async {
+            entered.notified().await;
+            handle.gates.twap_activity.notify_one();
+            tokio::task::yield_now().await;
+            release.notify_one();
+        });
+        assert_eq!(report.unwrap().state, CompletedLatched);
+        let (started, proceed) = pause_history(&state);
+        tokio::time::pause();
+        let now = tokio::time::Instant::now();
+        // Keep the runtime runnable so it cannot auto-advance a watchdog.
+        tokio::select! {
+            ()=started.notified()=>proceed.notify_one(),
+            ()=async{let start=std::time::Instant::now();while start.elapsed()<Duration::from_secs(4){tokio::task::yield_now().await;}}=>panic!("TWAP hint dropped"),
+        }
+        assert_eq!(tokio::time::Instant::now(), now);
+        assert!(state.native_twap.lock().unwrap().history_barrier.is_none());
+        tokio::time::resume();
+    });
+}
+
+#[test]
+fn nuke_aborted_before_snapshot_reports_unverified_positions_and_exact_reason() {
+    use velo_command::protocol::NukePositionVerification::Unverified;
+    for disconnected in [false, true] {
+        with_market(move |ctx, state| async move {
+            let manager = ctx.nuke_manager();
+            let report = if disconnected {
+                let (entered, release) = pause_history(&state);
+                tokio::join!(manager.execute_nuke(true, true, None), async {
+                    entered.notified().await;
+                    ctx.venue
+                        .adapter
+                        .as_ref()
+                        .unwrap()
+                        .execution_handle()
+                        .unwrap()
+                        .gates
+                        .mark_disconnected();
+                    release.notify_one();
+                })
+                .0
+            } else {
+                ctx.risk_gate().set_reconcile_blocking(true);
+                manager.execute_nuke(true, true, None).await
+            }
+            .unwrap();
+            assert_eq!(report.position_verification, Unverified, "{report:?}");
+            let expected = if disconnected {
+                "connection_generation changed"
+            } else {
+                "reconciliation pending"
+            };
+            assert!(
+                report.failure_reasons.iter().any(|r| r.contains(expected)),
+                "{report:?}"
+            );
+            assert!(report.close_attempts.is_empty());
+        });
+    }
+}
+
+#[test]
+fn cold_startup_data_connect_hang_reports_exact_phase_not_reconciliation() {
+    for stall in ["outcomeMeta", "allPerpMetas", "ws"] {
+        run_isolated_local_test(move || async move {
+            let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
+            let entered = {
+                let mut p = state.native_twap.lock().unwrap();
+                p.startup_stall = Some(stall);
+                p.startup_entered.clone()
+            };
+            let (ctx, mut hosted) = host.spawn_hosted(None);
+            let (result, ()) = tokio::join!(
+                hosted.wait_until_ready(&ctx, Duration::from_secs(40)),
+                async {
+                    timeout(Duration::from_secs(8), entered.notified())
+                        .await
+                        .unwrap();
+                    tokio::time::pause();
+                    tokio::time::advance(Duration::from_millis(if stall == "outcomeMeta" {
+                        3100
+                    } else {
+                        6100
+                    }))
+                    .await;
+                    tokio::time::resume();
+                }
+            );
+            assert_eq!(state.native_twap.lock().unwrap().metas, 1);
+            if stall == "outcomeMeta" {
+                result.unwrap();
+            } else {
+                let error = format!("{:#}", result.unwrap_err());
+                assert!(
+                    error.contains(if stall == "ws" {
+                        "DataWsConnecting"
+                    } else {
+                        "DataMetaFetching"
+                    }),
+                    "{error}"
+                );
+                assert!(!error.contains("startup reconciliation"), "{error}");
+            }
+            let _ = hosted.stop_and_dispose().await;
+            http.abort();
+            ws.abort();
+        });
+    }
+}
+
+#[test]
+fn cold_startup_reuses_snapshot_when_all_historical_twaps_predate_snapshot() {
+    for (status, ms, expected) in [
+        ("terminated", 1_699_999_999_000u64, 1),
+        ("terminated", 1_700_000_000_000, 2),
+        ("activated", 1_699_999_999_000, 2),
+    ] {
+        run_isolated_local_test(move || async move {
+            let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
+            state.dex.builders.store(298, Ordering::Release);
+            {
+                let mut p = state.native_twap.lock().unwrap();
+                p.start = Some(ms);
+                p.rows = Some(vec![(42, status)]);
+            }
+            let (entered, release) = pause_history(&state);
+            let (ctx, mut hosted) = host.spawn_hosted(None);
+            let (result, ()) = tokio::join!(
+                hosted.wait_until_ready(&ctx, Duration::from_secs(40)),
+                async {
+                    timeout(Duration::from_secs(10), entered.notified())
+                        .await
+                        .unwrap();
+                    release.notify_one();
+                }
+            );
+            result.unwrap();
+            assert_eq!(
+                state.dex.rounds.load(Ordering::Acquire),
+                expected,
+                "{status} {ms}"
+            );
+            hosted.stop_and_dispose().await.unwrap();
+            http.abort();
+            ws.abort();
+        });
+    }
+}
+
+#[test]
+fn unified_snapshot_rebrackets_across_mid_read_mark_tick_without_false_ledger_conflict() {
+    for transfer in [false, true] {
+        with_market_mode(true, move |ctx, state| async move {
+            state.dex.builders.store(298, Ordering::Release);
+            *state.current_qty.lock().unwrap() = Some("0.00024");
+            {
+                let mut p = state.native_twap.lock().unwrap();
+                p.mark_jump = Some(0);
+                p.transfer = transfer;
+            }
+            let handle = ctx
+                .venue
+                .adapter
+                .as_ref()
+                .unwrap()
+                .execution_handle()
+                .unwrap();
+            let result = during_account_read(&ctx, &state, async {
+                let mut frame = state.clearinghouse(Some("0.00024"));
+                frame["assetPositions"][0]["position"]["unrealizedPnl"] = json!("-0.001920");
+                state.settlement.send_replace(json!([
+                    {"channel":"clearinghouseState","data":{"dex":"","clearinghouseState":frame}},
+                    {"channel":"spotState","data":{"spotState":MockLiveState::spot("684.809949")}}
+                ]));
+                timeout(Duration::from_secs(3), async {
+                    while handle.gates.latest_equity_usdc() != Some(Decimal::new(684809949, 6)) {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+            })
+            .await;
+            assert_eq!(state.dex.rounds.load(Ordering::Acquire), 1);
+            assert_eq!(state.native_twap.lock().unwrap().mark_jump, Some(3));
+            if transfer {
+                let err = result.unwrap_err();
+                assert!(err.contains("Account ledger changed"), "{err}");
+            } else {
+                result.unwrap();
+            }
+        });
+    }
+}
+
+#[test]
+fn nuke_with_unretired_external_twap_never_reports_fake_ready() {
+    with_market(|ctx, state| async move {
+        {
+            let mut p = state.native_twap.lock().unwrap();
+            p.start = Some(get_atomic_clock_realtime().get_time_ms() - 1000);
+            p.terminate_on_cancel = true;
+        }
+        recover_when_stable(&ctx).await.unwrap();
+        let id = ctx.resolve_instrument("BTC").unwrap().id();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (resume, wait) = tokio::sync::oneshot::channel();
+        state.native_twap.lock().unwrap().pause = Some((tx, wait));
+        let r = ctx
+            .nuke_manager()
+            .execute_nuke(false, false, Some(id))
+            .await
+            .unwrap();
+        assert_eq!(r.state, CompletedLatched, "{r:?}");
+        assert_eq!(
+            ctx.recovery_status().state,
+            velo_command::protocol::RecoveryState::WaitingForReconciliation
+        );
+        tokio::time::pause();
+        let now = tokio::time::Instant::now();
+        tokio::select! {
+            ready=rx=>ready.unwrap(),
+            ()=async{let start=std::time::Instant::now();while start.elapsed()<Duration::from_secs(4){tokio::task::yield_now().await;}}=>panic!("missing recovery wakeup"),
+        }
+        assert_eq!(tokio::time::Instant::now(), now);
+        tokio::time::resume();
+        resume.send(()).unwrap();
+    });
+}
+
+#[test]
+fn reconnect_waiter_cannot_inherit_a_previous_socket_verification() {
+    with_market(|ctx, state| async move {
+        let reads = state.native_twap.lock().unwrap().account_reads;
+        let mut next = std::pin::pin!(ctx.reconcile_account_recovery());
+        let old = during_account_read(&ctx, &state, async {
+            reconnect_account(&ctx);
+            assert!(futures_util::poll!(&mut next).is_pending());
+        })
+        .await;
+        assert!(old.is_err());
         next.await.unwrap();
         assert_eq!(state.native_twap.lock().unwrap().account_reads, reads + 2);
         assert!(!ctx.risk_gate().reconcile_blocking());

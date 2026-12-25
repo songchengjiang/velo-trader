@@ -96,13 +96,23 @@ impl LiveNodeContext {
         // waiter, or a background check that finds nothing left to do.
         // Share a result only if an actual recovery finished while we waited.
         let completed = self.execution.twaps.borrow().completed_recoveries;
+        let observation = self.twap_observation();
         let requested = self.execution.risk_gate.reconcile_dirty_seq();
         let _guard = self.execution.reconcile_lock.lock().await;
         // A waiter arriving after a cancellation must not inherit the
         // result of a read that started before the cancellation.
         let share = {
             let book = self.execution.twaps.borrow();
-            book.completed_recoveries != completed && book.completed_target >= requested
+            // Dirty sequences alone do not fence reconnects. The new
+            // socket can be ready before its watch notification is drained.
+            book.completed_recoveries != completed
+                && book.completed_target >= requested
+                // A failed read that predates new child evidence cannot
+                // settle a waiter arriving after the child was observed.
+                && (self.execution.last_reconcile_error.borrow().is_none()
+                    || book.completed_start_observation >= observation)
+                && book.completed_generation
+                    == crate::nuke_manager::AccountGeneration::capture(self)
         };
         if share {
             if let Some(error) = self.execution.last_reconcile_error.borrow().clone() {
@@ -122,6 +132,9 @@ impl LiveNodeContext {
 
     pub(super) async fn reconcile_account_recovery_if_needed(&self) -> Result<(), String> {
         let _guard = self.execution.reconcile_lock.lock().await;
+        if self.is_nuke_in_progress() {
+            return Err("Emergency verification in progress".into());
+        }
         if !self.execution.risk_gate.reconcile_blocking() {
             return Ok(());
         }
@@ -142,8 +155,12 @@ impl LiveNodeContext {
         if !risk.reconcile_pending() {
             risk.mark_reconcile_dirty();
         }
+        let mut observation = self.twap_observation();
         let target_seq = risk.reconcile_dirty_seq();
-        let result = Box::pin(self.sync_reconciled_account()).await;
+        let generation = crate::nuke_manager::AccountGeneration::capture(self);
+        let result =
+            velo_venues::hyperliquid::critical(self.sync_reconciled_account(&mut observation))
+                .await;
         // A verified account image can still leave a missing, ambiguous
         // ACK candidate. Never reopen risk until all observed active IDs
         // are accounted for, including ones absent from the latest history.
@@ -161,6 +178,8 @@ impl LiveNodeContext {
         let mut book = self.execution.twaps.borrow_mut();
         book.completed_recoveries += 1;
         book.completed_target = target_seq;
+        book.completed_generation = generation;
+        book.completed_start_observation = observation;
         result
     }
 
@@ -265,7 +284,10 @@ impl LiveNodeContext {
         let mut manager = ExecutionManager::new(
             self.node.clock.clone(),
             self.node.cache.clone(),
-            Default::default(),
+            nautilus_live::execution::config::ExecutionManagerConfig {
+                trader_id: self.trader_id,
+                ..Default::default()
+            },
         )?;
         let result = manager.reconcile_execution_mass_status(mass, &self.node.exec_engine);
         // Keep the report that actually caused each order correction. A
@@ -295,7 +317,7 @@ impl LiveNodeContext {
         Ok(())
     }
 
-    async fn sync_reconciled_account(&self) -> Result<(), String> {
+    async fn sync_reconciled_account(&self, observation: &mut u64) -> Result<(), String> {
         if !self.is_running() {
             return Err("Waiting for Nautilus startup reconciliation".into());
         }
@@ -323,10 +345,11 @@ impl LiveNodeContext {
         let revision = self.execution.execution_revision.get();
         let private = gates.private_revision();
         // A plan's terminal event must precede the position snapshot that releases its hold.
-        let mut twaps = Box::pin(self.twap_snapshot())
+        let mut twaps = Box::pin(self.twap_snapshot(observation))
             .await
             .map_err(|e| e.message)?;
-        let initial = initial.filter(|_| !twaps.needs_fresh_positions());
+        let initial =
+            initial.filter(|(_, image)| !twaps.needs_fresh_positions(image.clearinghouse_ns));
         let current = || {
             let state = gates.connection.state();
             let recovered = gates.recovery.state();

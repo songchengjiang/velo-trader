@@ -100,8 +100,13 @@ pub(super) struct TwapBook {
     // TWAP observation can change without an account read and vice versa.
     pub(super) completed_recoveries: u64,
     pub(super) completed_target: u64,
+    pub(super) completed_start_observation: u64,
+    pub(super) completed_generation: crate::nuke_manager::AccountGeneration,
     pub(super) readers: usize,
-    query_readers: usize,
+    pub(super) query_readers: usize,
+    pub(super) non_query_readers_idle: Rc<tokio::sync::Notify>,
+    state_changed: Rc<tokio::sync::Notify>,
+    query_flight: std::rc::Weak<QueryFlight>,
     overlapping_reads: u64,
     slice_read: Option<SliceRead>,
     // A failed or cancelled read invalidates even a successful response
@@ -122,6 +127,11 @@ struct SliceRead {
 
 // A history read can be waiting for slice fills even after the exchange
 // has returned the raw candidates. Cancellation must retire the reader too.
+struct QueryFlight {
+    generation: (Option<u64>, Option<u64>, u64),
+    result: tokio::sync::watch::Sender<Option<Result<Vec<VenueTwap>, CommandError>>>,
+}
+
 struct HistoryRead<'a> {
     ctx: &'a LiveNodeContext,
     query: bool,
@@ -132,6 +142,9 @@ impl Drop for HistoryRead<'_> {
         let mut book = self.ctx.execution.twaps.borrow_mut();
         book.readers -= 1;
         book.query_readers -= usize::from(self.query);
+        if !self.query && book.readers == book.query_readers {
+            book.non_query_readers_idle.notify_waiters();
+        }
     }
 }
 
@@ -701,10 +714,11 @@ impl TwapBook {
     // more after release even when the history itself did not change.
     fn terminal_follow_up(&self) -> bool {
         self.slice_read.as_ref().is_some_and(|last| !last.retried)
-            && self
-                .progress
-                .values()
-                .any(|p| !p.highest.is_active() && p.highest.executed_quantity < p.highest.quantity)
+            && self.progress.values().any(|p| {
+                !self.terminal.contains(&p.highest.twap_id)
+                    && !p.highest.is_active()
+                    && p.highest.executed_quantity < p.highest.quantity
+            })
     }
 
     fn has_uncovered_terminal(&self) -> bool {
@@ -833,7 +847,8 @@ struct CertifiedCoin {
 pub(super) struct TwapSnapshot {
     cold_fills: HashMap<String, Rc<ColdWindow>>,
     raced: bool,
-    has_progress: bool,
+    unsafe_to_reuse: bool,
+    last_terminal_ms: Option<u64>,
     history: Vec<VenueTwap>,
     restored: HashMap<u64, ProposedRiskOrder>,
     binding: Option<(ClientOrderId, u64)>,
@@ -851,9 +866,12 @@ impl TwapSnapshot {
         self.verified_revision == Some(ctx.execution.execution_revision.get())
     }
 
-    pub(super) fn needs_fresh_positions(&self) -> bool {
-        // Neither history timestamps nor the age of an HTTP response prove coverage.
-        self.has_progress
+    pub(super) fn needs_fresh_positions(&self, clearinghouse_ns: u64) -> bool {
+        self.raced
+            || self.unsafe_to_reuse
+            || self
+                .last_terminal_ms
+                .is_some_and(|last| last >= clearinghouse_ns / 1_000_000)
     }
 }
 

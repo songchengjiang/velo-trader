@@ -465,6 +465,22 @@ async fn spawn_minimal_mock_http(
                 let body_bytes = &buf[end..buf.len().min(end + content_len)];
                 let req_json: Value = serde_json::from_slice(body_bytes).unwrap_or(Value::Null);
                 let req_type = req_json.get("type").and_then(Value::as_str).unwrap_or("");
+                let stall = {
+                    let mut plans = state.native_twap.lock().unwrap();
+                    if req_type == "allPerpMetas" {
+                        plans.metas += 1;
+                    }
+                    if plans.startup_stall == Some(req_type) {
+                        plans.startup_entered.notify_one();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if stall {
+                    let _ = stream.read(&mut tmp).await;
+                    return;
+                }
                 if state.dex.stall_builder.load(Ordering::Acquire)
                     && req_json["dex"] == "d1"
                     && req_type == "frontendOpenOrders"
@@ -557,6 +573,12 @@ async fn spawn_minimal_mock_http(
                                 position["position"]["unrealizedPnl"] =
                                     json!(format!("0.{tick:02}"));
                             }
+                            if let Some(index) = state.native_twap.lock().unwrap().mark_jump
+                                && let Some(position) = state_image["assetPositions"].get_mut(0)
+                            {
+                                position["position"]["unrealizedPnl"] =
+                                    json!(if index > 1 { "-0.000960" } else { "-0.001920" });
+                            }
                             state_image
                         }
                         "activeAssetData" => json!({
@@ -579,10 +601,22 @@ async fn spawn_minimal_mock_http(
                             }),
                         "spotClearinghouseState" if state.unified.load(Ordering::Acquire) => {
                             state.spot_reads.fetch_add(1, Ordering::Relaxed);
-                            MockLiveState::spot(&format!(
-                                "100000.{:02}",
-                                state.mark_cents.load(Ordering::Acquire)
-                            ))
+                            let mut plans = state.native_twap.lock().unwrap();
+                            if let Some(index) = plans.mark_jump.as_mut() {
+                                *index += 1;
+                                MockLiveState::spot(if *index <= 2 {
+                                    "684.809949"
+                                } else if plans.transfer {
+                                    "684.810910"
+                                } else {
+                                    "684.810909"
+                                })
+                            } else {
+                                MockLiveState::spot(&format!(
+                                    "100000.{:02}",
+                                    state.mark_cents.load(Ordering::Acquire)
+                                ))
+                            }
                         }
                         "spotClearinghouseState" => json!({ "balances": [] }),
                         "userAbstraction" => {
@@ -644,6 +678,7 @@ async fn spawn_minimal_mock_http(
                             json!(state.native_twap.lock().unwrap().orders)
                         }
                         "userTwapSliceFills" => {
+                            state.native_twap.lock().unwrap().slice_reads += 1;
                             let pause = state.native_twap.lock().unwrap().slice_pause.take();
                             if let Some((entered, resume)) = pause {
                                 entered.send(()).unwrap();
@@ -676,7 +711,19 @@ async fn spawn_minimal_mock_http(
                         "userFills" | "historicalOrders" | "userFunding" => {
                             json!([])
                         }
-                        "twapHistory" => native_twap::history(&state, &req_json["user"]),
+                        "twapHistory" => {
+                            let rows = native_twap::history(&state, &req_json["user"]);
+                            let barrier = {
+                                let mut plans = state.native_twap.lock().unwrap();
+                                plans.history_reads += 1;
+                                plans.history_barrier.take()
+                            };
+                            if let Some((entered, resume)) = barrier {
+                                entered.notify_one();
+                                resume.notified().await;
+                            }
+                            rows
+                        }
                         _ => json!({}),
                     }
                 };
@@ -708,6 +755,21 @@ async fn spawn_minimal_mock_ws(
         while let Ok((stream, _)) = listener.accept().await {
             let state = Arc::clone(&state);
             tokio::spawn(async move {
+                let hang_ws = {
+                    let plans = state.native_twap.lock().unwrap();
+                    if plans.startup_stall == Some("ws") {
+                        plans.startup_entered.notify_one();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if hang_ws {
+                    let mut stream = stream;
+                    let mut buf = [0; 1024];
+                    while matches!(stream.read(&mut buf).await,Ok(n) if n>0) {}
+                    return;
+                }
                 let Ok(mut ws) = accept_async(stream).await else {
                     return;
                 };
@@ -872,7 +934,12 @@ async fn spawn_minimal_mock_ws(
                                     } else {
                                         *state.current_qty.lock().unwrap()
                                     };
-                                let mut rows = vec![json!(["", state.clearinghouse(qty)])];
+                                let mut image = state.clearinghouse(qty);
+                                if state.native_twap.lock().unwrap().mark_jump.is_some() {
+                                    image["assetPositions"][0]["position"]["unrealizedPnl"] =
+                                        json!("-0.001920");
+                                }
+                                let mut rows = vec![json!(["", image])];
                                 rows.extend(
                                     (0..builders)
                                         .map(|i| json!([format!("d{i}"),{"assetPositions":[]}])),
@@ -953,6 +1020,9 @@ async fn spawn_minimal_mock_ws(
                                 "twapCancel" => {
                                     let mut plans = state.native_twap.lock().unwrap();
                                     plans.cancels += 1;
+                                    if let Some(pause) = plans.post_cancel_pause.take() {
+                                        plans.slice_pause = Some(pause);
+                                    }
                                     if let Some(rows) = plans.rows_after_cancel.take() {
                                         plans.rows = Some(rows);
                                     } else if plans.terminate_on_cancel {
@@ -1582,6 +1652,9 @@ fn check_ts_depth(paper: bool, deltas: bool, feed: BookFeedMode) {
     run_isolated_local_test(move || async move {
         let compact = feed == BookFeedMode::Compact;
         let (host, dir, http, ws, state) = mock_host(None, false, None, None, paper, feed).await;
+        // Shutdown still flushes risk.state.json after the hosted future
+        // returns. Keep the TempDir alive through stop_and_dispose.
+        let path = dir.path().join("depth.ts");
         host.run_hosted(move |ctx| async move {
             ctx.wait_until_running(Duration::from_secs(5)).await?;
             timeout(Duration::from_secs(5), async {
@@ -1597,7 +1670,6 @@ fn check_ts_depth(paper: bool, deltas: bool, feed: BookFeedMode) {
             .await?;
             let instrument = ctx.resolve_instrument("BTC").unwrap();
             let id = instrument.id();
-            let path = dir.path().join("depth.ts");
             let source = r#"
                 function sample(ctx, tag) {
                     const b = ctx.book(undefined, 2), query = ctx.query.book(undefined, 2);
@@ -2087,7 +2159,7 @@ fn manual_quote_after_reconnect_hedges_once_without_seeding_order_prices() {
             .await?;
             let gate = ctx.venue.market_gate.as_ref().unwrap();
             gate.close();
-            gate.open(gate.state().generation);
+
             assert!(ctx.cached_quote(&btc).is_err());
             let before = state.book_reads.load(Ordering::SeqCst);
             let top = ctx
@@ -2116,6 +2188,7 @@ fn manual_quote_after_reconnect_hedges_once_without_seeding_order_prices() {
             assert_eq!(err.code, "market_data_unavailable");
             assert_eq!(state.book_reads.load(Ordering::SeqCst), before + 2);
             assert!(ctx.cached_quote(&btc).is_err());
+            gate.open(gate.state().generation);
             state.btc_tick(50_013, true);
             let fresh = ctx
                 .execute_manual_command(&query, None)

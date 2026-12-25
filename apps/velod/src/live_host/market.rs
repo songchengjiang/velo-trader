@@ -21,7 +21,6 @@ use super::{LiveNodeContext, with_manual_desk};
 use crate::manual_desk::ManualMarketUpdate;
 
 const FIRST_TICK_TIMEOUT: Duration = Duration::from_secs(6);
-const QUOTE_FALLBACK_DELAY: Duration = Duration::from_secs(2);
 pub(super) type ManualMarkets = Rc<RefCell<HashMap<InstrumentId, Weak<ManualMarket>>>>;
 // Nautilus keeps event time on OrderBook, but not socket receive time.
 // Retain only this stamp, never a duplicate price or size projection.
@@ -195,7 +194,9 @@ impl LiveNodeContext {
             biased;
             result = &mut stream => result,
             snapshot = async {
-                tokio::time::sleep(QUOTE_FALLBACK_DELAY).await;
+                if let Some(gate)=&market.gate {
+                    wait_for_quote_fallback(gate,||self.venue.adapter.as_ref().is_some_and(|a|a.quote_confirmed(inst.raw_symbol().as_str()))).await;
+                }
                 self.query_venue_quote(inst).await
             } => {
                 if let Some(top) = super::queries::best_top(snapshot.ok(), None)
@@ -223,4 +224,40 @@ impl LiveNodeContext {
             .await?;
         self.query_book_from_cache(inst, depth)
     }
+}
+
+async fn wait_for_quote_fallback(gate: &OrderGate, confirmed: impl FnOnce() -> bool) {
+    let mut state = gate.subscribe();
+    let initial = *state.borrow_and_update();
+    if initial.ready && confirmed() {
+        let _ = state
+            .wait_for(|s| !s.ready || s.generation != initial.generation)
+            .await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn market_quote_fallback_driven_by_gate_state_not_2s_sleep() {
+    let gate = OrderGate::new(velo_venues::OrderDenial::MarketDisconnected);
+    let now = tokio::time::Instant::now();
+    gate.close();
+    wait_for_quote_fallback(&gate, || true).await;
+    gate.open(gate.state().generation);
+    wait_for_quote_fallback(&gate, || false).await;
+    assert_eq!(tokio::time::Instant::now(), now);
+    let fallback = wait_for_quote_fallback(&gate, || true);
+    tokio::pin!(fallback);
+    tokio::select! {
+        biased;
+        ()=&mut fallback=>panic!("healthy subscription started a REST hedge"),
+        ()=tokio::time::advance(Duration::from_secs(3))=>{}
+    }
+    tokio::select! {
+        biased;
+        ()=&mut fallback=>panic!("REST hedge on elapsed time"),
+        ()=std::future::ready(())=>{}
+    }
+    gate.close();
+    fallback.await;
+    assert_eq!(now.elapsed(), Duration::from_secs(3));
 }
