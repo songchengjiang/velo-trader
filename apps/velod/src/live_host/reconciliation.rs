@@ -487,7 +487,9 @@ impl LiveNodeContext {
             && (!cached.has_same_balances_and_margins(&snapshot.account)
                 || gates.latest_equity_usdc() != Some(snapshot.equity))
         {
-            return Err("Account changed during snapshot collection, retrying".into());
+            return Err(
+                "Cached account state diverged during snapshot collection, retrying".into(),
+            );
         }
         if newer.is_none() {
             self.node

@@ -101,6 +101,7 @@ pub(super) struct TwapBook {
     pub(super) completed_recoveries: u64,
     pub(super) completed_target: u64,
     pub(super) readers: usize,
+    query_readers: usize,
     overlapping_reads: u64,
     slice_read: Option<SliceRead>,
     // A failed or cancelled read invalidates even a successful response
@@ -121,12 +122,16 @@ struct SliceRead {
 
 // A history read can be waiting for slice fills even after the exchange
 // has returned the raw candidates. Cancellation must retire the reader too.
-struct HistoryRead<'a>(&'a LiveNodeContext);
+struct HistoryRead<'a> {
+    ctx: &'a LiveNodeContext,
+    query: bool,
+}
 
 impl Drop for HistoryRead<'_> {
     fn drop(&mut self) {
-        let mut book = self.0.execution.twaps.borrow_mut();
+        let mut book = self.ctx.execution.twaps.borrow_mut();
         book.readers -= 1;
+        book.query_readers -= usize::from(self.query);
     }
 }
 

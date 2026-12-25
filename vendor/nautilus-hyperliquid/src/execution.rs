@@ -1196,19 +1196,14 @@ impl HyperliquidExecutionClient {
         SpotClearinghouseState,
         HyperliquidAccountAbstraction,
     )> {
-        let perp_json = self
-            .http_client
-            .info_clearinghouse_state(account_address)
-            .await
-            .context("failed to fetch clearinghouse state")?;
+        let (perp_json, spot_json) = tokio::try_join!(
+            self.http_client.info_clearinghouse_state(account_address),
+            self.http_client
+                .info_spot_clearinghouse_state(account_address),
+        )
+        .context("failed to fetch paired clearinghouse state")?;
         let perp_state: ClearinghouseState = serde_json::from_value(perp_json)
             .context("failed to deserialize clearinghouse state")?;
-
-        let spot_json = self
-            .http_client
-            .info_spot_clearinghouse_state(account_address)
-            .await
-            .context("failed to fetch spot clearinghouse state")?;
         let spot_state: SpotClearinghouseState = serde_json::from_value(spot_json)
             .context("failed to deserialize spot clearinghouse state")?;
 
@@ -4153,7 +4148,7 @@ impl HyperliquidExecutionClient {
             return Err(e);
         }
 
-        let (mut perp_state, mut spot_state, abstraction) = self.refresh_account_state().await?;
+        let (perp_state, spot_state, abstraction) = self.refresh_account_state().await?;
         ws_client
             .subscribe_account_state(
                 &subscription_address,
@@ -4186,8 +4181,22 @@ impl HyperliquidExecutionClient {
             let (follow_up_tx, mut follow_up_rx) =
                 tokio::sync::mpsc::unbounded_channel::<FollowUpHistory>();
 
+            let mut account = AccountStream {
+                perp: perp_state,
+                spot: spot_state,
+                mode: abstraction,
+                pending: None,
+            };
+            let publish = |perp: &ClearinghouseState, spot: &SpotClearinghouseState, positions| {
+                emit_account_state(&emitter, &velo_gates, perp, spot, abstraction, clock.get_time_ns(), positions)
+            };
             loop {
+                let deadline = account.pending.as_ref().map(|(until, _)| *until);
                 let (event, source, recovery_open) = tokio::select! {
+                    () = async { tokio::time::sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {
+                        account.flush(None, &publish);
+                        continue;
+                    }
                     event = next_execution_event(
                         &mut reconnect_rx,
                         &mut recovery_window,
@@ -4221,12 +4230,10 @@ impl HyperliquidExecutionClient {
                 match event {
                     Some(msg) => match msg {
                         NautilusWsMessage::ExecutionReports(reports) => {
-                            if !reports.is_empty() {
-                                velo_gates.note_execution();
-                            }
                             for mut report in reports {
                                 let (instrument_id, oid) = match &report {
                                     ExecutionReport::Fill(r) => (r.instrument_id, r.venue_order_id),
+                                    ExecutionReport::OrderWithFills(r, _) => (r.instrument_id, r.venue_order_id),
                                     ExecutionReport::Order(r) => {
                                         (r.instrument_id, r.venue_order_id)
                                     }
@@ -4238,18 +4245,8 @@ impl HyperliquidExecutionClient {
                                     continue;
                                 }
 
-                                if let ExecutionReport::Fill(fill) = &report {
-                                    let tracked = fill.client_order_id.is_some_and(|cid| {
-                                        dispatch_state.lookup_context(&cid).is_some()
-                                    });
-                                    match http_client.fill_ids.handoff(fill, tracked) {
-                                        Ok(true) => {}
-                                        Ok(false) => continue,
-                                        Err(e) => {
-                                            log::warn!("Deferring fill for {oid}: {e}");
-                                            continue;
-                                        }
-                                    }
+                                if !handoff_execution(&mut report, &http_client, &dispatch_state) {
+                                    continue;
                                 }
 
                                 // orderUpdates can omit TIF and reduceOnly, or
@@ -4277,7 +4274,7 @@ impl HyperliquidExecutionClient {
 
                                 let staged_parent_fill = match &report {
                                     ExecutionReport::Fill(report) => report.client_order_id,
-                                    ExecutionReport::Order(_) => None,
+                                    ExecutionReport::Order(_) | ExecutionReport::OrderWithFills(..) => None,
                                 };
 
                                 let staged_parent_terminal = match &report {
@@ -4346,7 +4343,7 @@ impl HyperliquidExecutionClient {
                                             )
                                         })
                                     }
-                                    ExecutionReport::Order(_) => None,
+                                    ExecutionReport::Order(_) | ExecutionReport::OrderWithFills(..) => None,
                                 };
 
                                 let (terminal_skipped, corrective) = handle_execution_report(
@@ -4469,36 +4466,13 @@ impl HyperliquidExecutionClient {
                             if data.dex.as_deref().is_some_and(|dex| !dex.is_empty()) {
                                 continue;
                             }
-                            emit_account_state(
-                                &emitter,
-                                &velo_gates,
-                                &state,
-                                &spot_state,
-                                abstraction,
-                                clock.get_time_ns(),
-                                true,
-                            )
-                            .inspect(|()| perp_state = state)
-                            .unwrap_or_else(|e| {
-                                log::error!("Failed to update account state: {e:#}")
-                            });
+                            account.push(AccountPart::Perp(state), &publish);
                         }
                         NautilusWsMessage::SpotState(state) => {
-                            emit_account_state(
-                                &emitter,
-                                &velo_gates,
-                                &perp_state,
-                                &state,
-                                abstraction,
-                                clock.get_time_ns(),
-                                false,
-                            )
-                            .inspect(|()| spot_state = state)
-                            .unwrap_or_else(|e| {
-                                log::error!("Failed to update account state: {e:#}")
-                            });
+                            account.push(AccountPart::Spot(state), &publish);
                         }
                         NautilusWsMessage::Reconnected => {
+                            account.pending = None;
                             log::info!("WebSocket reconnected");
 
                             reconnect_generation += 1;
@@ -4554,6 +4528,70 @@ impl HyperliquidExecutionClient {
 
         log::debug!("Hyperliquid WebSocket execution stream started");
         Ok(())
+    }
+}
+
+enum AccountPart {
+    Perp(ClearinghouseState),
+    Spot(SpotClearinghouseState),
+}
+
+struct AccountStream {
+    perp: ClearinghouseState,
+    spot: SpotClearinghouseState,
+    mode: HyperliquidAccountAbstraction,
+    pending: Option<(tokio::time::Instant, AccountPart)>,
+}
+
+type PublishAccount<'a> =
+    dyn Fn(&ClearinghouseState, &SpotClearinghouseState, bool) -> anyhow::Result<()> + 'a;
+
+impl AccountStream {
+    // Pair adjacent marks without blocking fills, corrections, or reconnects.
+    // A second update on the same channel must never hide the first one.
+    fn push(&mut self, part: AccountPart, publish: &PublishAccount<'_>) {
+        let now = tokio::time::Instant::now();
+        if let Some((until, prior)) = &self.pending {
+            if now < *until && std::mem::discriminant(prior) != std::mem::discriminant(&part) {
+                self.flush(Some(part), publish);
+                return;
+            }
+            self.flush(None, publish);
+        }
+        let open =
+            |p: &ClearinghouseState| p.asset_positions.iter().any(|r| !r.position.szi.is_zero());
+        if self.mode.uses_spot_collateral()
+            && (open(&self.perp) || matches!(&part, AccountPart::Perp(p) if open(p)))
+        {
+            self.pending = Some((now + Duration::from_millis(15), part));
+        } else {
+            self.flush(Some(part), publish);
+        }
+    }
+
+    fn flush(&mut self, next: Option<AccountPart>, publish: &PublishAccount<'_>) {
+        let mut perp = None;
+        let mut spot = None;
+        for part in self.pending.take().map(|(_, p)| p).into_iter().chain(next) {
+            match part {
+                AccountPart::Perp(state) => perp = Some(state),
+                AccountPart::Spot(state) => spot = Some(state),
+            }
+        }
+        if let Err(e) = publish(
+            perp.as_ref().unwrap_or(&self.perp),
+            spot.as_ref().unwrap_or(&self.spot),
+            perp.is_some(),
+        ) {
+            log::error!("Failed to update account state: {e:#}");
+            return;
+        }
+        if let Some(p) = perp {
+            self.perp = p;
+        }
+        if let Some(s) = spot {
+            self.spot = s;
+        }
     }
 }
 
@@ -4764,7 +4802,7 @@ async fn next_execution_event(
     if let Some(NautilusWsMessage::ExecutionReports(reports)) = &mut event {
         reports.retain(|report| match report {
             ExecutionReport::Fill(fill) => !dispatch_state.trade_emitted(&fill.trade_id),
-            ExecutionReport::Order(_) => true,
+            ExecutionReport::Order(_) | ExecutionReport::OrderWithFills(..) => true,
         });
     }
 
@@ -4780,6 +4818,7 @@ fn ts_venue(report: &ExecutionReport) -> Option<UnixNanos> {
         {
             None
         }
+        ExecutionReport::OrderWithFills(report, _) => Some(report.ts_last),
         ExecutionReport::Order(report) => Some(report.ts_last),
         ExecutionReport::Fill(report) => Some(report.ts_event),
     }
@@ -5037,6 +5076,9 @@ fn reconnect_reports_from_history(
             (report.ts_last, venue_oid(report.venue_order_id), 2)
         }
         ExecutionReport::Order(report) => (report.ts_last, venue_oid(report.venue_order_id), 0),
+        ExecutionReport::OrderWithFills(report, _) => {
+            (report.ts_last, venue_oid(report.venue_order_id), 1)
+        }
         ExecutionReport::Fill(report) => (report.ts_event, venue_oid(report.venue_order_id), 1),
     });
 
@@ -6650,6 +6692,48 @@ impl PostRejectionRoute {
     }
 }
 
+// A follow-up history read may consist entirely of already applied trades.
+// Only a new delivery may invalidate an in-flight account verification.
+fn handoff_execution(
+    report: &mut ExecutionReport,
+    http: &HyperliquidHttpClient,
+    state: &WsDispatchState,
+) -> bool {
+    let handoff = |fill: &FillReport, tracked| {
+        http.fill_ids.handoff(fill, tracked).unwrap_or_else(|e| {
+            log::warn!("Deferring fill for {}: {e}", fill.venue_order_id);
+            false
+        })
+    };
+    match report {
+        ExecutionReport::Order(_) => return true, // dispatch_order_event decides Skip
+        ExecutionReport::Fill(fill) => {
+            let tracked = fill
+                .client_order_id
+                .is_some_and(|cid| state.lookup_context(&cid).is_some());
+            if !handoff(fill, tracked) {
+                return false;
+            }
+        }
+        ExecutionReport::OrderWithFills(order, fills) => {
+            let count = fills.len();
+            fills.retain(|fill| !state.trade_emitted(&fill.trade_id) && handoff(fill, false));
+            if fills.is_empty() {
+                return false;
+            }
+            if fills.len() != count {
+                // Never let a replayed quantity turn into an inferred residual.
+                let Some(live) = crate::websocket::handler::opening_twap_order(fills) else {
+                    return false;
+                };
+                **order = live;
+            }
+        }
+    }
+    state.note_execution();
+    true
+}
+
 /// Routes a single execution report through the two-tier dispatch.
 ///
 /// For tracked orders this emits typed `OrderEventAny` events via the
@@ -6666,6 +6750,18 @@ fn handle_execution_report(
     ts_init: UnixNanos,
 ) -> (bool, Option<(ClientOrderId, CorrectiveReduce)>) {
     match report {
+        ExecutionReport::OrderWithFills(order, fills) => {
+            if dispatch_state.first_slice_order(order.venue_order_id) {
+                emitter.send_order_with_fills(*order, fills);
+            } else {
+                // A later split cannot reopen the terminal order. Leave any
+                // discrepancy to the normal fail-closed position repair.
+                for fill in fills {
+                    emitter.send_fill_report(fill);
+                }
+            }
+            (false, None)
+        }
         ExecutionReport::Order(order_report) => {
             let is_filled_marker = matches!(order_report.order_status, OrderStatus::Filled);
             let is_terminal = order_report.order_status.is_closed();
@@ -6681,6 +6777,9 @@ fn handle_execution_report(
             };
 
             let outcome = dispatch_order_event(&order_report, dispatch_state, emitter, ts_init);
+            if outcome != DispatchOutcome::Skip {
+                dispatch_state.note_execution();
+            }
 
             if outcome == DispatchOutcome::External {
                 emitter.send_order_status_report(order_report);
@@ -11198,6 +11297,9 @@ mod tests {
                     Some(report.order_status),
                     None,
                 ),
+                ExecutionReport::OrderWithFills(..) => {
+                    panic!("history is not a private slice frame")
+                }
                 ExecutionReport::Fill(report) => (
                     report.ts_event.as_millis(),
                     report.venue_order_id,
@@ -11473,6 +11575,129 @@ mod tests {
 
         assert_eq!(resolved, expected);
         assert_eq!(front_modify, front_modify_after);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn split_marks_emit_one_account_image_and_single_channel_changes_expire() {
+        use super::{AccountPart, AccountStream, HyperliquidAccountAbstraction::UnifiedAccount};
+        let pairs: Vec<Value> = serde_json::from_str(include_str!(
+            "../test_data/wire_corpus/unified_account_mark_drift_paired.json"
+        ))
+        .unwrap();
+        let perp =
+            |i: usize| serde_json::from_value(pairs[i]["clearinghouseState"].clone()).unwrap();
+        let spot =
+            |i: usize| serde_json::from_value(pairs[i]["spotClearinghouseState"].clone()).unwrap();
+        let mut account = AccountStream {
+            perp: perp(0),
+            spot: spot(0),
+            mode: UnifiedAccount,
+            pending: None,
+        };
+        let count = Cell::new(0);
+        let publish =
+            |p: &super::ClearinghouseState, s: &super::SpotClearinghouseState, positions| {
+                if positions {
+                    assert_eq!(
+                        s.balances[0].total - p.asset_positions[0].position.unrealized_pnl,
+                        Decimal::new(685_792_773, 6)
+                    );
+                }
+                count.set(count.get() + 1);
+                Ok(())
+            };
+        for i in 1..=2 {
+            let mut parts = [AccountPart::Spot(spot(i)), AccountPart::Perp(perp(i))];
+            if i == 2 {
+                parts.reverse();
+            }
+            let [first, second] = parts;
+            account.push(first, &publish);
+            tokio::time::advance(Duration::from_micros(44)).await;
+            assert_eq!(count.get(), i - 1);
+            account.push(second, &publish);
+            assert_eq!(count.get(), i);
+            assert!(account.pending.is_none());
+        }
+        let start = tokio::time::Instant::now();
+        account.push(AccountPart::Spot(spot(3)), &publish);
+        let deadline = account.pending.as_ref().unwrap().0;
+        assert_eq!(deadline - start, Duration::from_millis(15));
+        tokio::time::sleep_until(deadline).await;
+        account.flush(None, &publish);
+        assert_eq!(count.get(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn follow_up_applied_trade_does_not_revoke_account_read() {
+        let client = make_execution_client();
+        let http = &client.http_client;
+        let meta: PerpMeta = load_test_data("http_meta_perp_sample.json");
+        let defs = parse_perp_instruments(&meta, 0).unwrap();
+        http.cache_instrument(&create_instrument_from_def(&defs[0], UnixNanos::default()).unwrap());
+        let _subscription = http.fill_ids.subscribe(client.core.clone());
+        let gates = &client.velo_gates;
+        gates.opening.bind_account_connection(&gates.connection);
+        gates.mark_connected();
+        let state = &client.ws_dispatch_state;
+        let history = || {
+            let fill = btc_user_fill(
+                67_786_693_294,
+                "0xa1",
+                1_700_000_000_000,
+                "0x0000000000000000000000000000000a",
+            );
+            reconnect_reports_from_history(
+                vec![fill],
+                vec![],
+                UnixNanos::default(),
+                &client.ws_client,
+                http,
+                state,
+            )
+            .unwrap()
+            .pop()
+            .unwrap()
+        };
+        let mut first = history();
+        let before = gates.private_revision();
+        assert!(super::handoff_execution(&mut first, http, state));
+        assert_eq!(gates.private_revision(), before + 1);
+        let ExecutionReport::Fill(fill) = first else {
+            panic!()
+        };
+        let applied = nautilus_model::events::OrderFilled::new(
+            TraderId::from("TESTER-001"),
+            StrategyId::from("EXTERNAL"),
+            fill.instrument_id,
+            ClientOrderId::new("67786693294"),
+            fill.venue_order_id,
+            fill.account_id,
+            fill.trade_id,
+            fill.order_side,
+            OrderType::Limit,
+            fill.last_qty,
+            fill.last_px,
+            Currency::USDC(),
+            fill.liquidity_side,
+            UUID4::new(),
+            fill.ts_event,
+            fill.ts_init,
+            true,
+            None,
+            Some(fill.commission),
+            None,
+        );
+        nautilus_common::msgbus::publish_order_event(
+            "events.order.EXTERNAL".into(),
+            &OrderEventAny::Filled(applied),
+        );
+        let revision = gates.private_revision();
+        let generation = gates.connection.state().generation;
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert!(!super::handoff_execution(&mut history(), http, state));
+        assert_eq!(gates.private_revision(), revision);
+        assert!(gates.confirm_account_snapshot_if_current(generation, revision));
     }
 
     fn btc_user_fill(oid: u64, hash: &str, time: u64, cloid: &str) -> HyperliquidFill {

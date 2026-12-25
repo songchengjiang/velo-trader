@@ -319,6 +319,9 @@ struct MockDexSweep {
 }
 
 struct MockLiveState {
+    unified: std::sync::atomic::AtomicBool,
+    mark_cents: AtomicUsize,
+    spot_reads: AtomicUsize,
     settlement: tokio::sync::watch::Sender<Value>,
     btc_quote: tokio::sync::watch::Sender<(u64, u64)>,
     btc_book: tokio::sync::watch::Sender<(u64, u64)>,
@@ -346,6 +349,10 @@ struct MockLiveState {
 }
 
 impl MockLiveState {
+    fn spot(total: &str) -> Value {
+        json!({"balances":[{"coin":"USDC","total":total,"hold":"0","entryNtl":"0"}]})
+    }
+
     fn clearinghouse(&self, qty: Option<&str>) -> Value {
         json!({
             "assetPositions": match qty {
@@ -541,7 +548,16 @@ async fn spawn_minimal_mock_http(
                                 .collect(),
                         ),
                         "clearinghouseState" => {
-                            state.clearinghouse(*state.current_qty.lock().unwrap())
+                            let mut state_image =
+                                state.clearinghouse(*state.current_qty.lock().unwrap());
+                            let tick = state.mark_cents.load(Ordering::Acquire);
+                            if tick > 0
+                                && let Some(position) = state_image["assetPositions"].get_mut(0)
+                            {
+                                position["position"]["unrealizedPnl"] =
+                                    json!(format!("0.{tick:02}"));
+                            }
+                            state_image
                         }
                         "activeAssetData" => json!({
                             "user": "0x0000000000000000000000000000000000000001",
@@ -561,6 +577,13 @@ async fn spawn_minimal_mock_http(
                                     nautilus_core::time::get_atomic_clock_realtime().get_time_ms(),
                                 )
                             }),
+                        "spotClearinghouseState" if state.unified.load(Ordering::Acquire) => {
+                            state.spot_reads.fetch_add(1, Ordering::Relaxed);
+                            MockLiveState::spot(&format!(
+                                "100000.{:02}",
+                                state.mark_cents.load(Ordering::Acquire)
+                            ))
+                        }
                         "spotClearinghouseState" => json!({ "balances": [] }),
                         "userAbstraction" => {
                             // AccountSnapshot has collected both orders and positions by now.
@@ -574,7 +597,11 @@ async fn spawn_minimal_mock_http(
                                 ready.send(()).unwrap();
                                 resume.await.unwrap();
                             }
-                            json!("disabled")
+                            json!(if state.unified.load(Ordering::Acquire) {
+                                "unifiedAccount"
+                            } else {
+                                "disabled"
+                            })
                         }
                         // Only the closing fill survives in a bounded history window.
                         "historicalOrders" if btc_position.is_some() => json!([{
@@ -741,7 +768,9 @@ async fn spawn_minimal_mock_ws(
                             let fill = claimed_fill.borrow_and_update().clone();
                             let parent = state.native_twap.lock().unwrap().slices.iter()
                                 .find(|s| s["fill"] == fill).map(|s| s["twapId"].clone());
-                            let data = if let Some(id) = parent {
+                            let data = if fill.is_array() {
+                                json!({"twapSliceFills":fill})
+                            } else if let Some(id) = parent {
                                 let mut fill = fill;
                                 fill["twapId"] = Value::Null;
                                 json!({"twapSliceFills":[{"twapId":id,"fill":fill}]})
@@ -753,12 +782,17 @@ async fn spawn_minimal_mock_ws(
                             continue;
                         }
                         Ok(()) = settlement.changed(), if account_user.is_some() => {
-                            let frame = json!({
-                                "channel":"clearinghouseState",
-                                "data":{"user":account_user, "dex":"",
-                                        "clearinghouseState":settlement.borrow_and_update().clone()}
-                            });
-                            ws.send(Message::Text(frame.to_string().into())).await.unwrap();
+                            let update = settlement.borrow_and_update().clone();
+                            let frames = match update {
+                                Value::Array(frames) => frames,
+                                _ => vec![json!({
+                                    "channel":"clearinghouseState",
+                                    "data":{"user":account_user,"dex":"","clearinghouseState":update}
+                                })],
+                            };
+                            for frame in frames {
+                                ws.send(Message::Text(frame.to_string().into())).await.unwrap();
+                            }
                             continue;
                         }
                         () = state.report_flat.notified(), if account_user.is_some() => {
@@ -1419,6 +1453,9 @@ async fn mock_host(
     book_feed: BookFeedMode,
 ) -> MockHost {
     let state = Arc::new(MockLiveState {
+        unified: Default::default(),
+        mark_cents: Default::default(),
+        spot_reads: Default::default(),
         settlement: tokio::sync::watch::channel(Value::Null).0,
         btc_quote: tokio::sync::watch::channel((50_000, 0)).0,
         btc_book: tokio::sync::watch::channel((50_000, 0)).0,
@@ -2362,7 +2399,7 @@ fn live_recovery_keeps_a_newer_identical_report_but_blocks_account_changes() {
                     assert!(
                         result
                             .unwrap_err()
-                            .contains("Account changed during snapshot")
+                            .contains("Cached account state diverged during snapshot")
                     );
                     assert!(ctx.execution.risk_gate.reconcile_blocking());
                     assert_eq!(

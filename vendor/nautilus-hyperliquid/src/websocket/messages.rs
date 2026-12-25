@@ -1985,4 +1985,6 @@ pub enum ExecutionReport {
     Order(OrderStatusReport),
     /// Fill report.
     Fill(FillReport),
+    /// Venue-created TWAP child and its verified opening trades in one frame.
+    OrderWithFills(Box<OrderStatusReport>, Vec<FillReport>),
 }

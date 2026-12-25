@@ -253,6 +253,7 @@ pub struct WsDispatchState {
     /// Bounded FIFO dedup to bound memory while keeping recent trade ids
     /// deduped across reconnects.
     emitted_trades: Mutex<FifoCache<TradeId, DEDUP_CAPACITY>>,
+    materialized_slices: Mutex<FifoCache<VenueOrderId, 1024>>,
     /// Raw Hyperliquid CLOIDs whose terminal state has already been dispatched.
     terminal_cloids: Mutex<FifoCache<Ustr, DEDUP_CAPACITY>>,
     closed_venue_order_ids: Mutex<FifoCache<VenueOrderId, DEDUP_CAPACITY>>,
@@ -311,6 +312,7 @@ impl Default for WsDispatchState {
             pending_submission_rejections: DashMap::new(),
             filled_orders: DashSet::default(),
             emitted_trades: Mutex::new(FifoCache::new()),
+            materialized_slices: Mutex::new(FifoCache::new()),
             terminal_cloids: Mutex::new(FifoCache::new()),
             closed_venue_order_ids: Mutex::new(FifoCache::new()),
             cached_venue_order_ids: DashMap::new(),
@@ -336,6 +338,21 @@ impl Default for WsDispatchState {
 }
 
 impl WsDispatchState {
+    pub(crate) fn note_execution(&self) {
+        if let Some(gates) = &self.gates {
+            gates.note_execution();
+        }
+    }
+
+    pub(crate) fn first_slice_order(&self, oid: VenueOrderId) -> bool {
+        let mut seen = self.materialized_slices.lock();
+        if seen.contains(&oid) {
+            return false;
+        }
+        seen.add(oid);
+        true
+    }
+
     /// Creates a new empty dispatch state.
     #[must_use]
     pub fn new() -> Self {

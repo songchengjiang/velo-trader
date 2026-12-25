@@ -235,6 +235,8 @@ impl HyperliquidHttpClient {
         let mut liquidation_times_ns = HashMap::new();
         let mut instruments = AHashSet::new();
         let mut default_state = None;
+        let mut has_positions = false;
+        let mut named_dex_upnl = Decimal::ZERO;
         for (dex, raw) in states {
             ensure!(
                 raw.get("error").is_none() && raw["assetPositions"].is_array(),
@@ -262,6 +264,10 @@ impl HyperliquidHttpClient {
                 // price or an extra REST request per position.
                 let p = &row.position;
                 if !p.szi.is_zero() {
+                    has_positions = true;
+                    if dex.is_some() {
+                        named_dex_upnl += p.unrealized_pnl;
+                    }
                     if let Some(time) = state_ns {
                         liquidation_times_ns.insert(inst.id(), time);
                     }
@@ -281,6 +287,29 @@ impl HyperliquidHttpClient {
                 default_state = Some(state);
             }
         }
+        let mode = self.info_user_abstraction(user).await?;
+        let mut default_state = default_state.context("Missing default clearinghouse")?;
+        // The sweep may span several mark ticks. Never combine its initial
+        // spot balance with a later perp valuation on a funded account.
+        let spot = if mode.uses_spot_collateral() && has_positions {
+            let (fresh_spot, perp) = tokio::try_join!(
+                self.info_spot_clearinghouse_state(user),
+                self.info_clearinghouse_state(user),
+            )?;
+            ensure!(
+                perp.get("error").is_none() && perp["assetPositions"].is_array(),
+                "Incomplete paired clearinghouse state"
+            );
+            let fresh: ClearinghouseState = serde_json::from_value(perp)?;
+            ensure!(
+                position_terms(&default_state) == position_terms(&fresh),
+                "Default positions changed during paired account read, retrying"
+            );
+            default_state = fresh;
+            fresh_spot
+        } else {
+            spot
+        };
         ensure!(
             spot["balances"].is_array() && spot.get("error").is_none(),
             "Incomplete spot state"
@@ -294,9 +323,12 @@ impl HyperliquidHttpClient {
         mass.set_report_window(Some(ts), true);
         mass.add_order_reports(reports);
         mass.add_position_reports(positions);
-        let mode = self.info_user_abstraction(user).await?;
-        let default_state = default_state.context("Missing default clearinghouse")?;
-        let ledger_basis = crate::velo::LedgerFingerprint::from_state(&default_state, &spot, mode);
+        let ledger_basis = crate::velo::LedgerFingerprint::from_snapshot(
+            &default_state,
+            &spot,
+            mode,
+            named_dex_upnl,
+        );
         let (balances, equity) =
             Self::account_from_snapshot(account, ts, &default_state, &spot, mode)?;
         ensure!(!balances.balances.is_empty(), "Missing account balances");
@@ -314,4 +346,17 @@ impl HyperliquidHttpClient {
             liquidation_times_ns,
         })
     }
+}
+
+fn position_terms(state: &ClearinghouseState) -> Vec<(ustr::Ustr, Decimal, Option<Decimal>)> {
+    let mut terms: Vec<_> = state
+        .asset_positions
+        .iter()
+        .map(|row| {
+            let p = &row.position;
+            (p.coin, p.szi, p.entry_px)
+        })
+        .collect();
+    terms.sort_unstable();
+    terms
 }

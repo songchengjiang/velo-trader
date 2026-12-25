@@ -18,8 +18,17 @@ where
     F: FnOnce(LiveNodeContext, Arc<MockLiveState>) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + 'static,
 {
+    with_market_mode(false, run);
+}
+
+fn with_market_mode<F, Fut>(unified: bool, run: F)
+where
+    F: FnOnce(LiveNodeContext, Arc<MockLiveState>) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + 'static,
+{
     run_isolated_local_test(move || async move {
         let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
+        state.unified.store(unified, Ordering::Release);
         host.run_hosted(move |ctx| async move {
             ready(&ctx).await;
             state.fill_both_legs.store(true, Ordering::Release);

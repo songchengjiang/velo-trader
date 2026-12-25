@@ -4674,6 +4674,9 @@ mod late_cancel {
             // Use the same loopback HTTP and WS services with a short post
             // deadline and an explicit per-test audit sink.
             let state = Arc::new(MockLiveState {
+                unified: Default::default(),
+                mark_cents: Default::default(),
+                spot_reads: Default::default(),
                 settlement: tokio::sync::watch::channel(Value::Null).0,
                 btc_quote: tokio::sync::watch::channel((50_000, 0)).0,
                 btc_book: tokio::sync::watch::channel((50_000, 0)).0,

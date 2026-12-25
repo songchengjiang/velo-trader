@@ -340,11 +340,22 @@ impl LiveNodeContext {
     }
 
     pub(super) fn start_history_read(&self) -> HistoryRead<'_> {
+        self.history_reader(false)
+    }
+
+    fn history_reader(&self, query: bool) -> HistoryRead<'_> {
         let mut book = self.execution.twaps.borrow_mut();
-        book.overlapping_reads += u64::from(book.readers != 0);
+        // Queries still fence nuke, pruning and exit authorization. For
+        // reconciliation, evidence writes and failed/cancelled EvidenceRead
+        // already advance observation. Starting a query adds no evidence.
+        if query {
+            book.query_readers += 1;
+        } else {
+            book.overlapping_reads += u64::from(book.readers != book.query_readers);
+            book.observation += 1;
+        }
         book.readers += 1;
-        book.observation += 1;
-        HistoryRead(self)
+        HistoryRead { ctx: self, query }
     }
 
     pub(super) async fn twap_history(&self, closing: bool) -> Result<Vec<VenueTwap>, CommandError> {
@@ -377,7 +388,7 @@ impl LiveNodeContext {
             return Err(invalid("TWAP ID must be positive"));
         }
         self.require_live_twap()?;
-        let _reading = self.start_history_read();
+        let _reading = self.history_reader(true);
         let history = venue_query(
             self.read_twap_progress(
                 self.venue.require_adapter(self.primary_venue)?.as_ref(),

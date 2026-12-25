@@ -112,11 +112,52 @@ pub(crate) struct LedgerFingerprint {
 }
 
 impl LedgerFingerprint {
+    fn log_changes(&self, other: &Self) {
+        if self.positions != other.positions {
+            log::warn!("Account ledger changed: positions");
+        }
+        if self.total_raw_usd != other.total_raw_usd {
+            log::warn!("Account ledger changed: total_raw_usd");
+        }
+        for (usdc, category) in [(true, "spot_usdc_realized"), (false, "spot_non_usdc")] {
+            let matches = |row: &&(ustr::Ustr, Decimal)| (row.0.as_str() == "USDC") == usdc;
+            if self
+                .spot_totals
+                .iter()
+                .filter(matches)
+                .ne(other.spot_totals.iter().filter(matches))
+            {
+                log::warn!("Account ledger changed: {category}");
+            }
+        }
+    }
+
     pub(crate) fn from_state(
         state: &crate::http::models::ClearinghouseState,
         spot: &crate::http::models::SpotClearinghouseState,
         mode: crate::common::enums::HyperliquidAccountAbstraction,
     ) -> Self {
+        Self::from_snapshot(state, spot, mode, Decimal::ZERO)
+    }
+
+    pub(crate) fn from_snapshot(
+        state: &crate::http::models::ClearinghouseState,
+        spot: &crate::http::models::SpotClearinghouseState,
+        mode: crate::common::enums::HyperliquidAccountAbstraction,
+        named_dex_upnl: Decimal,
+    ) -> Self {
+        // Only UnifiedAccount is confirmed marked. The private stream sees
+        // the default DEX only. Unexplained builder PnL must fail comparison.
+        let upnl = if mode == crate::common::enums::HyperliquidAccountAbstraction::UnifiedAccount {
+            named_dex_upnl
+                + state
+                    .asset_positions
+                    .iter()
+                    .map(|row| row.position.unrealized_pnl)
+                    .sum::<Decimal>()
+        } else {
+            Decimal::ZERO
+        };
         let spot_collateral = mode.uses_spot_collateral();
         let total_raw_usd = state.cross_margin_summary.as_ref().map(|s| s.total_raw_usd);
         let mut positions: Vec<_> = state
@@ -134,7 +175,16 @@ impl LedgerFingerprint {
                     || b.coin.as_str() != "USDC"
                     || total_raw_usd.is_none_or(|d| d.is_zero())
             })
-            .map(|b| (b.coin, b.total))
+            .map(|b| {
+                (
+                    b.coin,
+                    if b.coin.as_str() == "USDC" {
+                        (b.total - upnl).normalize()
+                    } else {
+                        b.total
+                    },
+                )
+            })
             .collect();
         positions.sort_unstable();
         spot_totals.sort_unstable();
@@ -328,7 +378,7 @@ mod valuation_tests {
             .map(|f| serde_json::from_value(f["data"]["clearinghouseState"].clone()).unwrap())
             .collect();
         let spot: SpotClearinghouseState = serde_json::from_value(serde_json::json!({"balances":[{"coin":"USDC","total":"1000","hold":"0","entryNtl":"0"}]})).unwrap();
-        for mode in [Mode::Disabled, Mode::UnifiedAccount, Mode::PortfolioMargin] {
+        for mode in [Mode::Disabled, Mode::PortfolioMargin] {
             let baseline = LedgerFingerprint::from_state(&states[0], &spot, mode);
             for state in &states {
                 assert_eq!(
@@ -350,6 +400,61 @@ mod valuation_tests {
                 assert_ne!(
                     LedgerFingerprint::from_state(&states[0], &transferred, mode),
                     baseline
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn paired_unified_marks_preserve_exact_cash_and_count_pnl_once() {
+        use crate::common::{
+            enums::HyperliquidAccountAbstraction as Mode, parse::compute_account_equity_usdc,
+        };
+        use crate::http::models::SpotClearinghouseState;
+        let pairs: Vec<Value> = serde_json::from_str(include_str!(
+            "../test_data/wire_corpus/unified_account_mark_drift_paired.json"
+        ))
+        .unwrap();
+        assert_eq!(pairs.len(), 5);
+        let mut baseline = None;
+        for pair in pairs {
+            let state: ClearinghouseState =
+                serde_json::from_value(pair["clearinghouseState"].clone()).unwrap();
+            let spot: SpotClearinghouseState =
+                serde_json::from_value(pair["spotClearinghouseState"].clone()).unwrap();
+            let mode = Mode::UnifiedAccount;
+            let fingerprint = LedgerFingerprint::from_state(&state, &spot, mode);
+            assert_eq!(fingerprint.spot_totals[0].1, Decimal::new(685_792_773, 6));
+            assert_eq!(
+                &fingerprint,
+                baseline.get_or_insert_with(|| fingerprint.clone())
+            );
+            let total = spot.balances[0].total;
+            let pnl = state.asset_positions[0].position.unrealized_pnl;
+            assert_eq!(
+                compute_account_equity_usdc(&state, &spot, mode),
+                Some(total)
+            );
+            assert_eq!(
+                compute_account_equity_usdc(&state, &spot, Mode::PortfolioMargin),
+                Some(total + pnl)
+            );
+            assert_eq!(
+                LedgerFingerprint::from_state(&state, &spot, Mode::PortfolioMargin).spot_totals[0]
+                    .1,
+                total
+            );
+            let unit = Decimal::new(1, 6);
+            assert_ne!(
+                fingerprint,
+                LedgerFingerprint::from_snapshot(&state, &spot, mode, unit)
+            );
+            for change in [Decimal::ONE, unit, -unit] {
+                let mut changed = spot.clone();
+                changed.balances[0].total += change;
+                assert_ne!(
+                    fingerprint,
+                    LedgerFingerprint::from_state(&state, &changed, mode)
                 );
             }
         }
@@ -397,7 +502,7 @@ mod valuation_tests {
                 gates
                     .check_reconciled_account(&read, &cache)
                     .unwrap_err()
-                    .contains("Account changed during snapshot collection")
+                    .contains("Account ledger changed during snapshot collection")
             );
         }
         read.ledger_basis = transferred;
@@ -830,7 +935,7 @@ pub struct HyperliquidExecutionGates {
     pub account_activity: Arc<tokio::sync::Notify>,
     /// Wake only the TWAP history reader. Coalesce bursts of private transitions.
     pub twap_activity: Arc<tokio::sync::Notify>,
-    /// Latest true account equity in USDC (`accountValue` or unified spot USDC + perp uPnL).
+    /// Latest account equity in USDC. Unified spot USDC already includes perp uPnL.
     pub latest_equity_usdc: Arc<RwLock<Option<Decimal>>>,
     /// Tracks whether Hyperliquid `scheduleCancel` (DMS) was successfully armed in this session.
     pub dms_armed: Arc<AtomicBool>,
@@ -1255,25 +1360,23 @@ impl HyperliquidExecutionGates {
                 && check.revision == read.revision
                 && !check.matches_cache(cache, read.account, read.venue, None)
         });
-        let ledger_changed = pending
-            .ledger_basis
-            .as_ref()
-            .is_some_and(|(emitted, check)| {
-                check.generation == read.generation
-                    && (*emitted > read.boundary
-                        || pending.conflict_generation == Some(read.generation))
-                    && check.ledger_basis != read.ledger_basis
-            });
-        if ledger_changed {
+        let ledger_changed = pending.ledger_basis.as_ref().filter(|(emitted, check)| {
+            check.generation == read.generation
+                && (*emitted > read.boundary
+                    || pending.conflict_generation == Some(read.generation))
+                && check.ledger_basis != read.ledger_basis
+        });
+        if let Some((_, check)) = ledger_changed {
+            check.ledger_basis.log_changes(&read.ledger_basis);
             pending.conflict_generation = Some(read.generation);
         }
-        if positions_changed || ledger_changed {
+        if positions_changed || ledger_changed.is_some() {
             self.opening.confirm_account_snapshot(u64::MAX);
             self.account_activity.notify_one();
             return Err(if positions_changed {
                 "Private positions disagree with account snapshot, retrying".into()
             } else {
-                "Account changed during snapshot collection, retrying".into()
+                "Account ledger changed during snapshot collection, retrying".into()
             });
         }
         Ok(())

@@ -131,9 +131,14 @@ function processExit(code, signal) {
 }
 
 export function verifyStreamEvidence(evidence) {
-  // Older evidence files predate the stream counter.
-  if (Object.hasOwn(evidence, "wsDecodeErrors")) {
+  // TWAP certification requires positive evidence for both checks. Other
+  // scenarios can still verify older files that predate the stream counters.
+  const required = evidence.scenario === "twap";
+  if (required || Object.hasOwn(evidence, "wsDecodeErrors")) {
     assert.equal(evidence.wsDecodeErrors, 0, "Daemon output contained Error parsing WebSocket message");
+  }
+  if (required || Object.hasOwn(evidence, "nettingOpenErrors")) {
+    assert.equal(evidence.nettingOpenErrors, 0, "Daemon output contained Cannot open NETTING position");
   }
 }
 
@@ -151,6 +156,7 @@ export class Session {
     this.stdoutLines = 0;
     this.waiters = new Set();
     this.wsDecodeErrors = 0;
+    this.nettingOpenErrors = 0;
   }
 
   binary(name) {
@@ -209,7 +215,9 @@ export class Session {
 
   captureDiagnostic(line) {
     // Count complete lines across daemon restarts, independent of the bounded diagnostic tail.
-    if (stripVTControlCharacters(line).includes("Error parsing WebSocket message")) this.wsDecodeErrors++;
+    const diagnostic = stripVTControlCharacters(line);
+    if (diagnostic.includes("Error parsing WebSocket message")) this.wsDecodeErrors++;
+    if (diagnostic.includes("Cannot open NETTING position")) this.nettingOpenErrors++;
     this.captureDmsError(line);
   }
 
@@ -435,6 +443,7 @@ async function main() {
     try { await session.stop(); } finally {
       for (const signal of ["SIGINT", "SIGTERM"]) process.off(signal, interrupt);
       evidence.wsDecodeErrors = session.wsDecodeErrors;
+      evidence.nettingOpenErrors = session.nettingOpenErrors;
       evidence.finishedAt = new Date().toISOString();
       save();
       console.log(JSON.stringify({ status: evidence.status, evidence: evidencePath }));

@@ -20,7 +20,14 @@ fn publish(
 }
 
 async fn push_fill(ctx: &LiveNodeContext, state: &MockLiveState, fill: Value) {
-    let oid = fill["oid"].as_u64().unwrap().to_string();
+    let oid = if fill.is_array() {
+        &fill[0]["fill"]
+    } else {
+        &fill
+    }["oid"]
+        .as_u64()
+        .unwrap()
+        .to_string();
     state.claimed_fill.send_replace(fill);
     timeout(Duration::from_secs(3), async {
         loop {
@@ -88,13 +95,61 @@ async fn settle(ctx: &LiveNodeContext, state: &MockLiveState, qty: &'static str)
     assert!(!ctx.risk_gate().reconcile_blocking());
 }
 
+fn assert_direct_open(ctx: &LiveNodeContext, qty: Decimal, trades: usize) {
+    let cache = ctx.node.cache.borrow();
+    let positions = cache.positions_open_refs(None, None, None, Some(&ctx.account_id), None);
+    assert_eq!(positions.len(), 1);
+    let position = &positions[0];
+    assert_eq!(position.signed_decimal_qty(), qty);
+    let order = cache.order(&position.opening_order_id).unwrap();
+    assert!(order.init_event().reconciliation && order.init_event().tags.is_none());
+    assert!(!order.is_reduce_only());
+    assert_eq!(order.filled_qty().as_decimal(), qty);
+    assert_eq!(order.trade_ids().len(), trades);
+    assert!(
+        inferred_reconciliation_trade_ids(&order)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!velo_engine_core::risk_guard::verified_position_owner(
+        &cache, position
+    ));
+    assert!(!ctx.risk_gate().reconcile_blocking());
+}
+
 #[test]
 fn ws_first_slice_cancel_ready_and_force_or_direct_force() {
     for cancel in [true, false] {
         with_market(move |ctx, state| async move {
             place(&ctx, &state, BUY).await;
             let fill = publish(&state, false, "0", "0.001", true);
+            let reads = state.native_twap.lock().unwrap().account_reads;
             push_fill(&ctx, &state, fill).await;
+            assert_direct_open(&ctx, Decimal::new(1, 3), 1);
+            let handle = ctx
+                .venue
+                .adapter
+                .as_ref()
+                .unwrap()
+                .execution_handle()
+                .unwrap();
+            let mut matching = state.clearinghouse(Some("0.001"));
+            matching["crossMarginSummary"]["accountValue"] = json!("100000.01");
+            state.settlement.send_replace(matching);
+            timeout(Duration::from_secs(2), async {
+                while handle.gates.latest_equity_usdc() != Some(Decimal::new(10000001, 2)) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(!handle.gates.take_position_discrepancy(
+                &ctx.node.cache.borrow(),
+                ctx.account_id,
+                ctx.primary_venue
+            ));
+            assert_eq!(state.native_twap.lock().unwrap().account_reads, reads);
+            assert!(!ctx.risk_gate().reconcile_blocking());
             settle(&ctx, &state, "0.001").await;
             if cancel {
                 let id = ctx.resolve_instrument("BTC").unwrap().id();
@@ -106,6 +161,115 @@ fn ws_first_slice_cancel_ready_and_force_or_direct_force() {
             }
             force(&ctx, &state, Decimal::new(1, 3)).await;
             assert_eq!(state.native_twap.lock().unwrap().cancels, 1);
+        });
+    }
+}
+
+// Nautilus logging is process-global. Isolate the opening paths from tests
+// that intentionally reject reduce-only fills or exercise synthetic repairs.
+#[test]
+fn ws_opening_diagnostics_are_clean() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--nocapture",
+            "--test-threads=1",
+            "owner::ws_first_slice_",
+            "owner::ws_split_first_slice_",
+        ])
+        .output()
+        .unwrap();
+    let log = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success() && log.contains("2 passed"), "{log}");
+    for error in [
+        "Cannot open NETTING position",
+        "Generated inferred fill",
+        "InvalidStateTransition",
+    ] {
+        assert!(!log.contains(error), "{error}");
+    }
+}
+
+#[test]
+fn ws_split_first_slice_opens_once_before_any_snapshot() {
+    with_market(|ctx, state| async move {
+        let mut row: Value = serde_json::from_str(include_str!(
+            "../../../../vendor/nautilus-hyperliquid/test_data/wire_corpus/ws_user_twap_slice_fill.json"
+        )).unwrap();
+        let first = &mut row["data"]["twapSliceFills"][0];
+        first["twapId"] = json!(42);
+        first["fill"]["sz"] = json!("0.00010");
+        let mut second = first.clone();
+        second["fill"]["startPosition"] = json!("0.00010");
+        second["fill"]["sz"] = json!("0.00014");
+        second["fill"]["tid"] = json!(1234);
+        push_fill(&ctx, &state, json!([first, second])).await;
+        assert_direct_open(&ctx, Decimal::new(24, 5), 2);
+    });
+}
+
+#[test]
+fn external_ws_twap_opens_without_authorizing_either_exit() {
+    with_market(|ctx, state| async move {
+        let time = get_atomic_clock_realtime().get_time_ms();
+        let slice = child(99, 712, false, time, "0");
+        {
+            let mut plans = state.native_twap.lock().unwrap();
+            plans.start = Some(time);
+            plans.rows = Some(vec![(99, "terminated")]);
+            plans.executed = Some("0.002");
+            plans.slices = vec![slice.clone()];
+        }
+        push_fill(&ctx, &state, slice["fill"].clone()).await;
+        assert_direct_open(&ctx, Decimal::new(2, 3), 1);
+        settle(&ctx, &state, "0.002").await;
+        reject_both(&ctx, &state).await;
+    });
+}
+
+#[test]
+fn ws_unverified_fills_cannot_open_flat_netting_positions() {
+    for case in ["liquidation", "Auto-Deleveraging", "Close Long", "ordinary"] {
+        with_market(move |ctx, state| async move {
+            let mut row = child(
+                42,
+                713,
+                false,
+                get_atomic_clock_realtime().get_time_ms(),
+                "0",
+            );
+            match case {
+                "liquidation" => {
+                    row["fill"]["liquidation"] = json!({"markPx":"50000","method":"market"})
+                }
+                "ordinary" => (),
+                dir => {
+                    row["fill"]["dir"] = json!(dir);
+                    row["fill"]["side"] = json!("A");
+                    row["fill"]["startPosition"] = json!("0.002");
+                }
+            }
+            if case != "ordinary" {
+                state.native_twap.lock().unwrap().slices.push(row.clone());
+            }
+            push_fill(&ctx, &state, row["fill"].clone()).await;
+            let cache = ctx.node.cache.borrow();
+            assert!(
+                cache
+                    .positions_open_refs(None, None, None, None, None)
+                    .is_empty(),
+                "{case}"
+            );
+            assert!(
+                cache
+                    .order(&ClientOrderId::new("713"))
+                    .unwrap()
+                    .is_reduce_only(),
+                "{case}"
+            );
         });
     }
 }
@@ -723,19 +887,21 @@ fn full_slice_page_must_extend_before_the_inclusive_repair_start() {
 // deliver four independent private valuations while the cache is still flat.
 #[test]
 fn exact_b_mark_drift_converges_in_one_read() {
-    with_market(|ctx, state| async move {
-        place(&ctx, &state, BUY).await;
-        publish(&state, false, "0", "0.002", false);
-        *state.current_qty.lock().unwrap() = Some("0.002");
-        let reads = state.native_twap.lock().unwrap().account_reads;
-        let handle = ctx
-            .venue
-            .adapter
-            .as_ref()
-            .unwrap()
-            .execution_handle()
-            .unwrap();
-        during_account_read(&ctx, &state, async {
+    for unified in [false, true] {
+        with_market_mode(unified, move |ctx, state| async move {
+            let spots = state.spot_reads.load(Ordering::Acquire);
+            place(&ctx, &state, BUY).await;
+            publish(&state, false, "0", "0.002", false);
+            *state.current_qty.lock().unwrap() = Some("0.002");
+            let reads = state.native_twap.lock().unwrap().account_reads;
+            let handle = ctx
+                .venue
+                .adapter
+                .as_ref()
+                .unwrap()
+                .execution_handle()
+                .unwrap();
+            during_account_read(&ctx, &state, async {
             for tick in 1..=4 {
                 let mut frame = state.clearinghouse(Some("0.002"));
                 frame["crossMarginSummary"]["accountValue"] = json!(format!("100000.0{tick}"));
@@ -743,7 +909,14 @@ fn exact_b_mark_drift_converges_in_one_read() {
                 pos["unrealizedPnl"] = json!(format!("0.0{tick}"));
                 pos["positionValue"] = json!(format!("100.0{tick}"));
                 pos["liquidationPx"] = json!(format!("{}", 40000 + tick));
-                state.settlement.send_replace(frame);
+                if unified {
+                    state.mark_cents.store(tick, Ordering::Release);
+                    let perp = json!({"channel":"clearinghouseState", "data":{"dex":"","clearinghouseState":frame}});
+                    let spot = json!({"channel":"spotState", "data":{"spotState":MockLiveState::spot(&format!("100000.0{tick}"))}});
+                    state.settlement.send_replace(if tick % 2 == 1 { json!([perp,spot]) } else { json!([spot,perp]) });
+                } else {
+                    state.settlement.send_replace(frame);
+                }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             assert_eq!(
@@ -753,13 +926,109 @@ fn exact_b_mark_drift_converges_in_one_read() {
         })
         .await
         .unwrap();
-        assert_eq!(
-            handle.gates.latest_equity_usdc(),
-            Some(Decimal::new(10000004, 2))
-        );
+            assert_eq!(
+                handle.gates.latest_equity_usdc(),
+                Some(Decimal::new(10000004, 2))
+            );
+            assert_eq!(state.native_twap.lock().unwrap().account_reads, reads + 1);
+            assert_eq!(
+                state.spot_reads.load(Ordering::Acquire) - spots,
+                if unified { 2 } else { 0 }
+            );
+            assert!(!ctx.risk_gate().reconcile_blocking());
+            close(&ctx, &state, "close -s BTC", Decimal::new(2, 3)).await;
+        });
+    }
+}
+
+#[test]
+fn unified_deposits_funding_and_token_transfers_block_verification() {
+    for change in ["deposit", "funding", "token"] {
+        with_market_mode(true, move |ctx, state| async move {
+            place(&ctx, &state, BUY).await;
+            publish(&state, false, "0", "0.002", false);
+            settle(&ctx, &state, "0.002").await;
+            // Seed a non-flat private image before sending a spot-only update.
+            state
+                .settlement
+                .send_replace(state.clearinghouse(Some("0.002")));
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let error = during_account_read(&ctx, &state, async {
+                let mut spot = MockLiveState::spot(match change {
+                    "deposit" => "100001",
+                    "funding" => "99999.999999",
+                    _ => "100000",
+                });
+                if change == "token" {
+                    spot["balances"].as_array_mut().unwrap().push(json!({"coin":"ETH","total":"1","hold":"0","entryNtl":"0"}));
+                }
+                let mut frames = vec![json!({"channel":"spotState","data":{"spotState":spot}})];
+                if change == "funding" {
+                    let mut perp = state.clearinghouse(Some("0.002"));
+                    perp["crossMarginSummary"]["totalRawUsd"] = json!("99999.999999");
+                    frames.push(json!({"channel":"clearinghouseState","data":{"dex":"","clearinghouseState":perp}}));
+                }
+                state.settlement.send_replace(Value::Array(frames));
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }).await.unwrap_err();
+            assert!(
+                error.contains("Account ledger changed during snapshot"),
+                "{change}: {error}"
+            );
+            assert!(ctx.risk_gate().reconcile_blocking());
+        });
+    }
+}
+
+#[test]
+fn paired_http_read_rejects_changed_position_terms() {
+    with_market_mode(true, |ctx, state| async move {
+        place(&ctx, &state, BUY).await;
+        publish(&state, false, "0", "0.002", false);
+        *state.current_qty.lock().unwrap() = Some("0.002");
+        let error = during_account_read(&ctx, &state, async {
+            *state.entry_price.lock().unwrap() = "50001";
+        })
+        .await
+        .unwrap_err();
+        assert!(error.contains("Default positions changed"), "{error}");
+        assert!(ctx.risk_gate().reconcile_blocking());
+    });
+}
+
+#[test]
+fn unchanged_query_during_account_collection_preserves_the_read() {
+    with_market(|ctx, state| async move {
+        place(&ctx, &state, BUY).await;
+        publish(&state, false, "0", "0.002", false);
+        settle(&ctx, &state, "0.002").await;
+        let reads = state.native_twap.lock().unwrap().account_reads;
+        let (parsed, waiting) = tokio::sync::oneshot::channel();
+        let (finish, resume) = tokio::sync::oneshot::channel();
+        let (started, begin) = tokio::sync::oneshot::channel();
+        timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                async {
+                    during_account_read(&ctx, &state, async {
+                        state.native_twap.lock().unwrap().slice_pause = Some((parsed, resume));
+                        started.send(()).unwrap();
+                        waiting.await.unwrap();
+                    })
+                    .await
+                    .unwrap();
+                    finish.send(()).unwrap();
+                },
+                async {
+                    begin.await.unwrap();
+                    let cmd = Command::parse_repl("query twap 42").unwrap();
+                    ctx.execute_manual_command(&cmd, None).await.unwrap();
+                }
+            )
+        })
+        .await
+        .unwrap();
         assert_eq!(state.native_twap.lock().unwrap().account_reads, reads + 1);
         assert!(!ctx.risk_gate().reconcile_blocking());
-        close(&ctx, &state, "close -s BTC", Decimal::new(2, 3)).await;
     });
 }
 
@@ -793,7 +1062,10 @@ fn cash_conflict_retries_only_the_same_socket_repair() {
             })
             .await
             .unwrap_err();
-            assert!(error.contains("Account changed during snapshot"), "{error}");
+            assert!(
+                error.contains("Account ledger changed during snapshot"),
+                "{error}"
+            );
             assert!(ctx.risk_gate().reconcile_blocking());
             if reconnect {
                 reconnect_account(&ctx);

@@ -1454,7 +1454,9 @@ impl LiveNodeContext {
 
     pub(in crate::live_host) fn twap_snapshot_current(&self, snapshot: &TwapSnapshot) -> bool {
         let book = self.execution.twaps.borrow();
-        !self.is_nuke_in_progress() && book.readers == 0 && book.observation == snapshot.observation
+        !self.is_nuke_in_progress()
+            && book.readers == book.query_readers
+            && book.observation == snapshot.observation
     }
 
     // Preserve order cumulatives for imported partials. Only surviving real

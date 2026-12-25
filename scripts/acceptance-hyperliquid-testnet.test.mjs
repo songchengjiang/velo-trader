@@ -687,3 +687,19 @@ test("evidence permits an absent legacy counter or numeric zero only", () => {
     assert.throws(() => verifyStreamEvidence({ wsDecodeErrors }), /Error parsing WebSocket message/);
   }
 });
+
+test("reduce-only NETTING rejections fail live and saved evidence checks", () => {
+  const session = new Session(".", ".", {}, networks.testnet);
+  const message = "Cannot open NETTING position";
+  session.captureDiagnostic("\x1b[31m" + message + "\x1b[0m from reduce-only fill");
+  session.captureStdout("[ERROR] " + message);
+  assert.equal(session.nettingOpenErrors, 2);
+  session.stderr = "";
+  assert.throws(() => session.assertCleanStream(), /Cannot open NETTING position/);
+  verifyStreamEvidence({ scenario: "twap", wsDecodeErrors: 0, nettingOpenErrors: 0 });
+  assert.throws(() => verifyStreamEvidence({ scenario: "twap", wsDecodeErrors: 0 }), /Cannot open NETTING position/);
+  assert.throws(() => verifyStreamEvidence({ scenario: "twap", nettingOpenErrors: 0 }), /Error parsing WebSocket message/);
+  for (const nettingOpenErrors of [1, -1, "0", null, false]) {
+    assert.throws(() => verifyStreamEvidence({ wsDecodeErrors: 0, nettingOpenErrors }), /Cannot open NETTING position/);
+  }
+});
