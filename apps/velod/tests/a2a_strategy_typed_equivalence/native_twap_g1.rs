@@ -174,6 +174,9 @@ fn force_closes_only_the_proven_owner_net_and_rechecks_flatness() {
                     let mut plans = state.native_twap.lock().unwrap();
                     plans.executed = Some("0.002");
                     plans.terminate_on_cancel = true;
+                    let slice = coverage::child(42, 700, true, plans.starts[&42], "0.008");
+                    plans.historical_fills.push(slice["fill"].clone());
+                    plans.slices.push(slice);
                 }
                 ctx.reconcile_account_recovery().await.unwrap();
                 *state.current_qty.lock().unwrap() = Some("0.006");
@@ -241,6 +244,10 @@ fn exact_repair_is_empty_for_close_all_and_symbol() {
                 let mut p = state.native_twap.lock().unwrap();
                 p.executed = Some("0.006");
                 p.rows = Some(vec![(42, "finished")]);
+                let mut slice = coverage::child(42, 700, true, p.starts[&42], "0.006");
+                slice["fill"]["sz"] = json!("0.006");
+                p.historical_fills.push(slice["fill"].clone());
+                p.slices.push(slice);
             }
             *state.current_qty.lock().unwrap() = None;
             ctx.reconcile_account_recovery().await.unwrap();
@@ -1491,6 +1498,10 @@ fn late_debit_after_release_preserves_only_the_verified_owner_net() {
                     "time":p.start.unwrap(),"startPosition":"0.008","dir":"Close Long",
                     "closedPnl":"0","hash":"0xabc","crossed":true,"fee":"0.01","feeToken":"USDC"
                 }})];
+            }
+            {
+                let mut p = state.native_twap.lock().unwrap();
+                p.historical_fills = vec![p.slices[0]["fill"].clone()];
             }
             let err = ctx.reconcile_account_recovery().await.unwrap_err();
             assert!(err.contains("expected 0.006"), "{err}");
@@ -4678,6 +4689,7 @@ mod late_cancel {
                 rest_book_override: Mutex::default(),
                 charge_taker: std::sync::atomic::AtomicBool::new(false),
                 fill_both_legs: std::sync::atomic::AtomicBool::new(false),
+                clearinghouse_time_ms: Mutex::default(),
                 ioc_time_ms: AtomicU64::new(1_700_000_000_000),
                 next_oid: AtomicU64::new(90_000),
                 dex: MockDexSweep::default(),

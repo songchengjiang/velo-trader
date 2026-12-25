@@ -194,18 +194,20 @@ fn checked_cold_fill(row: Value, inst: &InstrumentAny) -> Result<ColdFill, Strin
 }
 
 impl HyperliquidAdapter {
-    /// Read one fixed inclusive account window. Defer the entire last millisecond
+    /// Read an inclusive account window, through the venue's latest fill when
+    /// no end is specified. Defer the entire last millisecond
     /// of a full page, requiring its multiset to reappear in the next response.
     /// No partial result or trade-ID registry mutation on a failed read.
     pub async fn query_cold_fills(
         &self,
         markets: &HashMap<String, (InstrumentAny, u64)>,
-        end: u64,
+        end: Option<u64>,
     ) -> VenueResult<HashMap<String, Vec<ColdFill>>> {
         let Some(min_start) = markets.values().map(|(_, start)| *start).min() else {
             return Ok(HashMap::new());
         };
         let gap = |from, reason: &str| {
+            let end = end.map_or_else(|| "latest".to_owned(), |ms| ms.to_string());
             invalid_snapshot(format!(
                 "TWAP fill gap in userFillsByTime [{from}, {end}] ms: {reason}"
             ))
@@ -214,7 +216,7 @@ impl HyperliquidAdapter {
             || markets.iter().any(|(coin, (inst, start))| {
                 inst.id().venue != self.venue()
                     || inst.raw_symbol().as_str() != coin
-                    || *start > end
+                    || end.is_some_and(|ms| *start > ms)
             })
         {
             return Err(gap(min_start, "invalid market or time range"));
@@ -226,8 +228,7 @@ impl HyperliquidAdapter {
         let mut total = 0;
         for _ in 0..MAX_FILL_PAGES {
             // The vendor constructor explicitly sets aggregateByTime=false.
-            let request =
-                InfoRequest::user_fills_by_time(&handle.account_address, cursor, Some(end));
+            let request = InfoRequest::user_fills_by_time(&handle.account_address, cursor, end);
             let response = handle
                 .send_info_request_raw(&request)
                 .await
@@ -243,7 +244,7 @@ impl HyperliquidAdapter {
             for row in &page {
                 let time = row["time"]
                     .as_u64()
-                    .filter(|t| (cursor..=end).contains(t))
+                    .filter(|&t| t >= cursor && end.is_none_or(|ms| t <= ms))
                     .ok_or_else(|| gap(cursor, "invalid or out-of-range time"))?;
                 last = last.max(time);
                 if time == cursor

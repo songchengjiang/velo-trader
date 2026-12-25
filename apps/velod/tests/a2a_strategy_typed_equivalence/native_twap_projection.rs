@@ -5,6 +5,8 @@ use nautilus_model::events::OrderEventAny;
 
 #[path = "native_twap_intervals.rs"]
 mod intervals;
+#[path = "native_twap_owner.rs"]
+mod owner;
 #[path = "native_twap_timeline.rs"]
 mod timeline;
 
@@ -462,6 +464,16 @@ fn an_authoritative_decrease_still_voids_the_real_trade() {
 
 async fn signed_limit(ctx: &LiveNodeContext, state: &MockLiveState, start: &'static str) -> u64 {
     let time = get_atomic_clock_realtime().get_time_ms();
+    signed_limit_at(ctx, state, start, time).await;
+    time
+}
+
+async fn signed_limit_at(
+    ctx: &LiveNodeContext,
+    state: &MockLiveState,
+    start: &'static str,
+    time: u64,
+) {
     let id = ctx.resolve_instrument("BTC").unwrap().id();
     *state.current_qty.lock().unwrap() = Some(start);
     state.ioc_time_ms.store(time, Ordering::Release);
@@ -498,7 +510,6 @@ async fn signed_limit(ctx: &LiveNodeContext, state: &MockLiveState, start: &'sta
     })
     .await
     .unwrap();
-    time
 }
 
 fn timed_totals(state: &MockLiveState, time: u64, buy_start: u64, amount: &'static str) {

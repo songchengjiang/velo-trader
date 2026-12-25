@@ -19,7 +19,7 @@ use nautilus_model::{
     data::QuoteTick,
     enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
     events::{OrderEventAny, OrderFilled},
-    identifiers::{ClientOrderId, InstrumentId, PositionId},
+    identifiers::{ClientOrderId, InstrumentId, PositionId, StrategyId, TradeId},
     instruments::{Instrument, InstrumentAny},
     orders::{Order, OrderAny},
     position::Position,
@@ -75,6 +75,10 @@ pub(super) struct TwapBook {
     // Keep provenance after a hold is retired. Later local submissions
     // can encounter new external parents alongside old local ones.
     local_ids: HashSet<u64>,
+    // Session-only close authority. Never persisted or used by risk attribution.
+    certified_position_fills: HashMap<InstrumentId, HashMap<PositionFillId, CertifiedTwapFill>>,
+    // Exchange time of the preceding committed non-flat image, per market.
+    clearinghouse_times_ns: HashMap<InstrumentId, u64>,
     // This book belongs to one execution account. The venue ID and
     // immutable plan identity must agree across all reads on that account.
     progress: HashMap<u64, PlanProgress>,
@@ -271,6 +275,19 @@ impl PlanProgress {
             && prev.executed_notional == row.executed_notional
             && prev.updated_at_ms == row.updated_at_ms
             && (row.slices.is_empty() || Self::slice_digest(row) == self.archived_digest)
+    }
+
+    fn complete_children(&self) -> bool {
+        // Archiving a settled summary is safe for the net ledger, but the
+        // archive itself cannot supply evidence of missing executions.
+        let quantity: Decimal = if self.archived {
+            self.archived_claims.iter().map(|(key, _)| key.qty).sum()
+        } else {
+            self.highest.slices.iter().map(|s| s.qty).sum()
+        };
+        !self.contradictory
+            && !self.highest.slices_truncated
+            && quantity == self.highest.executed_quantity
     }
 
     fn needs_verification(&self) -> bool {
@@ -790,11 +807,17 @@ pub(super) struct TwapSnapshot {
     observation: u64,
     settled: HashMap<String, PositionBasis>,
     certified: HashMap<String, CertifiedCoin>,
+    certified_fills: HashMap<InstrumentId, Vec<(PositionFillId, CertifiedTwapFill)>>,
+    pub(super) clearinghouse_times_ns: HashMap<InstrumentId, u64>,
     verified_revision: Option<u64>,
     window: Option<SliceWindow>,
 }
 
 impl TwapSnapshot {
+    pub(super) fn revision_current(&self, ctx: &LiveNodeContext) -> bool {
+        self.verified_revision == Some(ctx.execution.execution_revision.get())
+    }
+
     pub(super) fn needs_fresh_positions(&self) -> bool {
         // Neither history timestamps nor the age of an HTTP response prove coverage.
         self.has_progress
@@ -882,6 +905,17 @@ impl TwapBook {
                 self.observation += 1;
             }
         }
+    }
+
+    fn prune_position_fills(&mut self, cache: &Cache) {
+        self.certified_position_fills.retain(|id, entries| {
+            let open = cache.positions_open_refs(None, Some(id), None, None, None);
+            entries.retain(|(pid, _, _), proof| {
+                open.iter()
+                    .any(|p| p.id == *pid && p.opening_order_id == proof.opening_order_id)
+            });
+            !entries.is_empty()
+        });
     }
 
     fn prune_certified(

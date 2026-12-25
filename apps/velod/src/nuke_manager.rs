@@ -1297,8 +1297,22 @@ pub(crate) fn allocate_close_target(
     p: &nautilus_model::position::Position,
     remaining: &mut Decimal,
 ) -> Result<CloseTarget, String> {
+    allocate_verified_close_target(
+        cache,
+        p,
+        remaining,
+        velo_engine_core::risk_guard::verified_position_owner(cache, p),
+    )
+}
+
+pub(crate) fn allocate_verified_close_target(
+    cache: &nautilus_common::cache::Cache,
+    p: &nautilus_model::position::Position,
+    remaining: &mut Decimal,
+    owner_verified: bool,
+) -> Result<CloseTarget, String> {
     let signed = p.signed_decimal_qty();
-    if !velo_engine_core::risk_guard::verified_position_owner(cache, p)
+    if !owner_verified
         || signed.is_zero()
         || signed.is_sign_positive() != remaining.is_sign_positive()
         || signed.abs() > remaining.abs()
