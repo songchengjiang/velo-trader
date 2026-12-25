@@ -260,6 +260,7 @@ impl LiveNodeContext {
             .map(|r| (r.coin.clone(), r.side))
             .collect();
         if book.has_uncovered_terminal() {
+            drop(book);
             self.request_twap_sync();
         }
         Ok(unverified)
@@ -750,6 +751,7 @@ impl LiveNodeContext {
                 || pending.before.contains(&id)
             {
                 book.pending = Some(pending);
+                drop(book);
                 audit("conflicting_ack", Some(id));
                 self.request_twap_sync();
                 return Err(CommandError::new(
@@ -760,6 +762,7 @@ impl LiveNodeContext {
             let canceled = pending.cancel_on_ack;
             book.bind_ack(id, pending, ack_ms);
             if book.conflicts.contains(&id) {
+                drop(book);
                 self.block_twap_conflict();
             }
             canceled
@@ -908,19 +911,22 @@ impl LiveNodeContext {
             ));
         }
         self.execution.risk_gate.admit_cancel(1)?;
-        self.venue
+        let outcome = self
+            .venue
             .require_adapter(self.primary_venue)?
             .cancel_twap(inst, id)
-            .await
-            .map_err(venue_err_to_cmd)?;
+            .await;
+        // An ACK or a missing receipt leaves racing fills unverified.
+        if matches!(outcome, Ok(()) | Err(VenueError::OutcomeUnknown { .. })) {
+            self.request_twap_sync();
+        }
+        outcome.map_err(venue_err_to_cmd)?;
         self.execution
             .audit_log
             .record(AuditRecord::now(AuditEvent::NativeTwapCancel {
                 instrument_id: inst.id().to_string(),
                 twap_id: id,
             }));
-        // ACK alone says nothing about fills racing the cancellation.
-        self.request_twap_sync();
         Ok(ExchangeResult::TwapCancel(TwapCancel {
             twap_id: id,
             instrument: inst.id(),

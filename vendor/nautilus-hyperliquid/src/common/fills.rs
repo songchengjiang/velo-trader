@@ -99,8 +99,14 @@ pub(crate) struct FillBatch {
 // Both wire types expose the same economic fields. Retain the raw evidence
 // until all rows in a response have been checked, before accepting any alias.
 macro_rules! add_fill {
-    ($method:ident, $raw:ty, $parent:expr) => {
-        pub(crate) fn $method(&mut self, fill: &$raw, report: FillReport, size_precision: u8) {
+    ($method:ident, $raw:ty) => {
+        fn $method(
+            &mut self,
+            fill: &$raw,
+            report: FillReport,
+            size_precision: u8,
+            twap_id: Option<u64>,
+        ) {
             if fill.sz <= Decimal::ZERO
                 || fill.px <= Decimal::ZERO
                 || fill.sz != report.last_qty.as_decimal()
@@ -134,7 +140,7 @@ macro_rules! add_fill {
                     builder_fee: fill.builder_fee,
                 },
                 cloid: fill.cloid.as_deref().map(str::to_ascii_lowercase),
-                twap_id: ($parent)(fill),
+                twap_id,
             };
             self.rows.push((key, binding, report));
         }
@@ -142,14 +148,33 @@ macro_rules! add_fill {
 }
 
 impl FillBatch {
-    add_fill!(http, HyperliquidFill, |_| None);
-    add_fill!(ws, WsFillData, |fill: &WsFillData| {
-        fill.twap_id.as_ref().filter(|id| !id.is_null()).map(|id| {
+    add_fill!(http_row, HyperliquidFill);
+    add_fill!(ws_row, WsFillData);
+
+    pub(crate) fn http(&mut self, fill: &HyperliquidFill, report: FillReport, size_precision: u8) {
+        self.http_row(fill, report, size_precision, None);
+    }
+
+    pub(crate) fn ws_with_parent(
+        &mut self,
+        fill: &WsFillData,
+        parent_twap_id: Option<u64>,
+        report: FillReport,
+        size_precision: u8,
+    ) {
+        let inner = fill.twap_id.as_ref().filter(|id| !id.is_null()).map(|id| {
             id.as_u64()
                 .or_else(|| id.as_str()?.parse().ok())
                 .unwrap_or_default()
-        })
-    });
+        });
+        if matches!(parent_twap_id, Some(0))
+            || matches!((parent_twap_id, inner), (Some(a),Some(b)) if a != b)
+        {
+            self.reject(fill.oid);
+            return;
+        }
+        self.ws_row(fill, report, size_precision, parent_twap_id.or(inner));
+    }
 
     pub(crate) fn reject(&mut self, oid: u64) {
         self.invalid.insert(VenueOrderId::new(oid.to_string()));

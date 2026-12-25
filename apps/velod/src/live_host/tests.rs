@@ -984,7 +984,7 @@ mod account_burst {
             cache.add_mark_price(mark).unwrap();
         }
         let risk = ctx.risk_gate();
-        let receipt = gates.commit_reconciled_account(&read, &cache, || {
+        let receipt = gates.commit_reconciled_account(&read, &cache, |_, _| {
             risk.sync_verified_account(
                 &cache,
                 &id.venue,

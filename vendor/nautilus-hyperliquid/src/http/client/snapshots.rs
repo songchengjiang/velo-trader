@@ -295,15 +295,17 @@ impl HyperliquidHttpClient {
         mass.add_order_reports(reports);
         mass.add_position_reports(positions);
         let mode = self.info_user_abstraction(user).await?;
-        let (balances, equity) = Self::account_from_snapshot(
-            account,
-            ts,
-            &default_state.context("Missing default clearinghouse")?,
-            &spot,
-            mode,
-        )?;
+        let default_state = default_state.context("Missing default clearinghouse")?;
+        let ledger_basis = crate::velo::LedgerFingerprint::from_state(&default_state, &spot, mode);
+        let (balances, equity) =
+            Self::account_from_snapshot(account, ts, &default_state, &spot, mode)?;
         ensure!(!balances.balances.is_empty(), "Missing account balances");
         Ok(AccountSnapshot {
+            ledger_basis,
+            clearinghouse_ns: default_state
+                .time
+                .and_then(|ms| ms.checked_mul(1_000_000))
+                .unwrap_or_default(),
             mass,
             account: balances,
             equity: equity.context("Missing account equity")?,

@@ -94,12 +94,6 @@ fn ws_first_slice_cancel_ready_and_force_or_direct_force() {
         with_market(move |ctx, state| async move {
             place(&ctx, &state, BUY).await;
             let fill = publish(&state, false, "0", "0.001", true);
-            state
-                .native_twap
-                .lock()
-                .unwrap()
-                .historical_fills
-                .push(fill.clone());
             push_fill(&ctx, &state, fill).await;
             settle(&ctx, &state, "0.001").await;
             if cancel {
@@ -123,12 +117,15 @@ fn reconnect_synthetic_opening_requires_complete_local_history() {
             place(&ctx, &state, BUY).await;
             reconnect_account(&ctx);
             let fill = publish(&state, false, "0", "0.002", false);
-            state
-                .native_twap
-                .lock()
-                .unwrap()
-                .historical_fills
-                .push(fill);
+            if nuke {
+                // Forward compatibility matrix: both endpoints return this same row.
+                state
+                    .native_twap
+                    .lock()
+                    .unwrap()
+                    .historical_fills
+                    .push(fill);
+            }
             settle(&ctx, &state, "0.002").await;
             assert_eq!(state.native_twap.lock().unwrap().fill_requests.len(), 1);
             if nuke {
@@ -161,6 +158,9 @@ enum Gap {
     Missing,
     WrongParent,
     WrongPrice,
+    ConflictingInner,
+    ZeroParent,
+    ConflictingSourcePrice,
     Summary,
 }
 
@@ -171,6 +171,9 @@ fn incomplete_or_external_repair_history_restores_ready_without_close_authority(
         Gap::Missing,
         Gap::WrongParent,
         Gap::WrongPrice,
+        Gap::ConflictingInner,
+        Gap::ZeroParent,
+        Gap::ConflictingSourcePrice,
         Gap::Summary,
     ] {
         with_market(move |ctx, state| async move {
@@ -189,12 +192,24 @@ fn incomplete_or_external_repair_history_restores_ready_without_close_authority(
                         fill["twapId"] = json!(99);
                         p.historical_fills.push(fill);
                     }
-                    Gap::WrongPrice => {
-                        *state.entry_price.lock().unwrap() = "50010";
+                    Gap::ConflictingInner | Gap::ZeroParent => {
+                        let mut slice = p.slices[0].clone();
+                        if matches!(gap, Gap::ZeroParent) {
+                            slice["twapId"] = json!(0);
+                        } else {
+                            slice["fill"]["twapId"] = json!(99);
+                        }
+                        p.after_snapshot = Some(vec![slice]);
+                    }
+                    Gap::ConflictingSourcePrice => {
+                        fill["px"] = json!("50001");
                         p.historical_fills.push(fill);
                     }
+                    Gap::WrongPrice => {
+                        *state.entry_price.lock().unwrap() = "50010";
+                    }
                     Gap::Summary => p.slices.clear(),
-                    Gap::Missing => {}
+                    Gap::Missing => p.after_snapshot = Some(vec![]),
                 }
             }
             reconnect_account(&ctx);
@@ -226,7 +241,6 @@ fn slow_host_cannot_hide_a_wash_after_the_last_native_slice() {
                 fill["time"] = json!(t);
                 p.slices[0]["fill"] = fill.clone();
                 p.history_offset_ms = Some(t + 3 - start);
-                p.historical_fills.push(fill);
                 if wash {
                     // Same final net and entry price, different owner.
                     p.historical_fills
@@ -293,7 +307,6 @@ fn fast_host_cannot_hide_a_wash_of_existing_exposure_before_the_slice() {
                         p.historical_fills.push(external);
                     }
                 }
-                p.historical_fills.push(fill);
             }
             assert!(t < get_atomic_clock_realtime().get_time_ms());
             reconnect_account(&ctx);
@@ -325,12 +338,6 @@ fn second_repair_needs_the_previous_exchange_image_for_a_synthetic_opening() {
                 0
             };
             *state.clearinghouse_time_ms.lock().unwrap() = Some(watermark);
-            state
-                .native_twap
-                .lock()
-                .unwrap()
-                .historical_fills
-                .push(opening);
             settle(&ctx, &state, "0.002").await;
             state.native_twap.lock().unwrap().rows = Some(vec![]);
             place(&ctx, &state, BUY).await;
@@ -339,7 +346,6 @@ fn second_repair_needs_the_previous_exchange_image_for_a_synthetic_opening() {
                 let t = p.starts[&43] + 1;
                 let second = child(43, 712, false, t, "0.002");
                 p.rows = Some(vec![(43, "terminated")]);
-                p.historical_fills.push(second["fill"].clone());
                 p.slices.push(second);
                 *state.clearinghouse_time_ms.lock().unwrap() = Some(t + 1);
             }
@@ -472,13 +478,7 @@ fn lost_ack_recovered_once_before_terminal_force() {
         assert_eq!(err.code, "twap_order_outcome_unknown");
         recover_when_stable(&ctx).await.unwrap();
         assert_eq!(ctx.recovery_status().native_unconfirmed_count, 0);
-        let fill = publish(&state, false, "0", "0.002", false);
-        state
-            .native_twap
-            .lock()
-            .unwrap()
-            .historical_fills
-            .push(fill);
+        publish(&state, false, "0", "0.002", false);
         settle(&ctx, &state, "0.002").await;
         force(&ctx, &state, Decimal::new(2, 3)).await;
     });
@@ -499,13 +499,7 @@ fn restart_position_cannot_be_closed_by_a_new_session() {
                 p.start = Some(t);
                 p.starts.insert(42, t);
             }
-            let fill = publish(&state, false, "0", "0.002", false);
-            state
-                .native_twap
-                .lock()
-                .unwrap()
-                .historical_fills
-                .push(fill);
+            publish(&state, false, "0", "0.002", false);
             settle(&ctx, &state, "0.002").await;
             reject_both(&ctx, &state).await;
             Ok(())
@@ -590,13 +584,7 @@ fn native_open_then_reduce_on_the_same_manual_pid() {
     with_market(|ctx, state| async move {
         state.native_twap.lock().unwrap().history_field = Some(("sz", json!("0.004")));
         place(&ctx, &state, "twap buy 0.004 --minutes 5 -s BTC").await;
-        let opening = publish(&state, false, "0", "0.004", false);
-        state
-            .native_twap
-            .lock()
-            .unwrap()
-            .historical_fills
-            .push(opening);
+        publish(&state, false, "0", "0.004", false);
         settle(&ctx, &state, "0.004").await;
         {
             let mut p = state.native_twap.lock().unwrap();
@@ -628,13 +616,7 @@ fn native_open_then_reduce_on_the_same_manual_pid() {
 fn force_during_reconciliation_cancels_without_sending_an_exit() {
     with_market(|ctx, state| async move {
         place(&ctx, &state, BUY).await;
-        let fill = publish(&state, false, "0", "0.001", true);
-        state
-            .native_twap
-            .lock()
-            .unwrap()
-            .historical_fills
-            .push(fill);
+        publish(&state, false, "0", "0.001", true);
         settle(&ctx, &state, "0.001").await;
         ctx.risk_gate().set_reconcile_blocking(true);
         assert_halted(&ctx, &state).await;
@@ -656,5 +638,216 @@ fn summary_only_reduction_cannot_authorize_a_strategy_offset() {
         assert!(state.native_twap.lock().unwrap().slices.is_empty());
         state.native_twap.lock().unwrap().terminate_on_cancel = true;
         reject_both(&ctx, &state).await;
+    });
+}
+
+// Suite 1. The late wash is invisible to the ordinary endpoint and to
+// the parent read. Only the post-clearinghouse slice response exposes it.
+#[test]
+fn attack_2c_slow_clock_and_truncated_slice_history_refuse_close() {
+    for truncate in [false, true] {
+        with_market(move |ctx, state| async move {
+            place(&ctx, &state, BUY).await;
+            publish(&state, false, "0", "0.002", false);
+            {
+                let mut p = state.native_twap.lock().unwrap();
+                let t = p.starts[&42] + 60_000;
+                *state.clearinghouse_time_ms.lock().unwrap() = Some(t + 3);
+                p.history_offset_ms = Some(60_003);
+                p.slices[0]["fill"]["time"] = json!(t);
+                let mut late = p.slices.clone();
+                if truncate {
+                    for oid in 1..2000 {
+                        let mut other = child(91, 10000 + oid, false, t + 1, "0");
+                        other["fill"]["coin"] = json!("ETH");
+                        late.push(other);
+                    }
+                } else {
+                    late.push(child(91, 712, true, t + 1, "0.002"));
+                    late.push(child(92, 713, false, t + 2, "0"));
+                }
+                p.after_snapshot = Some(late);
+            }
+            reconnect_account(&ctx);
+            settle(&ctx, &state, "0.002").await;
+            assert!(
+                state
+                    .native_twap
+                    .lock()
+                    .unwrap()
+                    .historical_fills
+                    .is_empty()
+            );
+            reject_both(&ctx, &state).await;
+        });
+    }
+}
+
+// Suite 2. Delay the HTTP snapshot after it has sampled positions, then
+// deliver four independent private valuations while the cache is still flat.
+#[test]
+fn exact_b_mark_drift_converges_in_one_read() {
+    with_market(|ctx, state| async move {
+        place(&ctx, &state, BUY).await;
+        publish(&state, false, "0", "0.002", false);
+        *state.current_qty.lock().unwrap() = Some("0.002");
+        let reads = state.native_twap.lock().unwrap().account_reads;
+        let handle = ctx
+            .venue
+            .adapter
+            .as_ref()
+            .unwrap()
+            .execution_handle()
+            .unwrap();
+        during_account_read(&ctx, &state, async {
+            for tick in 1..=4 {
+                let mut frame = state.clearinghouse(Some("0.002"));
+                frame["crossMarginSummary"]["accountValue"] = json!(format!("100000.0{tick}"));
+                let pos = &mut frame["assetPositions"][0]["position"];
+                pos["unrealizedPnl"] = json!(format!("0.0{tick}"));
+                pos["positionValue"] = json!(format!("100.0{tick}"));
+                pos["liquidationPx"] = json!(format!("{}", 40000 + tick));
+                state.settlement.send_replace(frame);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert_eq!(
+                handle.gates.latest_equity_usdc(),
+                Some(Decimal::new(10000004, 2))
+            );
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            handle.gates.latest_equity_usdc(),
+            Some(Decimal::new(10000004, 2))
+        );
+        assert_eq!(state.native_twap.lock().unwrap().account_reads, reads + 1);
+        assert!(!ctx.risk_gate().reconcile_blocking());
+        close(&ctx, &state, "close -s BTC", Decimal::new(2, 3)).await;
+    });
+}
+
+#[test]
+fn cash_conflict_retries_only_the_same_socket_repair() {
+    for reconnect in [false, true] {
+        with_market(move |ctx, state| async move {
+            place(&ctx, &state, BUY).await;
+            publish(&state, false, "0", "0.002", false);
+            *state.current_qty.lock().unwrap() = Some("0.002");
+            let handle = ctx
+                .venue
+                .adapter
+                .as_ref()
+                .unwrap()
+                .execution_handle()
+                .unwrap();
+            let error = during_account_read(&ctx, &state, async {
+                let mut frame = state.clearinghouse(Some("0.002"));
+                for key in ["totalRawUsd", "accountValue"] {
+                    frame["crossMarginSummary"][key] = json!("99999");
+                }
+                state.settlement.send_replace(frame);
+                timeout(Duration::from_secs(2), async {
+                    while handle.gates.latest_equity_usdc() != Some(99999.into()) {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+            })
+            .await
+            .unwrap_err();
+            assert!(error.contains("Account changed during snapshot"), "{error}");
+            assert!(ctx.risk_gate().reconcile_blocking());
+            if reconnect {
+                reconnect_account(&ctx);
+            } else {
+                state
+                    .settlement
+                    .send_replace(state.clearinghouse(Some("0.002")));
+                timeout(Duration::from_secs(2), async {
+                    while handle.gates.latest_equity_usdc() != Some(100000.into()) {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
+            settle(&ctx, &state, "0.002").await;
+            if reconnect {
+                reject_both(&ctx, &state).await;
+            } else {
+                close(&ctx, &state, "close -s BTC", Decimal::new(2, 3)).await;
+            }
+        });
+    }
+}
+
+// Suite 3. Hold the next read as well so even a brief false Ready is visible.
+#[test]
+fn isolated_b_cancel_during_recovery_waits_for_the_new_generation() {
+    use velo_command::protocol::RecoveryState;
+    with_market(|ctx, state| async move {
+        place(&ctx, &state, BUY).await;
+        let fill = publish(&state, false, "0", "0.001", true);
+        push_fill(&ctx, &state, fill).await;
+        settle(&ctx, &state, "0.001").await;
+        let (started, entered) = tokio::sync::oneshot::channel();
+        let (resume, wait) = tokio::sync::oneshot::channel();
+        let old = during_account_read(&ctx, &state, async {
+            let seq = ctx.risk_gate().reconcile_dirty_seq();
+            ctx.execute_manual_command(
+                &Command::parse_repl("twap cancel 42 -s BTC").unwrap(),
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(ctx.risk_gate().reconcile_dirty_seq() > seq);
+            state.native_twap.lock().unwrap().pause = Some((started, wait));
+        })
+        .await;
+        assert!(old.is_err());
+        assert!(ctx.risk_gate().reconcile_blocking());
+        timeout(Duration::from_secs(4), entered)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            ctx.recovery_status().state,
+            RecoveryState::WaitingForReconciliation
+        ));
+        resume.send(()).unwrap();
+        timeout(Duration::from_secs(4), async {
+            while !matches!(ctx.recovery_status().state, RecoveryState::Ready) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        close(&ctx, &state, "close -s BTC", Decimal::new(1, 3)).await;
+    });
+}
+
+#[test]
+fn recovery_queued_after_cancel_cannot_share_the_pre_cancel_read() {
+    with_market(|ctx, state| async move {
+        place(&ctx, &state, BUY).await;
+        let reads = state.native_twap.lock().unwrap().account_reads;
+        let mut next = Box::pin(ctx.reconcile_account_recovery());
+        let old = during_account_read(&ctx, &state, async {
+            ctx.execute_manual_command(
+                &Command::parse_repl("twap cancel 42 -s BTC").unwrap(),
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(futures_util::poll!(&mut next).is_pending());
+        })
+        .await;
+        assert!(old.is_err());
+        assert!(ctx.risk_gate().reconcile_blocking());
+        next.await.unwrap();
+        assert_eq!(state.native_twap.lock().unwrap().account_reads, reads + 2);
+        assert!(!ctx.risk_gate().reconcile_blocking());
     });
 }

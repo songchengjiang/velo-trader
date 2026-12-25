@@ -443,6 +443,19 @@ pub(crate) fn decode_ws_message(text: &str) -> serde_json::Result<HyperliquidWsM
         return Ok(HyperliquidWsMessage::ActiveAssetData { data: message.data });
     }
 
+    if matches!(header.channel.as_ref(), "user" | "userEvents") {
+        #[derive(Deserialize)]
+        struct UserFrame {
+            data: WsUserEventData,
+        }
+        let UserFrame { data } = serde_json::from_str(text)?;
+        return Ok(if header.channel == "user" {
+            HyperliquidWsMessage::User { data }
+        } else {
+            HyperliquidWsMessage::UserEvents { data }
+        });
+    }
+
     if header.channel == "l2" {
         let message: WsCompactBookMessage = serde_json::from_str(text)?;
         return Ok(HyperliquidWsMessage::L2 { data: message.data });
@@ -777,8 +790,7 @@ pub struct WsTrailingStopData {
 }
 
 /// WebSocket user event data.
-#[derive(Clone, Debug, Deserialize)]
-#[serde(untagged)]
+#[derive(Clone, Debug)]
 pub enum WsUserEventData {
     Fills {
         fills: Vec<WsFillData>,
@@ -790,19 +802,89 @@ pub enum WsUserEventData {
         liquidation: WsLiquidationData,
     },
     NonUserCancel {
-        #[serde(rename = "nonUserCancel")]
         non_user_cancel: Vec<WsNonUserCancelData>,
     },
-    /// Trigger order activated (moved from pending to active).
     TriggerActivated {
-        #[serde(rename = "triggerActivated")]
         trigger_activated: WsTriggerActivatedData,
     },
-    /// Trigger order executed (trigger price reached, order placed).
     TriggerTriggered {
-        #[serde(rename = "triggerTriggered")]
         trigger_triggered: WsTriggerTriggeredData,
     },
+    TwapHistory {
+        twap_history: Vec<WsTwapHistoryData>,
+    },
+    TwapSliceFills {
+        twap_slice_fills: Vec<WsTwapSliceFillData>,
+    },
+    Unknown {
+        keys: Vec<String>,
+    },
+}
+
+pub(super) fn safe_event_key(key: &str) -> &str {
+    if key.len() <= 32
+        && key.starts_with(|c: char| c.is_ascii_alphabetic())
+        && key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    {
+        key
+    } else {
+        "<redacted>"
+    }
+}
+
+impl<'de> Deserialize<'de> for WsUserEventData {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = WsUserEventData;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("user event object")
+            }
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> Result<Self::Value, M::Error> {
+                let mut event = None;
+                let mut keys = Vec::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    macro_rules! decode {
+                        ($variant:ident, $field:ident) => {{
+                            if event.is_some() {
+                                return Err(M::Error::custom("multiple user event keys"));
+                            }
+                            WsUserEventData::$variant {
+                                $field: map.next_value().map_err(|_| {
+                                    M::Error::custom(concat!(
+                                        "invalid user event ",
+                                        stringify!($variant)
+                                    ))
+                                })?,
+                            }
+                        }};
+                    }
+                    event = Some(match key.as_str() {
+                        "fills" => decode!(Fills, fills),
+                        "funding" => decode!(Funding, funding),
+                        "liquidation" => decode!(Liquidation, liquidation),
+                        "nonUserCancel" => decode!(NonUserCancel, non_user_cancel),
+                        "triggerActivated" => decode!(TriggerActivated, trigger_activated),
+                        "triggerTriggered" => decode!(TriggerTriggered, trigger_triggered),
+                        "twapHistory" => decode!(TwapHistory, twap_history),
+                        "twapSliceFills" => decode!(TwapSliceFills, twap_slice_fills),
+                        _ => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                            if keys.len() < 16 {
+                                keys.push(safe_event_key(&key).to_owned());
+                            }
+                            continue;
+                        }
+                    });
+                }
+                Ok(event.unwrap_or(WsUserEventData::Unknown { keys }))
+            }
+        }
+        d.deserialize_map(Visitor)
+    }
 }
 
 /// WebSocket fill data.
@@ -1120,6 +1202,53 @@ mod tests {
 
     use super::*;
     use crate::common::enums::HyperliquidLeverageType;
+
+    #[test]
+    fn user_wire_corpus_and_strict_key_routing() {
+        for (wire, size) in [
+            (
+                include_str!("../../test_data/wire_corpus/ws_user_twap_history_activated.json"),
+                354,
+            ),
+            (
+                include_str!("../../test_data/wire_corpus/ws_user_twap_history_terminated.json"),
+                363,
+            ),
+        ] {
+            assert_eq!(wire.len(), size);
+            let HyperliquidWsMessage::User {
+                data: WsUserEventData::TwapHistory { twap_history },
+            } = decode_ws_message(wire).unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(twap_history[0].twap_id, Some(22247));
+            assert!(twap_history[0].status.description.is_empty());
+        }
+        let wire = include_str!("../../test_data/wire_corpus/ws_user_twap_slice_fill.json");
+        assert_eq!(wire.len(), 385);
+        let HyperliquidWsMessage::User {
+            data: WsUserEventData::TwapSliceFills { twap_slice_fills },
+        } = decode_ws_message(wire).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(twap_slice_fills[0].twap_id, 22247);
+        assert!(twap_slice_fills[0].fill.twap_id.is_none());
+        let data: WsUserEventData =
+            serde_json::from_str(r#"{"futureEvent":"private","bad key":1}"#).unwrap();
+        assert!(
+            matches!(data, WsUserEventData::Unknown { keys } if keys == ["futureEvent","<redacted>"])
+        );
+        for data in [
+            r#"{"fills":[],"twapHistory":[]}"#,
+            r#"{"fills":[],"fills":[]}"#,
+            r#"{"twapSliceFills":"private"}"#,
+        ] {
+            let err = serde_json::from_str::<WsUserEventData>(data).unwrap_err();
+            assert!(!err.to_string().contains("private"));
+        }
+    }
 
     #[rstest]
     fn compact_l2_borrows_plain_encoded_payload_and_owns_escaped_payload() {
@@ -1800,6 +1929,8 @@ mod tests {
 pub enum NautilusWsMessage {
     /// Execution reports (order status and fills).
     ExecutionReports(Vec<ExecutionReport>),
+    /// Private TWAP lifecycle hints, never a substitute for verified history.
+    TwapHistory(Vec<WsTwapHistoryData>),
     /// Parsed trade ticks.
     Trades(Vec<TradeTick>),
     /// Parsed quote tick (from BBO).

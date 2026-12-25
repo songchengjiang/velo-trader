@@ -897,6 +897,7 @@ impl HyperliquidDataClient {
                                     log::warn!("WebSocket error: {e}");
                                 }
                                 NautilusWsMessage::ExecutionReports(_)
+                                | NautilusWsMessage::TwapHistory(_)
                                 | NautilusWsMessage::ClearinghouseState(_)
                                 | NautilusWsMessage::SpotState(_) => {
                                     // Handled by execution client

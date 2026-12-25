@@ -93,7 +93,7 @@ impl VeloRiskGuard {
             && p.instrument_id == id
             && p.strategy_id == sid
         {
-            let verifying = inner.reconcile_blocking;
+            let verifying = inner.reconcile_pending();
             let view = &mut inner.ledger;
             if let Some(start) = view.gap(&p)
                 && !p
@@ -167,7 +167,7 @@ impl VeloRiskGuard {
         }
         let verify_fill = live && !inner.recovering() && (!fill.reconciliation || local_report);
         let check_recovery =
-            inner.reconcile_blocking || (inner.awaiting_equity && inner.ledger.pending_reset());
+            inner.reconcile_pending() || (inner.awaiting_equity && inner.ledger.pending_reset());
         let separate = if first
             && ExposureView::local_execution(cache, fill)
             && matches!(
@@ -250,7 +250,7 @@ impl VeloRiskGuard {
                                 || (!first && view.before_reset(day) && local))
                     });
             if !already_applied {
-                inner.reconcile_blocking = true;
+                inner.mark_reconcile_dirty();
                 inner.invalidate_openings();
                 inner.close_opening_gates();
                 self.publish_change();

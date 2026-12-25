@@ -161,9 +161,21 @@ fn subscribe_order_audit_and_equity(
                         .borrow()
                         .order(&e.client_order_id)
                         .ok_or_else(|| format!("Missing accepted order {}", e.client_order_id))
-                        .and_then(|order| risk.observe_accepted_order(&order));
+                        .and_then(|order| {
+                            // Only a tagged synthetic market repair has no price
+                            // until its synchronous Filled event. The snapshot
+                            // verifies its execution and remaining open orders.
+                            if e.reconciliation
+                                && order.order_type() == nautilus_model::enums::OrderType::Market
+                                && super::twap::is_reconciliation_order(&order)
+                                && risk.reconcile_pending()
+                            {
+                                return Ok(());
+                            }
+                            risk.observe_accepted_order(&order)
+                        });
                     if let Err(reason) = result {
-                        risk.set_reconcile_blocking(true);
+                        risk.mark_reconcile_dirty();
                         *ctx_fill.execution.last_reconcile_error.borrow_mut() = Some(reason);
                         if let Some(handle) = adapter.execution_handle() {
                             handle.gates.account_activity.notify_one();
@@ -583,7 +595,9 @@ async fn monitor_live_account(
     else {
         return;
     };
-    let (mut pending_reconnect_sync, mut retry_at) = (false, Instant::now());
+    let risk = &ctx.execution.risk_gate;
+    let mut dirty_rx = risk.subscribe_reconcile_dirty();
+    let mut retry_at = Instant::now();
     let mut verify_at = None;
     let mut freshness = tokio::time::interval(Duration::from_secs(1));
     freshness.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -591,47 +605,69 @@ async fn monitor_live_account(
         // Also cover a pending retry and a wakeup ahead of account callbacks.
         // A failed reconciliation may have just refreshed the engine state.
         ctx.observe_valuation_overflow();
+        let pending = risk.reconcile_pending();
         tokio::select! {
             biased;
             changed = changes.changed() => {
                 if changed.is_err() { break; }
+                ctx.execution.twaps.borrow_mut().retain_repair_generation(gate.state());
                 if !ctx.venue.opening_gate.as_ref().is_some_and(|g| g.account_snapshot_current()) {
-                    ctx.execution.risk_gate.set_reconcile_blocking(true);
-                    pending_reconnect_sync = true;
+                    // A pending read already fences its connection before
+                    // and after publication. A delayed watch notification
+                    // for that same generation is not another private event.
+                    if !risk.reconcile_pending() {
+                        risk.mark_reconcile_dirty();
+                    }
                     backoff = Duration::from_millis(200);
                     retry_at = Instant::now();
                 }
             }
+            changed = dirty_rx.changed() => {
+                if changed.is_err() { break; }
+                verify_at = None;
+                backoff = Duration::from_millis(200);
+                retry_at = Instant::now();
+            }
             _ = freshness.tick() => ctx.execution.risk_gate.refresh_liquidation_freshness(),
-            () = handle.gates.account_activity.notified(), if !pending_reconnect_sync && verify_at.is_none() => {
+            () = handle.gates.account_activity.notified(), if !pending && verify_at.is_none() => {
                 // Allow private fills and account messages to arrive in either order.
                 verify_at = Some(Instant::now() + Duration::from_millis(200));
             }
             () = tokio::time::sleep_until(verify_at.unwrap_or_else(Instant::now)), if verify_at.is_some() => {
                 verify_at = None;
-                if !pending_reconnect_sync && gate.state().ready
+                if !pending && gate.state().ready
                     && (ctx.execution.risk_gate.reconcile_blocking()
                         || !handle.gates.opening.account_snapshot_current()
                         || handle.gates.take_position_discrepancy(&ctx.node.cache.borrow(), ctx.account_id, ctx.primary_venue)) {
                     ctx.execution.risk_gate.set_reconcile_blocking(true);
                     ctx.execution.risk_gate.sync_to_risk_engine(&ctx.node.risk_engine);
-                    pending_reconnect_sync = true;
                     backoff = Duration::from_millis(200);
                     retry_at = Instant::now();
-                } else if !pending_reconnect_sync && gate.state().ready
+                } else if !pending && gate.state().ready
                     && let Some(update) = handle.gates.take_liquidation_snapshot(
                         &ctx.node.cache.borrow(), ctx.account_id, ctx.primary_venue,
                     ) {
                     ctx.execution.risk_gate.update_liquidation_snapshot(update.prices, update.marks, update.ts_ns);
                 }
             }
-            () = tokio::time::sleep_until(retry_at), if pending_reconnect_sync && gate.state().ready => {
+            () = tokio::time::sleep_until(retry_at), if pending && gate.state().ready => {
                 if !ctx.is_running() { break; }
+                // A foreground recovery may itself have sent this wakeup.
+                // Never queue the watcher ahead of its caller's next read.
+                // The watermarks retain any outstanding work across retries.
+                // A history query can signal after reading parent totals
+                // and still be awaiting slices. Such a snapshot cannot commit.
+                if ctx.execution.twaps.borrow().readers != 0
+                    || ctx.execution.reconcile_lock.try_lock().is_err()
+                {
+                    retry_at = Instant::now() + Duration::from_millis(200);
+                    continue;
+                }
                 if ctx.is_nuke_in_progress() || ctx.reconcile_account_recovery_if_needed().await.is_err() {
                     retry_at = Instant::now() + backoff;
                     backoff = (backoff * 2).min(Duration::from_secs(3));
                 } else {
-                    pending_reconnect_sync = false;
+                    retry_at = Instant::now();
                 }
             }
         }

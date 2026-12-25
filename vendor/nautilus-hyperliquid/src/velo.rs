@@ -101,9 +101,57 @@ pub const PARAMS_TRAILING_RETRACEMENT_PX: &str = "trailing_retracement_px";
 /// Optional absolute Unix millisecond deadline (`expiresAfter`) for an exchange action.
 pub const PARAMS_EXPIRES_AFTER_MS: &str = "velo_expires_after_ms";
 
+/// Default perpetual ledger visible on the account stream, plus collateral.
+/// Connection generation and private execution revision are fenced separately.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LedgerFingerprint {
+    positions: Vec<(ustr::Ustr, Decimal, Option<Decimal>)>,
+    total_raw_usd: Option<Decimal>,
+    spot_totals: Vec<(ustr::Ustr, Decimal)>,
+    spot_collateral: bool,
+}
+
+impl LedgerFingerprint {
+    pub(crate) fn from_state(
+        state: &crate::http::models::ClearinghouseState,
+        spot: &crate::http::models::SpotClearinghouseState,
+        mode: crate::common::enums::HyperliquidAccountAbstraction,
+    ) -> Self {
+        let spot_collateral = mode.uses_spot_collateral();
+        let total_raw_usd = state.cross_margin_summary.as_ref().map(|s| s.total_raw_usd);
+        let mut positions: Vec<_> = state
+            .asset_positions
+            .iter()
+            .map(|r| &r.position)
+            .filter(|p| !p.coin.contains(':') && !p.szi.is_zero())
+            .map(|p| (p.coin, p.szi, p.entry_px))
+            .collect();
+        let mut spot_totals: Vec<_> = spot
+            .balances
+            .iter()
+            .filter(|b| {
+                spot_collateral
+                    || b.coin.as_str() != "USDC"
+                    || total_raw_usd.is_none_or(|d| d.is_zero())
+            })
+            .map(|b| (b.coin, b.total))
+            .collect();
+        positions.sort_unstable();
+        spot_totals.sort_unstable();
+        Self {
+            positions,
+            total_raw_usd,
+            spot_totals,
+            spot_collateral,
+        }
+    }
+}
+
 /// One complete current-state read. Discarded as soon as the native cache is verified.
 #[derive(Clone, Debug)]
 pub struct AccountSnapshot {
+    pub(crate) ledger_basis: LedgerFingerprint,
+    pub(crate) clearinghouse_ns: u64,
     pub mass: ExecutionMassStatus,
     pub account: AccountState,
     pub equity: Decimal,
@@ -117,6 +165,8 @@ pub struct AccountSnapshot {
 /// The exact HTTP image verified by the host, scoped to a single read.
 #[derive(Debug)]
 pub struct AccountVerification {
+    ledger_basis: LedgerFingerprint,
+    clearinghouse_ns: u64,
     generation: u64,
     revision: u64,
     boundary: UnixNanos,
@@ -133,6 +183,8 @@ impl AccountSnapshot {
         boundary: UnixNanos,
     ) -> AccountVerification {
         AccountVerification {
+            ledger_basis: self.ledger_basis.clone(),
+            clearinghouse_ns: self.clearinghouse_ns,
             generation,
             revision,
             boundary,
@@ -160,6 +212,7 @@ pub struct LiquidationSnapshot {
 
 #[derive(Debug)]
 struct PositionCheck {
+    ledger_basis: LedgerFingerprint,
     generation: u64,
     revision: u64,
     ts_ns: u64,
@@ -170,6 +223,7 @@ const MAX_PENDING_VALUATIONS: usize = 64;
 
 #[derive(Debug, Default)]
 struct PendingPositionChecks {
+    ledger_basis: Option<(UnixNanos, Arc<PositionCheck>)>,
     discrepancy: Option<Arc<PositionCheck>>,
     // Keep the private image even if the activity watcher has already polled.
     positions: Option<Arc<PositionCheck>>,
@@ -195,8 +249,10 @@ impl PositionCheck {
         state: &crate::http::models::ClearinghouseState,
         generation: u64,
         revision: u64,
+        ledger_basis: LedgerFingerprint,
     ) -> Self {
         Self {
+            ledger_basis,
             ts_ns: state
                 .time
                 .and_then(|ms| ms.checked_mul(1_000_000))
@@ -258,10 +314,105 @@ mod valuation_tests {
     use super::*;
     use crate::http::models::ClearinghouseState;
 
+    #[test]
+    fn mark_sequence_preserves_cash_but_funding_and_spot_transfers_do_not() {
+        use crate::common::enums::HyperliquidAccountAbstraction as Mode;
+        use crate::http::models::SpotClearinghouseState;
+        let wire: Vec<Value> = serde_json::from_str(include_str!(
+            "../test_data/wire_corpus/ws_clearinghouse_mark_drift_seq.json"
+        ))
+        .unwrap();
+        let states: Vec<ClearinghouseState> = wire
+            .iter()
+            .map(|f| serde_json::from_value(f["data"]["clearinghouseState"].clone()).unwrap())
+            .collect();
+        let spot: SpotClearinghouseState = serde_json::from_value(serde_json::json!({"balances":[{"coin":"USDC","total":"1000","hold":"0","entryNtl":"0"}]})).unwrap();
+        for mode in [Mode::Disabled, Mode::UnifiedAccount, Mode::PortfolioMargin] {
+            let baseline = LedgerFingerprint::from_state(&states[0], &spot, mode);
+            for state in &states {
+                assert_eq!(
+                    state.cross_margin_summary.as_ref().unwrap().account_value
+                        - state.asset_positions[0].position.unrealized_pnl,
+                    Decimal::from(1000)
+                );
+                assert_eq!(LedgerFingerprint::from_state(state, &spot, mode), baseline);
+            }
+            let mut other = states[0].clone();
+            other.cross_margin_summary.as_mut().unwrap().total_raw_usd -= Decimal::ONE;
+            assert_ne!(LedgerFingerprint::from_state(&other, &spot, mode), baseline);
+            let mut other = states[0].clone();
+            other.asset_positions[0].position.entry_px = Some(50000.into());
+            assert_ne!(LedgerFingerprint::from_state(&other, &spot, mode), baseline);
+            if mode.uses_spot_collateral() {
+                let mut transferred = spot.clone();
+                transferred.balances[0].total += Decimal::ONE;
+                assert_ne!(
+                    LedgerFingerprint::from_state(&states[0], &transferred, mode),
+                    baseline
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn spot_transfer_blocks_even_if_the_equity_is_unchanged() {
+        use crate::common::enums::HyperliquidAccountAbstraction::UnifiedAccount;
+        use crate::http::models::SpotClearinghouseState;
+        let gates = HyperliquidExecutionGates::new();
+        gates.opening.bind_account_connection(&gates.connection);
+        gates.mark_connected();
+        let state: ClearinghouseState =
+            serde_json::from_value(serde_json::json!({"time":10})).unwrap();
+        let mut spot: SpotClearinghouseState = serde_json::from_value(serde_json::json!({
+            "balances":[{"coin":"USDC","total":"1000","hold":"0","entryNtl":"0"},
+                        {"coin":"ETH","total":"1","hold":"0","entryNtl":"0"}]
+        }))
+        .unwrap();
+        let mut read = AccountVerification {
+            generation: gates.connection.state().generation,
+            revision: gates.private_revision(),
+            boundary: 1u64.into(),
+            account: AccountId::from("HYPERLIQUID-001"),
+            venue: Venue::from("HYPERLIQUID"),
+            equity: 1000.into(),
+            ledger_basis: LedgerFingerprint::from_state(&state, &spot, UnifiedAccount),
+            clearinghouse_ns: 0,
+        };
+        spot.balances[1].total += Decimal::ONE;
+        let transferred = LedgerFingerprint::from_state(&state, &spot, UnifiedAccount);
+        gates
+            .note_account_report(
+                &state,
+                2u64.into(),
+                Some(read.equity),
+                false,
+                transferred.clone(),
+            )
+            .unwrap();
+        let cache = Cache::default();
+        for boundary in [1u64, 3] {
+            read.boundary = boundary.into();
+            assert!(
+                gates
+                    .check_reconciled_account(&read, &cache)
+                    .unwrap_err()
+                    .contains("Account changed during snapshot collection")
+            );
+        }
+        read.ledger_basis = transferred;
+        gates.check_reconciled_account(&read, &cache).unwrap();
+    }
+
     fn spot_report(gates: &HyperliquidExecutionGates, ns: u64) {
         let state = serde_json::from_value(serde_json::json!({"time": 8})).unwrap();
         gates
-            .note_account_report(&state, ns.into(), Some(100.into()), false)
+            .note_account_report(
+                &state,
+                ns.into(),
+                Some(100.into()),
+                false,
+                LedgerFingerprint::default(),
+            )
             .unwrap();
     }
 
@@ -402,6 +553,8 @@ mod valuation_tests {
         }
         let cache = Cache::default();
         let mut read = AccountVerification {
+            ledger_basis: LedgerFingerprint::default(),
+            clearinghouse_ns: 0,
             generation: gates.connection.state().generation,
             revision: gates.private_revision(),
             boundary: 65u64.into(),
@@ -412,24 +565,34 @@ mod valuation_tests {
         gates.check_reconciled_account(&read, &cache).unwrap();
         let state = serde_json::from_value(serde_json::json!({"time": 9})).unwrap();
         gates
-            .note_account_report(&state, 66u64.into(), Some(70.into()), false)
+            .note_account_report(
+                &state,
+                66u64.into(),
+                Some(70.into()),
+                false,
+                LedgerFingerprint {
+                    total_raw_usd: Some(70.into()),
+                    ..Default::default()
+                },
+            )
             .unwrap();
         for boundary in [65u64, 67] {
             read.boundary = boundary.into();
             gates
-                .commit_reconciled_account(&read, &cache, || panic!("stale risk update"))
+                .commit_reconciled_account(&read, &cache, |_, _| panic!("stale risk update"))
                 .unwrap_err();
             assert_eq!(gates.latest_equity_usdc(), Some(70.into()));
             assert!(!gates.opening.account_snapshot_current());
             assert!(gates.valuation_overflow());
         }
         read.equity = 70.into();
+        read.ledger_basis.total_raw_usd = Some(70.into());
         gates
-            .commit_reconciled_account(&read, &cache, || Err("missing marks".into()))
+            .commit_reconciled_account(&read, &cache, |_, _| Err("missing marks".into()))
             .unwrap_err();
         assert!(gates.valuation_overflow());
         gates
-            .commit_reconciled_account(&read, &cache, || Ok(()))
+            .commit_reconciled_account(&read, &cache, |_, _| Ok(()))
             .unwrap();
         assert!(!gates.valuation_overflow());
         assert!(gates.opening.account_snapshot_current());
@@ -529,6 +692,8 @@ mod valuation_tests {
         gates.mark_recovery_ready();
         gates.confirm_account_snapshot(0);
         let read = AccountVerification {
+            ledger_basis: LedgerFingerprint::default(),
+            clearinghouse_ns: 0,
             generation: 0,
             revision: gates.private_revision(),
             boundary: 1u64.into(),
@@ -538,7 +703,7 @@ mod valuation_tests {
         };
         let (done, observed) = mpsc::sync_channel(1);
         thread::scope(|scope| {
-            let result = gates.commit_reconciled_account(&read, &Cache::default(), || {
+            let result = gates.commit_reconciled_account(&read, &Cache::default(), |_, _| {
                 scope.spawn(|| {
                     drop(gates.begin_correction());
                     done.send(()).unwrap();
@@ -573,6 +738,7 @@ mod valuation_tests {
                         ((10 + i) * 1_000_000).into(),
                         Some(amount.into()),
                         true,
+                        LedgerFingerprint::default(),
                     )
                     .unwrap();
                 assert!(gates.position_check.read().valuations.len() <= 64);
@@ -623,7 +789,13 @@ mod valuation_tests {
         let report = |ns: u64, ms: Option<u64>, equity: i64| {
             let state: ClearinghouseState =
                 serde_json::from_value(serde_json::json!({"time": ms})).unwrap();
-            gates.note_account_report(&state, ns.into(), Some(equity.into()), true)
+            gates.note_account_report(
+                &state,
+                ns.into(),
+                Some(equity.into()),
+                true,
+                LedgerFingerprint::default(),
+            )
         };
         report(9_000_001, Some(8), 90).unwrap();
         report(9_000_002, Some(8), 100).unwrap();
@@ -655,6 +827,8 @@ pub struct HyperliquidExecutionGates {
     pub opening: OrderGate,
     /// Coalesced signal for refreshing the account view after private stream activity.
     pub account_activity: Arc<tokio::sync::Notify>,
+    /// Wake only the TWAP history reader. Coalesce bursts of private transitions.
+    pub twap_activity: Arc<tokio::sync::Notify>,
     /// Latest true account equity in USDC (`accountValue` or unified spot USDC + perp uPnL).
     pub latest_equity_usdc: Arc<RwLock<Option<Decimal>>>,
     /// Tracks whether Hyperliquid `scheduleCancel` (DMS) was successfully armed in this session.
@@ -725,6 +899,7 @@ impl HyperliquidExecutionGates {
             recovery: OrderGate::new(OrderDenial::Recovering),
             opening,
             account_activity: Arc::default(),
+            twap_activity: Arc::default(),
             latest_equity_usdc: Arc::new(RwLock::new(None)),
             dms_armed: Arc::new(AtomicBool::new(false)),
             dms_rearm: Arc::default(),
@@ -789,13 +964,18 @@ impl HyperliquidExecutionGates {
         emitted: UnixNanos,
         equity: Option<Decimal>,
         new_positions: bool,
+        ledger_basis: LedgerFingerprint,
     ) -> anyhow::Result<()> {
         // Keep updates during startup and reconnect too. Position quantities
         // can change before the corresponding fill or balance update arrives.
         let connection = self.connection.state();
         if connection.ready && self.opening.requires_account_snapshot() {
-            let mut check =
-                PositionCheck::from_state(state, connection.generation, self.private_revision());
+            let mut check = PositionCheck::from_state(
+                state,
+                connection.generation,
+                self.private_revision(),
+                ledger_basis,
+            );
             let mut pending = self.position_check.write();
             // A callback waiting for this lock may belong to an old socket.
             // Never let it evict the new generation's queue or reset its clock.
@@ -841,6 +1021,7 @@ impl HyperliquidExecutionGates {
                 }
             }
             let check = Arc::new(check);
+            pending.ledger_basis = Some((emitted, Arc::clone(&check)));
             if let Some(equity) = equity {
                 if !pending.valuation_overflow {
                     pending
@@ -1021,6 +1202,18 @@ impl HyperliquidExecutionGates {
         self.publish_snapshot(generation, revision, &mut self.position_check.write())
     }
 
+    /// Only a report bound to a private ledger can explain newer cache
+    /// balances. Keep rejecting unpaired callbacks or local mutations.
+    pub fn has_private_valuation(&self, read: &AccountVerification, emitted: UnixNanos) -> bool {
+        let pending = self.position_check.read();
+        pending.ledger_basis.as_ref().is_some_and(|(stamp, check)| {
+            *stamp >= emitted
+                && check.generation == read.generation
+                && check.revision == read.revision
+                && check.ledger_basis == read.ledger_basis
+        })
+    }
+
     /// Check before the portfolio update, then again at publication.
     ///
     /// # Errors
@@ -1052,15 +1245,19 @@ impl HyperliquidExecutionGates {
                 && check.revision == read.revision
                 && !check.matches_cache(cache, read.account, read.venue, None)
         });
-        let equity_changed = pending.equity.is_some_and(|(source, emitted, value)| {
-            source == read.generation
-                && (emitted > read.boundary || pending.conflict_generation == Some(source))
-                && value != read.equity
-        });
-        if equity_changed {
+        let ledger_changed = pending
+            .ledger_basis
+            .as_ref()
+            .is_some_and(|(emitted, check)| {
+                check.generation == read.generation
+                    && (*emitted > read.boundary
+                        || pending.conflict_generation == Some(read.generation))
+                    && check.ledger_basis != read.ledger_basis
+            });
+        if ledger_changed {
             pending.conflict_generation = Some(read.generation);
         }
-        if positions_changed || equity_changed {
+        if positions_changed || ledger_changed {
             self.opening.confirm_account_snapshot(u64::MAX);
             self.account_activity.notify_one();
             return Err(if positions_changed {
@@ -1081,7 +1278,7 @@ impl HyperliquidExecutionGates {
         &self,
         read: &AccountVerification,
         cache: &Cache,
-        sync_risk: impl FnOnce() -> Result<(), String>,
+        sync_risk: impl FnOnce(Decimal, Option<LiquidationSnapshot>) -> Result<(), String>,
     ) -> Result<(), String> {
         let mut latest = self.latest_equity_usdc.write();
         let mut pending = self.position_check.write();
@@ -1095,11 +1292,34 @@ impl HyperliquidExecutionGates {
         self.check_private_image(&mut pending, read, cache)?;
         // Keep private reports serialized, but allow an uncertain correction
         // to revoke immediately. Publication rechecks its revision under lock.
-        sync_risk()?;
+        // Match the valuation and prices to the very same private report.
+        // Spot callbacks may carry an older cached perp image.
+        let mut effective_equity = read.equity;
+        let mut update = None;
+        if let Some((generation, emitted, equity)) = pending.equity
+            && generation == read.generation
+            && emitted > read.boundary
+            && let Some((stamp, check)) = &pending.ledger_basis
+            && *stamp == emitted
+            && check.revision == read.revision
+            && check.ts_ns >= read.clearinghouse_ns
+        {
+            let mut prices = LiquidationSnapshot {
+                ts_ns: check.ts_ns,
+                ..Default::default()
+            };
+            if !check.matches_cache(cache, read.account, read.venue, Some(&mut prices)) {
+                return Err("Private positions disagree with account snapshot, retrying".into());
+            }
+            effective_equity = equity;
+            update = Some(prices);
+        }
+        sync_risk(effective_equity, update)?;
         if !self.publish_snapshot(read.generation, read.revision, &mut pending) {
             return Err("Execution changed while confirming account snapshot".into());
         }
-        *latest = Some(read.equity);
+        *latest = Some(effective_equity);
+        pending.ledger_basis = None;
         pending.equity = None;
         pending.positions = None;
         pending.discrepancy = None;

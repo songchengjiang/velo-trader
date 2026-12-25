@@ -654,3 +654,13 @@ test("Case E: ordinary testnet cleanup restarts an exited session before canceli
     db.cleanup();
   }
 });
+
+test("stream errors survive diagnostic tail rotation and daemon restarts", () => {
+  const session = new Session(".", ".", {}, networks.testnet);
+  session.captureStderr("Ignoring unknown user event keys=[future]");
+  session.assertCleanStream();
+  session.captureStderr("\x1b[31mError parsing WebSocket message\x1b[0m: channel=user");
+  session.captureStderr("x".repeat(5000));
+  session.stderr = "";
+  assert.throws(() => session.assertCleanStream(), /Error parsing WebSocket message/);
+});

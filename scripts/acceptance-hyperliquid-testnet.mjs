@@ -143,6 +143,7 @@ export class Session {
     this.records = [];
     this.stdoutLines = 0;
     this.waiters = new Set();
+    this.wsDecodeErrors = 0;
   }
 
   binary(name) {
@@ -167,7 +168,7 @@ export class Session {
     this.child.stderr.setEncoding("utf8").on("data", (part) => {
       this.stderr = (this.stderr + part).slice(-2500);
     });
-    createInterface({ input: this.child.stderr }).on("line", (line) => this.captureDmsError(line));
+    createInterface({ input: this.child.stderr }).on("line", (line) => this.captureStderr(line));
     this.finished = once(this.child, "close").then(
       ([code, signal]) => { this.exit = processExit(code, signal); },
       (error) => { this.exit = error.message; },
@@ -196,6 +197,16 @@ export class Session {
       await this.stop();
       throw error;
     }
+  }
+
+  captureStderr(line) {
+    // Count complete lines across daemon restarts, independent of the bounded diagnostic tail.
+    if (stripVTControlCharacters(line).includes("Error parsing WebSocket message")) this.wsDecodeErrors++;
+    this.captureDmsError(line);
+  }
+
+  assertCleanStream() {
+    assert.equal(this.wsDecodeErrors, 0, "Daemon stderr contained Error parsing WebSocket message");
   }
 
   captureDmsError(line) {
@@ -406,6 +417,8 @@ async function main() {
     }
     guard();
     await session.stop();
+    evidence.wsDecodeErrors = session.wsDecodeErrors;
+    session.assertCleanStream();
     evidence.status = "passed";
   } catch (error) {
     evidence.status = "failed";

@@ -298,7 +298,7 @@ impl VeloRiskGuard {
                 if !self.verify_reset(&mut inner, ms) {
                     return Ok(());
                 }
-                if inner.reconcile_blocking {
+                if inner.reconcile_pending() {
                     staged = Some((ms, equity));
                 }
             }
@@ -329,7 +329,7 @@ impl VeloRiskGuard {
                 liquidation: Default::default(),
             });
         } else {
-            let day = if account.is_some() && inner.reconcile_blocking {
+            let day = if account.is_some() && inner.reconcile_pending() {
                 sample_day.or(inner.ledger.day_utc_index)
             } else {
                 None

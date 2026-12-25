@@ -52,6 +52,13 @@ use interval::*;
 use ledger::*;
 use projection::RestingProjection;
 
+pub(super) fn is_reconciliation_order(order: &OrderAny) -> bool {
+    order.init_event().reconciliation
+        && order
+            .tags()
+            .is_some_and(|tags| tags.iter().any(|t| t.as_str() == RECONCILIATION_ORDER_TAG))
+}
+
 fn invalid(reason: impl std::fmt::Display) -> CommandError {
     CommandError::new("invalid_input", reason.to_string())
 }
@@ -77,6 +84,7 @@ pub(super) struct TwapBook {
     local_ids: HashSet<u64>,
     // Session-only close authority. Never persisted or used by risk attribution.
     certified_position_fills: HashMap<InstrumentId, HashMap<PositionFillId, CertifiedTwapFill>>,
+    pending_repairs: HashMap<InstrumentId, sync::PendingRepairAnchor>,
     // Exchange time of the preceding committed non-flat image, per market.
     clearinghouse_times_ns: HashMap<InstrumentId, u64>,
     // This book belongs to one execution account. The venue ID and
@@ -91,7 +99,8 @@ pub(super) struct TwapBook {
     // Account-wide completion sequence shared by all recovery callers. A
     // TWAP observation can change without an account read and vice versa.
     pub(super) completed_recoveries: u64,
-    readers: usize,
+    pub(super) completed_target: u64,
+    pub(super) readers: usize,
     overlapping_reads: u64,
     slice_read: Option<SliceRead>,
     // A failed or cancelled read invalidates even a successful response
