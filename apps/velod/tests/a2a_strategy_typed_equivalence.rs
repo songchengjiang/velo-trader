@@ -564,7 +564,12 @@ async fn spawn_minimal_mock_http(
                         "spotClearinghouseState" => json!({ "balances": [] }),
                         "userAbstraction" => {
                             // AccountSnapshot has collected both orders and positions by now.
-                            let pause = state.native_twap.lock().unwrap().pause.take();
+                            let pause = {
+                                let mut plans = state.native_twap.lock().unwrap();
+                                plans.account_reads += 1;
+                                plans.snapshot_slices = plans.after_snapshot.take();
+                                plans.pause.take()
+                            };
                             if let Some((ready, resume)) = pause {
                                 ready.send(()).unwrap();
                                 resume.await.unwrap();
@@ -617,7 +622,12 @@ async fn spawn_minimal_mock_http(
                                 entered.send(()).unwrap();
                                 let _ = resume.await;
                             }
-                            json!(state.native_twap.lock().unwrap().slices)
+                            let mut plans = state.native_twap.lock().unwrap();
+                            let rows = plans
+                                .snapshot_slices
+                                .take()
+                                .unwrap_or_else(|| plans.slices.clone());
+                            Value::Array(rows)
                         }
                         "userFillsByTime" => {
                             let mut plans = state.native_twap.lock().unwrap();
@@ -728,9 +738,17 @@ async fn spawn_minimal_mock_ws(
                             continue;
                         }
                         Ok(()) = claimed_fill.changed(), if account_user.is_some() => {
-                            let frame = json!({"channel":"userEvents","data":{
-                                "fills":[claimed_fill.borrow_and_update().clone()]
-                            }});
+                            let fill = claimed_fill.borrow_and_update().clone();
+                            let parent = state.native_twap.lock().unwrap().slices.iter()
+                                .find(|s| s["fill"] == fill).map(|s| s["twapId"].clone());
+                            let data = if let Some(id) = parent {
+                                let mut fill = fill;
+                                fill["twapId"] = Value::Null;
+                                json!({"twapSliceFills":[{"twapId":id,"fill":fill}]})
+                            } else {
+                                json!({"fills":[fill]})
+                            };
+                            let frame = json!({"channel":"user","data":data});
                             ws.send(Message::Text(frame.to_string().into())).await.unwrap();
                             continue;
                         }

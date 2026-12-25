@@ -4124,7 +4124,7 @@ mod close_limits {
 
         fn recovery_flags(&self) -> (bool, bool) {
             let g = self.gate.inner.lock().unwrap();
-            (g.reconcile_blocking, g.awaiting_equity)
+            (g.reconcile_pending(), g.awaiting_equity)
         }
     }
 
@@ -10545,4 +10545,22 @@ fn strategy_state_version_tracks_revaluation_and_risk_controls() {
     let visible = read();
     let _ = gate.status();
     assert_eq!(read(), visible);
+}
+
+#[test]
+fn old_recovery_never_acknowledges_a_newer_dirty_generation() {
+    let gate = VeloRiskGuard::in_memory();
+    let mut rx = gate.subscribe_reconcile_dirty();
+    gate.mark_reconcile_dirty();
+    let in_flight = gate.reconcile_dirty_seq();
+    assert_eq!(*rx.borrow_and_update(), in_flight);
+    gate.mark_reconcile_dirty();
+    gate.confirm_reconcile_seq(in_flight);
+    assert!(gate.reconcile_blocking());
+    assert!(rx.has_changed().unwrap());
+    let next = *rx.borrow_and_update();
+    assert!(next > in_flight);
+    gate.confirm_reconcile_seq(next);
+    gate.confirm_reconcile_seq(in_flight);
+    assert!(!gate.reconcile_blocking());
 }

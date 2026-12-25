@@ -46,6 +46,7 @@ mod account_burst {
 
     #[derive(Clone, Copy)]
     enum Case {
+        StartupRetry,
         Queue(usize),
         LateLoss(usize),
         LatePosition,
@@ -62,6 +63,7 @@ mod account_burst {
         http_equity: AtomicU32,
         http_liquidation: std::sync::Mutex<Option<(u64, Option<u32>)>>,
         filled_position_value: AtomicU32,
+        startup_history: AtomicU32,
         hold: AtomicBool,
         waiting: tokio::sync::Notify,
         release: tokio::sync::Notify,
@@ -115,6 +117,7 @@ mod account_burst {
 
     async fn serve_snapshot(
         stream: tokio::net::TcpStream,
+        case: Case,
         exchange: Arc<Exchange>,
     ) -> anyhow::Result<()> {
         let mut io = BufReader::new(stream);
@@ -161,6 +164,18 @@ mod account_burst {
                     timeout(WAIT, exchange.release.notified()).await?;
                 }
                 json!("disabled")
+            }
+            "twapHistory" if matches!(case, Case::StartupRetry) => {
+                match exchange.startup_history.fetch_add(1, Ordering::SeqCst) {
+                    // Fail the initial pass so IPC is serving during the retry loop.
+                    0 => json!({}),
+                    1 | 2 => {
+                        exchange.waiting.notify_one();
+                        timeout(WAIT, exchange.release.notified()).await?;
+                        json!([])
+                    }
+                    _ => json!([]),
+                }
             }
             "userRateLimit" => json!({"nRequestsCap":10000,"nRequestsUsed":0}),
             _ => json!([]),
@@ -277,7 +292,7 @@ mod account_burst {
         tokio::spawn(async move {
             loop {
                 tokio::select! {
-                    Ok((stream, _)) = http.accept() => { tokio::spawn(serve_snapshot(stream, exchange.clone())); }
+                    Ok((stream, _)) = http.accept() => { tokio::spawn(serve_snapshot(stream, case, exchange.clone())); }
                     Ok((stream, _)) = ws.accept() => { tokio::spawn(serve_feed(stream, subscriptions.subscribe(), case, exchange.clone())); }
                 }
             }
@@ -587,6 +602,38 @@ mod account_burst {
                     .unwrap();
                 let gates = &handle.gates;
                 let risk = ctx.risk_gate();
+                if matches!(case, Case::StartupRetry) {
+                    // The retry has sampled its target but is waiting for TWAP
+                    // history, before the snapshot observes the book.
+                    timeout(WAIT, exchange.waiting.notified()).await?;
+                    let target = risk.reconcile_dirty_seq();
+                    assert!(!gates.recovery.state().ready);
+                    assert!(ctx.execution.last_reconcile_error.borrow().is_some());
+                    risk.mark_reconcile_dirty();
+                    exchange.release.notify_one();
+
+                    // The retry succeeded, but it could only confirm its own
+                    // target. Hold the next read to observe the closed gate.
+                    timeout(WAIT, exchange.waiting.notified())
+                        .await
+                        .unwrap_or_else(|_| {
+                            panic!(
+                                "No follow-up startup read: {:?}",
+                                ctx.execution.last_reconcile_error.borrow()
+                            )
+                        });
+                    assert!(ctx.execution.last_reconcile_error.borrow().is_none());
+                    assert_eq!(ctx.execution.twaps.borrow().completed_target, target);
+                    assert!(risk.reconcile_dirty_seq() > target && risk.reconcile_blocking());
+                    assert!(!gates.recovery.state().ready);
+                    assert!(ctx.require_current_account().is_err());
+                    exchange.release.notify_one();
+                    until(|| gates.recovery.state().ready).await;
+                    assert_eq!(exchange.startup_history.load(Ordering::SeqCst), 3);
+                    assert!(ctx.require_current_account().is_ok());
+                    assert!(!risk.reconcile_blocking());
+                    return Ok(());
+                }
                 until(|| ctx.require_current_account().is_ok()).await;
                 assert_eq!(risk.status().current_equity, Some(100.into()));
                 assert!(risk.has_positions());
@@ -761,6 +808,11 @@ mod account_burst {
             .await
             .unwrap();
         });
+    }
+
+    #[test]
+    fn startup_retry_drains_new_dirty_sequence_before_recovery_opens() {
+        run(Case::StartupRetry);
     }
 
     #[test]
@@ -984,7 +1036,7 @@ mod account_burst {
             cache.add_mark_price(mark).unwrap();
         }
         let risk = ctx.risk_gate();
-        let receipt = gates.commit_reconciled_account(&read, &cache, || {
+        let receipt = gates.commit_reconciled_account(&read, &cache, |_, _| {
             risk.sync_verified_account(
                 &cache,
                 &id.venue,

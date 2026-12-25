@@ -156,10 +156,23 @@ struct GateInner {
     opening_gates: Vec<Arc<dyn OpeningGate>>,
     account_snapshot: Option<Arc<AccountSnapshot>>,
     price_freshness_budget: Option<Duration>,
-    reconcile_blocking: bool,
+    dirty_seq: AtomicU64,
+    verified_seq: AtomicU64,
+    dirty_tx: tokio::sync::watch::Sender<u64>,
 }
 
 impl GateInner {
+    fn reconcile_pending(&self) -> bool {
+        self.verified_seq.load(Ordering::Acquire) < self.dirty_seq.load(Ordering::Acquire)
+    }
+
+    // Fill replay has its own reset-image invalidation rules. Signalling
+    // verification must not discard a candidate that already covers it.
+    fn mark_reconcile_dirty(&mut self) {
+        let next = self.dirty_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        self.dirty_tx.send_replace(next);
+    }
+
     fn set_emergency(&mut self, latched: bool) {
         self.emergency_latched = latched;
         self.signals
@@ -203,7 +216,7 @@ impl GateInner {
             || self.persistence_error.is_some()
     }
     fn recovering(&self) -> bool {
-        self.awaiting_equity || self.reconcile_blocking || self.shutting_down
+        self.awaiting_equity || self.reconcile_pending() || self.shutting_down
     }
     fn from_config(config: PersistedRiskConfig) -> Result<Self, String> {
         config.validate()?;
@@ -240,7 +253,9 @@ impl GateInner {
             opening_gates: Vec::new(),
             account_snapshot: None,
             price_freshness_budget: Some(DEFAULT_QUOTE_FRESHNESS_BUDGET),
-            reconcile_blocking: false,
+            dirty_seq: AtomicU64::new(0),
+            verified_seq: AtomicU64::new(0),
+            dirty_tx: tokio::sync::watch::channel(0).0,
         })
     }
     fn close_opening_gates(&self) {
@@ -489,20 +504,55 @@ impl VeloRiskGuard {
         inner.signals.recovery_epoch.fetch_add(1, Ordering::Release);
         inner.refresh_liquidation_buffer();
     }
-    pub fn set_reconcile_blocking(&self, blocking: bool) {
+    pub fn mark_reconcile_dirty(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.ledger.reset_candidate = None;
+        inner.signals.recovery_epoch.fetch_add(1, Ordering::Release);
+        inner.mark_reconcile_dirty();
+        self.publish_change();
+        inner.sync_gates();
+    }
+
+    #[must_use]
+    pub fn reconcile_dirty_seq(&self) -> u64 {
+        self.inner.lock().unwrap().dirty_seq.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn subscribe_reconcile_dirty(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.inner.lock().unwrap().dirty_tx.subscribe()
+    }
+
+    #[must_use]
+    pub fn reconcile_pending(&self) -> bool {
+        self.inner.lock().unwrap().reconcile_pending()
+    }
+
+    pub fn confirm_reconcile_seq(&self, target: u64) {
         let mut i = self.inner.lock().unwrap();
-        if blocking {
-            i.ledger.reset_candidate = None;
-            i.signals.recovery_epoch.fetch_add(1, Ordering::Release);
-        } else if i.ledger.reset_candidate.is_some() {
+        let dirty = i.dirty_seq.load(Ordering::Acquire);
+        if target > dirty {
+            return;
+        }
+        if target == dirty && i.ledger.reset_candidate.is_some() {
             let Some(ready) = self.finish_reset_before_open(i) else {
                 return;
             };
             i = ready;
         }
-        i.reconcile_blocking = blocking;
+        i.verified_seq.fetch_max(target, Ordering::AcqRel);
         self.publish_change();
         i.sync_gates();
+    }
+
+    // Synchronous paper transitions. Asynchronous recovery must capture
+    // its target before the read and confirm only that sequence.
+    pub fn set_reconcile_blocking(&self, blocking: bool) {
+        if blocking {
+            self.mark_reconcile_dirty();
+        } else {
+            self.confirm_reconcile_seq(self.reconcile_dirty_seq());
+        }
     }
 
     /// Terminal host failure. A reconciliation already in flight may still

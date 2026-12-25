@@ -256,7 +256,7 @@ impl VeloRiskGuard {
     }
 
     pub(super) fn require_fill_verification(&self, inner: &mut GateInner) -> bool {
-        inner.reconcile_blocking = true;
+        inner.mark_reconcile_dirty();
         inner.invalidate_openings();
         inner.close_opening_gates();
         self.publish_change();
@@ -412,7 +412,7 @@ impl VeloRiskGuard {
         if !inner.ledger.pending_reset() {
             return true;
         }
-        if inner.reconcile_blocking {
+        if inner.reconcile_pending() {
             // Validation alone must not acknowledge the batch.
             return event_ms >= inner.ledger.last_valuation_ms;
         }
@@ -564,7 +564,7 @@ impl VeloRiskGuard {
         let event_ms = event_ns / 1_000_000;
         let day = event_ms / 1000 / SECS_PER_DAY;
         let view = &inner.ledger;
-        if inner.reconcile_blocking
+        if inner.reconcile_pending()
             || inner.shutting_down
             || (inner.awaiting_equity && !view.pending_reset())
             || event_ms < view.account_sample_ms.max(view.last_fill_ms)

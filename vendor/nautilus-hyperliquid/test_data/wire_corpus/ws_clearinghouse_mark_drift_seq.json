@@ -1,0 +1,128 @@
+[
+  {
+    "channel": "clearinghouseState",
+    "data": {
+      "dex": "",
+      "user": "0x0000000000000000000000000000000000000001",
+      "clearinghouseState": {
+        "assetPositions": [
+          {
+            "type": "oneWay",
+            "position": {
+              "coin": "BTC",
+              "szi": "0.00024",
+              "entryPx": "49470.0",
+              "positionValue": "11.87448",
+              "unrealizedPnl": "0.00168",
+              "returnOnEquity": "0",
+              "marginUsed": "2.37",
+              "liquidationPx": "39000",
+              "leverage": {
+                "type": "cross",
+                "value": 5
+              },
+              "cumFunding": {
+                "allTime": "0",
+                "sinceOpen": "0",
+                "sinceChange": "0"
+              }
+            }
+          }
+        ],
+        "crossMarginSummary": {
+          "accountValue": "1000.00168",
+          "totalNtlPos": "11.87448",
+          "totalRawUsd": "1000",
+          "totalMarginUsed": "2.37"
+        },
+        "crossMaintenanceMarginUsed": "12.34",
+        "withdrawable": "997",
+        "time": 1798165802189
+      }
+    }
+  },
+  {
+    "channel": "clearinghouseState",
+    "data": {
+      "dex": "",
+      "user": "0x0000000000000000000000000000000000000001",
+      "clearinghouseState": {
+        "assetPositions": [
+          {
+            "type": "oneWay",
+            "position": {
+              "coin": "BTC",
+              "szi": "0.00024",
+              "entryPx": "49470.0",
+              "positionValue": "11.87208",
+              "unrealizedPnl": "-0.00072",
+              "returnOnEquity": "0",
+              "marginUsed": "2.37",
+              "liquidationPx": "39001",
+              "leverage": {
+                "type": "cross",
+                "value": 5
+              },
+              "cumFunding": {
+                "allTime": "0",
+                "sinceOpen": "0",
+                "sinceChange": "0"
+              }
+            }
+          }
+        ],
+        "crossMarginSummary": {
+          "accountValue": "999.99928",
+          "totalNtlPos": "11.87208",
+          "totalRawUsd": "1000",
+          "totalMarginUsed": "2.37"
+        },
+        "crossMaintenanceMarginUsed": "12.34",
+        "withdrawable": "997",
+        "time": 1798165802239
+      }
+    }
+  },
+  {
+    "channel": "clearinghouseState",
+    "data": {
+      "dex": "",
+      "user": "0x0000000000000000000000000000000000000001",
+      "clearinghouseState": {
+        "assetPositions": [
+          {
+            "type": "oneWay",
+            "position": {
+              "coin": "BTC",
+              "szi": "0.00024",
+              "entryPx": "49470.0",
+              "positionValue": "11.871072",
+              "unrealizedPnl": "-0.001728",
+              "returnOnEquity": "0",
+              "marginUsed": "2.37",
+              "liquidationPx": "39002",
+              "leverage": {
+                "type": "cross",
+                "value": 5
+              },
+              "cumFunding": {
+                "allTime": "0",
+                "sinceOpen": "0",
+                "sinceChange": "0"
+              }
+            }
+          }
+        ],
+        "crossMarginSummary": {
+          "accountValue": "999.998272",
+          "totalNtlPos": "11.871072",
+          "totalRawUsd": "1000",
+          "totalMarginUsed": "2.37"
+        },
+        "crossMaintenanceMarginUsed": "12.34",
+        "withdrawable": "997",
+        "time": 1798165802289
+      }
+    }
+  }
+]

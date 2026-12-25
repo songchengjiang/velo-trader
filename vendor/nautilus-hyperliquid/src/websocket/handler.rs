@@ -1155,40 +1155,43 @@ impl FeedHandler {
                 // Process fills from userEvents channel (userFills channel is redundant)
                 match data {
                     WsUserEventData::Fills { fills } => {
-                        log::debug!("Received {} fill(s) from userEvents channel", fills.len());
-
                         if let Some(account_id) = account_id {
-                            if let Some(msg) = Self::handle_user_fills(
-                                &fills,
+                            result.extend(Self::handle_user_fills(
+                                fills.iter().map(|f| (f, None)),
                                 context,
                                 instruments,
                                 cloid_cache,
                                 account_id,
                                 ts_init,
                                 user_fills,
-                            ) {
-                                log::debug!("Successfully created fill message");
-                                result.push(msg);
-                            } else {
-                                log::debug!("handle_user_fills returned None (no new fills)");
-                            }
-                        } else {
-                            log::warn!("Cannot process fills: account_id is None");
+                            ));
                         }
                     }
-                    WsUserEventData::Liquidation { liquidation } => {
-                        log::warn!(
-                            "Liquidation event: lid={}, liquidator={}, liquidated_user={}, ntl_pos={}, account_value={}",
-                            liquidation.lid,
-                            liquidation.liquidator,
-                            liquidation.liquidated_user,
-                            liquidation.liquidated_ntl_pos,
-                            liquidation.liquidated_account_value,
-                        );
+                    WsUserEventData::TwapSliceFills { twap_slice_fills } => {
+                        if let Some(account_id) = account_id {
+                            result.extend(Self::handle_user_fills(
+                                twap_slice_fills
+                                    .iter()
+                                    .map(|row| (&row.fill, Some(row.twap_id))),
+                                context,
+                                instruments,
+                                cloid_cache,
+                                account_id,
+                                ts_init,
+                                user_fills,
+                            ));
+                        }
                     }
-                    _ => {
-                        log::debug!("Received non-fill user event: {data:?}");
+                    WsUserEventData::TwapHistory { twap_history } => {
+                        result.push(NautilusWsMessage::TwapHistory(twap_history))
                     }
+                    WsUserEventData::Unknown { keys } => log::warn!(
+                        "Ignoring unknown user event keys={keys:?}, client_id={}, payload_bytes={}",
+                        context.client_id,
+                        context.payload_bytes
+                    ),
+                    WsUserEventData::Liquidation { .. } => log::warn!("Received liquidation event"),
+                    _ => log::debug!("Received non-fill user event"),
                 }
             }
             HyperliquidWsMessage::UserFills { data } => {
@@ -1196,7 +1199,7 @@ impl FeedHandler {
                 // backwards compatibility if explicitly subscribed
                 if let Some(account_id) = account_id
                     && let Some(msg) = Self::handle_user_fills(
-                        &data.fills,
+                        data.fills.iter().map(|f| (f, None)),
                         context,
                         instruments,
                         cloid_cache,
@@ -1355,8 +1358,8 @@ impl FeedHandler {
         }
     }
 
-    fn handle_user_fills(
-        fills: &[super::messages::WsFillData],
+    fn handle_user_fills<'a>(
+        fills: impl Iterator<Item = (&'a super::messages::WsFillData, Option<u64>)>,
         context: FrameContext,
         instruments: &AHashMap<Ustr, InstrumentAny>,
         cloid_cache: &CloidCache,
@@ -1365,7 +1368,7 @@ impl FeedHandler {
         user_fills: &mut UserFills,
     ) -> Option<NautilusWsMessage> {
         let mut batch = crate::common::fills::FillBatch::default();
-        for fill in fills {
+        for (fill, parent) in fills {
             let Some(instrument) = instruments.get(&fill.coin) else {
                 batch.reject(fill.oid);
                 context.log_conversion_error("fill_instrument", log::Level::Warn);
@@ -1377,7 +1380,7 @@ impl FeedHandler {
                         let key = Ustr::from(&cloid.to_ascii_lowercase());
                         report.client_order_id = cloid_cache.lock().get(&key).copied();
                     }
-                    batch.ws(fill, report, instrument.size_precision());
+                    batch.ws_with_parent(fill, parent, report, instrument.size_precision());
                 }
                 Err(_) => {
                     batch.reject(fill.oid);
@@ -2037,8 +2040,17 @@ impl FrameContext {
         let channel = serde_json::from_str::<FrameHeader>(text)
             .map_or("unknown", |header| header.channel.as_str());
 
+        let frame = serde_json::from_str::<serde_json::Value>(text).ok();
+        let data_keys: Vec<_> = frame
+            .as_ref()
+            .and_then(|f| f.get("data")?.as_object())
+            .into_iter()
+            .flat_map(|data| data.keys())
+            .take(16)
+            .map(|key| super::messages::safe_event_key(key))
+            .collect();
         log::error!(
-            "Error parsing WebSocket message: channel={channel}, client_id={}, payload_bytes={}, category={:?}, line={}, column={}",
+            "Error parsing WebSocket message: channel={channel}, data_keys={data_keys:?}, client_id={}, payload_bytes={}, category={:?}, line={}, column={}",
             self.client_id,
             self.payload_bytes,
             e.classify(),
@@ -3575,6 +3587,46 @@ pub(super) mod tests {
         assert_eq!(sends.load(Ordering::SeqCst), 1);
     }
 
+    #[tokio::test]
+    async fn private_slice_parent_must_agree_before_dispatch_and_dedup() {
+        use super::{ExecutionReport, FrameContext, WsUserEventData};
+        let wire = include_str!("../../test_data/wire_corpus/ws_user_twap_slice_fill.json");
+        let HyperliquidWsMessage::User {
+            data:
+                WsUserEventData::TwapSliceFills {
+                    mut twap_slice_fills,
+                },
+        } = super::super::messages::decode_ws_message(wire).unwrap()
+        else {
+            panic!()
+        };
+        let mut slice = twap_slice_fills.pop().unwrap();
+        let mut handler = compact_handler();
+        let mut dispatch = |row: &super::super::messages::WsTwapSliceFillData| {
+            FeedHandler::handle_user_fills(
+                std::iter::once((&row.fill, Some(row.twap_id))),
+                FrameContext {
+                    client_id: 1,
+                    payload_bytes: wire.len(),
+                },
+                &handler.instruments,
+                &handler.cloid_cache,
+                "HYPERLIQUID-001".into(),
+                UnixNanos::default(),
+                &mut handler.user_fills,
+            )
+        };
+        slice.fill.twap_id = Some(serde_json::json!(7));
+        assert!(dispatch(&slice).is_none());
+        slice.fill.twap_id = None;
+        let Some(NautilusWsMessage::ExecutionReports(reports)) = dispatch(&slice) else {
+            panic!()
+        };
+        assert!(matches!(reports.as_slice(), [ExecutionReport::Fill(_)]));
+        slice.fill.twap_id = Some(serde_json::json!(22247));
+        assert!(dispatch(&slice).is_none());
+    }
+
     #[rstest]
     #[case(SendError::Timeout, true)]
     #[case(SendError::ConnectionChanged, true)]
@@ -3623,8 +3675,16 @@ pub(super) mod tests {
             let text = case["text"].as_str().unwrap();
             let e = super::super::messages::decode_ws_message(text).unwrap_err();
             let channel = case["channel"].as_str().unwrap();
+            let keys = serde_json::from_str::<serde_json::Value>(text)
+                .ok()
+                .and_then(|frame| {
+                    frame["data"]
+                        .as_object()
+                        .map(|d| d.keys().cloned().collect::<Vec<_>>())
+                })
+                .unwrap_or_default();
             expected.push(format!(
-                "Error parsing WebSocket message: channel={channel}, client_id=937, payload_bytes={}, category={:?}, line={}, column={}",
+                "Error parsing WebSocket message: channel={channel}, data_keys={keys:?}, client_id=937, payload_bytes={}, category={:?}, line={}, column={}",
                 text.len(), e.classify(), e.line(), e.column(),
             ));
             raw_tx
@@ -3636,6 +3696,15 @@ pub(super) mod tests {
                 .unwrap();
         }
 
+        raw_tx
+            .send((
+                0,
+                handler.clock.get_time_ns(),
+                Message::Text(
+                    r#"{"channel":"user","data":{"futureEvent":"PRIVATE_ORDER_SENTINEL"}}"#.into(),
+                ),
+            ))
+            .unwrap();
         for case in fixtures["conversion"].as_array().unwrap() {
             let text = case["message"].to_string();
             super::super::messages::decode_ws_message(&text).unwrap();
@@ -3675,6 +3744,9 @@ pub(super) mod tests {
 
         assert!(matches!(next, Some(NautilusWsMessage::Reconnected)));
         assert_eq!(errors, expected);
+        assert!(messages.iter().any(|m| {
+            m.starts_with(r#"Ignoring unknown user event keys=["futureEvent"], client_id=937,"#)
+        }));
 
         for secret in fixtures["secrets"].as_array().unwrap() {
             let secret = secret.as_str().unwrap();

@@ -4449,6 +4449,13 @@ impl HyperliquidExecutionClient {
                                 }
                             }
                         }
+                        NautilusWsMessage::TwapHistory(rows) => {
+                            if rows.iter().any(|row| {
+                                row.state.user.eq_ignore_ascii_case(&subscription_address)
+                            }) {
+                                velo_gates.twap_activity.notify_one();
+                            }
+                        }
                         NautilusWsMessage::ClearinghouseState(data) => {
                             if data.user.as_deref().is_some_and(|user| {
                                 !user.eq_ignore_ascii_case(&subscription_address)
@@ -4563,7 +4570,9 @@ fn emit_account_state(
         parse_combined_account_balances_and_margins(perp_state, spot_state, abstraction)
             .context("failed to parse combined account balances and margins")?;
     let equity = compute_account_equity_usdc(perp_state, spot_state, abstraction);
-    velo_gates.note_account_report(perp_state, ts_event, equity, new_positions)?;
+    let ledger_basis =
+        crate::velo::LedgerFingerprint::from_state(perp_state, spot_state, abstraction);
+    velo_gates.note_account_report(perp_state, ts_event, equity, new_positions, ledger_basis)?;
     emitter.emit_account_state(balances, margins, true, ts_event, None);
     Ok(())
 }

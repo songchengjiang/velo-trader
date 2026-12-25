@@ -194,6 +194,67 @@ fn checked_cold_fill(row: Value, inst: &InstrumentAny) -> Result<ColdFill, Strin
 }
 
 impl HyperliquidAdapter {
+    /// Independent, post-clearinghouse evidence through the latest exchange
+    /// execution. The retention boundary is account-wide, before filtering.
+    pub async fn query_post_snapshot_twap_slices(
+        &self,
+        markets: &HashMap<String, (InstrumentAny, u64)>,
+    ) -> VenueResult<HashMap<String, Vec<ColdFill>>> {
+        let Some(min_start) = markets.values().map(|(_, start)| *start).min() else {
+            return Ok(HashMap::new());
+        };
+        if min_start == 0
+            || markets.iter().any(|(coin, (inst, _))| {
+                inst.id().venue != self.venue() || inst.raw_symbol().as_str() != coin
+            })
+        {
+            return Err(invalid_snapshot("Invalid TWAP history market or start"));
+        }
+        let handle = self.require_exec_handle()?;
+        let Value::Array(rows) =
+            query_account(&handle, HyperliquidInfoRequestType::UserTwapSliceFills).await?
+        else {
+            return Err(invalid_snapshot("Malformed TWAP slice history"));
+        };
+        let count = rows.len();
+        let mut oldest = u64::MAX;
+        let mut fills = HashMap::<String, Vec<ColdFill>>::new();
+        for mut row in rows {
+            let bad = || invalid_snapshot("Invalid TWAP slice history row");
+            let parent = row["twapId"].as_u64().filter(|&v| v > 0).ok_or_else(bad)?;
+            let fill = row["fill"].take();
+            let time = fill["time"].as_u64().filter(|&v| v > 0).ok_or_else(bad)?;
+            oldest = oldest.min(time);
+            let coin = fill["coin"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(bad)?;
+            if !fill["twapId"].is_null()
+                && fill["twapId"]
+                    .as_u64()
+                    .or_else(|| fill["twapId"].as_str()?.parse().ok())
+                    != Some(parent)
+            {
+                return Err(invalid_snapshot("Conflicting TWAP slice parent"));
+            }
+            if let Some((inst, start)) = markets.get(coin)
+                && time >= *start
+            {
+                let rows = fills.entry(coin.to_owned()).or_default();
+                let mut checked = checked_cold_fill(fill, inst).map_err(|_| bad())?;
+                checked.parent = Some(parent);
+                rows.push(checked);
+            }
+        }
+        // The inclusive start millisecond may itself be split by retention.
+        if count > FILL_PAGE_SIZE || (count == FILL_PAGE_SIZE && oldest >= min_start) {
+            return Err(invalid_snapshot(
+                "TWAP slice history truncated at 2000 rows",
+            ));
+        }
+        Ok(fills)
+    }
+
     /// Read an inclusive account window, through the venue's latest fill when
     /// no end is specified. Defer the entire last millisecond
     /// of a full page, requiring its multiset to reappear in the next response.

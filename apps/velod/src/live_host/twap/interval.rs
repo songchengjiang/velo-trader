@@ -329,11 +329,7 @@ pub(super) struct ReductionOwner {
 // their CID equals the OID. Even the initial fill can be inferred. Only the
 // native position-repair tag AND a verified synthetic fill exempt an order.
 pub(super) fn position_repair(order: &OrderAny) -> Result<Option<&OrderFilled>, String> {
-    if !order.init_event().reconciliation
-        || !order
-            .tags()
-            .is_some_and(|tags| tags.iter().any(|t| t.as_str() == RECONCILIATION_ORDER_TAG))
-    {
+    if !is_reconciliation_order(order) {
         return Ok(None);
     }
     let invalid = || {
@@ -451,7 +447,7 @@ impl FillKey {
 type ExecutionId = (u64, u64, u64, Decimal);
 
 impl FillKey {
-    fn identity(self, start: Decimal) -> ExecutionId {
+    pub(super) fn identity(self, start: Decimal) -> ExecutionId {
         (self.oid, self.time, self.tid, start)
     }
 }
@@ -667,6 +663,29 @@ impl ColdWindow {
         }
         row.count += 1;
         Ok(())
+    }
+
+    // A row present on both endpoints is one execution. Preserve duplicate
+    // counts from the ordinary endpoint and reject ambiguous slice repeats.
+    pub(super) fn insert_merged(
+        &mut self,
+        coin: &str,
+        key: FillKey,
+        start: Decimal,
+        price: Decimal,
+        parent: Option<u64>,
+    ) -> Result<(), String> {
+        if let Some(row) = self.rows.get_mut(&key.identity(start)) {
+            if row.key != key
+                || row.price != price
+                || matches!((row.parent,parent),(Some(a),Some(b)) if a != b)
+            {
+                return Err(self.gap(coin, "Conflicting post-snapshot execution"));
+            }
+            row.parent = row.parent.or(parent);
+            return Ok(());
+        }
+        self.insert(coin, key, start, price, parent)
     }
 
     // check_parents verifies the parent for each FillKey. Before committing a

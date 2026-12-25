@@ -96,8 +96,15 @@ impl LiveNodeContext {
         // waiter, or a background check that finds nothing left to do.
         // Share a result only if an actual recovery finished while we waited.
         let completed = self.execution.twaps.borrow().completed_recoveries;
+        let requested = self.execution.risk_gate.reconcile_dirty_seq();
         let _guard = self.execution.reconcile_lock.lock().await;
-        if self.execution.twaps.borrow().completed_recoveries != completed {
+        // A waiter arriving after a cancellation must not inherit the
+        // result of a read that started before the cancellation.
+        let share = {
+            let book = self.execution.twaps.borrow();
+            book.completed_recoveries != completed && book.completed_target >= requested
+        };
+        if share {
             if let Some(error) = self.execution.last_reconcile_error.borrow().clone() {
                 return Err(error);
             }
@@ -131,7 +138,11 @@ impl LiveNodeContext {
             self.service_fault_orders(true);
             return Ok(());
         }
-        self.execution.risk_gate.set_reconcile_blocking(true);
+        let risk = &self.execution.risk_gate;
+        if !risk.reconcile_pending() {
+            risk.mark_reconcile_dirty();
+        }
+        let target_seq = risk.reconcile_dirty_seq();
         let result = Box::pin(self.sync_reconciled_account()).await;
         // A verified account image can still leave a missing, ambiguous
         // ACK candidate. Never reopen risk until all observed active IDs
@@ -139,15 +150,17 @@ impl LiveNodeContext {
         let blocked = result.is_err() || self.execution.twaps.borrow().has_unclaimed_active();
         if !blocked {
             self.service_fault_orders(true);
+            risk.confirm_reconcile_seq(target_seq);
         }
-        self.execution.risk_gate.set_reconcile_blocking(blocked);
         self.execution
             .risk_gate
             .sync_to_risk_engine(&self.node.risk_engine);
         *self.execution.last_reconcile_error.borrow_mut() = result.as_ref().err().cloned();
         // Publish both success and failure under the same permit. A
         // cancelled read never gets here and cannot certify its successor.
-        self.execution.twaps.borrow_mut().completed_recoveries += 1;
+        let mut book = self.execution.twaps.borrow_mut();
+        book.completed_recoveries += 1;
+        book.completed_target = target_seq;
         result
     }
 
@@ -401,30 +414,6 @@ impl LiveNodeContext {
         {
             return Err("Invalid current account snapshot".into());
         }
-        // A reused startup snapshot can predate this collection. Keep a
-        // report newer than either boundary only when all values agree.
-        let newer = self
-            .node
-            .cache
-            .borrow()
-            .account(&self.account_id)
-            .and_then(|a| a.last_event())
-            .filter(|s| s.ts_event > boundary);
-        if let Some(cached) = &newer
-            && (!cached.is_reported
-                || !snapshot.account.is_reported
-                || cached.account_id != snapshot.account.account_id
-                || cached.account_type != snapshot.account.account_type
-                || cached.base_currency != snapshot.account.base_currency
-                || cached.info != snapshot.account.info
-                || !cached.has_same_balances_and_margins(&snapshot.account)
-                || gates.latest_equity_usdc() != Some(snapshot.equity))
-        {
-            // Preserve a concurrent private conflict across retries even
-            // when the cache callback won the race with this HTTP response.
-            gates.check_reconciled_account(&read, &self.node.cache.borrow())?;
-            return Err("Account changed during snapshot collection, retrying".into());
-        }
         gates
             .check_overfilled_positions(&self.node.cache.borrow(), mass, private)
             .map_err(|e| e.to_string())?;
@@ -432,8 +421,13 @@ impl LiveNodeContext {
         // Neither cold-start path can grant this session closing authority.
         let before = (!startup && !starting).then(|| self.before_twap_repairs(&twaps));
         if !startup {
-            self.apply_current_snapshot(mass)
-                .map_err(|e| e.to_string())?;
+            let applied = self.apply_current_snapshot(mass);
+            if let Some(before) = &before
+                && current()
+            {
+                self.remember_twap_repairs(before, generation);
+            }
+            applied.map_err(|e| e.to_string())?;
         }
         for row in mass
             .order_reports()
@@ -469,6 +463,32 @@ impl LiveNodeContext {
                 }
             }
         }
+        // Preserve a later private valuation after the ledger and positions
+        // agree. A newer equity alone is not an execution boundary.
+        let newer = self
+            .node
+            .cache
+            .borrow()
+            .account(&self.account_id)
+            .and_then(|a| a.last_event())
+            .filter(|s| s.ts_event > boundary);
+        if let Some(cached) = &newer
+            && (!cached.is_reported
+                || !snapshot.account.is_reported
+                || cached.account_id != snapshot.account.account_id
+                || cached.account_type != snapshot.account.account_type
+                || cached.base_currency != snapshot.account.base_currency
+                || cached.info != snapshot.account.info)
+        {
+            return Err("Account identity changed during snapshot collection, retrying".into());
+        }
+        if let Some(cached) = &newer
+            && !gates.has_private_valuation(&read, cached.ts_event)
+            && (!cached.has_same_balances_and_margins(&snapshot.account)
+                || gates.latest_equity_usdc() != Some(snapshot.equity))
+        {
+            return Err("Account changed during snapshot collection, retrying".into());
+        }
         if newer.is_none() {
             self.node
                 .portfolio
@@ -483,21 +503,47 @@ impl LiveNodeContext {
             {
                 return Err("Waiting for Nautilus account balances".into());
             }
-            if !current()
-                || !self.twap_snapshot_current(&twaps)
-                || (newer.is_some() && gates.latest_equity_usdc() != Some(snapshot.equity))
-            {
+            if !current() || !self.twap_snapshot_current(&twaps) {
                 return Err("Account changed during risk initialization".into());
             }
             // Repeat the private checks under the publication lock. An account
             // callback may still be queued even after this cache was verified.
-            gates.commit_reconciled_account(&read, &cache, || {
+            gates.commit_reconciled_account(&read, &cache, |equity, update| {
+                if let Some(update) = update {
+                    for mark in &mut snapshot.marks {
+                        let id = mark.instrument_id;
+                        if let Some(&px) = update.marks.get(&id) {
+                            let value = nautilus_model::types::Price::from_decimal_dp(
+                                px,
+                                mark.value.precision,
+                            )
+                            .map_err(|e| e.to_string())?;
+                            if value.raw() <= 0 {
+                                return Err("Missing private mark".into());
+                            }
+                            mark.value = value;
+                            if update.ts_ns != 0 {
+                                mark.ts_event = update.ts_ns.into();
+                                snapshot.liquidation_times_ns.insert(id, update.ts_ns);
+                            }
+                            if let Some(&price) = update
+                                .prices
+                                .get(&id)
+                                .filter(|p| p.is_sign_positive() && !p.is_zero())
+                            {
+                                snapshot.liquidation_prices.insert(id, price);
+                            } else {
+                                snapshot.liquidation_prices.remove(&id);
+                            }
+                        }
+                    }
+                }
                 self.execution.risk_gate.sync_verified_account(
                     &cache,
                     &self.primary_venue,
                     &self.account_id,
                     snapshot.account.ts_event.as_millis(),
-                    snapshot.equity,
+                    equity,
                     &snapshot.marks,
                 )?;
                 self.execution.risk_gate.set_liquidation_prices_with_times(

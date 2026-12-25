@@ -17,6 +17,7 @@ import {
   recoverCaseOwnedOrders,
   resolveCancelTargets,
   resolveVenueInfoUrl,
+  verifyStreamEvidence,
 } from "./acceptance-hyperliquid-testnet.mjs";
 
 const TEST_USER = "0x0000000000000000000000000000000000000001";
@@ -652,5 +653,37 @@ test("Case E: ordinary testnet cleanup restarts an exited session before canceli
     });
   } finally {
     db.cleanup();
+  }
+});
+
+test("stream errors survive diagnostic tail rotation and daemon restarts", () => {
+  const session = new Session(".", ".", {}, networks.testnet);
+  session.captureDiagnostic("Ignoring unknown user event keys=[future]");
+  session.assertCleanStream();
+  session.captureDiagnostic("\x1b[31mError parsing WebSocket message\x1b[0m: channel=user");
+  session.captureDiagnostic("x".repeat(5000));
+  session.stderr = "";
+  assert.throws(() => session.assertCleanStream(), /Error parsing WebSocket message/);
+});
+
+test("non-JSON stdout warnings and stderr errors share the stream counter", () => {
+  const session = new Session(".", ".", {}, networks.testnet);
+  const message = "Error parsing WebSocket message: fill_instrument";
+  session.captureStdout(JSON.stringify({ event: "diagnostic", message }));
+  session.captureStdout("Ignoring unknown user event keys=[future]");
+  assert.equal(session.records.length, 1);
+  session.assertCleanStream();
+  session.captureStdout("\x1b[33m[WARN] " + message + "\x1b[0m");
+  assert.equal(session.wsDecodeErrors, 1);
+  assert.throws(() => session.assertCleanStream(), /Error parsing WebSocket message/);
+  session.captureDiagnostic(message);
+  assert.equal(session.wsDecodeErrors, 2);
+});
+
+test("evidence permits an absent legacy counter or numeric zero only", () => {
+  verifyStreamEvidence({});
+  verifyStreamEvidence({ wsDecodeErrors: 0 });
+  for (const wsDecodeErrors of [1, -1, "0", null, false]) {
+    assert.throws(() => verifyStreamEvidence({ wsDecodeErrors }), /Error parsing WebSocket message/);
   }
 });

@@ -1,0 +1,1 @@
+{"channel":"user","data":{"twapHistory":[{"state":{"coin":"BTC","user":"0x0000000000000000000000000000000000000000","side":"B","sz":"0.00218","executedSz":"0.00024","executedNtl":"11.8728","minutes":5,"reduceOnly":false,"randomize":false,"timestamp":1798165791000,"trigger":null,"stopPx":null},"status":{"status":"terminated"},"time":1798165803,"twapId":22247}]}}
