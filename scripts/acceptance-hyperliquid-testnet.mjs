@@ -130,6 +130,13 @@ function processExit(code, signal) {
   }
 }
 
+export function verifyStreamEvidence(evidence) {
+  // Older evidence files predate the stream counter.
+  if (Object.hasOwn(evidence, "wsDecodeErrors")) {
+    assert.equal(evidence.wsDecodeErrors, 0, "Daemon output contained Error parsing WebSocket message");
+  }
+}
+
 export class Session {
   constructor(bin, cwd, env, network, instrument = market) {
     this.bin = bin;
@@ -168,23 +175,12 @@ export class Session {
     this.child.stderr.setEncoding("utf8").on("data", (part) => {
       this.stderr = (this.stderr + part).slice(-2500);
     });
-    createInterface({ input: this.child.stderr }).on("line", (line) => this.captureStderr(line));
+    createInterface({ input: this.child.stderr }).on("line", (line) => this.captureDiagnostic(line));
     this.finished = once(this.child, "close").then(
       ([code, signal]) => { this.exit = processExit(code, signal); },
       (error) => { this.exit = error.message; },
     ).finally(() => this.notify());
-    const lines = createInterface({ input: this.child.stdout });
-    lines.on("line", (line) => {
-      this.stdoutLines += 1;
-      try { this.records.push(nativeJson(line)); } catch {
-        this.captureDmsError(line);
-        // Nautilus writes the per-request cause to stdout before the aggregate bootstrap error.
-        const warning = line.match(/Failed to load (?:Hyperliquid (?:perp|spot) metadata|allPerpMetas).*$/);
-        if (warning) this.metadataWarning = redact(warning[0]);
-        return;
-      }
-      this.notify();
-    });
+    createInterface({ input: this.child.stdout }).on("line", (line) => this.captureStdout(line));
     try {
       const ready = await this.wait(0, (row) => row.event === "process_ready",
         75_000, this.network.name + " startup");
@@ -199,14 +195,26 @@ export class Session {
     }
   }
 
-  captureStderr(line) {
+  captureStdout(line) {
+    this.stdoutLines += 1;
+    try { this.records.push(nativeJson(line)); } catch {
+      this.captureDiagnostic(line);
+      // Nautilus writes the per-request cause to stdout before the aggregate bootstrap error.
+      const warning = line.match(/Failed to load (?:Hyperliquid (?:perp|spot) metadata|allPerpMetas).*$/);
+      if (warning) this.metadataWarning = redact(warning[0]);
+      return;
+    }
+    this.notify();
+  }
+
+  captureDiagnostic(line) {
     // Count complete lines across daemon restarts, independent of the bounded diagnostic tail.
     if (stripVTControlCharacters(line).includes("Error parsing WebSocket message")) this.wsDecodeErrors++;
     this.captureDmsError(line);
   }
 
   assertCleanStream() {
-    assert.equal(this.wsDecodeErrors, 0, "Daemon stderr contained Error parsing WebSocket message");
+    verifyStreamEvidence(this);
   }
 
   captureDmsError(line) {
@@ -417,7 +425,6 @@ async function main() {
     }
     guard();
     await session.stop();
-    evidence.wsDecodeErrors = session.wsDecodeErrors;
     session.assertCleanStream();
     evidence.status = "passed";
   } catch (error) {
@@ -427,6 +434,7 @@ async function main() {
   } finally {
     try { await session.stop(); } finally {
       for (const signal of ["SIGINT", "SIGTERM"]) process.off(signal, interrupt);
+      evidence.wsDecodeErrors = session.wsDecodeErrors;
       evidence.finishedAt = new Date().toISOString();
       save();
       console.log(JSON.stringify({ status: evidence.status, evidence: evidencePath }));
@@ -785,6 +793,7 @@ async function verifyEvidence() {
   assert(!args.execute, "Choose either live acceptance or read-only verification");
   const network = selectedNetwork();
   const evidence = nativeJson(readFileSync(resolve(args["verify-evidence"]), "utf8"));
+  verifyStreamEvidence(evidence);
   if (evidence.format === 2) {
     assert(evidence.status === "passed" && network.name === "testnet"
       && !["read-only", "preflight"].includes(evidence.scenario), "Expected a completed testnet trading run");

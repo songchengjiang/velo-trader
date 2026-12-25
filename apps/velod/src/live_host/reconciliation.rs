@@ -522,8 +522,8 @@ impl LiveNodeContext {
                                 return Err("Missing private mark".into());
                             }
                             mark.value = value;
-                            mark.ts_event = update.ts_ns.into();
                             if update.ts_ns != 0 {
+                                mark.ts_event = update.ts_ns.into();
                                 snapshot.liquidation_times_ns.insert(id, update.ts_ns);
                             }
                             if let Some(&price) = update

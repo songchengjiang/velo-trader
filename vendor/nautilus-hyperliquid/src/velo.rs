@@ -198,6 +198,7 @@ impl AccountSnapshot {
 #[derive(Debug)]
 struct StartupRead {
     generation: u64,
+    recovery_generation: u64,
     candidate: Option<(u64, AccountSnapshot)>,
 }
 
@@ -925,17 +926,26 @@ impl HyperliquidExecutionGates {
     ) {
         *self.startup.write() = Some(StartupRead {
             generation,
+            recovery_generation: self.recovery.state().generation,
             candidate: Some((revision, snapshot)),
         });
     }
 
-    // Do not retry a rejected snapshot. Keep only the generation until the
-    // host acknowledges it, so failed initial reads can retry before gate open.
+    // Consume the image once. Publishing it may leave a newer dirty sequence
+    // pending, so fresh reads still need the original closed recovery lease.
     pub fn take_startup_snapshot(&self, generation: u64) -> (bool, Option<(u64, AccountSnapshot)>) {
-        match self.startup.write().as_mut() {
-            Some(startup) if startup.generation == generation => (true, startup.candidate.take()),
-            _ => (false, None),
+        let mut slot = self.startup.write();
+        let Some(startup) = slot.as_mut().filter(|s| s.generation == generation) else {
+            return (false, None);
+        };
+        let recovery = self.recovery.state();
+        if recovery.generation != startup.recovery_generation
+            || (recovery.ready && startup.candidate.is_none())
+        {
+            *slot = None;
+            return (false, None);
         }
+        (true, startup.candidate.take())
     }
 
     pub fn private_revision(&self) -> u64 {
@@ -1360,8 +1370,6 @@ impl HyperliquidExecutionGates {
                     .open(self.correction_gate.state().generation);
             }
         }
-        drop(state);
-        *self.startup.write() = None;
         true
     }
 

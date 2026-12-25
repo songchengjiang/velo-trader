@@ -546,15 +546,20 @@ fn spawn_ready_watcher(
                 {
                     ready_ctx.observe_valuation_overflow();
                     tokio::time::sleep(backoff).await;
-                    if is_stopping(ready_ctx.node.node_handle.state())
-                        || ready_ctx
-                            .reconcile_account_recovery_if_needed()
-                            .await
-                            .is_ok()
-                    {
+                    if is_stopping(ready_ctx.node.node_handle.state()) {
                         break;
                     }
-                    backoff = (backoff * 2).min(Duration::from_secs(3));
+                    // Success covers only the sequence sampled before the read.
+                    // Recheck the watermark before releasing the startup lease.
+                    if ready_ctx
+                        .reconcile_account_recovery_if_needed()
+                        .await
+                        .is_ok()
+                    {
+                        backoff = Duration::from_millis(200);
+                    } else {
+                        backoff = (backoff * 2).min(Duration::from_secs(3));
+                    }
                 }
                 if !ready_ctx.execution.risk_gate.reconcile_blocking()
                     && let Some((gate, generation)) = recovery_lease

@@ -246,7 +246,8 @@ impl HyperliquidAdapter {
                 rows.push(checked);
             }
         }
-        if count > FILL_PAGE_SIZE || (count == FILL_PAGE_SIZE && oldest > min_start) {
+        // The inclusive start millisecond may itself be split by retention.
+        if count > FILL_PAGE_SIZE || (count == FILL_PAGE_SIZE && oldest >= min_start) {
             return Err(invalid_snapshot(
                 "TWAP slice history truncated at 2000 rows",
             ));

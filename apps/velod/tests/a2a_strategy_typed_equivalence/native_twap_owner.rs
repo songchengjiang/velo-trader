@@ -683,6 +683,42 @@ fn attack_2c_slow_clock_and_truncated_slice_history_refuse_close() {
     }
 }
 
+#[test]
+fn full_slice_page_must_extend_before_the_inclusive_repair_start() {
+    for earlier_ms in [0, 1] {
+        with_market(move |ctx, state| async move {
+            place(&ctx, &state, BUY).await;
+            publish(&state, false, "0", "0.002", false);
+            let start = {
+                let mut p = state.native_twap.lock().unwrap();
+                let start = p.starts[&42];
+                let mut page = p.slices.clone();
+                // Only the post-snapshot response is full. A different
+                // market sets the account-wide retention boundary.
+                for oid in 1..2000 {
+                    let mut other = child(91, 10000 + oid, false, start - earlier_ms, "0");
+                    other["fill"]["coin"] = json!("ETH");
+                    page.push(other);
+                }
+                assert_eq!(page.len(), 2000);
+                p.after_snapshot = Some(page);
+                start
+            };
+            reconnect_account(&ctx);
+            settle(&ctx, &state, "0.002").await;
+            assert_eq!(
+                state.native_twap.lock().unwrap().fill_requests[0]["startTime"],
+                start
+            );
+            if earlier_ms == 0 {
+                reject_both(&ctx, &state).await;
+            } else {
+                close(&ctx, &state, "close -s BTC", Decimal::new(2, 3)).await;
+            }
+        });
+    }
+}
+
 // Suite 2. Delay the HTTP snapshot after it has sampled positions, then
 // deliver four independent private valuations while the cache is still flat.
 #[test]
