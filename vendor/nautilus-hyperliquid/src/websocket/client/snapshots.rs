@@ -13,6 +13,7 @@ use std::{
     time::Duration,
 };
 
+use futures_util::{Stream, StreamExt, stream};
 use nautilus_network::websocket::MessageHandler;
 use serde_json::{Value, json};
 use tokio::{
@@ -26,7 +27,40 @@ use super::{
     WebSocketConfig, WebSocketRateLimits, create_standard_nautilus_headers, require_loopback,
 };
 
+use crate::common::consts::{
+    HYPERLIQUID_WS_CONNECTIONS_PER_MINUTE, HYPERLIQUID_WS_MESSAGES_PER_MINUTE,
+};
+
 type Snapshots = BTreeMap<Option<String>, Value>;
+
+// A full round can cost hundreds of additional unsubscribe messages on
+// the same route as execution and quotes. Retire the dedicated reader when
+// a new connection costs less of its own budget than draining this batch.
+// Both budgets and the connection semaphore still apply to every reader.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Batch {
+    OneShot,
+    First,
+    More,
+}
+
+impl Batch {
+    fn for_page(index: usize, dex_count: usize) -> Self {
+        if index != 0 {
+            Self::More
+        } else if dex_count <= PAGE_SIZE
+            && dex_count + 1
+                > (HYPERLIQUID_WS_MESSAGES_PER_MINUTE / HYPERLIQUID_WS_CONNECTIONS_PER_MINUTE)
+                    as usize
+        {
+            Self::OneShot
+        } else {
+            Self::First
+        }
+    }
+}
+
+const PAGE_SIZE: usize = 500;
 
 // Scoped to the future, including when two reads are joined on one task.
 // The caller enforcing the outer deadline can still inspect an interrupted read.
@@ -244,19 +278,14 @@ impl HyperliquidWebSocketClient {
                 }
             }
         };
-        for (index, batch) in order_dexes.chunks(500).enumerate() {
+        for (index, batch) in order_dexes.chunks(PAGE_SIZE).enumerate() {
+            let page = Batch::for_page(index, order_dexes.len());
             let reservations = Reservations(
                 &self.rate_limits,
                 NEXT_WEBSOCKET_CLIENT_ID.fetch_add(1, Ordering::Relaxed),
             );
-            let round = reader.read_batch(
-                user,
-                batch,
-                index == 0,
-                &reservations,
-                &mut orders,
-                &mut states,
-            );
+            let round =
+                reader.read_batch(user, batch, page, &reservations, &mut orders, &mut states);
             let clean = timeout(Duration::from_secs(5), round)
                 .await
                 .unwrap_or_else(|_| {
@@ -266,7 +295,8 @@ impl HyperliquidWebSocketClient {
             if reader.overflow.load(Ordering::Acquire) {
                 return (Snapshots::new(), Snapshots::new());
             }
-            if !clean || self.signal.load(Ordering::Acquire) {
+            // Never pool a socket carrying active subscriptions or late frames.
+            if !clean || page == Batch::OneShot || self.signal.load(Ordering::Acquire) {
                 return (orders, states);
             }
         }
@@ -276,35 +306,36 @@ impl HyperliquidWebSocketClient {
 }
 
 impl AccountReader {
-    async fn send_snapshot_request(&self, limits: &WebSocketRateLimits, payload: Value) -> bool {
+    async fn send_snapshot_request(
+        client: &WebSocketClient,
+        limits: &WebSocketRateLimits,
+        payload: Value,
+    ) -> bool {
         // Debit the same shared message key exactly once, before the socket
         // write, so a timeout can distinguish throttling from transport delay.
         progress(|p| p.phase = "ws_rate_limit");
         limits.acquire_message().await;
         progress(|p| p.phase = "ws_send");
-        self.client
-            .send_text(payload.to_string(), None)
-            .await
-            .is_ok()
+        client.send_text(payload.to_string(), None).await.is_ok()
     }
 
     async fn read_batch(
         &mut self,
         user: &str,
         batch: &[&str],
-        want_states: bool,
+        page: Batch,
         reservations: &Reservations<'_>,
         orders: &mut Snapshots,
         states: &mut Snapshots,
     ) -> bool {
-        let mut pending: BTreeSet<_> = batch.iter().copied().collect();
-        let mut active = BTreeMap::new();
+        let want_states = page != Batch::More;
         let limits = reservations.0;
-        for dex in want_states
+        let client = &self.client;
+        let subscriptions = want_states
             .then_some(None)
             .into_iter()
-            .chain(batch.iter().copied().map(Some))
-        {
+            .chain(batch.iter().copied().map(Some));
+        let sending = stream::iter(subscriptions).then(|dex| async move {
             let sub = match dex {
                 Some(d) => json!({"type":"openOrders","user":user,"dex":d}),
                 None => json!({"type":"allDexsClearinghouseState","user":user}),
@@ -317,70 +348,27 @@ impl AccountReader {
                 limits.reserve_key(reservations.1, key, Some(user.to_ascii_lowercase())),
                 Ok(true)
             ) {
-                return false;
+                return None;
             }
             let payload = json!({"method":"subscribe","subscription":sub});
-            if !self.send_snapshot_request(limits, payload).await {
-                return false;
-            }
-            active.insert(dex.map(str::to_owned), sub);
-        }
-        progress(|p| p.phase = "ws_receive");
-        while !pending.is_empty() || (want_states && states.is_empty()) {
-            let Some(mut frame) = self.messages.recv().await else {
-                return false;
-            };
-            if frame["channel"] == "error" {
-                return false;
-            }
-            if !frame["data"]["user"]
-                .as_str()
-                .is_some_and(|u| u.eq_ignore_ascii_case(user))
-            {
-                continue;
-            }
-            match frame["channel"].as_str() {
-                Some("openOrders") => {
-                    let data = &mut frame["data"];
-                    let Some(dex) = data["dex"].as_str() else {
-                        continue;
-                    };
-                    let key = Some(dex.to_owned());
-                    if !pending.remove(dex) && !orders.contains_key(&key) {
-                        continue;
-                    }
-                    if !data["orders"].is_array() {
-                        orders.remove(&key);
-                        return false;
-                    }
-                    orders.insert(key, data["orders"].take());
-                    progress(|p| p.ws_received = orders.len() + usize::from(!states.is_empty()));
-                }
-                Some("allDexsClearinghouseState") if want_states => {
-                    let raw = frame["data"]["clearinghouseStates"].take();
-                    let Ok(rows) = serde_json::from_value::<Vec<(String, Value)>>(raw) else {
-                        return false;
-                    };
-                    let mut received = Snapshots::new();
-                    for (dex, state) in rows {
-                        let key = (!dex.is_empty()).then_some(dex);
-                        if received.insert(key, state).is_some() {
-                            states.clear();
-                            return false;
-                        }
-                    }
-                    *states = received;
-                    progress(|p| p.ws_received = orders.len() + usize::from(!states.is_empty()));
-                }
-                _ => {}
-            }
+            Self::send_snapshot_request(client, limits, payload)
+                .await
+                .then(|| (dex.map(str::to_owned), sub))
+        });
+        let Some(mut active) =
+            collect_replies(sending, &mut self.messages, user, orders, states).await
+        else {
+            return false;
+        };
+        if page == Batch::OneShot {
+            return true;
         }
 
         // Wait for every unsubscribe ACK before lending this reader to another
         // round. Ignore data in flight while the server drains subscriptions.
         for sub in active.values() {
             let payload = json!({"method":"unsubscribe","subscription":sub});
-            if !self.send_snapshot_request(limits, payload).await {
+            if !Self::send_snapshot_request(client, limits, payload).await {
                 return false;
             }
         }
@@ -402,5 +390,132 @@ impl AccountReader {
             }
         }
         true
+    }
+}
+
+// Drain responses even while the sender waits for message quota. If the
+// round expires, the caller retains only actual replies for sent keys and
+// backfills every other DEX. A subscribe ACK proves nothing about exposure.
+async fn collect_replies(
+    sending: impl Stream<Item = Option<(Option<String>, Value)>>,
+    messages: &mut mpsc::Receiver<Value>,
+    user: &str,
+    orders: &mut Snapshots,
+    states: &mut Snapshots,
+) -> Option<Snapshots> {
+    tokio::pin!(sending);
+    let mut active = BTreeMap::new();
+    let mut pending = BTreeSet::new();
+    let mut sent = false;
+    while !sent || !pending.is_empty() || (active.contains_key(&None) && states.is_empty()) {
+        let mut frame = tokio::select! {
+            biased;
+            next = sending.next(), if !sent => {
+                match next {
+                    Some(subscription) => {
+                        let (key, sub) = subscription?;
+                        if let Some(dex) = &key {
+                            pending.insert(dex.clone());
+                        }
+                        active.insert(key, sub);
+                    }
+                    None => {
+                        sent = true;
+                        progress(|p| p.phase = "ws_receive");
+                    }
+                }
+                continue;
+            }
+            frame = messages.recv() => frame?,
+        };
+        if frame["channel"] == "error" {
+            return None;
+        }
+        if !frame["data"]["user"]
+            .as_str()
+            .is_some_and(|u| u.eq_ignore_ascii_case(user))
+        {
+            continue;
+        }
+        match frame["channel"].as_str() {
+            Some("openOrders") => {
+                let data = &mut frame["data"];
+                let Some(dex) = data["dex"].as_str() else {
+                    continue;
+                };
+                let key = Some(dex.to_owned());
+                if !active.contains_key(&key) {
+                    continue;
+                }
+                pending.remove(dex);
+                if !data["orders"].is_array() {
+                    orders.remove(&key);
+                    return None;
+                }
+                orders.insert(key, data["orders"].take());
+                progress(|p| p.ws_received = orders.len() + usize::from(!states.is_empty()));
+            }
+            Some("allDexsClearinghouseState") if active.contains_key(&None) => {
+                let raw = frame["data"]["clearinghouseStates"].take();
+                let Ok(rows) = serde_json::from_value::<Vec<(String, Value)>>(raw) else {
+                    return None;
+                };
+                let mut received = Snapshots::new();
+                for (dex, state) in rows {
+                    let key = (!dex.is_empty()).then_some(dex);
+                    if received.insert(key, state).is_some() {
+                        states.clear();
+                        return None;
+                    }
+                }
+                *states = received;
+                progress(|p| p.ws_received = orders.len() + usize::from(!states.is_empty()));
+            }
+            _ => {}
+        }
+    }
+
+    Some(active)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn throttled_sender_keeps_only_received_account_scoped_images() {
+        let sending = stream::iter([None, Some("d1"), Some("d2")])
+            .map(|dex| Some((dex.map(str::to_owned), Value::Null)))
+            .chain(stream::pending());
+        let (tx, mut rx) = mpsc::channel(8);
+        for (user, dex) in [("other", "d2"), ("me", "unsent"), ("me", "d1")] {
+            tx.try_send(json!({"channel":"openOrders","data":{
+                "user":user,"dex":dex,"orders":[{"oid":1}]
+            }}))
+            .unwrap();
+        }
+        tx.try_send(json!({"channel":"subscriptionResponse","data":{
+            "method":"subscribe","subscription":{"type":"openOrders","user":"me","dex":"d2"}
+        }}))
+        .unwrap();
+        tx.try_send(json!({"channel":"allDexsClearinghouseState","data":{
+            "user":"me","clearinghouseStates":[["",{"assetPositions":[]}]]
+        }}))
+        .unwrap();
+        let mut orders = Snapshots::new();
+        let mut states = Snapshots::new();
+        {
+            let read = collect_replies(sending, &mut rx, "me", &mut orders, &mut states);
+            tokio::pin!(read);
+            assert!(futures_util::poll!(read).is_pending());
+        }
+        assert_eq!(
+            orders,
+            BTreeMap::from([(Some("d1".into()), json!([{"oid":1}]))])
+        );
+        assert_eq!(
+            states,
+            BTreeMap::from([(None, json!({"assetPositions":[]}))])
+        );
     }
 }

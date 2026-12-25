@@ -789,15 +789,33 @@ impl TwapBook {
                 self.live.get(&row.twap_id).map_or_else(
                     || row.is_active(),
                     |hold| {
-                        // New fills and children required verification above.
-                        // Compare a replay to the hold on the same clock as
-                        // the snapshot, keeping the incoming quantity intact.
-                        let latest = self
+                        if !row.is_active() {
+                            return true;
+                        }
+                        let Some(plan) = self
                             .progress
                             .get(&row.twap_id)
                             .filter(|p| p.highest.is_active() && same_plan(&p.highest, row))
-                            .map_or(row.updated_at_ms, |p| p.snapshot_time(row));
-                        !row.is_active() || !hold.matches_as_of(row, latest)
+                        else {
+                            return !hold.matches_as_of(row, row.updated_at_ms);
+                        };
+                        // The raw activation can still report zero after the
+                        // snapshot has committed a child. Compare that replay
+                        // on the same basis as project_snapshot, without
+                        // projecting over a new or contradictory parent.
+                        let replay = row.slices.is_empty()
+                            && row.executed_quantity < plan.highest.executed_quantity
+                            && hold.last.as_ref().is_some_and(|prev| {
+                                row.updated_at_ms <= prev.updated_at_ms
+                                    && prev.executed_quantity == plan.highest.executed_quantity
+                            })
+                            && !plan.contradicts(row)
+                            && !plan.needs_verification()
+                            && plan.complete_children();
+                        !hold.matches_as_of(
+                            if replay { &plan.highest } else { row },
+                            plan.snapshot_time(row),
+                        )
                     },
                 )
             })

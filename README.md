@@ -137,13 +137,13 @@ velo bt run --data-dir ./history --symbols BTC --data bar:1m --bar-source extern
 
 ### 交互终端的实时行情
 
-在联网的交互终端或 `--stdin` 会话中，`use BTC` 会自动订阅 BTC 的最优买卖报价、L2 盘口和标记价格。WebSocket 推送直接更新本地缓存。`query quote` 读取缓存中时间较新的最优报价或盘口买一卖一，`query book` 读取缓存盘口。没有可用数据时最多等待 6 秒，超时可重试。两次查询之间如果没有新推送，结果可能相同。
+在联网的交互终端或 `--stdin` 会话中，`use BTC` 会自动订阅 BTC 的最优买卖报价、L2 盘口和标记价格。WebSocket 推送直接更新本地缓存。`query quote` 读取缓存中时间较新的最优报价或盘口买一卖一，`query book` 读取缓存盘口。没有可用数据时最多等待 6 秒，超时可重试。启用交易后，若 `query quote` 等待推送 2 秒仍无可用报价，会在原 6 秒内并行尝试一次 HTTP 盘口查询。只有通过新鲜度和双侧价格、数量校验的结果才会返回，且仅供本次查询显示，不写入交易缓存。两次查询之间如果没有新推送，结果可能相同。
 
 新启动的联网服务默认使用 `--book-feed l2`，从初始快照和后续增量重建盘口。BBO 仍独立驱动 `on_quote`。如果 BBO 比深度新，或同一时间的顶档不一致，`query book` 和策略可能暂时只看到一档。需要多档的策略应检查两侧档数。可用 `velo status --environment mainnet` 查看当前的 `book_feed`。已有服务沿用原设置，显式指定不同来源时会提示冲突。需要完整快照订阅时，在启动服务时传入 `--book-feed l2Book`。
 
 `strat status <run-id>` 显示[本机行情和策略时延](doc/implementation/live-risk-replay.md)。`quote_receive_to_step` 和 `book_receive_to_step` 分别从本机收到报价或盘口帧算到准备执行策略，`receive_to_step_done` 包含策略线程处理和返回，单位为微秒。
 
-启用交易后，`query positions` 从本地账户缓存读取持仓，所选品种的标记价格和未实现盈亏随标记价格推送更新。报价、盘口和持仓查询都不会逐次向交易所发起 HTTP 请求。
+启用交易后，`query positions` 从本地账户缓存读取持仓，所选品种的标记价格和未实现盈亏随标记价格推送更新。行情推送正常时，报价、盘口和持仓查询均使用本地缓存。
 
 切换到 `use ETH`、执行 `use --clear` 或退出会话会释放当前会话对 BTC 的订阅。其他终端仍在使用 BTC 时，行情会继续更新。
 

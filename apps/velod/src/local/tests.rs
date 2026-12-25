@@ -40,6 +40,22 @@ fn paper_info() -> DaemonInfo {
 }
 
 #[tokio::test(start_paused = true)]
+async fn close_observes_disconnect_before_a_slow_verification_can_submit() {
+    let (client, stream) = tokio::io::duplex(512);
+    let incoming = RefCell::new(Incoming::new(stream));
+    let run = supervise_close(&incoming, |cancel| async move {
+        tokio::time::sleep(velo_command::protocol::CLOSE_BATCH_DEADLINE_BUDGET).await;
+        *cancel.borrow()
+    });
+    tokio::pin!(run);
+    assert!(futures::poll!(&mut run).is_pending());
+    advance(Duration::from_secs(25)).await;
+    drop(client);
+    assert!(run.await);
+    assert!(incoming.borrow().closed);
+}
+
+#[tokio::test(start_paused = true)]
 async fn stalled_header_disconnects_and_releases_the_connection_slot() {
     let (mut client, stream) = tokio::io::duplex(512);
     let slots = Semaphore::new(1);
@@ -135,6 +151,7 @@ async fn trigger_orders_require_an_explicit_or_selected_instrument() {
                 &LocalBackend::OfflinePaperFixture,
                 &supervisor,
                 &mut None,
+                None,
             )
             .await;
             if selected.is_none() && suffix.is_empty() {
@@ -354,9 +371,19 @@ fn use_shares_streams_across_sessions_and_releases_them_on_switch_clear_and_disc
                     unreachable!()
                 };
                 request.instrument = symbol.map(str::to_owned);
-                dispatch_request(request, environment, &backend, &supervisor, selection).await
+                dispatch_request(request, environment, &backend, &supervisor, selection, None).await
             };
         let (mut first, mut second) = (None, None);
+        for expr in [
+            "query status",
+            "query twap 42 -s BTC",
+            "query positions",
+            "query risk",
+            "resume",
+        ] {
+            let _ = send(&mut first, expr, Some("BTC")).await;
+            assert!(first.is_none(), "unexpected market subscription for {expr}");
+        }
         send(&mut first, "use BTC", None).await.unwrap();
         let btc = Rc::downgrade(first.as_ref().unwrap());
         send(&mut first, "use btc", Some("BTC")).await.unwrap();

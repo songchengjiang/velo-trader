@@ -1865,9 +1865,11 @@ fn check_ts_depth(paper: bool, deltas: bool, feed: BookFeedMode) {
             }
             if compact {
                 // A recovered, wider L2 outranks the narrow BBO until the next quote.
-                let time = nautilus_core::time::get_atomic_clock_realtime()
-                    .get_time_ms()
-                    .max(previous_ms + 1);
+                let clock = nautilus_core::time::get_atomic_clock_realtime();
+                while clock.get_time_ms() <= previous_ms {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                let time = clock.get_time_ms();
                 state.btc_book.send_replace((50_033, time));
                 let mut batch = StepBatch::default();
                 timeout(Duration::from_secs(4), async {
@@ -1921,7 +1923,13 @@ fn check_ts_depth(paper: bool, deltas: bool, feed: BookFeedMode) {
                 assert_eq!(err.code, "spread_too_wide");
                 // A conflicting BBO at the very same millisecond takes precedence.
                 // A subsequent BBO must keep advancing the selected top as well.
+                let reads = state.book_reads.load(Ordering::Relaxed);
                 for (ask, at) in [(50_034, time), (50_035, time + 1)] {
+                    // A future-dated tick correctly triggers a REST refresh.
+                    // Keep the tie and the next millisecond on the venue clock.
+                    while clock.get_time_ms() < at {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
                     state.btc_quote.send_replace((ask, at));
                     let mut batch = StepBatch::default();
                     timeout(Duration::from_secs(4), async {
@@ -1933,6 +1941,7 @@ fn check_ts_depth(paper: bool, deltas: bool, feed: BookFeedMode) {
                     let quote = batch.quotes[0];
                     assert_eq!(ctx.cached_quote(&instrument).unwrap(), quote);
                     assert_eq!(ctx.query_quote(&instrument).await.unwrap(), quote);
+                    assert_eq!(state.book_reads.load(Ordering::Relaxed), reads);
                     assert_eq!(
                         ctx.query_book_from_cache(&instrument, 2)
                             .unwrap()
@@ -2035,6 +2044,87 @@ fn live_strategy_pauses_revoke_pending_openings_without_affecting_siblings() {
             risk.set_strategy_paused(sid.as_str(), false).unwrap();
             assert!(queued.check().is_err());
             assert!(acquire().is_ok());
+            Ok(())
+        })
+        .await
+        .unwrap();
+        http.abort();
+        ws.abort();
+    });
+}
+
+#[test]
+fn manual_quote_after_reconnect_hedges_once_without_seeding_order_prices() {
+    use velo_command::command::Command;
+    run_isolated_local_test(|| async {
+        let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
+        host.run_hosted(move |ctx| async move {
+            ctx.wait_until_running(Duration::from_secs(5)).await?;
+            ctx.risk_gate()
+                .set_price_freshness_budget(Some(Duration::from_secs(10)));
+            let btc = ctx.resolve_instrument("BTC").unwrap();
+            let _stream = ctx.subscribe_manual_market(btc.id()).unwrap();
+            let query = Command::parse_repl("query quote -s BTC").unwrap();
+            state.btc_tick(50_012, true);
+            timeout(Duration::from_secs(3), async {
+                loop {
+                    let ready = {
+                        let cache = ctx.node.cache.borrow();
+                        cache
+                            .quote(&btc.id())
+                            .is_some_and(|q| q.ask_price.as_decimal() == Decimal::from(50_012))
+                            && cache
+                                .order_book(&btc.id())
+                                .and_then(|b| b.best_ask_price())
+                                .is_some_and(|px| px.as_decimal() == Decimal::from(50_012))
+                    };
+                    if ready {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await?;
+            let gate = ctx.venue.market_gate.as_ref().unwrap();
+            gate.close();
+            gate.open(gate.state().generation);
+            assert!(ctx.cached_quote(&btc).is_err());
+            let before = state.book_reads.load(Ordering::SeqCst);
+            let top = ctx
+                .execute_manual_command(&query, None)
+                .await
+                .unwrap()
+                .quote
+                .unwrap();
+            assert_eq!(top.ask_price.as_decimal(), Decimal::from(50_000));
+            assert_eq!(state.book_reads.load(Ordering::SeqCst), before + 1);
+            assert!(ctx.cached_quote(&btc).is_err());
+            assert_eq!(
+                ctx.node
+                    .cache
+                    .borrow()
+                    .quote(&btc.id())
+                    .unwrap()
+                    .ask_price
+                    .as_decimal(),
+                Decimal::from(50_012)
+            );
+
+            *state.rest_book_override.lock().unwrap() =
+                Some(MockLiveState::rest_book(1_700_000_000_000));
+            let err = ctx.execute_manual_command(&query, None).await.unwrap_err();
+            assert_eq!(err.code, "market_data_unavailable");
+            assert_eq!(state.book_reads.load(Ordering::SeqCst), before + 2);
+            assert!(ctx.cached_quote(&btc).is_err());
+            state.btc_tick(50_013, true);
+            let fresh = ctx
+                .execute_manual_command(&query, None)
+                .await
+                .unwrap()
+                .quote
+                .unwrap();
+            assert_eq!(fresh.ask_price.as_decimal(), Decimal::from(50_013));
+            assert_eq!(state.book_reads.load(Ordering::SeqCst), before + 2);
             Ok(())
         })
         .await

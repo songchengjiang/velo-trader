@@ -21,6 +21,7 @@ use super::{LiveNodeContext, with_manual_desk};
 use crate::manual_desk::ManualMarketUpdate;
 
 const FIRST_TICK_TIMEOUT: Duration = Duration::from_secs(6);
+const QUOTE_FALLBACK_DELAY: Duration = Duration::from_secs(2);
 pub(super) type ManualMarkets = Rc<RefCell<HashMap<InstrumentId, Weak<ManualMarket>>>>;
 // Nautilus keeps event time on OrderBook, but not socket receive time.
 // Retain only this stamp, never a duplicate price or size projection.
@@ -168,22 +169,44 @@ impl LiveNodeContext {
             return self.cached_quote(inst);
         }
         let market = self.subscribe_manual_market(inst.id())?;
-        market
-            .wait_for("quote", || {
-                let id = inst.id();
-                let cache = self.node.cache.borrow();
-                let quote = market
-                    .current(&market.quote)
-                    .and_then(|_| cache.quote(&id).copied());
-                // BBO is change-driven. A two-sided L2 update can arrive first or
-                // be newer. Preserve its venue and receive times without writing a tick.
-                let book = market
-                    .current(&market.book)
-                    .and_then(|received| cache.order_book(&id).map(|b| (b, received)));
-                self.check_cached_quote(super::queries::best_top(quote, book)?)
-                    .ok()
-            })
-            .await
+        let stream = market.wait_for("quote", || {
+            let id = inst.id();
+            let cache = self.node.cache.borrow();
+            let quote = market
+                .current(&market.quote)
+                .and_then(|_| cache.quote(&id).copied());
+            // BBO is change-driven. A two-sided L2 update can arrive first or
+            // be newer. Preserve its venue and receive times without writing a tick.
+            let book = market
+                .current(&market.book)
+                .and_then(|received| cache.order_book(&id).map(|b| (b, received)));
+            self.check_cached_quote(super::queries::best_top(quote, book)?)
+                .ok()
+        });
+        if !self.venue.live_execution_enabled {
+            return stream.await;
+        }
+
+        // Account recovery can finish before the quote subscription is
+        // admitted. Race one read-only snapshot against the original wait.
+        // Never seed the cache, mark the stream ready or update order risk.
+        tokio::pin!(stream);
+        tokio::select! {
+            biased;
+            result = &mut stream => result,
+            snapshot = async {
+                tokio::time::sleep(QUOTE_FALLBACK_DELAY).await;
+                self.query_venue_quote(inst).await
+            } => {
+                if let Some(top) = super::queries::best_top(snapshot.ok(), None)
+                    && top.instrument_id == inst.id()
+                    && self.fresh_for_valuation(&top)
+                {
+                    return Ok(top);
+                }
+                stream.await
+            }
+        }
     }
 
     pub(super) async fn manual_book(

@@ -451,9 +451,20 @@ async fn serve(
                 cmd: StratCmd::Set { .. }
             }
         );
-        let dispatch =
-            || dispatch_request(request, environment, backend, supervisor, &mut selected);
-        let result = if is_set {
+        let is_close = matches!(request.command, Command::Close { .. });
+        let dispatch = |cancel| {
+            dispatch_request(
+                request,
+                environment,
+                backend,
+                supervisor,
+                &mut selected,
+                cancel,
+            )
+        };
+        let result = if is_close {
+            supervise_close(&incoming, |cancel| dispatch(Some(cancel))).await
+        } else if is_set {
             // Leave time to reply before the Paper CLI's 10 s deadline.
             let budget = if environment == Environment::Paper {
                 9
@@ -483,10 +494,10 @@ async fn serve(
                 }
                 // Keep the extra select future off the Windows LocalSet
                 // stack. Ordinary queries still await dispatch directly.
-                result = Box::pin(PARAM_LEASE.scope(lease, dispatch())) => result,
+                result = Box::pin(PARAM_LEASE.scope(lease, dispatch(None))) => result,
             }
         } else {
-            dispatch().await
+            dispatch(None).await
         };
         let reply = match result {
             Ok((simulated, result)) => Reply::CommandResult { simulated, result },
@@ -501,6 +512,24 @@ async fn serve(
         if !write_ok {
             break;
         }
+    }
+}
+
+// Keep the normal close state machine alive after EOF. It distinguishes
+// unsubmitted legs from an IOC whose receipt is already outstanding.
+async fn supervise_close<T, F: Future<Output = T>>(
+    incoming: &RefCell<Incoming>,
+    dispatch: impl FnOnce(watch::Receiver<bool>) -> F,
+) -> T {
+    let (cancel, cancelled) = watch::channel(false);
+    let mut run = Box::pin(dispatch(cancelled));
+    tokio::select! {
+        biased;
+        () = poll_fn(|cx| incoming.borrow_mut().disconnected(cx)) => {
+            cancel.send_replace(true);
+            run.await
+        }
+        result = &mut run => result,
     }
 }
 
@@ -542,6 +571,7 @@ async fn dispatch_request(
     backend: &LocalBackend,
     supervisor: &Rc<VeloStrategySupervisor>,
     selected: &mut Option<Rc<ManualMarket>>,
+    cancel: Option<watch::Receiver<bool>>,
 ) -> Result<(bool, CommandResult), CommandError> {
     let command = request.command.canonicalize();
     let mut result = CommandResult {
@@ -565,9 +595,21 @@ async fn dispatch_request(
             }
             return Ok((environment == Environment::Paper, result));
         }
-        // --instrument and reconnected CLI sessions carry their selection on the request.
-        // Subscription recovery must never block unrelated commands such as a cancel.
-        if selected.is_none()
+        // A one-shot CLI also sends --instrument on every account poll.
+        // Rehydrate streams only for market queries or trading commands.
+        // Account queries still get their symbol via explicit_or_session.
+        let needs_stream = match &command {
+            Command::Query { target } => matches!(
+                target,
+                QueryTarget::Quote { .. }
+                    | QueryTarget::Book { .. }
+                    | QueryTarget::Instrument { .. }
+            ),
+            Command::Halt | Command::Resume | Command::Risk { .. } => false,
+            _ => true,
+        };
+        if needs_stream
+            && selected.is_none()
             && let Some(symbol) = request.instrument.as_deref()
             && let Ok(inst) = ctx.resolve_instrument(symbol)
         {
@@ -613,7 +655,7 @@ async fn dispatch_request(
             }
             let res = slot
                 .ctx
-                .execute_manual_command(&command, explicit_or_session)
+                .execute_manual_command_with_cancel(&command, explicit_or_session, cancel)
                 .await?;
             let simulated = environment == Environment::Paper;
             Ok((simulated, res))

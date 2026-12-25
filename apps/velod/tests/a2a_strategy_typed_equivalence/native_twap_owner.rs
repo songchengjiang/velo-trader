@@ -1068,6 +1068,104 @@ fn paired_queries_during_reconnect_preserve_uncommitted_first_slice() {
 }
 
 #[test]
+fn resume_polls_after_force_wait_for_one_fresh_account_image() {
+    with_market_mode(true, |ctx, state| async move {
+        place(&ctx, &state, BUY).await;
+        let fill = publish(&state, false, "0", "0.001", true);
+        push_fill(&ctx, &state, fill).await;
+        *state.current_qty.lock().unwrap() = Some("0.001");
+        force(&ctx, &state, Decimal::new(1, 3)).await;
+
+        // A flat nuke receipt cannot vouch for a new private generation.
+        reconnect_account(&ctx);
+        state.dex.builders.store(298, Ordering::Release);
+        let seq = ctx.risk_gate().reconcile_dirty_seq();
+        for _ in 0..7 {
+            let err = ctx
+                .execute_manual_command(&Command::Resume, None)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, "reconciliation_required");
+            assert_eq!(ctx.risk_gate().reconcile_dirty_seq(), seq);
+            assert_eq!(state.dex.rounds.load(Ordering::Acquire), 0);
+        }
+        ctx.reconcile_account_recovery().await.unwrap();
+        ctx.execute_manual_command(&Command::Resume, None)
+            .await
+            .unwrap();
+        assert_eq!(state.dex.rounds.load(Ordering::Acquire), 1);
+        assert_eq!(state.dex.messages.load(Ordering::Acquire), 299);
+        assert_eq!(state.native_twap.lock().unwrap().exits.len(), 1);
+    });
+}
+
+#[test]
+fn concurrent_polls_after_ready_do_not_reopen_a_verified_child_on_lagging_history() {
+    with_market_mode(true, |ctx, state| async move {
+        place(&ctx, &state, BUY).await;
+        let fill = publish(&state, false, "0", "0.001", true);
+        push_fill(&ctx, &state, fill).await;
+        // The activation still reports zero. Only the real child supplies
+        // execution progress, both before and after the recovery commit.
+        state.native_twap.lock().unwrap().executed = Some("0");
+        *state.current_qty.lock().unwrap() = Some("0.001");
+        reconnect_account(&ctx);
+        recover_when_stable(&ctx).await.unwrap();
+        let reads = state.native_twap.lock().unwrap().account_reads;
+        let seq = ctx.risk_gate().reconcile_dirty_seq();
+        let query = Command::parse_repl("query twap 42 -s BTC").unwrap();
+        for _ in 0..7 {
+            let (left, right) = tokio::join!(
+                ctx.execute_manual_command(&query, None),
+                ctx.execute_manual_command(&query, None)
+            );
+            for reply in [left, right] {
+                let Some(ExchangeResult::TwapHistory(rows)) = reply.unwrap().exchange else {
+                    panic!("missing parent")
+                };
+                assert_eq!(rows[0].executed_size, Decimal::new(1, 3));
+            }
+            assert_eq!(ctx.risk_gate().reconcile_dirty_seq(), seq);
+            assert!(!ctx.risk_gate().reconcile_blocking());
+        }
+        assert_eq!(state.native_twap.lock().unwrap().account_reads, reads);
+
+        // Continue through cancellation and normal close with the quote
+        // stream still silent on the new connection. Each operation needs
+        // its own independent full image, even with a verified local owner.
+        state.native_twap.lock().unwrap().executed = Some("0.001");
+        state.dex.builders.store(298, Ordering::Release);
+        ctx.execute_manual_command(&Command::parse_repl("twap cancel 42 -s BTC").unwrap(), None)
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(6), async {
+            while !matches!(
+                ctx.recovery_status().state,
+                velo_command::protocol::RecoveryState::Ready
+            ) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(state.dex.rounds.load(Ordering::Acquire), 1);
+        let gate = ctx.venue.market_gate.as_ref().unwrap();
+        gate.close();
+        gate.open(gate.state().generation);
+        let quote = ctx
+            .execute_manual_command(&Command::parse_repl("query quote -s BTC").unwrap(), None)
+            .await
+            .unwrap()
+            .quote
+            .unwrap();
+        assert_eq!(quote.ask_price.as_decimal(), Decimal::from(50_000));
+        close(&ctx, &state, "close -s BTC", Decimal::new(1, 3)).await;
+        assert_eq!(state.dex.rounds.load(Ordering::Acquire), 2);
+        assert_eq!(state.dex.messages.load(Ordering::Acquire), 2 * 299);
+    });
+}
+
+#[test]
 fn unchanged_query_during_account_collection_preserves_the_read() {
     with_market(|ctx, state| async move {
         place(&ctx, &state, BUY).await;

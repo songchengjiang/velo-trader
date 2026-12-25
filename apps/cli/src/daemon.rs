@@ -64,12 +64,26 @@ impl SessionClient {
         timeout_dur: Duration,
         idempotent: bool,
     ) -> io::Result<Reply> {
+        let close = matches!(
+            request.command,
+            velo_command::command::Command::Close { .. }
+        );
         self.send_ipc(
             &IpcRequest::Command(request.clone()),
             timeout_dur,
-            idempotent,
+            idempotent && !close,
         )
         .await
+        .map_err(|error| {
+            if close {
+                io::Error::new(
+                    error.kind(),
+                    format!("{error}. Close outcome unknown. Check orders, fills and positions before retrying."),
+                )
+            } else {
+                error
+            }
+        })
     }
 
     #[cfg(test)]
@@ -2110,6 +2124,88 @@ mod tests {
             );
             assert!(matches!(outcome, Err(ControlParseOutcome::Error(_))));
         }
+    }
+
+    #[test]
+    fn symbol_and_batch_close_outlast_server_verification_without_replay() {
+        for expr in ["close -s BTC", "close --all"] {
+            let cmd = Command::parse_repl(expr).unwrap();
+            for env in [
+                Environment::Testnet,
+                Environment::Mainnet,
+                Environment::Paper,
+            ] {
+                assert!(
+                    crate::command_timeout(env, &cmd)
+                        >= velo_command::protocol::CLOSE_BATCH_DEADLINE_BUDGET
+                            + Duration::from_secs(5)
+                );
+            }
+            assert!(!crate::is_idempotent(&cmd));
+        }
+    }
+
+    #[tokio::test]
+    async fn late_close_reply_cannot_be_consumed_by_the_next_query() {
+        let endpoint = Endpoint::with_namespace(
+            Environment::Paper,
+            &format!("cli-late-close-{}", std::process::id()),
+        )
+        .unwrap();
+        let mut listener = LocalListener::bind(&endpoint).unwrap();
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut first = listener.accept().await.unwrap();
+            let request = read_frame::<_, IpcRequest>(&mut first)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                request,
+                IpcRequest::Command(Request {
+                    command: Command::Close { .. },
+                    ..
+                })
+            ));
+            wait.await.unwrap();
+            let _ = write_frame(&mut first, &Reply::ShutdownAck).await;
+            let mut next = listener.accept().await.unwrap();
+            let request = read_frame::<_, IpcRequest>(&mut next)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                request,
+                IpcRequest::Command(Request {
+                    command: Command::Query { .. },
+                    ..
+                })
+            ));
+            let reply = Reply::CommandError {
+                error: velo_command::protocol::CommandError::new("query_reply", "new connection"),
+            };
+            write_frame(&mut next, &reply).await.unwrap();
+        });
+        let mut client = SessionClient::from_endpoint(endpoint);
+        let mut request = Request {
+            command: Command::parse_repl("close -s BTC").unwrap(),
+            instrument: None,
+            workdir: None,
+        };
+        let error = client
+            .send_command(&request, Duration::from_millis(100), false)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(error.to_string().contains("Close outcome unknown"));
+        release.send(()).unwrap();
+        request.command = Command::parse_repl("query status").unwrap();
+        let reply = client
+            .send_command(&request, Duration::from_secs(3), true)
+            .await
+            .unwrap();
+        assert!(matches!(reply, Reply::CommandError { error } if error.code == "query_reply"));
+        server.await.unwrap();
     }
 
     #[tokio::test(flavor = "current_thread")]
