@@ -388,7 +388,9 @@ impl LiveNodeContext {
             return Err(invalid("TWAP ID must be positive"));
         }
         self.require_live_twap()?;
-        let _reading = self.history_reader(true);
+        // The emergency sweep reuses a global discovery image. Even a
+        // completed query must invalidate that image via its SweepStamp.
+        let _reading = self.history_reader(!self.is_nuke_in_progress());
         let history = venue_query(
             self.read_twap_progress(
                 self.venue.require_adapter(self.primary_venue)?.as_ref(),
