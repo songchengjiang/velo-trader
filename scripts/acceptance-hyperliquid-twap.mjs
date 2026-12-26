@@ -68,7 +68,7 @@ export async function runTwapTestnet({ session, venue, guard, emit, dmsTimeout =
     // Before a CLI history query allow room for both endpoints and row costs.
     const read = cmd.startsWith("query twap ");
     for (let attempt = 0; ; ++attempt) {
-      if (read) await budget?.admit(80);
+      if (read) await budget?.admitRead(100);
       try {
         return await session.query(cmd, kind, false);
       } catch (error) {
@@ -80,8 +80,11 @@ export async function runTwapTestnet({ session, venue, guard, emit, dmsTimeout =
   };
   // Capture the cursor before the read, so an event racing its response
   // cannot be lost. An event only permits another read and proves nothing.
-  async function waitFor(label, read, timeoutMs = 45_000) {
-    const deadline = Date.now() + timeoutMs;
+  const now = budget?.now ?? Date.now;
+  const waitForReplica = (label, read) => waitFor(label, read, 45_000, true);
+  async function waitFor(label, read, timeoutMs = 45_000, replica = false) {
+    const deadline = now() + timeoutMs;
+    let backoff = 250;
     for (;;) {
       const cursor = session.records?.length;
       try {
@@ -90,9 +93,15 @@ export async function runTwapTestnet({ session, venue, guard, emit, dmsTimeout =
       } catch (error) {
         if (error.code !== "recovery_in_progress") throw error;
       }
-      const remaining = deadline - Date.now();
-      assert(remaining > 0 && session.wait, "Missing venue confirmation for " + label);
-      await session.wait(cursor, row => row.event === "account_activity", remaining, label);
+      const remaining = deadline - now();
+      const missing = "Missing venue confirmation for " + label;
+      assert(remaining > 0 && session.wait, missing);
+      // The daemon can emit its last event before /info has caught up.
+      // Recheck only external reads. Never retry the originating command.
+      await session.wait(cursor, row => row.event === "account_activity",
+        replica ? Math.min(backoff, remaining) : remaining, label, replica);
+      assert(now() < deadline, missing);
+      backoff = Math.min(2_000, backoff * 2);
     }
   }
   const history = async () => latest(await venue.get("twapHistory"), plans);
@@ -141,9 +150,9 @@ export async function runTwapTestnet({ session, venue, guard, emit, dmsTimeout =
     return rows.filter(r => r.fill.time >= startTime);
   };
   // A stale local position, unknown execution or unrelated account activity must never be closed.
-  const verifiedNet = () => waitFor("venue fills and cached position to agree", async () => {
+  const verifiedNet = () => waitForReplica("venue fills and cached position to agree", async () => {
     // Admit both history windows and the order/position reads as a group.
-    await budget?.admit(160);
+    await budget?.admitRead(180);
     const state = await snapshot();
     if (state.active.length || pending.size) return false;
     const fills = new Map();
@@ -215,7 +224,7 @@ export async function runTwapTestnet({ session, venue, guard, emit, dmsTimeout =
   }
 
   async function settle(cleanup = false) {
-    if (budget) budget.cleanup = true;
+    if (budget) budget.cleanup = cleanup;
     if (!session.child || session.exit) await session.start();
     if (cleanup) {
       // A known placement takes priority over public reads. Never repeat
@@ -224,7 +233,10 @@ export async function runTwapTestnet({ session, venue, guard, emit, dmsTimeout =
         if (cancelAttempts.has(id)) continue;
         try { await cancel(id); } catch { /* Resolve only from fresh venue evidence below. */ }
       }
-      const active = pending.size ? (await snapshot()).active : [];
+      // Only a non-ACK can require a decision here. ACKs still have to
+      // reach terminal in verifiedNet, before any close is permitted.
+      const needsDecision = [...pending].some(id => cancelAttempts.get(id) !== "ack");
+      const active = needsDecision ? (await snapshot()).active : [];
       for (const id of active) {
         const outcome = cancelAttempts.get(id);
         if (outcome === "throttled") {
@@ -244,7 +256,7 @@ export async function runTwapTestnet({ session, venue, guard, emit, dmsTimeout =
     if (net > 0) {
       assert(!closing, "Unconfirmed close, refusing to retry");
       // Reserve the full second verification before pricing the IOC.
-      await budget?.admit(160);
+      await budget?.admitRead(180);
       const { bid, priceStep, ageMs } = await readMarket(session);
       const price = twapClosePrice(bid, priceStep);
       const command = `limit sell ${net} ${price} -s BTC --tif ioc --reduce-only`;
@@ -262,11 +274,11 @@ export async function runTwapTestnet({ session, venue, guard, emit, dmsTimeout =
       });
       const oid = positiveId(receipt.venue_order_id);
       closes.add(oid);
-      const row = await waitFor("reduce-only close", async () => {
+      const row = await waitForReplica("reduce-only close", async () => {
         const r = await venue.order(oid);
         return r?.status === "filled" && r;
       });
-      assert(row.order.reduceOnly && row.order.side === "A" && +row.order.origSz === net);
+      assert(row.order.reduceOnly === true && row.order.side === "A" && +row.order.origSz === net);
       emit("twap_close", { status: "passed", orders: [{ oid, phase: "twap_close", venueStatus: row.status,
         quantity: net, side: "A", reduceOnly: true, cloid: row.order.cloid }] });
     }
@@ -354,7 +366,7 @@ export async function runTwapTestnet({ session, venue, guard, emit, dmsTimeout =
       if (!/^(finished|terminated|error|stopped|cancell?ed)$/i.test(row.status)) return false;
       return row;
     }, canceled.has(id) ? 45_000 : 420_000);
-    const seen = await waitFor("matching public terminal", async () => {
+    const seen = await waitForReplica("matching public terminal", async () => {
       const row = (await history()).get(id);
       if (!row || !terminal(row)) return false;
       assert.equal(row.status.status, done.status);
@@ -367,7 +379,7 @@ export async function runTwapTestnet({ session, venue, guard, emit, dmsTimeout =
     // A canceled plan can have a final slice that was already being matched.
     // Confirm the same execution total twice and reconcile the account in settle().
     const previous = +done.executed_size;
-    const { rows, executed, notional } = await waitFor("matching TWAP slices", async () => {
+    const { rows, executed, notional } = await waitForReplica("matching TWAP slices", async () => {
       const rows = (await slices()).filter(r => String(r.twapId) === id).map(r => r.fill);
       const executed = rounded(rows.reduce((n, f) => n + +f.sz, 0));
       const latest = canceled.has(id) ? await current(id) : done;
@@ -426,7 +438,7 @@ export async function runTwapTestnet({ session, venue, guard, emit, dmsTimeout =
     if (placement !== "none") {
       try {
         assert(!closing, "Unconfirmed close, refusing to retry");
-        await settle(true);
+        await settle(Boolean(failure));
       } catch (error) {
         emit("twap_cleanup_unverified", {
           pendingTwaps: [...pending], closeUnconfirmed: closing, placement,

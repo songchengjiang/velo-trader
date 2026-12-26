@@ -113,6 +113,8 @@ use crate::{
 };
 
 mod snapshots;
+pub(crate) use snapshots::MirrorHealth;
+pub use snapshots::{MirrorDegradeReason, MirrorStatus, OutOfScopeDexPosition};
 
 const RESPONSE_STATUS_ERR: &str = "err";
 
@@ -207,7 +209,7 @@ pub struct HyperliquidWebSocketClient {
     rate_limits: Arc<WebSocketRateLimits>,
     client_id: u64,
     connection_permit: Arc<Mutex<Option<tokio::sync::OwnedSemaphorePermit>>>,
-    account_reader: Arc<tokio::sync::Mutex<Option<snapshots::AccountReader>>>,
+    account_mirror: Arc<snapshots::PersistentAccountMirror>,
     post_timeout: Duration,
     task_handle: Arc<SharedTaskSlot<()>>,
     connect_lock: Arc<tokio::sync::Mutex<()>>,
@@ -252,7 +254,7 @@ impl Clone for HyperliquidWebSocketClient {
             rate_limits: Arc::clone(&self.rate_limits),
             client_id: self.client_id,
             connection_permit: Arc::clone(&self.connection_permit),
-            account_reader: Arc::clone(&self.account_reader),
+            account_mirror: Arc::clone(&self.account_mirror),
             post_timeout: self.post_timeout,
             task_handle: Arc::clone(&self.task_handle),
             connect_lock: Arc::clone(&self.connect_lock),
@@ -336,7 +338,7 @@ impl HyperliquidWebSocketClient {
             rate_limits,
             client_id: NEXT_WEBSOCKET_CLIENT_ID.fetch_add(1, Ordering::Relaxed),
             connection_permit: Arc::new(Mutex::new(None)),
-            account_reader: Arc::default(),
+            account_mirror: Arc::default(),
             post_timeout: HTTP_TIMEOUT,
             cmd_tx: Arc::new(tokio::sync::RwLock::new(cmd_tx)),
             out_rx: None,
@@ -500,7 +502,6 @@ impl HyperliquidWebSocketClient {
         let client_result = WebSocketClient::epoch_builder()
             .config(cfg)
             .epoch_handler(message_handler)
-            .rate_limiter(Arc::clone(&self.rate_limits.messages))
             .connection_rate_limiter(Arc::clone(&self.rate_limits.connections))
             .connection_rate_keys(connection_rate_keys)
             .maybe_state_sink(state_sink)
@@ -769,6 +770,7 @@ impl HyperliquidWebSocketClient {
     }
 
     pub(crate) fn begin_shutdown(&self) {
+        self.account_mirror.stop();
         self.signal.store(true, Ordering::Relaxed);
     }
 
@@ -819,10 +821,7 @@ impl HyperliquidWebSocketClient {
             control.deregister();
         }
         self.signal.store(true, Ordering::Relaxed);
-        // A read in progress owns the socket until it finishes or is canceled.
-        if let Ok(mut reader) = self.account_reader.try_lock() {
-            reader.take();
-        }
+        self.account_mirror.stop();
 
         if let Err(e) = self.cmd_tx.read().await.send(HandlerCommand::Disconnect) {
             log::debug!(
@@ -952,6 +951,49 @@ impl HyperliquidWebSocketClient {
         ensure_ws_action_accepted(&result, "Corrective modify")
     }
 
+    pub(crate) fn check_action_scope(
+        &self,
+        signer: &HyperliquidHttpClient,
+        action: &HyperliquidExchangeAction,
+    ) -> Result<(), HyperliquidError> {
+        use HyperliquidExchangeAction::*;
+        let check = |asset: u32, opens: bool| {
+            if asset < 100_000 {
+                return Ok(());
+            }
+            let dex = signer.builder_for_asset(asset);
+            if opens
+                && self.mirror_scope().declared().is_some()
+                && dex
+                    .as_ref()
+                    .is_none_or(|d| !self.mirror_scope().allows_dex(Some(d)))
+            {
+                return Err(HyperliquidError::bad_request(format!(
+                    "dex_out_of_scope: asset {asset} is outside --perp-dexes"
+                )));
+            }
+            self.record_touched_dex(dex.as_deref());
+            Ok(())
+        };
+        match action {
+            Order { orders, .. } => orders
+                .iter()
+                .try_for_each(|o| check(o.asset, !o.reduce_only)),
+            Modify { modify } => check(modify.order.asset, !modify.order.reduce_only),
+            BatchModify { modifies } => modifies
+                .iter()
+                .try_for_each(|m| check(m.order.asset, !m.order.reduce_only)),
+            TwapPlace { twap } => check(twap.asset, !twap.reduce_only),
+            TrailingStop {
+                asset, reduce_only, ..
+            } => check(*asset, !reduce_only),
+            TwapCancel { asset, .. } => check(*asset, false),
+            Cancel { cancels, .. } => cancels.iter().try_for_each(|o| check(o.asset, false)),
+            CancelByCloid { cancels, .. } => cancels.iter().try_for_each(|o| check(o.asset, false)),
+            _ => Ok(()),
+        }
+    }
+
     // Batch cancels need the raw response to report each result separately.
     // All typed sends still go through the same guards, priority and budget.
     async fn post_action_raw(
@@ -962,6 +1004,8 @@ impl HyperliquidWebSocketClient {
         expires_after: Option<u64>,
         cost: Cost,
     ) -> Result<HyperliquidExchangeResponse, PostRequestError> {
+        self.check_action_scope(signer, action)
+            .map_err(PostRequestError::BeforeDispatch)?;
         let weight = exec_action_weight(action);
         let guard = match action {
             HyperliquidExchangeAction::Order { .. }

@@ -7,6 +7,7 @@ import { setTimeout as waitForQuota } from "node:timers/promises";
 const windowMs = 60_000;
 const capacity = 1200;
 const reserve = 300;
+const cleanupReadReserve = 100;
 const heavy = new Set(["twapHistory", "userTwapSliceFills", "userFillsByTime"]);
 
 export function retryAfter(value, now = Date.now()) {
@@ -41,8 +42,8 @@ export class TwapBudget {
 
   // Wait only for charged requests to leave the rolling window or for a
   // server quota deadline. A quota grant never counts as venue evidence.
-  async admit(weight, urgent = this.cleanup, charge = false) {
-    const limit = capacity - (urgent ? 0 : reserve);
+  async admit(weight, urgent = this.cleanup, charge = false, headroom = 0) {
+    const limit = capacity - (urgent ? headroom : reserve);
     assert(weight <= limit, "Request exceeds testnet quota");
     const deadline = this.now() + 2 * windowMs;
     for (;;) {
@@ -77,10 +78,15 @@ export class TwapBudget {
     this.debit(0);
   }
 
+  // Leave room for emergency writes even when cleanup borrows quota.
+  admitRead(weight, charge = false) {
+    return this.admit(weight, this.cleanup, charge, cleanupReadReserve);
+  }
+
   async read(type, send) {
-    const weight = ["clearinghouseState", "orderStatus"].includes(type) ? 2 : 20;
+    const weight = ["clearinghouseState", "spotClearinghouseState", "orderStatus"].includes(type) ? 2 : 20;
     for (let attempt = 0; ; ++attempt) {
-      await this.admit(weight, this.cleanup, true);
+      await this.admitRead(weight, true);
       try {
         const rows = await send();
         if (heavy.has(type) && Array.isArray(rows)) this.debit(Math.floor(rows.length / 20));

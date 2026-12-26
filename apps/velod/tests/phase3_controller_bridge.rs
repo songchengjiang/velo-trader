@@ -56,6 +56,7 @@ struct MockState {
     next_oid: AtomicU64,
     subscriptions: Mutex<Vec<Value>>,
     unsubscriptions: Mutex<Vec<Value>>,
+    subscription_changed: tokio::sync::Notify,
 }
 
 impl MockState {
@@ -64,6 +65,7 @@ impl MockState {
             next_oid: AtomicU64::new(50_000),
             subscriptions: Mutex::new(Vec::new()),
             unsubscriptions: Mutex::new(Vec::new()),
+            subscription_changed: Default::default(),
         })
     }
 }
@@ -173,9 +175,15 @@ async fn spawn_mock_ws(
                 let Ok(mut ws) = accept_async(stream).await else {
                     return;
                 };
+                let mut quotes = std::collections::HashSet::<String>::new();
                 loop {
                     tokio::select! {
                         Ok(push_text) = bcast_rx.recv() => {
+                            // The venue routes BBO only to market-data subscribers.
+                            let frame: Value = serde_json::from_str(&push_text).unwrap();
+                            if !frame["data"]["coin"].as_str().is_some_and(|coin| quotes.contains(coin)) {
+                                continue;
+                            }
                             if ws.send(Message::Text(push_text.into())).await.is_err() {
                                 break;
                             }
@@ -196,16 +204,32 @@ async fn spawn_mock_ws(
                                 }
                                 "subscribe" => {
                                     let sub = val.get("subscription").cloned().unwrap_or(Value::Null);
+                                    if sub["type"] == "bbo" {
+                                        let coin = sub["coin"].as_str().unwrap();
+                                        quotes.insert(coin.to_owned());
+                                    }
                                     state.subscriptions.lock().unwrap().push(sub.clone());
+                                    state.subscription_changed.notify_one();
                                     let ack = json!({
                                         "channel": "subscriptionResponse",
                                         "data": { "method": "subscribe", "subscription": sub }
                                     });
                                     let _ = ws.send(Message::Text(ack.to_string().into())).await;
+                                    if sub["type"] == "allDexsClearinghouseState" {
+                                        let frame = json!({"channel":"allDexsClearinghouseState","data":{
+                                            "user":sub["user"], "clearinghouseStates":[["",{"assetPositions":[]}]]
+                                        }});
+                                        let _ = ws.send(Message::text(frame.to_string())).await;
+                                    }
                                 }
                                 "unsubscribe" => {
                                     let sub = val.get("subscription").cloned().unwrap_or(Value::Null);
+                                    if sub["type"] == "bbo" {
+                                        let coin = sub["coin"].as_str().unwrap();
+                                        quotes.remove(coin);
+                                    }
                                     state.unsubscriptions.lock().unwrap().push(sub.clone());
+                                    state.subscription_changed.notify_one();
                                     let ack = json!({
                                         "channel": "subscriptionResponse",
                                         "data": { "method": "unsubscribe", "subscription": sub }
@@ -374,15 +398,14 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
 
         host.run_hosted(|ctx| async move {
             timeout(Duration::from_secs(10), async {
-                while !ctx.is_running()
-                    || ctx
-                        .venue
-                        .recovery_gate
-                        .as_ref()
-                        .is_some_and(|g| !g.state().ready)
-                {
-                    tokio::time::sleep(Duration::from_millis(15)).await;
+                ctx.wait_until_running(Duration::from_secs(10))
+                    .await
+                    .unwrap();
+                if let Some(gate) = &ctx.venue.recovery_gate {
+                    gate.subscribe().wait_for(|s| s.ready).await.unwrap();
                 }
+                ctx.wait_for_reconciliation().await;
+                ctx.require_current_account().unwrap();
             })
             .await
             .expect("LiveNodeHost failed to reach Running");
@@ -490,7 +513,7 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
                     || count(&state.subscriptions, "BTC", "bbo") == 0
                     || count(&state.subscriptions, "ETH", "bbo") == 0
                 {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    state.subscription_changed.notified().await;
                 }
             })
             .await
@@ -736,7 +759,7 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
 
             timeout(Duration::from_secs(3), async {
                 while count(&state.unsubscriptions, "ETH", "trades") == 0 {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    state.subscription_changed.notified().await;
                 }
             })
             .await

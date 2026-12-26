@@ -379,6 +379,126 @@ impl LiveNodeContext {
         Ok(history)
     }
 
+    // The recovery owner is the only publisher. Queries never contribute
+    // evidence to the snapshot, even during cancellation or reconnect.
+    pub(super) fn recovery_read(&self) -> Option<RecoveryRead> {
+        let handle = self.venue.adapter.as_ref()?.execution_handle()?;
+        let book = self.execution.twaps.borrow();
+        if self.is_nuke_in_progress()
+            || book.pending.is_some()
+            || !book.conflicts.is_empty()
+            || book.invalid_window.is_some()
+        {
+            return None;
+        }
+        Some(RecoveryRead {
+            generation: crate::nuke_manager::AccountGeneration::capture(self),
+            private: handle.gates.private_revision(),
+            activity: handle.gates.twap_revision(),
+            execution: self.execution.execution_revision.get(),
+            failures: book.failed_reads,
+            epoch: self.execution.nuke_state.nuke_epoch.get(),
+            recovery: book.completed_recoveries,
+            observation: book.observation,
+        })
+    }
+
+    // The first read-only observer after a reconciliation can join a
+    // verified partial through a new FIFO cut. A gap, update, zero-fill
+    // or terminal always falls through to independent REST evidence.
+    async fn committed_partial(&self, id: Option<u64>) -> Option<Vec<VenueTwap>> {
+        let id = id?;
+        let proof = self.execution.twaps.borrow_mut().active_read.take()?;
+        let current = || {
+            let book = self.execution.twaps.borrow();
+            !self.is_nuke_in_progress()
+                && book.published_generation.current(self).is_ok()
+                && book.pending.is_none()
+                && book.invalid_window.is_none()
+                && book.conflicts.is_empty()
+                && book.awaiting_terminal.is_empty()
+                && book.recovery_cancels.is_empty()
+                && proof.ids.contains(&id)
+                && book.live.contains_key(&id)
+                && book.observation == proof.observation
+                && proof.execution == self.execution.execution_revision.get()
+                && proof.epoch == self.execution.nuke_state.nuke_epoch.get()
+                && proof.at.elapsed() < Duration::from_secs(2)
+                && Some(proof.stream) == self.twap_stream()
+        };
+        if !current() {
+            return None;
+        }
+        let handle = self.venue.adapter.as_ref()?.execution_handle()?;
+        tokio::time::timeout_at(
+            proof.at + Duration::from_secs(2),
+            handle
+                .ws_client
+                .mirror_barrier_read(&handle.account_address, &Default::default()),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        if !current() {
+            return None;
+        }
+        let book = self.execution.twaps.borrow();
+        let p = book.progress.get(&id)?;
+        (p.highest.is_active()
+            && !p.highest.executed_quantity.is_zero()
+            && !p.needs_verification()
+            && p.complete_children())
+        .then(|| vec![p.highest.clone()])
+    }
+
+    async fn join_snapshot(&self, id: u64) -> Option<Vec<VenueTwap>> {
+        let key = self.recovery_read()?;
+        let handle = self.venue.adapter.as_ref()?.execution_handle()?;
+        let mut connection = handle.gates.connection.subscribe();
+        let mut recovery = handle.gates.recovery.subscribe();
+        let mut nuke = self.execution.nuke_state.subscribe();
+        let published = {
+            let book = self.execution.twaps.borrow();
+            let reconnect = connection.borrow().generation != 0
+                && book.published_generation != key.generation
+                && book.live.contains_key(&id);
+            if let Some((observed, rows)) = &book.recovery_query {
+                if !reconnect || *observed != key {
+                    return None;
+                }
+                return Some(vec![rows.get(&id)?.clone()]);
+            }
+            if !book.snapshot_in_flight
+                && !reconnect
+                && !(book.awaiting_terminal.contains_key(&id)
+                    && self.execution.risk_gate.reconcile_pending())
+            {
+                return None;
+            }
+            book.recovery_progress.clone()
+        };
+        // No read guard or lock while waiting. A pre-replay gate check
+        // may finish before the first actual snapshot of this generation.
+        let generation = connection.borrow().generation;
+        let replay = recovery.borrow().generation;
+        tokio::select! {
+            _ = nuke.changed() => return None,
+            _ = connection.wait_for(|state| state.generation != generation) => return None,
+            _ = recovery.wait_for(|state| state.generation != replay) => return None,
+            ready = tokio::time::timeout(super::super::VENUE_QUERY_TIMEOUT, published.notified()) => ready.ok()?,
+        }
+        let current = self.recovery_read()?;
+        let book = self.execution.twaps.borrow();
+        let (observed, rows) = book.recovery_query.as_ref()?;
+        if key.generation != current.generation
+            || key.epoch != current.epoch
+            || current != *observed
+        {
+            return None;
+        }
+        Some(vec![rows.get(&id)?.clone()])
+    }
+
     async fn shared_twap_progress(&self) -> Result<Vec<VenueTwap>, CommandError> {
         let generation = (
             self.venue
@@ -418,7 +538,7 @@ impl LiveNodeContext {
         self.execution.twaps.borrow_mut().query_flight = Rc::downgrade(&flight);
         let _reading = self.history_reader(true);
         let result = venue_query(
-            self.read_twap_progress(adapter.as_ref(), true),
+            Box::pin(self.read_twap_progress(adapter.as_ref(), true)),
             "exchange_query_timeout",
             "TWAP progress query timed out",
         )
@@ -441,7 +561,15 @@ impl LiveNodeContext {
             return Err(invalid("TWAP ID must be positive"));
         }
         self.require_live_twap()?;
-        let history = self.shared_twap_progress().await?;
+        let history = if let Some(id) = id
+            && let Some(rows) = Box::pin(self.join_snapshot(id)).await
+        {
+            rows
+        } else if let Some(rows) = self.committed_partial(id).await {
+            rows
+        } else {
+            self.shared_twap_progress().await?
+        };
         Ok(history
             .into_iter()
             .filter(|r| {
@@ -629,6 +757,7 @@ impl LiveNodeContext {
         side: Side,
         args: &TwapArgs,
     ) -> Result<ExchangeResult, CommandError> {
+        self.check_dex_scope(inst, !args.reduce_only)?;
         if !(TWAP_MIN_MINUTES..=TWAP_MAX_MINUTES).contains(&args.minutes) {
             return Err(invalid("TWAP duration must be 5 to 10080 whole minutes"));
         }

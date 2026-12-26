@@ -402,6 +402,19 @@ mod valuation_tests {
         assert!(watch.terminal(next).unwrap().is_none());
         let new = gates.watch_twap_cancel(42);
         assert!(new.terminal(next).unwrap().is_none());
+        gates.twap_activity.notified().await;
+        send("account", &row);
+        new.committed_terminal(next);
+        drop(new);
+        assert!(futures_util::poll!(Box::pin(gates.twap_activity.notified())).is_pending());
+        // Neither a conflicting nor an abandoned cancellation loses its hint.
+        watch.committed_terminal(generation);
+        drop(watch);
+        assert!(futures_util::poll!(Box::pin(gates.twap_activity.notified())).is_ready());
+        let abandoned = gates.watch_twap_cancel(42);
+        send("account", &row);
+        drop(abandoned);
+        assert!(futures_util::poll!(Box::pin(gates.twap_activity.notified())).is_ready());
     }
 
     #[test]
@@ -1032,9 +1045,18 @@ pub struct TwapCancelWatch {
     generation: u64,
     terminal: RwLock<Option<Result<WsTwapHistoryData, &'static str>>>,
     activity: Arc<tokio::sync::Notify>,
+    committed: AtomicBool,
 }
 
 impl TwapCancelWatch {
+    /// Only retire the deferred monitor hint after the account commit
+    /// included this matching, non-conflicting private terminal.
+    pub fn committed_terminal(&self, generation: u64) {
+        if generation == self.generation && matches!(&*self.terminal.read(), Some(Ok(_))) {
+            self.committed.store(true, Ordering::Release);
+        }
+    }
+
     /// Read the private parent only on the connection that sent the cancel.
     /// The caller must still verify identity, history, children and net position.
     ///
@@ -1052,7 +1074,9 @@ impl Drop for TwapCancelWatch {
     fn drop(&mut self) {
         // Defer this parent's ordinary monitor hint until the cancel owner
         // commits or abandons the attempt (including a dropped future).
-        if self.terminal.get_mut().is_some() {
+        if self.terminal.get_mut().is_some()
+            && (!*self.committed.get_mut() || matches!(self.terminal.get_mut(), Some(Err(_))))
+        {
             self.activity.notify_one();
         }
     }
@@ -1061,6 +1085,7 @@ impl Drop for TwapCancelWatch {
 /// Shared safety gates governing order submission and cancellations on one execution client.
 #[derive(Clone, Debug)]
 pub struct HyperliquidExecutionGates {
+    pub(crate) mirror: Arc<parking_lot::RwLock<crate::websocket::client::MirrorHealth>>,
     pub startup_progress: StartupProgress,
     /// Open only while the execution WebSocket transport is active.
     pub connection: OrderGate,
@@ -1075,6 +1100,7 @@ pub struct HyperliquidExecutionGates {
     pub ledger_updated: Arc<tokio::sync::Notify>,
     /// Wake only the TWAP history reader. Coalesce bursts of private transitions.
     pub twap_activity: Arc<tokio::sync::Notify>,
+    twap_revision: Arc<AtomicU64>,
     pub twap_cancel_activity: Arc<tokio::sync::Notify>,
     twap_cancels: Arc<RwLock<Vec<std::sync::Weak<TwapCancelWatch>>>>,
     pub(crate) reconciled: Arc<tokio::sync::watch::Sender<Option<u64>>>,
@@ -1144,11 +1170,16 @@ impl HyperliquidExecutionGates {
             generation: self.connection.state().generation,
             terminal: RwLock::default(),
             activity: self.twap_activity.clone(),
+            committed: AtomicBool::new(false),
         });
         let mut watches = self.twap_cancels.write();
         watches.retain(|w| w.strong_count() != 0);
         watches.push(Arc::downgrade(&watch));
         watch
+    }
+
+    pub fn twap_revision(&self) -> u64 {
+        self.twap_revision.load(Ordering::Acquire)
     }
 
     pub(crate) fn private_twap_history(&self, user: &str, rows: &[WsTwapHistoryData]) {
@@ -1186,6 +1217,7 @@ impl HyperliquidExecutionGates {
             monitor |= !matched;
         }
         if received {
+            self.twap_revision.fetch_add(1, Ordering::AcqRel);
             log::info!("Private TWAP history update received");
             if monitor {
                 self.twap_activity.notify_one();
@@ -1209,6 +1241,7 @@ impl HyperliquidExecutionGates {
             account_activity: Arc::default(),
             ledger_updated: Arc::default(),
             twap_activity: Arc::default(),
+            twap_revision: Arc::default(),
             twap_cancel_activity: Arc::default(),
             twap_cancels: Arc::default(),
             reconciled: Arc::default(),
@@ -1226,6 +1259,7 @@ impl HyperliquidExecutionGates {
             startup: Arc::default(),
             private_revision: Arc::default(),
             position_check: Arc::default(),
+            mirror: Arc::default(),
         }
     }
 
@@ -1714,6 +1748,7 @@ impl HyperliquidExecutionGates {
         if !connection.ready
             || connection.generation != generation
             || revision == u64::MAX
+            || self.mirror_error().is_some()
             || (!state.overfills.is_empty() && state.overfills_checked != Some(revision))
         {
             return false;
@@ -1806,6 +1841,22 @@ impl HyperliquidExecutionGates {
         }
     }
 
+    pub fn out_of_scope_position(&self) -> Option<crate::websocket::client::OutOfScopeDexPosition> {
+        self.mirror.read().outside.first().cloned()
+    }
+
+    pub fn mirror_error(&self) -> Option<String> {
+        let health = self.mirror.read();
+        health
+            .scope_error
+            .clone()
+            .or_else(|| health.outside.first().map(ToString::to_string))
+    }
+
+    pub fn revoke_account_snapshot(&self) {
+        self.request_order_verification();
+    }
+
     fn request_order_verification(&self) {
         // Advance before revoking so a stale publication fails its private
         // revision check or its CAS. Never wait for position_check here:
@@ -1833,7 +1884,12 @@ impl HyperliquidExecutionGates {
             self.recovering_since_ms.load(Ordering::Acquire)
         };
         let dms = self.opening.dms_deadline();
+        let mirror = self.mirror.read();
         serde_json::json!({
+            "perp_dex_scope": mirror.scope,
+            "mirror_status": mirror.status,
+            "out_of_scope_position": mirror.outside.first(),
+            "scope_error": mirror.scope_error,
             "connected": connection.ready,
             "connection_generation": connection.generation,
             "opening_ready": connection.ready && recovery.ready && self.opening.state().ready
@@ -1986,6 +2042,7 @@ impl HyperliquidExecutionGates {
 /// HTTP signer, and `OrderGate`s as standard Nautilus `TradingCommand`s.
 #[derive(Clone, Debug)]
 pub struct HyperliquidExecutionHandle {
+    pub perp_dex_scope: PerpDexScope,
     pub ws_client: HyperliquidWebSocketClient,
     pub http_client: HyperliquidHttpClient,
     pub gates: HyperliquidExecutionGates,
@@ -2152,6 +2209,8 @@ impl HyperliquidExecutionHandle {
         action: &HyperliquidExchangeAction,
         pre_send_guard: Option<OrderGuard>,
     ) -> HyperliquidResult<HyperliquidExchangeResponse> {
+        self.ws_client
+            .check_action_scope(&self.http_client, action)?;
         let ws = match action {
             HyperliquidExchangeAction::Order { .. }
             | HyperliquidExchangeAction::Modify { .. }
@@ -2260,6 +2319,7 @@ impl HyperliquidExecutionHandleSlot {
 /// and [`crate::factories::HyperliquidExecutionClientFactory::with_velo_config`].
 #[derive(Clone, Debug)]
 pub struct HyperliquidExecutionVeloConfig {
+    pub perp_dex_scope: PerpDexScope,
     /// Shared WebSocket in-flight action concurrency limit (default: 24).
     pub action_limit: usize,
     /// Shared `connection` / `recovery` / `opening` gates.
@@ -2277,6 +2337,7 @@ pub struct HyperliquidExecutionVeloConfig {
 impl Default for HyperliquidExecutionVeloConfig {
     fn default() -> Self {
         Self {
+            perp_dex_scope: PerpDexScope::AutoAll,
             action_limit: DEFAULT_WS_ACTION_LIMIT,
             gates: HyperliquidExecutionGates::new(),
             handle_slot: HyperliquidExecutionHandleSlot::new(),
@@ -2777,3 +2838,7 @@ pub fn parse_trailing_stop_response(
         )),
     }
 }
+
+#[path = "dex_scope.rs"]
+mod dex_scope;
+pub use dex_scope::*;

@@ -1248,7 +1248,12 @@ fn paired_queries_during_reconnect_preserve_uncommitted_first_slice() {
         let reads = state.native_twap.lock().unwrap().account_reads;
         during_account_read(&ctx, &state, async {
             let query = Command::parse_repl("query twap 42 -s BTC").unwrap();
-            for _ in 0..3 {
+            let counts = || {
+                let plans = state.native_twap.lock().unwrap();
+                (plans.history_reads, plans.slice_reads)
+            };
+            let baseline = counts();
+            for _ in 0..7 {
                 let (left, right) = tokio::join!(
                     Box::pin(ctx.execute_manual_command(&query, None)),
                     Box::pin(ctx.execute_manual_command(&query, None))
@@ -1260,6 +1265,7 @@ fn paired_queries_during_reconnect_preserve_uncommitted_first_slice() {
                     assert_eq!(rows[0].executed_size, Decimal::new(1, 3));
                 }
             }
+            assert_eq!(counts(), baseline);
         })
         .await
         .unwrap();
@@ -1332,8 +1338,8 @@ fn concurrent_polls_after_ready_do_not_reopen_a_verified_child_on_lagging_histor
         assert_eq!(state.native_twap.lock().unwrap().account_reads, reads);
 
         // Continue through cancellation and normal close with the quote
-        // stream still silent on the new connection. Each operation needs
-        // its own independent full image, even with a verified local owner.
+        // stream still silent on the new connection. Closing must verify
+        // a fresh scoped REST image without a second global barrier.
         state.native_twap.lock().unwrap().executed = Some("0.001");
         state.dex.builders.store(298, Ordering::Release);
         ctx.execute_manual_command(&Command::parse_repl("twap cancel 42 -s BTC").unwrap(), None)
@@ -1360,9 +1366,19 @@ fn concurrent_polls_after_ready_do_not_reopen_a_verified_child_on_lagging_histor
             .unwrap();
         assert_eq!(quote.ask_price.as_decimal(), Decimal::from(50_000));
         gate.open(gate.state().generation);
+        state.dex.requests.lock().unwrap().clear();
         close(&ctx, &state, "close -s BTC", Decimal::new(1, 3)).await;
-        assert_eq!(state.dex.rounds.load(Ordering::Acquire), 2);
-        assert_eq!(state.dex.messages.load(Ordering::Acquire), 2 * 299);
+        assert_eq!(state.dex.rounds.load(Ordering::Acquire), 1);
+        assert_eq!(state.dex.messages.load(Ordering::Acquire), 299);
+        let requests = state.dex.requests.lock().unwrap();
+        for kind in ["frontendOpenOrders", "clearinghouseState"] {
+            assert!(requests.iter().any(|(k, d)| k == kind && d.is_empty()));
+        }
+        assert!(
+            requests
+                .iter()
+                .all(|(k, _)| !matches!(k.as_str(), "perpDexs" | "userAbstraction"))
+        );
     });
 }
 
@@ -2189,5 +2205,219 @@ fn reconnect_waiter_cannot_inherit_a_previous_socket_verification() {
         next.await.unwrap();
         assert_eq!(state.native_twap.lock().unwrap().account_reads, reads + 2);
         assert!(!ctx.risk_gate().reconcile_blocking());
+    });
+}
+
+#[test]
+fn monitor_twaps_counts_wire_history_for_steady_pending_and_ws_hint() {
+    for (pending, hint) in [(false, false), (true, false), (false, true)] {
+        with_market(move |ctx, state| async move {
+            let (release, wait) = tokio::sync::oneshot::channel();
+            if pending {
+                let (entered, seen) = tokio::sync::oneshot::channel();
+                state.native_twap.lock().unwrap().ack_pause = Some((entered, wait));
+                // Leave the real reservation pending, releasing the admission lock.
+                tokio::select! {
+                    ()=place(&ctx,&state,BUY)=>panic!("ACK overtook barrier"),
+                    result=seen=>result.unwrap(),
+                }
+                assert_eq!(ctx.recovery_status().native_unconfirmed_count, 1);
+            } else {
+                place(&ctx, &state, BUY).await;
+            }
+            tokio::time::pause();
+            let begin = tokio::time::Instant::now();
+            let count = || state.native_twap.lock().unwrap().history_reads;
+            let baseline = count();
+            let (entered, proceed) = pause_history(&state);
+            let seconds = if hint {
+                0
+            } else if pending {
+                6
+            } else {
+                30
+            };
+            tokio::task::yield_now().await;
+            if hint {
+                ctx.venue
+                    .adapter
+                    .as_ref()
+                    .unwrap()
+                    .execution_handle()
+                    .unwrap()
+                    .gates
+                    .twap_activity
+                    .notify_one();
+            } else {
+                tokio::time::advance(Duration::from_secs(seconds - 1)).await;
+                tokio::task::yield_now().await;
+                assert_eq!(count(), baseline);
+                // A runtime paused after startup can have a fractional initial tick.
+                tokio::time::advance(Duration::from_millis(1001)).await;
+            }
+            without_clock_advance(
+                entered.notified(),
+                &format!("missing monitor history request at {seconds}s"),
+            )
+            .await;
+            assert_eq!(count(), baseline + 1);
+            assert_eq!(begin.elapsed().as_secs(), seconds);
+            if hint {
+                assert!(begin.elapsed().is_zero());
+            }
+            proceed.notify_one();
+            drop(release);
+            tokio::time::resume();
+        });
+    }
+}
+
+#[test]
+fn committed_partial_is_joined_once_and_invalidated_by_a_mirror_event() {
+    for changed in [false, true] {
+        run_isolated_local_test(move || async move {
+            let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
+            state.dex.twap_stream.store(true, Ordering::Release);
+            host.run_hosted(move |ctx| async move {
+                ready(&ctx).await;
+                state.fill_both_legs.store(true, Ordering::Release);
+                let id = ctx.resolve_instrument("BTC").unwrap().id();
+                let _quotes = ctx.subscribe_manual_market(id).unwrap();
+                state.btc_tick(50001, true);
+                place(&ctx, &state, BUY).await;
+                let fill = publish(&state, false, "0", "0.001", true);
+                push_fill(&ctx, &state, fill).await;
+                settle(&ctx, &state, "0.001").await;
+                let counts = || {
+                    let plans = state.native_twap.lock().unwrap();
+                    (plans.history_reads, plans.slice_reads)
+                };
+                let (h, s) = counts();
+                if changed {
+                    state.dex.fault.store(5, Ordering::Release);
+                }
+                let query = Command::parse_repl("query twap 42 -s BTC").unwrap();
+                for i in 0..2 {
+                    let Some(ExchangeResult::TwapHistory(rows)) = ctx
+                        .execute_manual_command(&query, None)
+                        .await
+                        .unwrap()
+                        .exchange
+                    else {
+                        panic!("missing parent")
+                    };
+                    assert_eq!(rows[0].executed_size, Decimal::new(1, 3));
+                    let extra = i + usize::from(changed);
+                    assert_eq!(counts(), (h + extra, s + extra));
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+            http.abort();
+            ws.abort();
+        });
+    }
+}
+
+fn native_read_counts(state: &MockLiveState) -> (usize, usize) {
+    let plans = state.native_twap.lock().unwrap();
+    (plans.history_reads, plans.slice_reads)
+}
+
+#[test]
+fn twap_cancel_query_joins_inflight_snapshot_without_duplicate_rest() {
+    for bad_page in [false, true] {
+        with_market_mode(true, move |ctx, state| async move {
+            first_slice(&ctx, &state).await;
+            settle(&ctx, &state, "0.001").await;
+            let (h, s) = native_read_counts(&state);
+            let (entered, release) = pause_history(&state);
+            if bad_page {
+                state.native_twap.lock().unwrap().snapshot_slices =
+                    Some(vec![json!({"malformed":true})]);
+            }
+            let cmd = Command::parse_repl("twap cancel 42 -s BTC").unwrap();
+            ctx.execute_manual_command(&cmd, None).await.unwrap();
+            let query = Command::parse_repl("query twap 42 -s BTC").unwrap();
+            // Leave recovery to the account monitor. An explicit second
+            // recovery caller would race the independent fallback on error.
+            tokio::time::pause();
+            without_clock_advance(
+                async {
+                    entered.notified().await;
+                    let mut read = Box::pin(ctx.execute_manual_command(&query, None));
+                    assert!(futures_util::poll!(&mut read).is_pending());
+                    assert_eq!(native_read_counts(&state), (h + 1, s));
+                    release.notify_one();
+                    let Some(ExchangeResult::TwapHistory(rows)) = read.await.unwrap().exchange
+                    else {
+                        panic!("missing terminal")
+                    };
+                    assert_eq!(rows[0].status, "terminated");
+                    assert_eq!(rows[0].executed_size, Decimal::new(1, 3));
+                    let reads = 1 + usize::from(bad_page);
+                    assert_eq!(native_read_counts(&state), (h + reads, s + reads));
+                },
+                "snapshot did not wake query",
+            )
+            .await;
+            tokio::time::resume();
+        });
+    }
+}
+
+#[test]
+fn reconnect_query_before_private_replay_joins_first_real_snapshot() {
+    with_market_mode(true, |ctx, state| async move {
+        first_slice(&ctx, &state).await;
+        let gates = &ctx
+            .venue
+            .adapter
+            .as_ref()
+            .unwrap()
+            .execution_handle()
+            .unwrap()
+            .gates;
+        gates.mark_disconnected();
+        gates.mark_connected();
+        let (h, s) = native_read_counts(&state);
+        let query = Command::parse_repl("query twap 42 -s BTC").unwrap();
+        let mut read = Box::pin(ctx.execute_manual_command(&query, None));
+        assert!(futures_util::poll!(&mut read).is_pending());
+        // The first recovery check cannot yet read a snapshot.
+        assert!(ctx.reconcile_account_recovery().await.is_err());
+        assert!(futures_util::poll!(&mut read).is_pending());
+        gates.mark_recovery_ready();
+        let (result, reply) = tokio::join!(Box::pin(ctx.reconcile_account_recovery()), read);
+        result.unwrap();
+        let Some(ExchangeResult::TwapHistory(rows)) = reply.unwrap().exchange else {
+            panic!("missing plan")
+        };
+        assert_eq!(rows[0].executed_size, Decimal::new(1, 3));
+        assert_eq!(native_read_counts(&state), (h + 1, s + 1));
+    });
+}
+
+#[test]
+fn monitor_twaps_watchdog_skips_redundant_slices_when_history_triggers_sync() {
+    with_market(|ctx, state| async move {
+        place(&ctx, &state, BUY).await;
+        state.native_twap.lock().unwrap().rows = Some(vec![(42, "terminated")]);
+        tokio::time::pause();
+        let (h, s) = native_read_counts(&state);
+        let (watchdog, release) = pause_history(&state);
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(30_001)).await;
+        without_clock_advance(watchdog.notified(), "missing watchdog").await;
+        let (sync, finish) = pause_history(&state);
+        release.notify_one();
+        without_clock_advance(sync.notified(), "missing reconciliation").await;
+        assert_eq!(native_read_counts(&state), (h + 2, s));
+        finish.notify_one();
+        without_clock_advance(ctx.wait_for_reconciliation(), "sync did not commit").await;
+        assert_eq!(native_read_counts(&state), (h + 2, s + 1));
+        ctx.require_current_account().unwrap();
+        tokio::time::resume();
     });
 }

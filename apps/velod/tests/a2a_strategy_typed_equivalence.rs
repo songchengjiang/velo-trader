@@ -361,6 +361,21 @@ fn order_changes() -> (Arc<tokio::sync::Notify>, impl Drop) {
 
 #[derive(Default)]
 struct MockDexSweep {
+    listing: std::sync::atomic::AtomicBool,
+    twap_stream: std::sync::atomic::AtomicBool,
+    subscribed: std::sync::Mutex<Vec<String>>,
+    canceled: std::sync::Mutex<Vec<Value>>,
+    external_position: std::sync::atomic::AtomicBool,
+    named_market: std::sync::atomic::AtomicBool,
+    connections: AtomicUsize,
+    fault: AtomicUsize,
+    requests: std::sync::Mutex<Vec<(String, String)>>,
+    scoped_pause: std::sync::Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
     builders: AtomicUsize,
     rounds: AtomicUsize,
     round_started: tokio::sync::Notify,
@@ -474,6 +489,18 @@ impl MockLiveState {
     }
 }
 
+fn builder_image(state: &MockLiveState, dex: &str) -> Value {
+    if dex == "d0" && state.dex.external_position.load(Ordering::Acquire) {
+        json!({"assetPositions":[{"type":"oneWay","position":{
+            "coin":"d0:ETH","szi":"-1","entryPx":"100","positionValue":"100","marginUsed":"10",
+            "unrealizedPnl":"0","returnOnEquity":"0","leverage":{"type":"cross","value":10},
+            "cumFunding":{"allTime":"0","sinceOpen":"0","sinceChange":"0"}
+        }}]})
+    } else {
+        json!({"assetPositions":[]})
+    }
+}
+
 async fn spawn_minimal_mock_http(
     btc_position: Option<&'static str>,
     partial_order: bool,
@@ -534,6 +561,17 @@ async fn spawn_minimal_mock_http(
                     let _ = stream.read(&mut tmp).await;
                     return;
                 }
+                state.dex.requests.lock().unwrap().push((
+                    req_type.to_owned(),
+                    req_json["dex"].as_str().unwrap_or_default().to_owned(),
+                ));
+                if req_type == "clearinghouseState" {
+                    let pause = state.dex.scoped_pause.lock().unwrap().take();
+                    if let Some((started, release)) = pause {
+                        started.send(()).unwrap();
+                        let _ = release.await;
+                    }
+                }
                 if state.dex.stall_builder.load(Ordering::Acquire)
                     && req_json["dex"] == "d1"
                     && req_type == "frontendOpenOrders"
@@ -557,6 +595,18 @@ async fn spawn_minimal_mock_http(
                     json!({ "status": "ok", "response": { "type": "default" } })
                 } else {
                     match req_type {
+                        "allPerpMetas" if state.dex.listing.load(Ordering::Acquire) => {
+                            let mut rows = vec![
+                                json!({"universe":[{"name":"BTC","szDecimals":5,"maxLeverage":50,"onlyIsolated":false}]}),
+                            ];
+                            rows.resize(299, json!({"universe":[]}));
+                            rows.push(json!({"universe":[{"name":"d298:ETH","szDecimals":4,"maxLeverage":10,"onlyIsolated":false}]}));
+                            Value::Array(rows)
+                        }
+                        "allPerpMetas" if state.dex.named_market.load(Ordering::Acquire) => json!([
+                            {"universe":[{"name":"BTC","szDecimals":5,"maxLeverage":50,"onlyIsolated":false}]},
+                            {"universe":[{"name":"d0:ETH","szDecimals":4,"maxLeverage":10,"onlyIsolated":false}]}
+                        ]),
                         "allPerpMetas" => json!([{
                             "universe": [{
                                 "name": "BTC",
@@ -616,9 +666,25 @@ async fn spawn_minimal_mock_http(
                                 )
                                 .collect(),
                         ),
+                        "clearinghouseState"
+                            if req_json["dex"].as_str().is_some_and(|d| !d.is_empty()) =>
+                        {
+                            builder_image(&state, req_json["dex"].as_str().unwrap())
+                        }
                         "clearinghouseState" => {
-                            let mut state_image =
-                                state.clearinghouse(*state.current_qty.lock().unwrap());
+                            let round = state.dex.rounds.load(Ordering::Acquire);
+                            let qty = if round > 0
+                                && round == state.dex.residual_round.load(Ordering::Acquire)
+                            {
+                                Some("0.001")
+                            } else if state.dex.builders.load(Ordering::Acquire) > 0
+                                && !state.native_twap.lock().unwrap().exits.is_empty()
+                            {
+                                None
+                            } else {
+                                *state.current_qty.lock().unwrap()
+                            };
+                            let mut state_image = state.clearinghouse(qty);
                             let tick = state.mark_cents.load(Ordering::Acquire);
                             if tick > 0
                                 && let Some(position) = state_image["assetPositions"].get_mut(0)
@@ -726,6 +792,12 @@ async fn spawn_minimal_mock_http(
                                 "origSz": if partial_order { "0.002" } else { "0.001" },
                                 "timestamp":1700000002000u64,"oid":43,"orderType":"Limit","tif":"Gtc"
                             }])
+                        }
+                        "frontendOpenOrders"
+                            if state.dex.listing.load(Ordering::Acquire)
+                                && req_json["dex"] != "d298" =>
+                        {
+                            json!([])
                         }
                         "frontendOpenOrders" | "openOrders" => {
                             json!(state.native_twap.lock().unwrap().orders)
@@ -835,6 +907,7 @@ async fn spawn_minimal_mock_ws(
                 let mut btc_streams = std::collections::HashSet::<String>::new();
                 let mut resting_order = None;
                 let mut account_user = None;
+                let mut mirror_user = None;
                 loop {
                     let msg = tokio::select! {
                         msg = ws.next() => match msg {
@@ -934,6 +1007,57 @@ async fn spawn_minimal_mock_ws(
                     };
                     match val.get("method").and_then(Value::as_str).unwrap_or("") {
                         "ping" => {
+                            if let Some(user) = &mirror_user {
+                                if state.dex.fault.load(Ordering::Acquire) == 5 {
+                                    ws.send(Message::text(json!({"channel":"userTwapHistory","data":{"user":user,"history":[]}}).to_string())).await.unwrap();
+                                }
+                                let builders = state.dex.builders.load(Ordering::Acquire);
+                                if builders > 0 {
+                                    state.dex.messages.fetch_add(1, Ordering::Relaxed);
+                                    state.dex.rounds.fetch_add(1, Ordering::SeqCst);
+                                    state.dex.round_started.notify_one();
+                                    match state.dex.fault.load(Ordering::Acquire) {
+                                        1 => {
+                                            let _ = ws.close(None).await;
+                                            break;
+                                        }
+                                        2 => {
+                                            let _ = ws
+                                                .send(Message::text(
+                                                    json!({"channel":"error","data":"injected"})
+                                                        .to_string(),
+                                                ))
+                                                .await;
+                                            continue;
+                                        }
+                                        3 => {
+                                            let _ = ws.send(Message::text("malformed")).await;
+                                            continue;
+                                        }
+                                        4 => {
+                                            for _ in 0..=4096 {
+                                                ws.feed(Message::text(
+                                                    r#"{"channel":"subscriptionResponse"}"#,
+                                                ))
+                                                .await
+                                                .unwrap();
+                                            }
+                                            ws.flush().await.unwrap();
+                                            continue;
+                                        }
+                                        _ => {}
+                                    }
+                                    let mut rows = vec![json!(["",{"assetPositions":[]}])];
+                                    rows.extend((0..builders).map(|i| {
+                                        let dex = format!("d{i}");
+                                        json!([dex, builder_image(&state, &dex)])
+                                    }));
+                                    let frame = json!({"channel":"allDexsClearinghouseState","data":{"user":user,"clearinghouseStates":rows}});
+                                    if ws.send(Message::text(frame.to_string())).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
                             let _ = ws
                                 .send(Message::Text(json!({"channel": "pong"}).to_string().into()))
                                 .await;
@@ -943,7 +1067,13 @@ async fn spawn_minimal_mock_ws(
                             let sub_type = sub.get("type").and_then(Value::as_str).unwrap_or("");
                             let builders = state.dex.builders.load(Ordering::Acquire);
                             if builders > 0
-                                && matches!(sub_type, "openOrders" | "allDexsClearinghouseState")
+                                && matches!(
+                                    sub_type,
+                                    "openOrders"
+                                        | "allDexsClearinghouseState"
+                                        | "userTwapHistory"
+                                        | "userTwapSliceFills"
+                                )
                             {
                                 state.dex.messages.fetch_add(1, Ordering::Relaxed);
                             }
@@ -982,14 +1112,26 @@ async fn spawn_minimal_mock_ws(
                             if sub_type == "clearinghouseState" {
                                 account_user = sub.get("user").cloned();
                             }
+                            if state.dex.twap_stream.load(Ordering::Acquire)
+                                && matches!(sub_type, "userTwapHistory" | "userTwapSliceFills")
+                            {
+                                let frame = json!({"channel":sub_type,"data":{"user":sub["user"],"isSnapshot":true,"history":[],"twapSliceFills":[]}});
+                                ws.send(Message::text(frame.to_string())).await.unwrap();
+                            }
                             if builders > 0 && sub_type == "openOrders" {
+                                state
+                                    .dex
+                                    .subscribed
+                                    .lock()
+                                    .unwrap()
+                                    .push(sub["dex"].as_str().unwrap().into());
                                 if state.dex.stall_builder.load(Ordering::Acquire)
                                     && sub["dex"] == "d1"
                                 {
                                     continue; // Subscription ACK alone cannot establish emptiness.
                                 }
                                 let snap = json!({"channel":"openOrders","data":{
-                                    "user":sub["user"],"dex":sub["dex"],"orders":[] }});
+                                    "user":sub["user"],"dex":sub["dex"],"orders":if sub["dex"]=="d298" && state.dex.listing.load(Ordering::Acquire) { json!(state.native_twap.lock().unwrap().orders) } else {json!([])} }});
                                 if let Err(error) = ws.send(Message::text(snap.to_string())).await {
                                     // Cancellation deliberately drops the sweep socket.
                                     assert!(
@@ -999,33 +1141,9 @@ async fn spawn_minimal_mock_ws(
                                     break;
                                 }
                             }
-                            if sub_type == "allDexsClearinghouseState" && builders > 0 {
-                                let round = state.dex.rounds.fetch_add(1, Ordering::SeqCst) + 1;
-                                state.dex.round_started.notify_one();
-                                let qty =
-                                    if round == state.dex.residual_round.load(Ordering::Acquire) {
-                                        Some("0.001")
-                                    } else if !state.native_twap.lock().unwrap().exits.is_empty() {
-                                        None
-                                    } else {
-                                        *state.current_qty.lock().unwrap()
-                                    };
-                                let mut image = state.clearinghouse(qty);
-                                if state.native_twap.lock().unwrap().mark_jump.is_some() {
-                                    image["assetPositions"][0]["position"]["unrealizedPnl"] =
-                                        json!("-0.001920");
-                                }
-                                let mut rows = vec![json!(["", image])];
-                                rows.extend(
-                                    (0..builders)
-                                        .map(|i| json!([format!("d{i}"),{"assetPositions":[]}])),
-                                );
-                                let snap = json!({"channel":sub_type,"data":{
-                                    "user":sub["user"],"clearinghouseStates":rows}});
-                                ws.send(Message::text(snap.to_string())).await.unwrap();
-                                continue;
-                            }
                             if sub_type == "allDexsClearinghouseState" {
+                                state.dex.connections.fetch_add(1, Ordering::Relaxed);
+                                mirror_user = Some(sub["user"].clone());
                                 let user = sub
                                     .get("user")
                                     .and_then(Value::as_str)
@@ -1119,6 +1237,7 @@ async fn spawn_minimal_mock_ws(
                                     json!({"type":"twapCancel", "data":{"status":"success"}})
                                 }
                                 "cancel" if state.dex.builders.load(Ordering::Acquire) != 0 => {
+                                    state.dex.canceled.lock().unwrap().push(action.clone());
                                     state.native_twap.lock().unwrap().orders.clear();
                                     json!({"type":"cancel","data":{"statuses":["success"]}})
                                 }
@@ -1611,6 +1730,27 @@ async fn mock_host(
     paper: bool,
     book_feed: BookFeedMode,
 ) -> MockHost {
+    mock_host_with_scope(
+        btc_position,
+        partial_order,
+        max_order_notional,
+        max_market_exposure,
+        paper,
+        book_feed,
+        Default::default(),
+    )
+    .await
+}
+
+async fn mock_host_with_scope(
+    btc_position: Option<&'static str>,
+    partial_order: bool,
+    max_order_notional: Option<Decimal>,
+    max_market_exposure: Option<Decimal>,
+    paper: bool,
+    book_feed: BookFeedMode,
+    perp_dex_scope: velo_venues::hyperliquid::PerpDexScope,
+) -> MockHost {
     let state = Arc::new(MockLiveState {
         unified: Default::default(),
         mark_cents: Default::default(),
@@ -1649,6 +1789,7 @@ async fn mock_host(
     let venue = Venue::from("HYPERLIQUID");
 
     let options = HyperliquidLiveOptions {
+        perp_dex_scope,
         book_feed,
         normalize_prices: true,
         base_url_http: Some(format!("http://{http_addr}/info")),

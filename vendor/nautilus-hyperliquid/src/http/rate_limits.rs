@@ -49,6 +49,10 @@ pub enum Priority {
 }
 tokio::task_local! { static PRIORITY: Priority; }
 
+pub async fn normal<T>(read: impl Future<Output = T>) -> T {
+    PRIORITY.scope(Priority::Normal, Box::pin(read)).await
+}
+
 pub async fn critical<T>(read: impl Future<Output = T>) -> T {
     PRIORITY.scope(Priority::Critical, Box::pin(read)).await
 }
@@ -184,13 +188,18 @@ impl WeightedLimiter {
     }
 }
 
+tokio::task_local! {
+    pub(crate) static INFO_DEBIT: (&'static str, &'static str);
+}
+
 // Opt-in, anonymous request accounting for the testnet parent process.
 // It spans daemon restarts and includes retries, backfills and history pages.
 fn trace_debit(weight: u32) {
     static TRACE: LazyLock<bool> =
         LazyLock::new(|| std::env::var_os("VELO_HL_WEIGHT_TRACE").is_some());
     if *TRACE {
-        log::info!("hyperliquid_rest_debit weight={weight}");
+        let (endpoint, part) = INFO_DEBIT.try_with(|v| *v).unwrap_or(("exchange", "base"));
+        log::info!("hyperliquid_rest_debit weight={weight} endpoint={endpoint} part={part}");
     }
 }
 

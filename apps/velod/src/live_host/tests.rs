@@ -238,6 +238,13 @@ mod account_burst {
                         _ => json!({"channel":"subscriptionResponse","data":request}),
                     };
                     ws.send(Message::Text(response.to_string().into())).await?;
+                    if sub["type"] == "allDexsClearinghouseState" {
+                        let account = exchange.account(exchange.http_equity.load(Ordering::SeqCst));
+                        let frame = json!({"channel":"allDexsClearinghouseState","data":{
+                            "user":sub["user"],"clearinghouseStates":[["",account]]
+                        }});
+                        ws.send(Message::text(frame.to_string())).await?;
+                    }
                     if let Some(update) = accepted {
                         ws.send(Message::Text(update.to_string().into())).await?;
                     }
