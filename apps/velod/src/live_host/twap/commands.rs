@@ -379,26 +379,20 @@ impl LiveNodeContext {
         Ok(history)
     }
 
-    // Within a reconnect, readers may join the same observed progress
-    // until recovery publishes. Never let a query vouch for recovery,
-    // an exit, a fresh generation or a subsequent execution.
+    // The recovery owner is the only publisher. Queries never contribute
+    // evidence to the snapshot, even during cancellation or reconnect.
     pub(super) fn recovery_read(&self) -> Option<RecoveryRead> {
         let handle = self.venue.adapter.as_ref()?.execution_handle()?;
-        let connection = handle.gates.connection.state();
         let book = self.execution.twaps.borrow();
-        if connection.generation == 0
-            || self.is_nuke_in_progress()
-            || book.published_generation == crate::nuke_manager::AccountGeneration::capture(self)
-            || book.live.is_empty()
+        if self.is_nuke_in_progress()
             || book.pending.is_some()
-            || !book.awaiting_terminal.is_empty()
             || !book.conflicts.is_empty()
             || book.invalid_window.is_some()
         {
             return None;
         }
         Some(RecoveryRead {
-            connection: connection.generation,
+            generation: crate::nuke_manager::AccountGeneration::capture(self),
             private: handle.gates.private_revision(),
             activity: handle.gates.twap_revision(),
             execution: self.execution.execution_revision.get(),
@@ -457,33 +451,52 @@ impl LiveNodeContext {
         .then(|| vec![p.highest.clone()])
     }
 
-    async fn reconnecting_plan(&self, id: Option<u64>) -> Option<Vec<VenueTwap>> {
-        let id = id?;
+    async fn join_snapshot(&self, id: u64) -> Option<Vec<VenueTwap>> {
         let key = self.recovery_read()?;
-        let (published, wait) = {
+        let handle = self.venue.adapter.as_ref()?.execution_handle()?;
+        let mut connection = handle.gates.connection.subscribe();
+        let mut recovery = handle.gates.recovery.subscribe();
+        let mut nuke = self.execution.nuke_state.subscribe();
+        let published = {
             let book = self.execution.twaps.borrow();
-            if !book.live.contains_key(&id) {
+            let reconnect = connection.borrow().generation != 0
+                && book.published_generation != key.generation
+                && book.live.contains_key(&id);
+            if let Some((observed, rows)) = &book.recovery_query {
+                if !reconnect || *observed != key {
+                    return None;
+                }
+                return Some(vec![rows.get(&id)?.clone()]);
+            }
+            if !book.snapshot_in_flight
+                && !reconnect
+                && !(book.awaiting_terminal.contains_key(&id)
+                    && self.execution.risk_gate.reconcile_pending())
+            {
                 return None;
             }
-            if let Some((observed, rows)) = &book.recovery_query {
-                return (*observed == key).then(|| rows.clone());
-            }
-            (book.recovery_progress.clone(), book.completed_recoveries)
+            book.recovery_progress.clone()
         };
-        // No observer owns the recovery lock. Join its actual read, bounded
-        // by the venue deadline, and fall back to an independent query if lost.
-        let mut nuke = self.execution.nuke_state.subscribe();
+        // No read guard or lock while waiting. A pre-replay gate check
+        // may finish before the first actual snapshot of this generation.
+        let generation = connection.borrow().generation;
+        let replay = recovery.borrow().generation;
         tokio::select! {
             _ = nuke.changed() => return None,
+            _ = connection.wait_for(|state| state.generation != generation) => return None,
+            _ = recovery.wait_for(|state| state.generation != replay) => return None,
             ready = tokio::time::timeout(super::super::VENUE_QUERY_TIMEOUT, published.notified()) => ready.ok()?,
         }
         let current = self.recovery_read()?;
         let book = self.execution.twaps.borrow();
         let (observed, rows) = book.recovery_query.as_ref()?;
-        (key.connection == current.connection
-            && wait == book.completed_recoveries
-            && current == *observed)
-            .then(|| rows.clone())
+        if key.generation != current.generation
+            || key.epoch != current.epoch
+            || current != *observed
+        {
+            return None;
+        }
+        Some(vec![rows.get(&id)?.clone()])
     }
 
     async fn shared_twap_progress(&self) -> Result<Vec<VenueTwap>, CommandError> {
@@ -548,12 +561,14 @@ impl LiveNodeContext {
             return Err(invalid("TWAP ID must be positive"));
         }
         self.require_live_twap()?;
-        let history = match self.reconnecting_plan(id).await {
-            Some(history) => history,
-            None => match self.committed_partial(id).await {
-                Some(history) => history,
-                None => self.shared_twap_progress().await?,
-            },
+        let history = if let Some(id) = id
+            && let Some(rows) = Box::pin(self.join_snapshot(id)).await
+        {
+            rows
+        } else if let Some(rows) = self.committed_partial(id).await {
+            rows
+        } else {
+            self.shared_twap_progress().await?
         };
         Ok(history
             .into_iter()

@@ -771,8 +771,8 @@ impl HyperliquidAdapter {
         .map(|sweep| sweep.orders)
     }
 
-    // Only a global force-close needs the account image. Never delay a
-    // cancellation for balance/position parsing or require it to succeed.
+    // Ordinary cancellation does not need positions. A force sweep may
+    // carry a clean discovery image up to the first write or evidence change.
     pub async fn query_order_sweep(
         &self,
         instruments: &[InstrumentAny],
@@ -789,7 +789,30 @@ impl HyperliquidAdapter {
                 .iter()
                 .find(|i| i.id() == id)
                 .ok_or_else(|| invalid_snapshot(format!("Missing instrument {id}")))?;
-            let dex = perp_dex_from_coin(inst.raw_symbol().as_str());
+            let (dex, include_spot) = scoped_market(inst);
+            if let Some(client) = close_client {
+                let scoped = Box::pin(handle.verify_scoped_execution_snapshot(
+                    client,
+                    dex.as_deref(),
+                    include_spot,
+                ))
+                .await
+                .map_err(|e| invalid_snapshot(format!("venue_positions_incomplete: {e}")))?;
+                let reports = scoped.mass.order_reports();
+                // Even a sibling order on the DEX prevents reuse, but it
+                // must never become a cancellation target of this sweep.
+                let empty = reports.is_empty();
+                let orders = reports
+                    .into_values()
+                    .filter(|r| r.instrument_id == id && !r.order_status.is_closed())
+                    .map(scoped_open_order)
+                    .collect::<VenueResult<_>>()?;
+                return Ok(OrderSweep {
+                    orders,
+                    builders: dex.into_iter().collect(),
+                    image: empty.then(|| Box::new(scoped.mass)),
+                });
+            }
             HyperliquidWebSocketClient::scoped_progress();
             let payload = timeout(
                 PER_DEX_QUERY_TIMEOUT,
@@ -811,9 +834,6 @@ impl HyperliquidAdapter {
             .map(|i| (i.raw_symbol().inner(), i))
             .collect();
         let builders = snapshots.keys().flatten().cloned().collect();
-        // Preserve the single-DEX proof order. With only REST orders there
-        // is no WS order image to reuse: sample positions after TWAP preflight
-        // and recheck the terminal evidence before certifying a flat account.
         if scope.is_none()
             && snapshots.keys().any(Option::is_some)
             && let Some(client_id) = close_client
@@ -1048,6 +1068,35 @@ fn missing_order_snapshots(
         .into_iter()
         .filter(|dex| !snapshots.contains_key(dex))
         .collect()
+}
+
+pub fn scoped_market(inst: &InstrumentAny) -> (Option<String>, bool) {
+    match inst {
+        InstrumentAny::CryptoPerpetual(_) => {
+            (perp_dex_from_coin(inst.raw_symbol().as_str()), false)
+        }
+        _ => (None, true),
+    }
+}
+
+fn scoped_open_order(row: OrderStatusReport) -> VenueResult<VenueOpenOrder> {
+    Ok(VenueOpenOrder {
+        instrument_id: row.instrument_id,
+        venue_order_id: row.venue_order_id.to_string(),
+        cloid: row.client_order_id.map(|id| id.to_string()),
+        side: row
+            .order_side
+            .ok_or_else(|| invalid_snapshot("Missing open order side"))?,
+        quantity: row.quantity.as_decimal(),
+        filled_qty: row.filled_qty.as_decimal(),
+        order_type: row.order_type,
+        time_in_force: row.time_in_force,
+        post_only: row.post_only,
+        ts_accepted: row.ts_accepted,
+        limit_price: row.price.map(|p| p.as_decimal()),
+        trigger_price: row.trigger_price.map(|p| p.as_decimal()),
+        reduce_only: row.reduce_only,
+    })
 }
 
 fn parse_frontend_open_orders(

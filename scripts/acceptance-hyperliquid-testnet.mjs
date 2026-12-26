@@ -255,13 +255,9 @@ export class Session {
     for (const notify of this.waiters) notify();
   }
 
-  wait(start, predicate, timeoutMs, label) {
+  wait(start, predicate, timeoutMs, label, recheck = false) {
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        const events = this.records.slice(-3).map((row) => redact(row.event)).join(", ") || "none";
-        const diagnostic = this.stderr ? `; stderr: ${redact(this.stderr)}` : "";
-        settle(new Error(`${label} timed out (${this.stdoutLines} stdout lines; recent events: ${events}${diagnostic})`));
-      }, timeoutMs);
+      const timer = new AbortController();
       const check = () => {
         const reply = this.records.slice(start).find(predicate);
         if (reply) settle(null, reply);
@@ -271,13 +267,25 @@ export class Session {
         }
       };
       const settle = (error, result) => {
-        clearTimeout(timer);
         this.waiters.delete(check);
+        timer.abort();
         if (error) reject(error);
         else resolve(result);
       };
       this.waiters.add(check);
       check();
+      if (timer.signal.aborted) return;
+      // Use one cancellable timer. An activity event removes the timer,
+      // and a replica recheck removes the waiter before the next read.
+      const delay = (recheck && this.budget?.delay) || sleep;
+      delay(timeoutMs, undefined, { signal: timer.signal }).then(() => {
+        if (recheck) return settle();
+        const events = this.records.slice(-3).map((row) => redact(row.event)).join(", ") || "none";
+        const diagnostic = this.stderr ? `; stderr: ${redact(this.stderr)}` : "";
+        settle(new Error(`${label} timed out (${this.stdoutLines} stdout lines; recent events: ${events}${diagnostic})`));
+      }, error => {
+        if (!timer.signal.aborted) settle(error);
+      });
     });
   }
 

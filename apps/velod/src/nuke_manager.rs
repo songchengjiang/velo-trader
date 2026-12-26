@@ -1617,13 +1617,7 @@ async fn read_close_snapshot_including(
                 let inst = cache
                     .instrument(&id)
                     .ok_or_else(|| format!("missing instrument {id}"))?;
-                match inst {
-                    InstrumentAny::CryptoPerpetual(_) => (
-                        velo_venues::hyperliquid::perp_dex_from_coin(inst.raw_symbol().as_str()),
-                        false,
-                    ),
-                    _ => (None, true),
-                }
+                velo_venues::hyperliquid::scoped_market(inst)
             };
             let scoped =
                 Box::pin(handle.verify_scoped_execution_snapshot(client_id, dex.as_deref(), spot))
@@ -1781,15 +1775,42 @@ async fn collect_close_targets(
         }
         _ => false,
     };
+    let mut concurrent_image = None;
     if covered {
         ctx.guard_unclaimed_twaps();
     } else if !aborted_before_close
         && ctx.venue.live_execution_enabled
         && let Some(adapter) = &ctx.venue.adapter
     {
-        let progress = timeout_at(deadline, Box::pin(ctx.read_twap_progress(adapter, false))).await;
+        let progress = timeout_at(deadline, Box::pin(ctx.read_twap_progress(adapter, false)));
+        let progress = if let CloseCheck::Final(_, builders) = &check
+            && scope.is_some()
+            && ctx.settled_twaps()
+        {
+            // Both requests start after the write. A new TWAP boundary
+            // requires a position read strictly after that boundary.
+            let before = SweepStamp::capture(ctx);
+            let (progress, image) = tokio::join!(
+                progress,
+                Box::pin(read_close_snapshot_including(
+                    ctx, scope, generation, deadline, true, builders
+                ))
+            );
+            if matches!(&progress, Ok(Ok(rows)) if !rows.iter().any(VenueTwap::is_active))
+                && before.is_some_and(|stamp| stamp.current(ctx))
+                && ctx.settled_twaps()
+            {
+                concurrent_image = Some(image);
+            }
+            progress
+        } else {
+            progress.await
+        };
+        let progress = progress
+            .map_err(|_| "TWAP progress timed out".to_owned())
+            .and_then(|result| result.map_err(|e| format!("TWAP progress unavailable: {e}")));
         match progress {
-            Ok(Ok(rows)) => {
+            Ok(rows) => {
                 // An older activation can replay after a confirmed terminal.
                 // Force a fresh image, then let the TWAP ledger distinguish
                 // replay from an active plan or contradictory evidence.
@@ -1799,12 +1820,19 @@ async fn collect_close_targets(
                     sweep.stamp = None;
                 }
             }
-            Ok(Err(e)) => {
-                failures.push(format!("TWAP progress unavailable: {e}"));
-                return (Vec::new(), false);
-            }
-            Err(_) => {
-                failures.push("TWAP progress timed out".into());
+            Err(error) => {
+                failures.push(error);
+                // Still check the post-write account within the original
+                // deadline. It cannot certify a failed TWAP read.
+                if let CloseCheck::Final(_, builders) = &check
+                    && scope.is_some()
+                    && let Err(reason) = Box::pin(read_close_snapshot_including(
+                        ctx, scope, generation, deadline, true, builders,
+                    ))
+                    .await
+                {
+                    failures.push(reason);
+                }
                 return (Vec::new(), false);
             }
         }
@@ -1814,11 +1842,10 @@ async fn collect_close_targets(
         CloseCheck::Initial(sweep) => (sweep.reusable(ctx), sweep.builders.as_slice()),
         CloseCheck::Final(_, builders) => (None, *builders),
     };
-    let read = match image {
-        Some((_, image)) => validate_close_mass(ctx, scope, image, true).map(Some),
-        None => {
-            read_close_snapshot_including(ctx, scope, generation, deadline, true, builders).await
-        }
+    let read = match (image, concurrent_image) {
+        (Some((_, image)), _) => validate_close_mass(ctx, scope, image, true).map(Some),
+        (_, Some(read)) => read,
+        _ => read_close_snapshot_including(ctx, scope, generation, deadline, true, builders).await,
     };
     let venue = match read {
         Ok(snapshot) => snapshot,

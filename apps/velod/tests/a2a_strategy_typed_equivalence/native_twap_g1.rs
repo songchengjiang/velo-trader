@@ -1576,6 +1576,20 @@ fn force_final_history(
             let manager = ctx.nuke_manager();
             let (report, ()) = tokio::join!(manager.execute_nuke(!scoped, true, scope), async {
                 timeout(Duration::from_secs(5), rx).await.unwrap().unwrap();
+                // With no tracked BTC plan, discovery already reads positions.
+                // The new ETH terminal invalidates that image. Inject the
+                // contradiction at the ensuing preflight, as for a local plan.
+                let resume = if scoped && coin != "BTC" {
+                    let (preflight, release) = nuke_dex::pause_scoped_position(&state);
+                    resume.send(()).unwrap();
+                    timeout(Duration::from_secs(5), preflight)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    release
+                } else {
+                    resume
+                };
                 {
                     let mut p = state.native_twap.lock().unwrap();
                     p.rows = Some(vec![(42, status)]);

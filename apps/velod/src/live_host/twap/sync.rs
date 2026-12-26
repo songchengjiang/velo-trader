@@ -1476,6 +1476,14 @@ impl LiveNodeContext {
                             } else {
                                 let _reading = self.history_reader(true);
                                 let history = self.read_history(false).await?;
+                                // The pending sync will fetch its own children after
+                                // the parent. Only probe for silent slices otherwise.
+                                if !self.is_nuke_in_progress()
+                                    && !self.execution.risk_gate.reconcile_pending()
+                                    && self.execution.twaps.borrow().changed(&history)
+                                {
+                                    return Ok(history);
+                                }
                                 self.twap_progress(history).await.map(|(history,_)| history)
                             }
                         } => Some(result),
@@ -1647,15 +1655,21 @@ impl LiveNodeContext {
     ) -> Result<TwapSnapshot, CommandError> {
         let stamp = self.twap_stream();
         let overlaps = self.execution.twaps.borrow().overlapping_reads;
+        self.execution.twaps.borrow_mut().snapshot_in_flight = true;
+        let mut recovery = self.recovery_read();
         let (mut history, window) = {
             let _reading = self.history_reader(false);
             // Registering this reader advances the observation itself.
             // Joiners see that advance, before any venue evidence arrives.
             *observation = self.twap_observation();
-            let recovery = self.recovery_read();
             let mut history = self.read_history(false).await?;
             if !self.execution.twaps.borrow().awaiting_terminal.is_empty() {
                 self.confirm_cancellations(&mut history).await?;
+                // A matching private terminal may have arrived during the
+                // parent read. Fence the subsequent independent slice page.
+                if let (Some(key), Some(now)) = (&mut recovery, self.recovery_read()) {
+                    key.activity = now.activity;
+                }
                 let handle = self
                     .venue
                     .require_adapter(self.primary_venue)?
@@ -1669,21 +1683,10 @@ impl LiveNodeContext {
                 );
                 progress?
             } else {
-                let progress = self.twap_progress(history).await?;
-                if let Some(mut key) = recovery
-                    && progress.1.is_some()
-                    && progress.0.iter().all(|p| !p.slices_truncated)
-                {
-                    key.observation = self.twap_observation();
-                    if self.recovery_read() == Some(key) {
-                        let mut book = self.execution.twaps.borrow_mut();
-                        book.recovery_query = Some((key, progress.0.clone()));
-                        book.recovery_progress.notify_waiters();
-                    }
-                }
-                progress
+                self.twap_progress(history).await?
             }
         };
+        let fresh_rows = history.len();
         // Only account snapshots need cached progress. The monitor must
         // retain raw parent fields when it skips a fresh slice read.
         {
@@ -1727,6 +1730,36 @@ impl LiveNodeContext {
         snapshot.cold_fills = self.cold_twap_fills().await?;
         snapshot.raced = self.execution.twaps.borrow().overlapping_reads != overlaps;
         snapshot.window = window;
+        // Publish only rows actually covered by this read, after all
+        // fallible snapshot work, including cancellation and cold fills.
+        if let Some(mut key) = recovery
+            && snapshot.window.is_some()
+            && !snapshot.raced
+            && self.twap_snapshot_current(&snapshot)
+            && snapshot.history.iter().all(|r| !r.slices_truncated)
+        {
+            key.observation = snapshot.observation;
+            if self.recovery_read() == Some(key) {
+                let mut book = self.execution.twaps.borrow_mut();
+                let rows = snapshot
+                    .history
+                    .iter()
+                    .take(fresh_rows)
+                    .filter(|r| {
+                        r.slices.iter().map(|s| s.qty).sum::<Decimal>() == r.executed_quantity
+                            && book
+                                .progress
+                                .get(&r.twap_id)
+                                .is_some_and(PlanProgress::complete_children)
+                    })
+                    .map(|r| (r.twap_id, r.clone_without_slices()))
+                    .collect();
+                book.recovery_query = Some((key, rows));
+            }
+        }
+        let mut book = self.execution.twaps.borrow_mut();
+        book.snapshot_in_flight = false;
+        book.recovery_progress.notify_waiters();
         Ok(snapshot)
     }
 

@@ -336,7 +336,9 @@ fn scoped_close_and_nuke_bypass_299_dex_fanout_with_dex_count_one() {
                         && !matches!(kind.as_str(), "perpDexs" | "userAbstraction")),
                     "{action} {calls:?}"
                 );
-                if action != "nuke -s BTC" {
+                if action == "nuke -s BTC" {
+                    assert!(!calls.iter().any(|(kind, _)| kind == "clearinghouseState"));
+                } else {
                     assert!(calls.iter().any(|(kind, _)| kind == "clearinghouseState"));
                     assert_eq!(state.native_twap.lock().unwrap().exits.len(), 1);
                 }
@@ -665,7 +667,7 @@ fn scoped_force_overlaps_settled_reads_and_checks_both_sides_of_close() {
             for (name, n) in [
                 ("twapHistory", 2),
                 ("userTwapSliceFills", 2),
-                ("frontendOpenOrders", 3),
+                ("frontendOpenOrders", 2),
                 ("clearinghouseState", 2),
                 ("perpDexs", 0),
                 ("userAbstraction", 0),
@@ -683,4 +685,181 @@ fn scoped_force_overlaps_settled_reads_and_checks_both_sides_of_close() {
         http.abort();
         ws.abort();
     });
+}
+
+fn scoped_history_barrier(
+    state: &MockLiveState,
+) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+    let pair = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    state.native_twap.lock().unwrap().history_barrier = Some(pair.clone());
+    pair
+}
+
+pub(super) fn pause_scoped_position(
+    state: &MockLiveState,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (entered, seen) = tokio::sync::oneshot::channel();
+    let (resume, wait) = tokio::sync::oneshot::channel();
+    *state.dex.scoped_pause.lock().unwrap() = Some((entered, wait));
+    (seen, resume)
+}
+
+#[test]
+fn scoped_force_nuke_reuses_discovery_snapshot_and_overlaps_final_verification() {
+    for late_parent in [false, true] {
+        run_isolated_local_test(move || async move {
+            let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
+            {
+                let mut p = state.native_twap.lock().unwrap();
+                p.start = Some(1_700_000_000_000);
+                p.rows = Some(vec![(77, "terminated")]);
+            }
+            host.run_hosted(move |ctx| async move {
+                ready(&ctx).await;
+                let id = ctx.resolve_instrument("BTC").unwrap().id();
+                let _quotes = ctx.subscribe_manual_market(id).unwrap();
+                open_owned(&ctx, &state, "0.008").await;
+                state.dex.builders.store(DEXES - 1, Ordering::Release);
+                state.dex.requests.lock().unwrap().clear();
+                let manager = ctx.nuke_manager();
+                let (initial, release) = scoped_history_barrier(&state);
+                let (position, resume) = pause_scoped_position(&state);
+                let (report, ()) = timeout(BUDGET, async {
+                    tokio::join!(
+                        Box::pin(manager.execute_nuke(false, true, Some(id))),
+                        async {
+                            initial.notified().await;
+                            position.await.unwrap();
+                            assert!(state.native_twap.lock().unwrap().exits.is_empty());
+                            let (final_read, finish) = scoped_history_barrier(&state);
+                            let (position, resume_final) = pause_scoped_position(&state);
+                            if late_parent {
+                                state
+                                    .native_twap
+                                    .lock()
+                                    .unwrap()
+                                    .rows
+                                    .as_mut()
+                                    .unwrap()
+                                    .push((78, "terminated"));
+                            }
+                            release.notify_one();
+                            resume.send(()).unwrap();
+                            // Neither response is released until both requests
+                            // have reached the mock *after* the single close.
+                            final_read.notified().await;
+                            position.await.unwrap();
+                            assert_eq!(state.native_twap.lock().unwrap().exits.len(), 1);
+                            resume_final.send(()).unwrap();
+                            finish.notify_one();
+                        }
+                    )
+                })
+                .await?;
+                let report = report.unwrap();
+                assert_eq!(report.close_attempts.len(), 1, "{report:?}");
+                assert_eq!(report.state, NukeTaskState::CompletedLatched, "{report:?}");
+                let calls = state.dex.requests.lock().unwrap();
+                for kind in ["frontendOpenOrders", "clearinghouseState"] {
+                    assert_eq!(
+                        calls.iter().filter(|(op, _)| op == kind).count(),
+                        2 + usize::from(late_parent),
+                        "{calls:?}"
+                    );
+                }
+                assert!(
+                    calls.iter().all(|(op, dex)| dex.is_empty()
+                        && !matches!(
+                            op.as_str(),
+                            "perpDexs" | "userAbstraction" | "spotClearinghouseState"
+                        )),
+                    "{calls:?}"
+                );
+                assert_eq!(state.dex.messages.load(Ordering::Acquire), 0);
+                Ok(())
+            })
+            .await
+            .unwrap();
+            http.abort();
+            ws.abort();
+        });
+    }
+}
+
+#[test]
+fn scoped_force_nuke_reused_discovery_still_rejects_unattributed_position_and_twap_conflict() {
+    use velo_command::protocol::NukePositionVerification;
+    for conflict in [false, true] {
+        run_isolated_local_test(move || async move {
+            let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
+            {
+                let mut p = state.native_twap.lock().unwrap();
+                p.start = Some(1_700_000_000_000);
+                p.rows = Some(vec![(77, "terminated")]);
+            }
+            host.run_hosted(move |ctx| async move {
+                ready(&ctx).await;
+                let id = ctx.resolve_instrument("BTC").unwrap().id();
+                state.dex.builders.store(DEXES - 1, Ordering::Release);
+                state.dex.requests.lock().unwrap().clear();
+                if conflict {
+                    open_owned(&ctx, &state, "0.008").await;
+                    state.native_twap.lock().unwrap().sides.insert(77, "A");
+                } else {
+                    *state.current_qty.lock().unwrap() = Some("0.008");
+                }
+                let report = ctx
+                    .nuke_manager()
+                    .execute_nuke(false, true, Some(id))
+                    .await
+                    .unwrap();
+                assert!(
+                    report.close_attempts.is_empty()
+                        && report.latched
+                        && report.verified_at_ms.is_none(),
+                    "{report:?}"
+                );
+                assert_eq!(
+                    report.state,
+                    NukeTaskState::HaltedForManualReview,
+                    "{report:?}"
+                );
+                assert!(state.native_twap.lock().unwrap().exits.is_empty());
+                if conflict {
+                    assert_eq!(
+                        report.position_verification,
+                        NukePositionVerification::Unverified,
+                        "{report:?}"
+                    );
+                } else {
+                    assert_eq!(
+                        report.position_verification,
+                        NukePositionVerification::VerifiedWithResiduals,
+                        "{report:?}"
+                    );
+                    assert!(report.residual_positions[0].unattributed);
+                }
+                let calls = state.dex.requests.lock().unwrap();
+                assert_eq!(
+                    calls
+                        .iter()
+                        .filter(|(op, _)| op == "clearinghouseState")
+                        .count(),
+                    1 + usize::from(conflict),
+                    "{calls:?} {report:?}"
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+            http.abort();
+            ws.abort();
+        });
+    }
 }

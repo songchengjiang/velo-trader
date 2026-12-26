@@ -2319,3 +2319,105 @@ fn committed_partial_is_joined_once_and_invalidated_by_a_mirror_event() {
         });
     }
 }
+
+fn native_read_counts(state: &MockLiveState) -> (usize, usize) {
+    let plans = state.native_twap.lock().unwrap();
+    (plans.history_reads, plans.slice_reads)
+}
+
+#[test]
+fn twap_cancel_query_joins_inflight_snapshot_without_duplicate_rest() {
+    for bad_page in [false, true] {
+        with_market_mode(true, move |ctx, state| async move {
+            first_slice(&ctx, &state).await;
+            settle(&ctx, &state, "0.001").await;
+            let (h, s) = native_read_counts(&state);
+            let (entered, release) = pause_history(&state);
+            if bad_page {
+                state.native_twap.lock().unwrap().snapshot_slices =
+                    Some(vec![json!({"malformed":true})]);
+            }
+            let cmd = Command::parse_repl("twap cancel 42 -s BTC").unwrap();
+            ctx.execute_manual_command(&cmd, None).await.unwrap();
+            let query = Command::parse_repl("query twap 42 -s BTC").unwrap();
+            // Leave recovery to the account monitor. An explicit second
+            // recovery caller would race the independent fallback on error.
+            tokio::time::pause();
+            without_clock_advance(
+                async {
+                    entered.notified().await;
+                    let mut read = Box::pin(ctx.execute_manual_command(&query, None));
+                    assert!(futures_util::poll!(&mut read).is_pending());
+                    assert_eq!(native_read_counts(&state), (h + 1, s));
+                    release.notify_one();
+                    let Some(ExchangeResult::TwapHistory(rows)) = read.await.unwrap().exchange
+                    else {
+                        panic!("missing terminal")
+                    };
+                    assert_eq!(rows[0].status, "terminated");
+                    assert_eq!(rows[0].executed_size, Decimal::new(1, 3));
+                    let reads = 1 + usize::from(bad_page);
+                    assert_eq!(native_read_counts(&state), (h + reads, s + reads));
+                },
+                "snapshot did not wake query",
+            )
+            .await;
+            tokio::time::resume();
+        });
+    }
+}
+
+#[test]
+fn reconnect_query_before_private_replay_joins_first_real_snapshot() {
+    with_market_mode(true, |ctx, state| async move {
+        first_slice(&ctx, &state).await;
+        let gates = &ctx
+            .venue
+            .adapter
+            .as_ref()
+            .unwrap()
+            .execution_handle()
+            .unwrap()
+            .gates;
+        gates.mark_disconnected();
+        gates.mark_connected();
+        let (h, s) = native_read_counts(&state);
+        let query = Command::parse_repl("query twap 42 -s BTC").unwrap();
+        let mut read = Box::pin(ctx.execute_manual_command(&query, None));
+        assert!(futures_util::poll!(&mut read).is_pending());
+        // The first recovery check cannot yet read a snapshot.
+        assert!(ctx.reconcile_account_recovery().await.is_err());
+        assert!(futures_util::poll!(&mut read).is_pending());
+        gates.mark_recovery_ready();
+        let (result, reply) = tokio::join!(Box::pin(ctx.reconcile_account_recovery()), read);
+        result.unwrap();
+        let Some(ExchangeResult::TwapHistory(rows)) = reply.unwrap().exchange else {
+            panic!("missing plan")
+        };
+        assert_eq!(rows[0].executed_size, Decimal::new(1, 3));
+        assert_eq!(native_read_counts(&state), (h + 1, s + 1));
+    });
+}
+
+#[test]
+fn monitor_twaps_watchdog_skips_redundant_slices_when_history_triggers_sync() {
+    with_market(|ctx, state| async move {
+        place(&ctx, &state, BUY).await;
+        state.native_twap.lock().unwrap().rows = Some(vec![(42, "terminated")]);
+        tokio::time::pause();
+        let (h, s) = native_read_counts(&state);
+        let (watchdog, release) = pause_history(&state);
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(30_001)).await;
+        without_clock_advance(watchdog.notified(), "missing watchdog").await;
+        let (sync, finish) = pause_history(&state);
+        release.notify_one();
+        without_clock_advance(sync.notified(), "missing reconciliation").await;
+        assert_eq!(native_read_counts(&state), (h + 2, s));
+        finish.notify_one();
+        without_clock_advance(ctx.wait_for_reconciliation(), "sync did not commit").await;
+        assert_eq!(native_read_counts(&state), (h + 2, s + 1));
+        ctx.require_current_account().unwrap();
+        tokio::time::resume();
+    });
+}

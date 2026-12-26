@@ -112,7 +112,8 @@ pub(super) struct TwapBook {
     pub(super) non_query_readers_idle: Rc<tokio::sync::Notify>,
     state_changed: Rc<tokio::sync::Notify>,
     query_flight: std::rc::Weak<QueryFlight>,
-    recovery_query: Option<(RecoveryRead, Vec<VenueTwap>)>,
+    snapshot_in_flight: bool,
+    recovery_query: Option<(RecoveryRead, HashMap<u64, VenueTwap>)>,
     recovery_progress: Rc<tokio::sync::Notify>,
     quiet_history: Option<(TwapStream, u64)>,
     active_read: Option<ActiveRead>,
@@ -133,9 +134,9 @@ pub(crate) struct TwapStream {
     mirror: (u64, u64),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
 struct RecoveryRead {
-    connection: u64,
+    generation: crate::nuke_manager::AccountGeneration,
     private: u64,
     activity: u64,
     execution: u64,
@@ -152,8 +153,13 @@ pub(super) struct RecoveryQueries<'a>(pub(super) &'a LiveNodeContext);
 impl Drop for RecoveryQueries<'_> {
     fn drop(&mut self) {
         let mut book = self.0.execution.twaps.borrow_mut();
-        book.recovery_query = None;
-        book.recovery_progress.notify_waiters();
+        // A reconnect can enter recovery before the private stream has
+        // replayed fills. That early gate check did not attempt a snapshot.
+        if book.snapshot_in_flight || book.recovery_query.is_some() {
+            book.snapshot_in_flight = false;
+            book.recovery_query = None;
+            book.recovery_progress.notify_waiters();
+        }
     }
 }
 
