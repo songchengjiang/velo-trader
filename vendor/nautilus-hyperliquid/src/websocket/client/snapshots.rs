@@ -280,6 +280,20 @@ impl HyperliquidWebSocketClient {
         })
     }
 
+    /// Overlap the handshake with cancellation verification. No subscription
+    /// or position read may start before the terminal and child evidence.
+    pub async fn prepare_account_reader(&self) {
+        if require_loopback(self.url()).is_err() {
+            return;
+        }
+        let Ok(mut slot) = self.account_reader.try_lock() else {
+            return;
+        };
+        if slot.is_none() {
+            *slot = self.connect_account_reader().await;
+        }
+    }
+
     /// Missing entries require an individual read. ACKs never prove emptiness.
     pub async fn account_snapshots(
         &self,

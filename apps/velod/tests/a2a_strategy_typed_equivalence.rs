@@ -1094,6 +1094,18 @@ async fn spawn_minimal_mock_ws(
                                     json!({"type":"twapOrder","data":{"status":{"running":{"twapId":twap_id}}}})
                                 }
                                 "twapCancel" => {
+                                    let frame =
+                                        state.native_twap.lock().unwrap().cancel_frame.take();
+                                    if let Some((frames, received)) = frame {
+                                        for frame in frames {
+                                            ws.send(Message::Text(frame.to_string().into()))
+                                                .await
+                                                .unwrap();
+                                        }
+                                        // Prove delivery before replying, even if the terminal
+                                        // notification has been consumed before the ACK.
+                                        received.notified().await;
+                                    }
                                     let mut plans = state.native_twap.lock().unwrap();
                                     plans.cancels += 1;
                                     if let Some(pause) = plans.post_cancel_pause.take() {

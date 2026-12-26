@@ -3,6 +3,37 @@ use std::collections::BTreeSet;
 use super::*;
 use crate::nuke_manager::SubmittedClose;
 
+// Arm before inspecting the latch. An event is a hint to recheck state,
+// never proof in itself. Bound the entire wait, including any event-driven
+// REST refresh, even if unrelated transitions keep arriving.
+pub(super) async fn wait_for_cancel_history<F>(
+    activity: &tokio::sync::Notify,
+    history: &mut Vec<VenueTwap>,
+    mut confirmed: impl FnMut(&mut Vec<VenueTwap>) -> Result<bool, CommandError>,
+    mut refresh: impl FnMut() -> F,
+) -> Result<(), CommandError>
+where
+    F: Future<Output = Result<Vec<VenueTwap>, CommandError>>,
+{
+    tokio::time::timeout(crate::live_host::VENUE_QUERY_TIMEOUT, async {
+        loop {
+            let changed = activity.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if confirmed(history)? {
+                return Ok(());
+            }
+            changed.await;
+            if confirmed(history)? {
+                return Ok(());
+            }
+            *history = refresh().await?;
+        }
+    })
+    .await
+    .map_err(|_| invalid("TWAP cancellation terminal not confirmed"))?
+}
+
 impl TwapBook {
     pub(super) fn retire_verified_local(
         &mut self,
@@ -27,6 +58,7 @@ impl TwapBook {
             .collect();
         for parent in retired {
             let hold = self.live.remove(&parent).expect("verified local plan");
+            self.awaiting_terminal.remove(&parent);
             self.terminal.insert(parent);
             if hold.order.reduce_only
                 && let Some(proof) = self
@@ -1402,7 +1434,8 @@ impl LiveNodeContext {
                 .any(|p| p.highest.executed_quantity < p.highest.quantity);
             let retry = (incomplete && book.slice_read.is_some()) || book.terminal_follow_up();
             let due = book.slice_read.as_ref().is_none_or(|last| {
-                last.visible != visible
+                !book.awaiting_terminal.is_empty()
+                    || last.visible != visible
                     || last.at.elapsed() >= Duration::from_secs(24 * 60 * 60)
                     || last.connection != generation
                     || (may_advance
@@ -1438,6 +1471,78 @@ impl LiveNodeContext {
         Ok((history, window))
     }
 
+    // A directly acknowledged parent has a dispatch window and a complete
+    // immutable identity even if REST still omits the new plan. Never use
+    // this path to bind an unknown submission or infer an external owner.
+    fn join_cancel_terminals(&self, history: &mut Vec<VenueTwap>) -> Result<bool, CommandError> {
+        let handle = self
+            .venue
+            .require_adapter(self.primary_venue)?
+            .execution_handle()
+            .ok_or_else(|| invalid("Missing execution client"))?;
+        let mut book = self.execution.twaps.borrow_mut();
+        let mut confirmed = true;
+        for (id, watch) in book.awaiting_terminal.clone() {
+            let index = history.iter().position(|r| r.twap_id == id);
+            if let Some(hold) = book.live.get(&id)
+                && hold.source == HoldSource::Local
+                && hold.start_window.is_some()
+                && let Some(terminal) =
+                    VenueTwap::cancel_terminal(&handle, &watch).map_err(venue_err_to_cmd)?
+            {
+                if terminal.twap_id != id
+                    || !hold.matches(&terminal)
+                    || index.is_some_and(|i| !same_plan(&history[i], &terminal))
+                {
+                    book.record_contradiction(id);
+                } else {
+                    // Compare raw cumulatives before enriching either with
+                    // slices. A real child may outpace both zero summaries.
+                    book.observe(std::slice::from_ref(&terminal));
+                    match index {
+                        None => history.push(terminal),
+                        Some(i) if history[i].is_active() => history[i] = terminal,
+                        Some(_) => {}
+                    }
+                }
+            } else {
+                confirmed &= index.is_some_and(|i| !history[i].is_active());
+            }
+            if book.conflicts.contains(&id) {
+                return Err(invalid(format!(
+                    "Conflicting TWAP cancellation evidence {id}"
+                )));
+            }
+        }
+        Ok(confirmed)
+    }
+
+    async fn confirm_cancellations(
+        &self,
+        history: &mut Vec<VenueTwap>,
+    ) -> Result<(), CommandError> {
+        let handle = self
+            .venue
+            .require_adapter(self.primary_venue)?
+            .execution_handle()
+            .ok_or_else(|| invalid("Missing execution client"))?;
+        let mut nuke = self.execution.nuke_state.subscribe();
+        let mut connection = handle.gates.connection.subscribe();
+        let generation = connection.borrow().generation;
+        tokio::select! {
+            biased;
+            _ = nuke.wait_for(|v| *v) => Err(invalid("Emergency verification in progress")),
+            _ = connection.wait_for(|s| !s.ready || s.generation != generation) =>
+                Err(invalid("Connection changed during TWAP cancellation")),
+            result = wait_for_cancel_history(
+                &handle.gates.twap_cancel_activity,
+                history,
+                |rows| self.join_cancel_terminals(rows),
+                || self.read_history(false),
+            ) => result,
+        }
+    }
+
     pub(in crate::live_host) async fn twap_snapshot(
         &self,
         observation: &mut u64,
@@ -1449,35 +1554,21 @@ impl LiveNodeContext {
             // Joiners see that advance, before any venue evidence arrives.
             *observation = self.twap_observation();
             let mut history = self.read_history(false).await?;
-            // Do not collect 299 DEXes against an activation racing the ACK.
-            // Only an event warrants a new read. Timeout never proves a cancel.
             if !self.execution.twaps.borrow().awaiting_terminal.is_empty() {
+                self.confirm_cancellations(&mut history).await?;
                 let handle = self
                     .venue
                     .require_adapter(self.primary_venue)?
                     .execution_handle()
                     .ok_or_else(|| invalid("Missing execution client"))?;
-                let deadline = Instant::now() + crate::live_host::VENUE_QUERY_TIMEOUT;
-                let mut nuke = self.execution.nuke_state.subscribe();
-                while self
-                    .execution
-                    .twaps
-                    .borrow()
-                    .awaiting_terminal
-                    .iter()
-                    .any(|id| !history.iter().any(|r| r.twap_id == *id && !r.is_active()))
-                {
-                    tokio::select! {
-                        biased;
-                        _ = nuke.wait_for(|v| *v) => return Err(invalid("Emergency verification in progress")),
-                        result = tokio::time::timeout_at(deadline, handle.gates.twap_cancel_activity.notified()) => {
-                            result.map_err(|_| invalid("TWAP cancellation terminal not confirmed"))?;
-                        }
-                    }
-                    history = self.read_history(false).await?;
-                }
+                let (progress, ()) = tokio::join!(
+                    self.twap_progress(history),
+                    handle.ws_client.prepare_account_reader(),
+                );
+                progress?
+            } else {
+                self.twap_progress(history).await?
             }
-            self.twap_progress(history).await?
         };
         // Only account snapshots need cached progress. The monitor must
         // retain raw parent fields when it skips a fresh slice read.
@@ -1494,6 +1585,21 @@ impl LiveNodeContext {
                     }
                     return Err(invalid("Possible replay of an evicted TWAP"));
                 };
+                if book.awaiting_terminal.contains_key(&row.twap_id)
+                    && book
+                        .live
+                        .get(&row.twap_id)
+                        .is_some_and(|h| h.source == HoldSource::Local)
+                    && (!plan.complete_children()
+                        || row.slices_truncated
+                        || row.slices.iter().map(|s| s.qty).sum::<Decimal>()
+                            != plan.highest.executed_quantity)
+                {
+                    return Err(invalid(format!(
+                        "Incomplete TWAP cancellation slices {}",
+                        row.twap_id
+                    )));
+                }
                 plan.project_snapshot(row);
             }
         }
@@ -1745,6 +1851,33 @@ impl LiveNodeContext {
 
     pub(in crate::live_host) fn twap_snapshot_current(&self, snapshot: &TwapSnapshot) -> bool {
         let book = self.execution.twaps.borrow();
+        // A second private event can arrive during the account read. A
+        // conflict or a newly advanced cumulative invalidates this image.
+        if !book.awaiting_terminal.is_empty() {
+            let Some(handle) = self
+                .venue
+                .adapter
+                .as_ref()
+                .and_then(|a| a.execution_handle())
+            else {
+                return false;
+            };
+            for (id, watch) in &book.awaiting_terminal {
+                let Ok(terminal) = VenueTwap::cancel_terminal(&handle, watch) else {
+                    return false;
+                };
+                if let Some(row) = terminal
+                    && !book.progress.get(id).is_some_and(|p| {
+                        same_plan(&p.highest, &row)
+                            && !p.highest.is_active()
+                            && !p.contradicts(&row)
+                            && row.executed_quantity <= p.highest.executed_quantity
+                    })
+                {
+                    return false;
+                }
+            }
+        }
         !self.is_nuke_in_progress()
             && book.readers == book.query_readers
             && book.observation == snapshot.observation

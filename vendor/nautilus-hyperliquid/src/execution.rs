@@ -4590,13 +4590,7 @@ impl HyperliquidExecutionClient {
                             }
                         }
                         NautilusWsMessage::TwapHistory(rows) => {
-                            if rows.iter().any(|row| {
-                                row.state.user.eq_ignore_ascii_case(&subscription_address)
-                            }) {
-                                log::info!("Private TWAP history update received");
-                                velo_gates.twap_activity.notify_one();
-                                velo_gates.twap_cancel_activity.notify_one();
-                            }
+                            velo_gates.private_twap_history(&subscription_address, &rows);
                         }
                         NautilusWsMessage::ClearinghouseState(data) => {
                             if data.user.as_deref().is_some_and(|user| {
@@ -11914,7 +11908,7 @@ mod tests {
         account.push(AccountPart::Spot(deposit), &publish);
         let deadline = account.pending.as_ref().unwrap().until;
         assert_eq!(deadline - start, Duration::from_millis(200));
-        tokio::time::sleep_until(deadline).await;
+        tokio::time::advance(deadline - tokio::time::Instant::now()).await;
         account.expire(&publish, |_| panic!("isolated spot"));
         assert_eq!(count.get(), 3);
         let before = tokio::time::Instant::now();

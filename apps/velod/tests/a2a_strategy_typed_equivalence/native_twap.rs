@@ -11,6 +11,7 @@ use velod::live_host::LiveNodeContext;
 
 #[derive(Default)]
 pub(super) struct MockPlans {
+    pub cancel_frame: Option<(Vec<Value>, Arc<tokio::sync::Notify>)>,
     pub private_ack: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     pub startup_stall: Option<&'static str>,
     pub startup_entered: Arc<tokio::sync::Notify>,

@@ -77,7 +77,74 @@ pub struct VenueTwap {
     pub slices_truncated: bool,
 }
 
+fn parse_parent(
+    row: &WsTwapHistoryData,
+    id: u64,
+    user: &str,
+    now: nautilus_core::UnixNanos,
+) -> Result<VenueTwap, &'static str> {
+    let event = parse_ws_twap_history_row(row, user, true, None, now)
+        .map_err(|_| "Invalid TWAP timestamp")?;
+    if event.coin.is_empty()
+        || event.size <= Decimal::ZERO
+        || event.executed_size < Decimal::ZERO
+        || event.executed_size > event.size
+        || event.executed_notional < Decimal::ZERO
+    {
+        return Err("Invalid TWAP market or quantities");
+    }
+    Ok(VenueTwap {
+        twap_id: id,
+        coin: event.coin,
+        side: event.side,
+        quantity: event.size,
+        executed_quantity: event.executed_size,
+        executed_notional: event.executed_notional,
+        reduce_only: event.reduce_only,
+        minutes: event.minutes,
+        randomize: event.randomize,
+        started_at_ms: event.state_timestamp.as_millis(),
+        updated_at_ms: event.ts_event.as_millis(),
+        status: event.status.to_string(),
+        slices: Vec::new(),
+        slices_truncated: false,
+    })
+}
+
 impl VenueTwap {
+    /// Resolve one private cancellation using the same parent checks as REST.
+    pub fn cancel_terminal(
+        handle: &HyperliquidExecutionHandle,
+        watch: &super::TwapCancelWatch,
+    ) -> VenueResult<Option<Self>> {
+        let connection = handle.gates.connection.state();
+        if !connection.ready {
+            return Err(invalid_snapshot("Disconnected during TWAP cancellation"));
+        }
+        let Some(row) = watch
+            .terminal(connection.generation)
+            .map_err(invalid_snapshot)?
+        else {
+            return Ok(None);
+        };
+        let user = &handle.account_address;
+        let id = row
+            .twap_id
+            .filter(|&id| id > 0)
+            .ok_or_else(|| invalid_snapshot("Invalid private TWAP ID"))?;
+        if !row.state.user.eq_ignore_ascii_case(user)
+            || row.status.status != HyperliquidTwapStatus::Terminated
+        {
+            return Err(invalid_snapshot("Invalid private TWAP cancellation"));
+        }
+        let parent = parse_parent(&row, id, user, get_atomic_clock_realtime().get_time_ns())
+            .map_err(invalid_snapshot)?;
+        if parent.started_at_ms == 0 || parent.updated_at_ms / 1000 < parent.started_at_ms / 1000 {
+            return Err(invalid_snapshot("Invalid private TWAP terminal time"));
+        }
+        Ok(Some(parent))
+    }
+
     /// Copy the parent for a fresh account window without allocating its old children.
     #[must_use]
     pub fn clone_without_slices(&self) -> Self {
@@ -737,37 +804,15 @@ fn latest_twaps_with_evidence(
             failure.get_or_insert("Missing or invalid TWAP ID");
             continue;
         };
-        let Ok(event) = parse_ws_twap_history_row(&row, user, true, None, now) else {
-            failure.get_or_insert("Invalid TWAP timestamp");
-            continue;
-        };
-        if event.coin.is_empty()
-            || event.size <= Decimal::ZERO
-            || event.executed_size < Decimal::ZERO
-            || event.executed_size > event.size
-            || event.executed_notional < Decimal::ZERO
-        {
-            if event.size > Decimal::ZERO && event.executed_size > event.size {
-                conflicts.insert(id);
+        let next = match parse_parent(&row, id, user, now) {
+            Ok(next) => next,
+            Err(reason) => {
+                if row.state.sz > Decimal::ZERO && row.state.executed_sz > row.state.sz {
+                    conflicts.insert(id);
+                }
+                failure.get_or_insert(reason);
+                continue;
             }
-            failure.get_or_insert("Invalid TWAP market or quantities");
-            continue;
-        }
-        let next = VenueTwap {
-            twap_id: id,
-            coin: event.coin,
-            side: event.side,
-            quantity: event.size,
-            executed_quantity: event.executed_size,
-            executed_notional: event.executed_notional,
-            reduce_only: event.reduce_only,
-            minutes: event.minutes,
-            randomize: event.randomize,
-            started_at_ms: event.state_timestamp.as_millis(),
-            updated_at_ms: event.ts_event.as_millis(),
-            status: event.status.to_string(),
-            slices: Vec::new(),
-            slices_truncated: false,
         };
         if let Some((prev, bounds)) = latest.get_mut(&id) {
             if prev.coin != next.coin
@@ -782,7 +827,7 @@ fn latest_twaps_with_evidence(
                 failure.get_or_insert("Conflicting TWAP history for the same ID");
                 continue;
             }
-            if bounds.observe(&next, event.status) {
+            if bounds.observe(&next, row.status.status) {
                 conflicts.insert(id);
                 failure.get_or_insert(if bounds.terminal.is_some() {
                     "Contradictory TWAP terminal history for the same ID"
@@ -800,7 +845,7 @@ fn latest_twaps_with_evidence(
             }
         } else {
             let mut bounds = HistoryBounds::default();
-            bounds.observe(&next, event.status);
+            bounds.observe(&next, row.status.status);
             latest.insert(id, (next, bounds));
         }
     }

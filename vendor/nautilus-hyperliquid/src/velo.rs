@@ -59,8 +59,9 @@ use crate::{
         query::InfoRequest,
     },
     websocket::{
-        OrderDenial, OrderGate, OrderGuard, client::HyperliquidWebSocketClient,
-        messages::WsBasicOrderData,
+        OrderDenial, OrderGate, OrderGuard,
+        client::HyperliquidWebSocketClient,
+        messages::{WsBasicOrderData, WsTwapHistoryData},
     },
 };
 
@@ -364,6 +365,44 @@ impl PositionCheck {
 mod valuation_tests {
     use super::*;
     use crate::http::models::ClearinghouseState;
+
+    #[tokio::test(start_paused = true)]
+    async fn cancel_watch_rejects_foreign_cross_generation_and_conflicting_events() {
+        let gates = HyperliquidExecutionGates::new();
+        gates.mark_connected();
+        let generation = gates.connection.state().generation;
+        let watch = gates.watch_twap_cancel(42);
+        let mut row: WsTwapHistoryData = serde_json::from_value(serde_json::json!({
+            "twapId":42,"time":1700000001,"status":{"status":"terminated"},
+            "state":{"user":"account","coin":"BTC","side":"B","sz":"0.002",
+                     "executedSz":"0.001","executedNtl":"50","minutes":5,
+                     "reduceOnly":false,"randomize":false,"timestamp":1700000000000u64}
+        }))
+        .unwrap();
+        let send = |user, row: &WsTwapHistoryData| {
+            gates.private_twap_history(user, std::slice::from_ref(row));
+        };
+        send("other", &row);
+        row.twap_id = Some(43);
+        send("account", &row);
+        assert!(watch.terminal(generation).unwrap().is_none());
+        row.twap_id = Some(42);
+        send("account", &row);
+        send("account", &row);
+        gates.twap_cancel_activity.notified().await;
+        assert_eq!(watch.terminal(generation).unwrap().as_ref(), Some(&row));
+        row.state.executed_sz = Decimal::ZERO;
+        send("account", &row);
+        assert!(watch.terminal(generation).is_err());
+        gates.mark_disconnected();
+        gates.mark_connected();
+        let next = gates.connection.state().generation;
+        assert_ne!(generation, next);
+        send("account", &row);
+        assert!(watch.terminal(next).unwrap().is_none());
+        let new = gates.watch_twap_cancel(42);
+        assert!(new.terminal(next).unwrap().is_none());
+    }
 
     #[test]
     fn mark_sequence_preserves_cash_but_funding_and_spot_transfers_do_not() {
@@ -985,6 +1024,40 @@ impl StartupProgress {
     }
 }
 
+/// A single cancel attempt, armed before the action write. Only the caller
+/// owns it. Neither an unbounded history nor a reusable terminal cache.
+#[derive(Debug)]
+pub struct TwapCancelWatch {
+    id: u64,
+    generation: u64,
+    terminal: RwLock<Option<Result<WsTwapHistoryData, &'static str>>>,
+    activity: Arc<tokio::sync::Notify>,
+}
+
+impl TwapCancelWatch {
+    /// Read the private parent only on the connection that sent the cancel.
+    /// The caller must still verify identity, history, children and net position.
+    ///
+    /// # Errors
+    /// Returns an error on conflicting private terminal rows.
+    pub fn terminal(&self, generation: u64) -> Result<Option<WsTwapHistoryData>, &'static str> {
+        if generation != self.generation {
+            return Ok(None);
+        }
+        self.terminal.read().clone().transpose()
+    }
+}
+
+impl Drop for TwapCancelWatch {
+    fn drop(&mut self) {
+        // Defer this parent's ordinary monitor hint until the cancel owner
+        // commits or abandons the attempt (including a dropped future).
+        if self.terminal.get_mut().is_some() {
+            self.activity.notify_one();
+        }
+    }
+}
+
 /// Shared safety gates governing order submission and cancellations on one execution client.
 #[derive(Clone, Debug)]
 pub struct HyperliquidExecutionGates {
@@ -1003,6 +1076,7 @@ pub struct HyperliquidExecutionGates {
     /// Wake only the TWAP history reader. Coalesce bursts of private transitions.
     pub twap_activity: Arc<tokio::sync::Notify>,
     pub twap_cancel_activity: Arc<tokio::sync::Notify>,
+    twap_cancels: Arc<RwLock<Vec<std::sync::Weak<TwapCancelWatch>>>>,
     pub(crate) reconciled: Arc<tokio::sync::watch::Sender<Option<u64>>>,
     /// Latest account equity in USDC. Unified spot USDC already includes perp uPnL.
     pub latest_equity_usdc: Arc<RwLock<Option<Decimal>>>,
@@ -1062,6 +1136,64 @@ impl Default for HyperliquidExecutionGates {
 }
 
 impl HyperliquidExecutionGates {
+    /// Register before dispatch so that a private terminal can precede its ACK.
+    #[must_use]
+    pub fn watch_twap_cancel(&self, id: u64) -> Arc<TwapCancelWatch> {
+        let watch = Arc::new(TwapCancelWatch {
+            id,
+            generation: self.connection.state().generation,
+            terminal: RwLock::default(),
+            activity: self.twap_activity.clone(),
+        });
+        let mut watches = self.twap_cancels.write();
+        watches.retain(|w| w.strong_count() != 0);
+        watches.push(Arc::downgrade(&watch));
+        watch
+    }
+
+    pub(crate) fn private_twap_history(&self, user: &str, rows: &[WsTwapHistoryData]) {
+        use crate::common::enums::HyperliquidTwapStatus;
+
+        let mut received = false;
+        let mut monitor = false;
+        let connection = self.connection.state();
+        for row in rows
+            .iter()
+            .filter(|r| r.state.user.eq_ignore_ascii_case(user))
+        {
+            received = true;
+            let mut matched = false;
+            if connection.ready && row.status.status == HyperliquidTwapStatus::Terminated {
+                for watch in self
+                    .twap_cancels
+                    .read()
+                    .iter()
+                    .filter_map(std::sync::Weak::upgrade)
+                {
+                    if Some(watch.id) == row.twap_id && watch.generation == connection.generation {
+                        matched = true;
+                        let mut terminal = watch.terminal.write();
+                        match terminal.as_ref() {
+                            None => *terminal = Some(Ok(row.clone())),
+                            Some(Ok(prev)) if prev != row => {
+                                *terminal = Some(Err("Conflicting private TWAP terminals"));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            monitor |= !matched;
+        }
+        if received {
+            log::info!("Private TWAP history update received");
+            if monitor {
+                self.twap_activity.notify_one();
+            }
+            self.twap_cancel_activity.notify_one();
+        }
+    }
+
     /// Creates a new gate set: `connection` and `recovery` start closed; `opening` starts open.
     #[must_use]
     pub fn new() -> Self {
@@ -1078,6 +1210,7 @@ impl HyperliquidExecutionGates {
             ledger_updated: Arc::default(),
             twap_activity: Arc::default(),
             twap_cancel_activity: Arc::default(),
+            twap_cancels: Arc::default(),
             reconciled: Arc::default(),
             latest_equity_usdc: Arc::new(RwLock::new(None)),
             dms_armed: Arc::new(AtomicBool::new(false)),

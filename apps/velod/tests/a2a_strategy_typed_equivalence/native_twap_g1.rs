@@ -472,23 +472,21 @@ fn truncated_slice_window_holds_until_complete_evidence() {
     });
 }
 
-// A cache update or a simulated reconnect can precede the execution
-// and connection gates. Only resample those two transient results.
-// In particular, never retry a quantity, identity or timeline error.
+// A private execution or generation change invalidates the image in
+// flight. Join the recovery for that new boundary through the account lock.
+// A second invalidation or any evidence error must fail the test.
 async fn recover_when_stable(ctx: &LiveNodeContext) -> Result<(), String> {
-    for attempt in 1..=2 {
-        let result = ctx.reconcile_account_recovery().await;
-        if !matches!(
-            result.as_ref().map_err(String::as_str),
-            Err("Execution changed during account recovery, retrying"
-                | "Account recovery has not completed on this connection")
-        ) {
-            return result;
+    let result = ctx.reconcile_account_recovery().await;
+    match result.as_ref().map_err(String::as_str) {
+        Err(
+            "Execution changed during account recovery, retrying"
+            | "Account recovery has not completed on this connection",
+        ) => {
+            eprintln!("Transient recovery sample 1: {result:?}");
+            ctx.reconcile_account_recovery().await
         }
-        eprintln!("Transient recovery sample {attempt}: {result:?}");
-        tokio::time::sleep(Duration::from_millis(90)).await;
+        _ => result,
     }
-    ctx.reconcile_account_recovery().await
 }
 
 #[test]

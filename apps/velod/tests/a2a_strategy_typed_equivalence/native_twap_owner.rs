@@ -1527,11 +1527,17 @@ fn recovery_queued_after_cancel_cannot_share_the_pre_cancel_read() {
             .await
             .unwrap();
             assert!(futures_util::poll!(&mut next).is_pending());
+            assert!(ctx.require_current_account().is_err());
+            assert_eq!(ctx.risk_gate().status().open_orders_count, 1);
+            // Even an unfilled opening needs terminal proof. Only the
+            // queued reader can see this event, never the pre-ACK image.
+            state.native_twap.lock().unwrap().rows = Some(vec![(42, "terminated")]);
         })
         .await;
         assert!(old.is_err());
         assert!(ctx.risk_gate().reconcile_blocking());
         next.await.unwrap();
+        assert_eq!(ctx.risk_gate().status().open_orders_count, 0);
         assert_eq!(state.native_twap.lock().unwrap().account_reads, reads + 2);
         assert!(!ctx.risk_gate().reconcile_blocking());
     });
@@ -1551,6 +1557,145 @@ async fn first_slice(ctx: &LiveNodeContext, state: &MockLiveState) {
     let fill = publish(state, false, "0", "0.001", true);
     push_fill(ctx, state, fill).await;
     *state.current_qty.lock().unwrap() = Some("0.001");
+}
+
+fn cancel_with_lagging_history(before_ack: bool, zero_summary: bool) {
+    with_market_mode(true, move |ctx, state| async move {
+        if zero_summary {
+            place(&ctx, &state, BUY).await;
+        } else {
+            first_slice(&ctx, &state).await;
+            ctx.reconcile_account_recovery().await.unwrap();
+        }
+        ctx.require_current_account().unwrap();
+        let handle = ctx
+            .venue
+            .adapter
+            .as_ref()
+            .unwrap()
+            .execution_handle()
+            .unwrap();
+        let (fill_seen, _events) = order_changes();
+        if zero_summary {
+            publish(&state, false, "0", "0.001", true);
+            state.native_twap.lock().unwrap().executed = Some("0");
+            *state.current_qty.lock().unwrap() = Some("0.001");
+        }
+        let mut rows = history(&state, &json!(handle.account_address));
+        rows[0]["status"]["status"] = json!("terminated");
+        let frame = json!({"channel":"user","data":{"twapHistory":rows}});
+        let (entered, release) = pause_history(&state);
+        let (slice_tx, slice_rx) = tokio::sync::oneshot::channel();
+        let (resume, wait) = tokio::sync::oneshot::channel();
+        let slices = {
+            let mut p = state.native_twap.lock().unwrap();
+            p.terminate_on_cancel = false;
+            p.post_cancel_pause = Some((slice_tx, wait));
+            if zero_summary {
+                // Immediate cancel: the terminal precedes the private child
+                // and the first REST image still omits the whole parent.
+                let child = json!({"channel":"user","data":{"twapSliceFills":p.slices}});
+                p.rows = Some(vec![]);
+                p.cancel_frame = Some((vec![frame.clone(), child], fill_seen));
+            } else if before_ack {
+                p.cancel_frame = Some((
+                    vec![frame.clone()],
+                    handle.gates.twap_cancel_activity.clone(),
+                ));
+            }
+            p.slice_reads
+        };
+        state.dex.builders.store(298, Ordering::Release);
+        let cmd = Command::parse_repl("twap cancel 42 -s BTC").unwrap();
+        ctx.execute_manual_command(&cmd, None).await.unwrap();
+        tokio::time::pause();
+        let now = tokio::time::Instant::now();
+        without_clock_advance(
+            async {
+                let (result, ()) = tokio::join!(ctx.reconcile_account_recovery(), async {
+                    entered.notified().await;
+                    if !before_ack {
+                        state.settlement.send_replace(json!([frame]));
+                        handle.gates.twap_cancel_activity.notified().await;
+                    }
+                    // Both orders leave the REST activation unchanged.
+                    release.notify_one();
+                    slice_rx.await.unwrap();
+                    assert_eq!(state.dex.rounds.load(Ordering::Acquire), 0);
+                    assert!(ctx.require_current_account().is_err());
+                    assert_eq!(ctx.risk_gate().status().open_orders_count, 1);
+                    resume.send(()).unwrap();
+                });
+                result.unwrap();
+                ctx.require_current_account().unwrap();
+            },
+            "private terminal did not settle the cancel",
+        )
+        .await;
+        assert_eq!(tokio::time::Instant::now(), now);
+        tokio::time::resume();
+        assert_eq!(state.native_twap.lock().unwrap().slice_reads, slices + 1);
+        assert_eq!(ctx.risk_gate().status().open_orders_count, 0);
+        assert_direct_open(&ctx, Decimal::new(1, 3), 1);
+        let seq = ctx.risk_gate().reconcile_dirty_seq();
+        if zero_summary {
+            state.native_twap.lock().unwrap().rows = Some(vec![(42, "terminated")]);
+        }
+        query_account_twaps(&ctx).await;
+        assert_eq!(ctx.risk_gate().reconcile_dirty_seq(), seq);
+        ctx.require_current_account().unwrap();
+        assert_eq!(state.dex.rounds.load(Ordering::Acquire), 1);
+        close(&ctx, &state, "close -s BTC", Decimal::new(1, 3)).await;
+        assert_eq!(state.native_twap.lock().unwrap().cancels, 1);
+    });
+}
+
+#[test]
+fn cancel_conflicting_private_identity_keeps_the_hold_and_blocks_ready() {
+    with_market(|ctx, state| async move {
+        place(&ctx, &state, BUY).await;
+        let handle = ctx
+            .venue
+            .adapter
+            .as_ref()
+            .unwrap()
+            .execution_handle()
+            .unwrap();
+        let mut rows = history(&state, &json!(handle.account_address));
+        rows[0]["status"]["status"] = json!("terminated");
+        rows[0]["state"]["coin"] = json!("ETH");
+        let frame = json!({"channel":"user","data":{"twapHistory":rows}});
+        state.native_twap.lock().unwrap().cancel_frame =
+            Some((vec![frame], handle.gates.twap_cancel_activity.clone()));
+        let reads = state.native_twap.lock().unwrap().account_reads;
+        let cmd = Command::parse_repl("twap cancel 42 -s BTC").unwrap();
+        ctx.execute_manual_command(&cmd, None).await.unwrap();
+        let err = ctx.reconcile_account_recovery().await.unwrap_err();
+        assert!(
+            err.contains("Conflicting TWAP cancellation evidence"),
+            "{err}"
+        );
+        assert!(ctx.require_current_account().is_err());
+        assert_eq!(ctx.risk_gate().status().open_orders_count, 1);
+        let p = state.native_twap.lock().unwrap();
+        assert_eq!(p.account_reads, reads);
+        assert_eq!(p.cancels, 1);
+    });
+}
+
+#[test]
+fn cancel_private_terminal_before_ack_survives_consumed_hint_and_stale_rest() {
+    cancel_with_lagging_history(true, false);
+}
+
+#[test]
+fn cancel_private_terminal_after_ack_during_stale_rest() {
+    cancel_with_lagging_history(false, false);
+}
+
+#[test]
+fn cancel_zero_summary_keeps_the_real_child_exactly_once() {
+    cancel_with_lagging_history(true, true);
 }
 
 #[test]
@@ -1648,7 +1793,6 @@ fn nuke_ordinary_retires_verified_terminal_local_twap_before_ready() {
             let reads = state.native_twap.lock().unwrap().history_reads;
             tokio::time::pause();
             tokio::time::advance(Duration::from_secs(seconds)).await;
-            tokio::task::yield_now().await;
             tokio::time::resume();
             assert_eq!(state.native_twap.lock().unwrap().history_reads, reads);
             force(&ctx, &state, Decimal::new(1, 3)).await;
@@ -1741,7 +1885,6 @@ fn stale_background_twap_poll_cannot_interrupt_in_flight_nuke_force() {
         tokio::join!(force(&ctx, &state, Decimal::new(1, 3)), async {
             started.notified().await;
             release.notify_one();
-            tokio::task::yield_now().await;
             proceed.notify_one();
         });
     });
@@ -1773,7 +1916,6 @@ fn twap_activity_during_nuke_is_latched_not_dropped() {
         let (report, ()) = tokio::join!(manager.execute_nuke(true, false, None), async {
             entered.notified().await;
             handle.gates.twap_activity.notify_one();
-            tokio::task::yield_now().await;
             release.notify_one();
         });
         assert_eq!(report.unwrap().state, CompletedLatched);

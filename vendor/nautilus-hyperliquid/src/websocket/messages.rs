@@ -1148,7 +1148,7 @@ pub struct WsUserTwapHistoryData {
 }
 
 /// TWAP history data.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct WsTwapHistoryData {
     pub state: TwapStateData,
     pub status: TwapStatusData,
@@ -1158,7 +1158,7 @@ pub struct WsTwapHistoryData {
 }
 
 /// TWAP state data.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct TwapStateData {
     pub coin: Ustr,
     pub user: String,
@@ -1178,7 +1178,7 @@ pub struct TwapStateData {
 }
 
 /// TWAP status data.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct TwapStatusData {
     pub status: HyperliquidTwapStatus,
     /// Present when `status` is `error`; otherwise often omitted.

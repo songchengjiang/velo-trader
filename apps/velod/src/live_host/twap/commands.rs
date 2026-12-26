@@ -967,27 +967,30 @@ impl LiveNodeContext {
             ));
         }
         self.execution.risk_gate.admit_cancel(1)?;
-        let outcome = self
-            .venue
-            .require_adapter(self.primary_venue)?
-            .cancel_twap(inst, id)
-            .await;
+        let adapter = self.venue.require_adapter(self.primary_venue)?;
+        // The private feed and action receipt are independent. Arm before
+        // either can arrive, but only an ACK installs the terminal fence.
+        let watch = adapter
+            .execution_handle()
+            .ok_or_else(|| invalid("Missing execution client"))?
+            .gates
+            .watch_twap_cancel(id);
+        let outcome = adapter.cancel_twap(inst, id).await;
         // An ACK or a missing receipt leaves racing fills unverified.
         if matches!(outcome, Ok(()) | Err(VenueError::OutcomeUnknown { .. })) {
-            let filled = {
-                let book = self.execution.twaps.borrow();
-                book.live.contains_key(&id)
-                    && book
-                        .progress
-                        .get(&id)
-                        .is_some_and(|p| !p.highest.executed_quantity.is_zero())
-            };
-            if outcome.is_ok() && filled {
-                self.execution
-                    .twaps
-                    .borrow_mut()
-                    .awaiting_terminal
-                    .insert(id);
+            if outcome.is_ok() {
+                let mut book = self.execution.twaps.borrow_mut();
+                // A directly acknowledged opening can already have a child
+                // in flight while both summaries still report zero.
+                if book.live.get(&id).is_some_and(|hold| {
+                    (hold.start_window.is_some() && !hold.order.reduce_only)
+                        || book
+                            .progress
+                            .get(&id)
+                            .is_some_and(|p| !p.highest.executed_quantity.is_zero())
+                }) {
+                    book.awaiting_terminal.insert(id, watch);
+                }
             }
             self.request_twap_sync();
         }

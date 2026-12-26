@@ -4,7 +4,7 @@ mod twap;
 
 pub use nautilus_hyperliquid::{
     http::rate_limits::critical,
-    velo::{AccountSnapshot, StartupPhase, StartupProgress},
+    velo::{AccountSnapshot, StartupPhase, StartupProgress, TwapCancelWatch},
     websocket::{HyperliquidWebSocketClient, messages::WsTwapSliceFillData},
 };
 pub use twap::{VenueTwap, VenueTwapRequest};

@@ -80,7 +80,7 @@ pub(super) struct TwapBook {
     // A terminal observation alone cannot retire a reservation.
     terminal: HashSet<u64>,
     // A cancel ACK can beat the private terminal event and its REST image.
-    awaiting_terminal: HashSet<u64>,
+    awaiting_terminal: HashMap<u64, std::sync::Arc<velo_venues::hyperliquid::TwapCancelWatch>>,
     // Keep provenance after a hold is retired. Later local submissions
     // can encounter new external parents alongside old local ones.
     local_ids: HashSet<u64>,
