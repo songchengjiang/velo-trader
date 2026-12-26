@@ -187,6 +187,8 @@ fn ws_opening_diagnostics_are_clean() {
             "--test-threads=1",
             "owner::ws_first_slice_",
             "owner::ws_split_first_slice_",
+            "owner::startup_replays_real_",
+            "owner::reconnect_missed_active_",
         ])
         .output()
         .unwrap();
@@ -195,7 +197,7 @@ fn ws_opening_diagnostics_are_clean() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(output.status.success() && log.contains("2 passed"), "{log}");
+    assert!(output.status.success() && log.contains("4 passed"), "{log}");
     for error in [
         "Cannot open NETTING position",
         "Generated inferred fill",
@@ -315,6 +317,71 @@ fn ws_unverified_fills_cannot_open_flat_netting_positions() {
             );
         });
     }
+}
+
+#[test]
+fn startup_replays_real_twap_opening_without_inheriting_close_authority() {
+    for status in ["terminated", "activated"] {
+        run_isolated_local_test(move || async move {
+            let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
+            let t = 1_699_999_999_000;
+            {
+                let mut p = state.native_twap.lock().unwrap();
+                p.start = Some(t);
+                p.history_offset_ms = Some(10);
+                p.rows = Some(vec![(42, status)]);
+                p.terminate_on_cancel = true;
+                p.executed = Some("0.001");
+                let mut slice = child(42, 711, false, t + 1, "0");
+                slice["fill"]["sz"] = json!("0.001");
+                p.slices = vec![slice];
+            }
+            *state.current_qty.lock().unwrap() = Some("0.001");
+            let (entered, release) = pause_history(&state);
+            let (ctx, mut hosted) = host.spawn_hosted(None);
+            let (ready, ()) = tokio::join!(
+                hosted.wait_until_ready(&ctx, Duration::from_secs(40)),
+                async {
+                    entered.notified().await;
+                    release.notify_one();
+                }
+            );
+            ready.unwrap();
+            assert_direct_open(&ctx, Decimal::new(1, 3), 1);
+            if status == "activated" {
+                let report = ctx
+                    .nuke_manager()
+                    .execute_nuke(true, false, None)
+                    .await
+                    .unwrap();
+                assert_eq!(report.state, CompletedLatched, "{report:?}");
+                ctx.reconcile_account_recovery().await.unwrap();
+            }
+            reject_both(&ctx, &state).await;
+            assert!(state.native_twap.lock().unwrap().exits.is_empty());
+            hosted.stop_and_dispose().await.unwrap();
+            http.abort();
+            ws.abort();
+        });
+    }
+}
+
+#[test]
+fn reconnect_missed_active_first_slice_is_real_and_locally_proven() {
+    with_market(|ctx, state| async move {
+        place(&ctx, &state, BUY).await;
+        reconnect_account(&ctx);
+        publish(&state, false, "0", "0.001", true);
+        *state.current_qty.lock().unwrap() = Some("0.001");
+        let (entered, release) = pause_history(&state);
+        let (done, ()) = tokio::join!(ctx.reconcile_account_recovery(), async {
+            entered.notified().await;
+            release.notify_one();
+        });
+        done.unwrap();
+        assert_direct_open(&ctx, Decimal::new(1, 3), 1);
+        force(&ctx, &state, Decimal::new(1, 3)).await;
+    });
 }
 
 #[test]
@@ -1373,6 +1440,81 @@ async fn first_slice(ctx: &LiveNodeContext, state: &MockLiveState) {
 }
 
 #[test]
+fn cancel_joins_terminal_after_stale_activation_before_one_account_round() {
+    with_market_mode(true, |ctx, state| async move {
+        first_slice(&ctx, &state).await;
+        settle(&ctx, &state, "0.001").await;
+        state.dex.builders.store(298, Ordering::Release);
+        state.native_twap.lock().unwrap().terminate_on_cancel = false;
+        let handle = ctx
+            .venue
+            .adapter
+            .as_ref()
+            .unwrap()
+            .execution_handle()
+            .unwrap();
+        let (entered, release) = pause_history(&state);
+        let cmd = Command::parse_repl("twap cancel 42 -s BTC").unwrap();
+        ctx.execute_manual_command(&cmd, None).await.unwrap();
+        let (result, ()) = tokio::join!(ctx.reconcile_account_recovery(), async {
+            entered.notified().await;
+            assert_eq!(state.dex.rounds.load(Ordering::Acquire), 0);
+            assert!(ctx.require_current_account().is_err());
+            state.native_twap.lock().unwrap().rows = Some(vec![(42, "terminated")]);
+            handle.gates.twap_activity.notify_one();
+            handle.gates.twap_cancel_activity.notify_one();
+            release.notify_one();
+        });
+        result.unwrap();
+        ctx.require_current_account().unwrap();
+        let seq = ctx.risk_gate().reconcile_dirty_seq();
+        let (entered, release) = pause_history(&state);
+        handle.gates.twap_activity.notify_one();
+        entered.notified().await;
+        release.notify_one();
+        query_account_twaps(&ctx).await;
+        assert_eq!(ctx.risk_gate().reconcile_dirty_seq(), seq);
+        ctx.require_current_account().unwrap();
+        assert_eq!(state.dex.rounds.load(Ordering::Acquire), 1);
+        close(&ctx, &state, "close -s BTC", Decimal::new(1, 3)).await;
+    });
+}
+
+#[test]
+fn ordinary_nuke_joins_inflight_recovery_then_force_without_wait() {
+    with_market(|ctx, state| async move {
+        first_slice(&ctx, &state).await;
+        let manager = ctx.nuke_manager();
+        let (started, entered) = tokio::sync::oneshot::channel();
+        let (resume, wait) = tokio::sync::oneshot::channel();
+        state.native_twap.lock().unwrap().pause = Some((started, wait));
+        let (old, report) = tokio::join!(ctx.reconcile_account_recovery(), async {
+            entered.await.unwrap();
+            let (seen, release) = pause_history(&state);
+            let (report, ()) = tokio::join!(manager.execute_nuke(true, false, None), async {
+                seen.notified().await;
+                assert!(ctx.require_current_account().is_err());
+                resume.send(()).unwrap();
+                release.notify_one();
+            });
+            report.unwrap()
+        });
+        assert!(old.is_err());
+        assert_eq!(report.state, CompletedLatched, "{report:?}");
+        assert_eq!(
+            report.position_verification,
+            velo_command::protocol::NukePositionVerification::NotApplicable
+        );
+        assert!(report.close_attempts.is_empty());
+        assert_eq!(state.native_twap.lock().unwrap().cancels, 1);
+        force(&ctx, &state, Decimal::new(1, 3)).await;
+        ctx.execute_manual_command(&Command::Resume, None)
+            .await
+            .unwrap();
+    });
+}
+
+#[test]
 fn nuke_ordinary_retires_verified_terminal_local_twap_before_ready() {
     for seconds in [0, 6, 60] {
         with_market(move |ctx, state| async move {
@@ -1612,6 +1754,40 @@ fn cold_startup_data_connect_hang_reports_exact_phase_not_reconciliation() {
             ws.abort();
         });
     }
+}
+
+#[test]
+fn flat_cold_start_replays_complete_filled_history_against_one_snapshot() {
+    run_isolated_local_test(|| async {
+        let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
+        state.dex.builders.store(298, Ordering::Release);
+        let t = 1_699_999_999_000;
+        {
+            let mut p = state.native_twap.lock().unwrap();
+            p.start = Some(t);
+            p.history_offset_ms = Some(5);
+            p.rows = Some(vec![(42, "terminated")]);
+            p.executed = Some("0.002");
+            p.slices = vec![child(42, 711, false, t + 1, "0")];
+            p.historical_fills = vec![child(99, 712, true, t + 2, "0.002")["fill"].clone()];
+        }
+        let (entered, release) = pause_history(&state);
+        let (ctx, mut hosted) = host.spawn_hosted(None);
+        let (ready, ()) = tokio::join!(
+            hosted.wait_until_ready(&ctx, Duration::from_secs(40)),
+            async {
+                entered.notified().await;
+                assert_eq!(state.dex.rounds.load(Ordering::Acquire), 1);
+                release.notify_one();
+            }
+        );
+        ready.unwrap();
+        assert_eq!(state.dex.rounds.load(Ordering::Acquire), 1);
+        assert!(!ctx.risk_gate().has_positions());
+        hosted.stop_and_dispose().await.unwrap();
+        http.abort();
+        ws.abort();
+    });
 }
 
 #[test]

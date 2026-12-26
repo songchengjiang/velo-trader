@@ -765,7 +765,7 @@ fn unknown_ack_reuses_original_reservation_until_verified_terminal_snapshot() {
                 verify(1);
             }
             let terminal = stage_history(ctx, vec![end.clone()]).await.unwrap();
-            assert!(terminal.needs_fresh_positions(0));
+            assert!(terminal.needs_fresh_positions(0, true));
             verify(1);
             ctx.apply_twap_snapshot(terminal);
             verify(0);

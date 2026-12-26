@@ -3372,11 +3372,26 @@ impl ExecutionClient for HyperliquidExecutionClient {
                 .http_client
                 .current_execution_snapshot(&account_address, &self.ws_client, self.core.client_id)
                 .await?;
+            let openings = if snapshot.mass.position_reports().is_empty() {
+                Vec::new()
+            } else {
+                Box::pin(self.http_client.startup_twap_openings(&account_address, &snapshot))
+                    .await
+                    .unwrap_or_else(|error| {
+                        log::warn!("Cannot establish native TWAP opening history: {error:#}");
+                        Vec::new()
+                    })
+            };
             let current = self.velo_gates.connection.state();
             anyhow::ensure!(
                 current.ready && current.generation == connection.generation,
                 "Connection changed during startup reconciliation"
             );
+            if !openings.is_empty() {
+                anyhow::ensure!(self.velo_gates.private_revision() == revision,
+                    "Execution changed during startup TWAP history");
+                self.http_client.deliver_twap_openings(openings)?;
+            }
             let mass = snapshot.mass.clone();
             self.velo_gates
                 .record_startup_snapshot(connection.generation, revision, snapshot);

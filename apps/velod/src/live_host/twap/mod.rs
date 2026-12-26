@@ -79,6 +79,8 @@ pub(super) struct TwapBook {
     pending_sweeps: HashSet<(ClientOrderId, u64)>,
     // A terminal observation alone cannot retire a reservation.
     terminal: HashSet<u64>,
+    // A cancel ACK can beat the private terminal event and its REST image.
+    awaiting_terminal: HashSet<u64>,
     // Keep provenance after a hold is retired. Later local submissions
     // can encounter new external parents alongside old local ones.
     local_ids: HashSet<u64>,
@@ -102,6 +104,9 @@ pub(super) struct TwapBook {
     pub(super) completed_target: u64,
     pub(super) completed_start_observation: u64,
     pub(super) completed_generation: crate::nuke_manager::AccountGeneration,
+    // A failed attempt can finish before the reconnect stream is ready.
+    // Only publication advances the native opening recovery boundary.
+    pub(super) published_generation: crate::nuke_manager::AccountGeneration,
     pub(super) readers: usize,
     pub(super) query_readers: usize,
     pub(super) non_query_readers_idle: Rc<tokio::sync::Notify>,
@@ -848,6 +853,7 @@ pub(super) struct TwapSnapshot {
     cold_fills: HashMap<String, Rc<ColdWindow>>,
     raced: bool,
     unsafe_to_reuse: bool,
+    needs_flat_start: bool,
     last_terminal_ms: Option<u64>,
     history: Vec<VenueTwap>,
     restored: HashMap<u64, ProposedRiskOrder>,
@@ -866,9 +872,10 @@ impl TwapSnapshot {
         self.verified_revision == Some(ctx.execution.execution_revision.get())
     }
 
-    pub(super) fn needs_fresh_positions(&self, clearinghouse_ns: u64) -> bool {
+    pub(super) fn needs_fresh_positions(&self, clearinghouse_ns: u64, flat: bool) -> bool {
         self.raced
             || self.unsafe_to_reuse
+            || (self.needs_flat_start && !flat)
             || self
                 .last_terminal_ms
                 .is_some_and(|last| last >= clearinghouse_ns / 1_000_000)

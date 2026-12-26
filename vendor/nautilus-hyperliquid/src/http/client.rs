@@ -128,6 +128,7 @@ use crate::{
 };
 
 mod snapshots;
+mod twap_opening;
 
 /// Validates, filters, deduplicates, and limits a Hyperliquid REST candle snapshot.
 ///

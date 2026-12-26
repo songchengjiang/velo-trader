@@ -79,7 +79,7 @@ use crate::{
 
 // Only the outer private TWAP channel certifies the source. An embedded
 // twapId on an ordinary user fill is insufficient to permit opening.
-fn is_verified_opening_twap_slice(fill: &super::messages::WsFillData) -> bool {
+pub(crate) fn is_verified_opening_twap_slice(fill: &super::messages::WsFillData) -> bool {
     use crate::common::enums::{HyperliquidFillDirection as Dir, HyperliquidSide as Side};
     if fill.liquidation.is_some() || fill.cloid.is_some() || fill.sz <= Decimal::ZERO {
         return false;

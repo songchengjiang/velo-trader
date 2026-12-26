@@ -443,6 +443,123 @@ impl LiveNodeContext {
         before
     }
 
+    // A missing first slice across a disconnect can be delivered before
+    // NETTING projects the venue position. Require the same post-snapshot
+    // two-source proof as a repair, with the stricter flat-to-open shape.
+    pub(in crate::live_host) async fn restore_twap_openings(
+        &self,
+        snapshot: &TwapSnapshot,
+        before: &mut BeforeRepairs,
+        mass: &ExecutionMassStatus,
+        current: impl Fn() -> bool,
+    ) -> Result<(), String> {
+        let mut markets = HashMap::new();
+        let mut candidates = HashMap::new();
+        {
+            let book = self.execution.twaps.borrow();
+            if snapshot.raced
+                || !book.conflicts.is_empty()
+                || book.invalid_window.is_some()
+                || book.published_generation
+                    == crate::nuke_manager::AccountGeneration::capture(self)
+            {
+                return Ok(());
+            }
+            let cache = self.node.cache.borrow();
+            for (id, positions) in mass.position_reports() {
+                let [position] = positions.as_slice() else {
+                    continue;
+                };
+                let Some(start) = before.positions.get(&id) else {
+                    continue;
+                };
+                let Some(inst) = cache.instrument(&id) else {
+                    continue;
+                };
+                let coin = inst.raw_symbol();
+                let Some(prior) = book.position_basis.get(coin.as_str()) else {
+                    continue;
+                };
+                if !start.net.is_zero()
+                    || !prior.net.is_zero()
+                    || prior.local.is_none()
+                    || !cache
+                        .positions_open_refs(None, Some(&id), None, Some(&self.account_id), None)
+                        .is_empty()
+                    || !cache
+                        .orders_refs(None, Some(&id), None, Some(&self.account_id), None)
+                        .is_empty()
+                    || book.pending_repairs.contains_key(&id)
+                {
+                    continue;
+                }
+                let mut fresh = book
+                    .progress
+                    .values()
+                    .filter(|p| p.highest.coin == coin.as_str() && p.needs_verification());
+                let Some(plan) = fresh.next() else { continue };
+                let row = &plan.highest;
+                if fresh.next().is_some()
+                    || !book.local_ids.contains(&row.twap_id)
+                    || !plan.complete_children()
+                    || plan.verified_children != 0
+                    || row.reduce_only
+                    || plan.delta() != position.signed_decimal_qty
+                    || plan.delta().is_zero()
+                {
+                    continue;
+                }
+                let mut evidence = RepairEvidence::default();
+                evidence.actual = position.signed_decimal_qty;
+                evidence.entry = position
+                    .avg_px_open
+                    .map(|p| (p, inst.price_increment().as_decimal()));
+                let mut earliest = row.started_at_ms;
+                let unique = child_claims(row).enumerate().all(|(i, (key, start))| {
+                    earliest = earliest.min(key.time);
+                    evidence
+                        .child(key, start, row.slices[i].price, row.twap_id, true)
+                        .is_some()
+                });
+                if unique && let Some(from) = start.repair_start(prior.net, earliest) {
+                    markets.insert(coin.to_string(), (inst.clone(), from));
+                    candidates.insert(coin.to_string(), (id, evidence, row.slices.len()));
+                }
+            }
+        }
+        if markets.is_empty() {
+            return Ok(());
+        }
+        let windows = Box::pin(self.post_snapshot_windows(markets)).await;
+        if !current() || !self.twap_snapshot_current(snapshot) {
+            return Err("Execution changed during TWAP opening verification".into());
+        }
+        let handle = self
+            .venue
+            .adapter
+            .as_ref()
+            .and_then(|a| a.execution_handle())
+            .ok_or("Missing execution client")?;
+        for (coin, (id, evidence, count)) in candidates {
+            // A second read must never overwrite a disputed first window.
+            before.positions.remove(&id);
+            if let Some(window) = windows.as_ref().ok().and_then(|w| w.get(&coin))
+                && window.native.len() == count
+                && evidence.matches(window, evidence.actual)
+            {
+                let openings = handle
+                    .http_client
+                    .twap_opening_reports(mass, &window.native)
+                    .map_err(|e| e.to_string())?;
+                handle
+                    .http_client
+                    .deliver_twap_openings(openings)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
     // Called synchronously around apply_current_snapshot, before any
     // fallible verification or await. An anchor only allows replay of the
     // original candidate. All ownership evidence must be rebuilt each time.
@@ -1228,7 +1345,8 @@ impl LiveNodeContext {
                                 self.twap_history(false).await
                             } else {
                                 let _reading = self.history_reader(true);
-                                self.twap_progress().await.map(|(history,_)| history)
+                                let history = self.read_history(false).await?;
+                                self.twap_progress(history).await.map(|(history,_)| history)
                             }
                         } => Some(result),
                     }
@@ -1248,8 +1366,10 @@ impl LiveNodeContext {
     // The slice endpoint charges by returned row. Refresh at a new
     // boundary, on reconnect/private execution, or periodically for plans
     // which can advance without any change to their history row.
-    async fn twap_progress(&self) -> Result<(Vec<VenueTwap>, Option<SliceWindow>), CommandError> {
-        let mut history = self.read_history(false).await?;
+    async fn twap_progress(
+        &self,
+        mut history: Vec<VenueTwap>,
+    ) -> Result<(Vec<VenueTwap>, Option<SliceWindow>), CommandError> {
         let generation = self
             .venue
             .connection_gate
@@ -1328,7 +1448,36 @@ impl LiveNodeContext {
             // Registering this reader advances the observation itself.
             // Joiners see that advance, before any venue evidence arrives.
             *observation = self.twap_observation();
-            self.twap_progress().await?
+            let mut history = self.read_history(false).await?;
+            // Do not collect 299 DEXes against an activation racing the ACK.
+            // Only an event warrants a new read. Timeout never proves a cancel.
+            if !self.execution.twaps.borrow().awaiting_terminal.is_empty() {
+                let handle = self
+                    .venue
+                    .require_adapter(self.primary_venue)?
+                    .execution_handle()
+                    .ok_or_else(|| invalid("Missing execution client"))?;
+                let deadline = Instant::now() + crate::live_host::VENUE_QUERY_TIMEOUT;
+                let mut nuke = self.execution.nuke_state.subscribe();
+                while self
+                    .execution
+                    .twaps
+                    .borrow()
+                    .awaiting_terminal
+                    .iter()
+                    .any(|id| !history.iter().any(|r| r.twap_id == *id && !r.is_active()))
+                {
+                    tokio::select! {
+                        biased;
+                        _ = nuke.wait_for(|v| *v) => return Err(invalid("Emergency verification in progress")),
+                        result = tokio::time::timeout_at(deadline, handle.gates.twap_cancel_activity.notified()) => {
+                            result.map_err(|_| invalid("TWAP cancellation terminal not confirmed"))?;
+                        }
+                    }
+                    history = self.read_history(false).await?;
+                }
+            }
+            self.twap_progress(history).await?
         };
         // Only account snapshots need cached progress. The monitor must
         // retain raw parent fields when it skips a fresh slice read.
@@ -1405,6 +1554,9 @@ impl LiveNodeContext {
                 .ok_or_else(|| invalid("Missing private history window"))?;
             let mut seen = HashSet::new();
             for row in rows {
+                if let Some(native) = row.native_slice {
+                    window.native.push(native);
+                }
                 let f = row.execution;
                 let key = FillKey {
                     oid: f.oid,
@@ -1543,10 +1695,24 @@ impl LiveNodeContext {
                     || book.unconfirmed_count() != 0
                     || !book.projections.is_empty()
                     || !book.conflicts.is_empty()
-                    || book
-                        .progress
-                        .values()
-                        .any(|p| p.highest.is_active() || !p.delta().is_zero() || p.contradictory)
+                    || book.invalid_window.is_some()
+                    || book.progress.values().any(|p| {
+                        let row = &p.highest;
+                        row.is_active()
+                            || row.started_at_ms == 0
+                            // History may label terminal events in whole seconds
+                            // while the parent start has millisecond precision.
+                            || row.updated_at_ms / 1000 < row.started_at_ms / 1000
+                            || !p.complete_children()
+                            || row.slices.iter().any(|s| s.time == 0)
+                    })
+            },
+            // A new process has no covered quantity. Replaying a historical
+            // delta against a flat image is safe only with complete children,
+            // a strictly older terminal and the normal cold ledger checks.
+            needs_flat_start: {
+                let book = self.execution.twaps.borrow();
+                book.progress.values().any(PlanProgress::needs_verification)
             },
             last_terminal_ms: self
                 .execution
@@ -1554,7 +1720,15 @@ impl LiveNodeContext {
                 .borrow()
                 .progress
                 .values()
-                .map(PlanProgress::last_evidence_ms)
+                .map(|p| {
+                    let updated = p.highest.updated_at_ms;
+                    let upper = if updated.is_multiple_of(1000) {
+                        updated.saturating_add(999)
+                    } else {
+                        updated
+                    };
+                    p.last_evidence_ms().max(upper).max(p.highest.started_at_ms)
+                })
                 .max(),
             history,
             restored,
@@ -1867,6 +2041,23 @@ impl LiveNodeContext {
             book.observation += 1;
             book.state_changed.notify_one();
         }
+    }
+
+    pub(crate) fn local_nuke_terminal(&self, scope: Option<InstrumentId>) -> bool {
+        let book = self.execution.twaps.borrow();
+        book.unconfirmed_count() == 0
+            && !book.has_unclaimed_active()
+            && book.invalid_window.is_none()
+            && book.conflicts.is_empty()
+            && book.live.iter().any(|(id, hold)| {
+                hold.source == HoldSource::Local
+                    && scope.is_none_or(|s| s == hold.order.instrument_id)
+                    && book.progress.get(id).is_some_and(|p| {
+                        !p.highest.is_active()
+                            && hold.matches_snapshot(&p.highest)
+                            && p.complete_children()
+                    })
+            })
     }
 
     pub(crate) fn finish_nuke_twaps(&self) {
@@ -2437,9 +2628,13 @@ impl LiveNodeContext {
             }
         }
         book.state_changed.notify_one();
+        book.published_generation = crate::nuke_manager::AccountGeneration::capture(self);
         book.position_basis.extend(snapshot.settled);
         for row in snapshot.history {
             let id = row.twap_id;
+            if !row.is_active() {
+                book.awaiting_terminal.remove(&id);
+            }
             if book.terminal.contains(&id) {
                 continue;
             }

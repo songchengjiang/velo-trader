@@ -230,6 +230,7 @@ impl NukeManagerState {
     }
     pub(crate) fn blocks_opening(&self) -> bool {
         self.is_in_progress()
+            || self.run_lock.try_lock().is_err()
             || self
                 .latest_report
                 .borrow()
@@ -239,6 +240,7 @@ impl NukeManagerState {
     pub(crate) fn blocks_resume(&self) -> bool {
         // The sweep may return before a late ACK. Keep its cancellation handler latched.
         self.is_in_progress()
+            || self.run_lock.try_lock().is_err()
             || self
                 .latest_report
                 .borrow()
@@ -415,21 +417,23 @@ impl<'a> NukeManager<'a> {
     }
 }
 
+struct EmergencyReadGuard<'a>(&'a LiveNodeContext);
+
+impl Drop for EmergencyReadGuard<'_> {
+    fn drop(&mut self) {
+        let state = &self.0.execution.nuke_state;
+        state.finish_removals(self.0, &mut Vec::new());
+        self.0.finish_nuke_twaps();
+        state.transition(false);
+    }
+}
+
 pub async fn execute_kill_switch(
     ctx: &LiveNodeContext,
     scope: Option<InstrumentId>,
     force_close: bool,
 ) -> Result<NukeReport, CommandError> {
     let _guard = ctx.execution.nuke_state.run_lock.lock().await;
-    struct Reset<'a>(&'a LiveNodeContext);
-    impl Drop for Reset<'_> {
-        fn drop(&mut self) {
-            let state = &self.0.execution.nuke_state;
-            state.finish_removals(self.0, &mut Vec::new());
-            self.0.finish_nuke_twaps();
-            state.transition(false);
-        }
-    }
     // Invalidate queued resumes under the gate lock before publishing the
     // LocalSet flag. Reset never releases this session latch.
     ctx.execution
@@ -442,9 +446,9 @@ pub async fn execute_kill_switch(
             .deferred_removals
             .replace(Some(HashSet::new()));
     }
-    let _reset = Reset(ctx);
+    let reset = EmergencyReadGuard(ctx);
     // Keep the joined venue and TWAP futures off the daemon command stack.
-    velo_venues::hyperliquid::critical(run_kill_switch_inner(ctx, scope, force_close)).await
+    velo_venues::hyperliquid::critical(run_kill_switch_inner(ctx, scope, force_close, reset)).await
 }
 
 // An image belongs to exactly one global sweep. Capture before any await,
@@ -903,13 +907,24 @@ async fn run_kill_switch_inner(
     ctx: &LiveNodeContext,
     scope: Option<InstrumentId>,
     force_close: bool,
+    reset: EmergencyReadGuard<'_>,
 ) -> Result<NukeReport, CommandError> {
     let started_ms = now_ms();
     let mut failure_reasons = Vec::new();
     let generation = AccountGeneration::capture(ctx);
-    if let Err(reason) = generation.current(ctx) {
-        failure_reasons.push(reason.to_string());
-    }
+    let pending_recovery = match generation.current(ctx) {
+        Err(
+            reason @ StaleAccountReason::ReconciliationPending {
+                snapshot_current: true,
+                ..
+            },
+        ) if !force_close && ctx.execution.risk_gate.reconcile_pending() => Some(reason),
+        Err(reason) => {
+            failure_reasons.push(reason.to_string());
+            None
+        }
+        Ok(()) => None,
+    };
 
     let mut sweep = CancelSweep::default();
     if force_close && scope.is_none() && ctx.venue.live_execution_enabled {
@@ -1016,6 +1031,26 @@ async fn run_kill_switch_inner(
             .any(|r| r == "cancel confirmation timed out")
     {
         failure_reasons.push("cancel confirmation timed out".into());
+    }
+    // Cancel first. An older in-flight image cannot cover this terminal.
+    // Keep the latch and run_lock, but release the emergency reader fence
+    // before joining the new account image. This branch never sends a close.
+    if let Some(reason) = pending_recovery {
+        if failure_reasons.is_empty()
+            && !unresolved
+            && ctx.local_nuke_terminal(scope)
+            && AccountGeneration::capture(ctx) == generation
+        {
+            drop(reset);
+            if let Err(error) = Box::pin(ctx.reconcile_account_recovery_if_needed()).await {
+                failure_reasons.push(error);
+            }
+            if ctx.local_nuke_terminal(scope) {
+                failure_reasons.push("TWAP terminal not committed after cancellation".into());
+            }
+        } else {
+            failure_reasons.push(reason.to_string());
+        }
     }
     // A confirmed cancel can overtake the account sync of a direct WS
     // opening. Verify after the cancel, without ever sending a close here.

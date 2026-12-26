@@ -130,7 +130,7 @@ impl LiveNodeContext {
         self.run_account_recovery_locked().await
     }
 
-    pub(super) async fn reconcile_account_recovery_if_needed(&self) -> Result<(), String> {
+    pub(crate) async fn reconcile_account_recovery_if_needed(&self) -> Result<(), String> {
         let _guard = self.execution.reconcile_lock.lock().await;
         if self.is_nuke_in_progress() {
             return Err("Emergency verification in progress".into());
@@ -348,8 +348,17 @@ impl LiveNodeContext {
         let mut twaps = Box::pin(self.twap_snapshot(observation))
             .await
             .map_err(|e| e.message)?;
-        let initial =
-            initial.filter(|(_, image)| !twaps.needs_fresh_positions(image.clearinghouse_ns));
+        let initial = initial.filter(|(_, image)| {
+            !twaps.needs_fresh_positions(
+                image.clearinghouse_ns,
+                image
+                    .mass
+                    .position_reports()
+                    .values()
+                    .flatten()
+                    .all(|p| p.quantity.is_zero()),
+            )
+        });
         let current = || {
             let state = gates.connection.state();
             let recovered = gates.recovery.state();
@@ -442,7 +451,13 @@ impl LiveNodeContext {
             .map_err(|e| e.to_string())?;
         // A fresh REST image may also replace the initial startup image.
         // Neither cold-start path can grant this session closing authority.
-        let before = (!startup && !starting).then(|| self.before_twap_repairs(&twaps));
+        let mut before = (!startup && !starting).then(|| self.before_twap_repairs(&twaps));
+        if let Some(before) = before.as_mut() {
+            Box::pin(self.restore_twap_openings(&twaps, before, mass, || {
+                current() && self.execution.execution_revision.get() == revision
+            }))
+            .await?;
+        }
         if !startup {
             let applied = self.apply_current_snapshot(mass);
             if let Some(before) = &before

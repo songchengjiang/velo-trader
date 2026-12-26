@@ -974,6 +974,21 @@ impl LiveNodeContext {
             .await;
         // An ACK or a missing receipt leaves racing fills unverified.
         if matches!(outcome, Ok(()) | Err(VenueError::OutcomeUnknown { .. })) {
+            let filled = {
+                let book = self.execution.twaps.borrow();
+                book.live.contains_key(&id)
+                    && book
+                        .progress
+                        .get(&id)
+                        .is_some_and(|p| !p.highest.executed_quantity.is_zero())
+            };
+            if outcome.is_ok() && filled {
+                self.execution
+                    .twaps
+                    .borrow_mut()
+                    .awaiting_terminal
+                    .insert(id);
+            }
             self.request_twap_sync();
         }
         outcome.map_err(venue_err_to_cmd)?;

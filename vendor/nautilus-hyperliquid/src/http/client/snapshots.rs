@@ -98,46 +98,58 @@ impl HyperliquidHttpClient {
         let ts = sweep
             .as_ref()
             .map_or_else(|| self.clock.get_time_ns(), |s| s.0);
-        let (directory, default_orders, spot) = tokio::try_join!(
-            self.inner.load_perp_dexs(),
-            async {
-                if sweep.is_some() {
-                    Ok(None)
-                } else {
-                    self.info_frontend_open_orders(user).await.map(Some)
-                }
-            },
-            self.info_spot_clearinghouse_state(user),
-        )?;
-        ensure!(
-            matches!(directory.first(), Some(None)),
-            "Missing default DEX in perpDexs"
-        );
-        let mut dexes = BTreeSet::from([None]);
-        for entry in directory.into_iter().flatten() {
-            ensure!(
-                !entry.name.trim().is_empty() && dexes.insert(Some(entry.name)),
-                "Empty or duplicate perpDexs name"
-            );
-        }
-
-        dexes.extend(required.iter().cloned().map(Some));
+        // The WS subscription depends only on the validated DEX directory.
+        // Default orders and spot must both succeed but do not
+        // need to delay its start. The funded-account bracket stays below.
         let fresh_read = sweep.is_none();
-        let (mut orders, mut states) = if let Some((_, orders, states)) = sweep {
-            dexes.extend(orders.keys().cloned());
+        let collect = async {
+            let directory = self.inner.load_perp_dexs().await?;
             ensure!(
-                dexes
-                    .iter()
-                    .all(|dex| orders.contains_key(dex) && states.contains_key(dex)),
-                "DEX directory changed or incomplete sweep"
+                matches!(directory.first(), Some(None)),
+                "Missing default DEX in perpDexs"
             );
-            (orders, states)
-        } else {
-            let names: Vec<_> = dexes.iter().filter_map(Option::as_deref).collect();
-            let (mut orders, states) = ws.account_snapshots(user, &names).await;
-            orders.insert(None, default_orders.context("Missing default open orders")?);
-            (orders, states)
+            let mut dexes = BTreeSet::from([None]);
+            for entry in directory.into_iter().flatten() {
+                ensure!(
+                    !entry.name.trim().is_empty() && dexes.insert(Some(entry.name)),
+                    "Empty or duplicate perpDexs name"
+                );
+            }
+
+            dexes.extend(required.iter().cloned().map(Some));
+
+            let (orders, states) = if let Some((_, orders, states)) = sweep {
+                dexes.extend(orders.keys().cloned());
+                ensure!(
+                    dexes
+                        .iter()
+                        .all(|dex| orders.contains_key(dex) && states.contains_key(dex)),
+                    "DEX directory changed or incomplete sweep"
+                );
+                (orders, states)
+            } else {
+                let names: Vec<_> = dexes.iter().filter_map(Option::as_deref).collect();
+                ws.account_snapshots(user, &names).await
+            };
+            Ok::<_, anyhow::Error>((dexes, orders, states))
         };
+        let account_reads = async {
+            Ok::<_, anyhow::Error>(tokio::try_join!(
+                async {
+                    if fresh_read {
+                        self.info_frontend_open_orders(user).await.map(Some)
+                    } else {
+                        Ok(None)
+                    }
+                },
+                self.info_spot_clearinghouse_state(user),
+            )?)
+        };
+        let ((mut dexes, mut orders, mut states), (default_orders, spot)) =
+            tokio::try_join!(collect, account_reads)?;
+        if let Some(rows) = default_orders {
+            orders.insert(None, rows);
+        }
         dexes.extend(states.keys().cloned());
         // A subscription ACK is not an empty account. Backfill only missing responses.
         let dex_count = dexes.len();
@@ -287,14 +299,32 @@ impl HyperliquidHttpClient {
                 default_state = Some(state);
             }
         }
-        let mode = self.info_user_abstraction(user).await?;
         let mut default_state = default_state.context("Missing default clearinghouse")?;
+        // Account mode is sampled after orders and positions. A funded
+        // spot account can start its bracket read alongside that request:
+        // both follow the first perp image and precede the confirming one.
+        let (mode, mut first_spot) = if has_positions
+            && spot["balances"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty())
+        {
+            let (mode, fresh) = tokio::try_join!(
+                self.info_user_abstraction(user),
+                self.info_spot_clearinghouse_state(user),
+            )?;
+            (mode, Some(fresh))
+        } else {
+            (self.info_user_abstraction(user).await?, None)
+        };
         // The sweep may span several mark ticks. Never combine its initial
         // spot balance with a later perp valuation on a funded account.
         let spot = if mode.uses_spot_collateral() && has_positions {
             let mut retries = 0;
             loop {
-                let fresh_spot = self.info_spot_clearinghouse_state(user).await?;
+                let fresh_spot = match first_spot.take() {
+                    Some(image) => image,
+                    None => self.info_spot_clearinghouse_state(user).await?,
+                };
                 let perp = self.info_clearinghouse_state(user).await?;
                 ensure!(
                     perp.get("error").is_none() && perp["assetPositions"].is_array(),

@@ -1068,7 +1068,8 @@ impl LiveNodeHost {
                 Some(Err(err)) => Err(err),
                 _ => Err(anyhow::anyhow!("LiveNode supervisor exited unexpectedly")),
             },
-            result = host_task(ctx) => result,
+            // Keep the caller's command tree out of the supervisor's select state.
+            result = Box::pin(host_task(ctx)) => result,
         };
         if result.is_err() {
             gate.fail_live_session();

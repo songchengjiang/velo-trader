@@ -141,6 +141,8 @@ impl VenueTwap {
 pub struct ColdFill {
     pub execution: VenueTwapSlice,
     pub parent: Option<u64>,
+    /// Preserve fees and exchange identity only on the private slice response.
+    pub native_slice: Option<WsTwapSliceFillData>,
 }
 
 const FILL_PAGE_SIZE: usize = 2_000;
@@ -181,6 +183,7 @@ fn checked_cold_fill(row: Value, inst: &InstrumentAny) -> Result<ColdFill, Strin
     }
     Ok(ColdFill {
         parent,
+        native_slice: None,
         execution: VenueTwapSlice {
             oid: fill.oid,
             time: fill.time,
@@ -241,8 +244,13 @@ impl HyperliquidAdapter {
                 && time >= *start
             {
                 let rows = fills.entry(coin.to_owned()).or_default();
+                let native = serde_json::from_value(fill.clone()).ok();
                 let mut checked = checked_cold_fill(fill, inst).map_err(|_| bad())?;
                 checked.parent = Some(parent);
+                checked.native_slice = native.map(|fill| WsTwapSliceFillData {
+                    fill,
+                    twap_id: parent,
+                });
                 rows.push(checked);
             }
         }

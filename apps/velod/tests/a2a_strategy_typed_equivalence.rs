@@ -112,7 +112,8 @@ where
             .build()
             .unwrap();
         let local = tokio::task::LocalSet::new();
-        local.block_on(&rt, f());
+        // LocalSet and Runtime both move their input before the first poll.
+        local.block_on(&rt, Box::pin(f()));
     })
     .join()
     .expect("isolated local test thread panicked");
