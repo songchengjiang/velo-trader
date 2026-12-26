@@ -34,6 +34,7 @@ fn paper_info() -> DaemonInfo {
         max_spread_bps: None,
         max_order_submit_rate: Some("100/00:00:01".into()),
         max_order_modify_rate: Some("100/00:00:01".into()),
+        perp_dexes: None,
         ws_action_inflight: None,
         dms_timeout_secs: None,
     }
@@ -301,6 +302,7 @@ fn effective_daemon_info_reads_live_risk_gate_settings() {
         max_spread_bps: None,
         max_order_submit_rate: Some("100/00:00:01".into()),
         max_order_modify_rate: Some("100/00:00:01".into()),
+        perp_dexes: None,
         ws_action_inflight: None,
         dms_timeout_secs: None,
     });

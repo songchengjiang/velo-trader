@@ -292,6 +292,7 @@ fn mock_daemon(
             max_spread_bps: Some(200),
             max_order_submit_rate: Some("100/00:00:01".into()),
             max_order_modify_rate: Some("100/00:00:01".into()),
+            perp_dexes: None,
             ws_action_inflight: Some(24),
             dms_timeout_secs: execute_enabled.then_some(0),
         };

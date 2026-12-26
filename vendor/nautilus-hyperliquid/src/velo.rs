@@ -1061,6 +1061,7 @@ impl Drop for TwapCancelWatch {
 /// Shared safety gates governing order submission and cancellations on one execution client.
 #[derive(Clone, Debug)]
 pub struct HyperliquidExecutionGates {
+    pub(crate) mirror: Arc<parking_lot::RwLock<crate::websocket::client::MirrorHealth>>,
     pub startup_progress: StartupProgress,
     /// Open only while the execution WebSocket transport is active.
     pub connection: OrderGate,
@@ -1226,6 +1227,7 @@ impl HyperliquidExecutionGates {
             startup: Arc::default(),
             private_revision: Arc::default(),
             position_check: Arc::default(),
+            mirror: Arc::default(),
         }
     }
 
@@ -1714,6 +1716,7 @@ impl HyperliquidExecutionGates {
         if !connection.ready
             || connection.generation != generation
             || revision == u64::MAX
+            || self.mirror_error().is_some()
             || (!state.overfills.is_empty() && state.overfills_checked != Some(revision))
         {
             return false;
@@ -1806,6 +1809,22 @@ impl HyperliquidExecutionGates {
         }
     }
 
+    pub fn out_of_scope_position(&self) -> Option<crate::websocket::client::OutOfScopeDexPosition> {
+        self.mirror.read().outside.first().cloned()
+    }
+
+    pub fn mirror_error(&self) -> Option<String> {
+        let health = self.mirror.read();
+        health
+            .scope_error
+            .clone()
+            .or_else(|| health.outside.first().map(ToString::to_string))
+    }
+
+    pub fn revoke_account_snapshot(&self) {
+        self.request_order_verification();
+    }
+
     fn request_order_verification(&self) {
         // Advance before revoking so a stale publication fails its private
         // revision check or its CAS. Never wait for position_check here:
@@ -1833,7 +1852,12 @@ impl HyperliquidExecutionGates {
             self.recovering_since_ms.load(Ordering::Acquire)
         };
         let dms = self.opening.dms_deadline();
+        let mirror = self.mirror.read();
         serde_json::json!({
+            "perp_dex_scope": mirror.scope,
+            "mirror_status": mirror.status,
+            "out_of_scope_position": mirror.outside.first(),
+            "scope_error": mirror.scope_error,
             "connected": connection.ready,
             "connection_generation": connection.generation,
             "opening_ready": connection.ready && recovery.ready && self.opening.state().ready
@@ -1986,6 +2010,7 @@ impl HyperliquidExecutionGates {
 /// HTTP signer, and `OrderGate`s as standard Nautilus `TradingCommand`s.
 #[derive(Clone, Debug)]
 pub struct HyperliquidExecutionHandle {
+    pub perp_dex_scope: PerpDexScope,
     pub ws_client: HyperliquidWebSocketClient,
     pub http_client: HyperliquidHttpClient,
     pub gates: HyperliquidExecutionGates,
@@ -2152,6 +2177,8 @@ impl HyperliquidExecutionHandle {
         action: &HyperliquidExchangeAction,
         pre_send_guard: Option<OrderGuard>,
     ) -> HyperliquidResult<HyperliquidExchangeResponse> {
+        self.ws_client
+            .check_action_scope(&self.http_client, action)?;
         let ws = match action {
             HyperliquidExchangeAction::Order { .. }
             | HyperliquidExchangeAction::Modify { .. }
@@ -2260,6 +2287,7 @@ impl HyperliquidExecutionHandleSlot {
 /// and [`crate::factories::HyperliquidExecutionClientFactory::with_velo_config`].
 #[derive(Clone, Debug)]
 pub struct HyperliquidExecutionVeloConfig {
+    pub perp_dex_scope: PerpDexScope,
     /// Shared WebSocket in-flight action concurrency limit (default: 24).
     pub action_limit: usize,
     /// Shared `connection` / `recovery` / `opening` gates.
@@ -2277,6 +2305,7 @@ pub struct HyperliquidExecutionVeloConfig {
 impl Default for HyperliquidExecutionVeloConfig {
     fn default() -> Self {
         Self {
+            perp_dex_scope: PerpDexScope::AutoAll,
             action_limit: DEFAULT_WS_ACTION_LIMIT,
             gates: HyperliquidExecutionGates::new(),
             handle_slot: HyperliquidExecutionHandleSlot::new(),
@@ -2777,3 +2806,7 @@ pub fn parse_trailing_stop_response(
         )),
     }
 }
+
+#[path = "dex_scope.rs"]
+mod dex_scope;
+pub use dex_scope::*;

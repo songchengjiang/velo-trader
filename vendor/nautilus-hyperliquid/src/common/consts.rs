@@ -196,3 +196,10 @@ mod tests {
         assert_eq!(QUEUE_MAX, 1000);
     }
 }
+
+/// Keep subscription headroom for private streams and market data.
+pub use crate::velo::MIRROR_MAX_OPEN_ORDER_SUBSCRIPTIONS;
+/// Never fan a broken socket out to hundreds of REST requests.
+pub const MIRROR_MAX_REST_BACKFILL_DEXES: usize = 16;
+/// Reserved for execution, barriers and primary subscriptions.
+pub const WS_CRITICAL_MESSAGE_RESERVE: u32 = 200;

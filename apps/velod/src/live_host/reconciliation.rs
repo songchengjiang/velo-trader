@@ -66,6 +66,31 @@ impl LiveNodeContext {
         Ok(())
     }
 
+    pub(super) fn check_dex_scope(
+        &self,
+        inst: &InstrumentAny,
+        opens: bool,
+    ) -> Result<(), CommandError> {
+        if let InstrumentAny::CryptoPerpetual(_) = inst
+            && let Some(handle) = self
+                .venue
+                .adapter
+                .as_ref()
+                .and_then(|a| a.execution_handle())
+            && let Some(dex) =
+                velo_venues::hyperliquid::perp_dex_from_coin(inst.raw_symbol().as_str())
+        {
+            if opens && !handle.perp_dex_scope.allows_dex(Some(&dex)) {
+                return Err(CommandError::new(
+                    "dex_out_of_scope",
+                    format!("Perp DEX '{dex}' is outside configured --perp-dexes scope"),
+                ));
+            }
+            handle.ws_client.record_touched_dex(Some(&dex));
+        }
+        Ok(())
+    }
+
     pub(super) fn admit_with_price_guard(
         &self,
         inst: &InstrumentAny,
@@ -75,6 +100,7 @@ impl LiveNodeContext {
         risk: &[ProposedRiskOrder],
         leg_count: usize,
     ) -> Result<(), CommandError> {
+        self.check_dex_scope(inst, orders.iter().any(|o| !o.is_reduce_only()))?;
         let price_checks = extract_opening_price_checks(orders, params.as_ref(), inst, quote);
         if self.venue.disconnected() {
             return Err(CommandError::new(
@@ -334,6 +360,16 @@ impl LiveNodeContext {
         }
         let generation = connection.generation;
         let recovery = gates.recovery.state();
+        // A healthy stream signals when the exposure disappears. If the
+        // stream failed, let this recovery rebuild it before checking again.
+        if let Some(position) = gates.out_of_scope_position()
+            && matches!(
+                handle.ws_client.mirror_status(),
+                velo_venues::hyperliquid::MirrorStatus::Ready { .. }
+            )
+        {
+            return Err(position.to_string());
+        }
         let (starting, initial) = gates.take_startup_snapshot(generation);
         // The first private stream is opened by the host after this function.
         if !starting && !recovery.ready {

@@ -49,6 +49,10 @@ pub enum Priority {
 }
 tokio::task_local! { static PRIORITY: Priority; }
 
+pub async fn normal<T>(read: impl Future<Output = T>) -> T {
+    PRIORITY.scope(Priority::Normal, Box::pin(read)).await
+}
+
 pub async fn critical<T>(read: impl Future<Output = T>) -> T {
     PRIORITY.scope(Priority::Critical, Box::pin(read)).await
 }

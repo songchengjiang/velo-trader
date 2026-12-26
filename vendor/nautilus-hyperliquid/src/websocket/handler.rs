@@ -442,19 +442,17 @@ impl FeedHandler {
 
     async fn send_with_retry(&self, payload: String) -> anyhow::Result<()> {
         if let Some(client) = &self.client {
-            let rate_key = self.rate_limits.message_key();
+            let limits = &self.rate_limits;
             self.retry_manager
                 .invocation(
                     "websocket_send",
                     || {
                         let payload = payload.clone();
                         async move {
-                            client
-                                .send_text(payload, Some(std::slice::from_ref(&rate_key)))
-                                .await
-                                .map_err(|e| {
-                                    HyperliquidWsError::ClientError(format!("Send failed: {e}"))
-                                })
+                            limits.acquire_message().await;
+                            client.send_text(payload, None).await.map_err(|e| {
+                                HyperliquidWsError::ClientError(format!("Send failed: {e}"))
+                            })
                         }
                     },
                     should_retry_hyperliquid_error,
@@ -569,7 +567,8 @@ impl FeedHandler {
                                         continue;
                                     }
                                     let result = if let Some(client) = &self.client {
-                                        let rate_key = self.rate_limits.message_key();
+
+                                        let limits = &self.rate_limits;
                                         send_post_with_retry(
                                             &self.retry_manager_post,
                                             deadline,
@@ -577,12 +576,13 @@ impl FeedHandler {
                                             || {
                                                 let payload = payload.clone();
                                                 async move {
+                                                    limits.acquire_message().await;
                                                     let connection_epoch =
                                                         client.connection_epoch();
                                                     client
                                                         .send_text_on_connection(
                                                             payload,
-                                                            Some(std::slice::from_ref(&rate_key)),
+                                                            None,
                                                             connection_epoch,
                                                         )
                                                         .await
@@ -1049,14 +1049,15 @@ impl FeedHandler {
     async fn send_book_request(
         &mut self,
         request: &HyperliquidWsRequest,
-        rate_keys: Option<&[Ustr]>,
+
         epoch: u64,
     ) -> Result<(), HyperliquidWsError> {
         let payload = serialize_request(request)?;
+        self.rate_limits.acquire_message().await;
         let compact = self.prepare_compact_request(request);
         let result = match &self.client {
             Some(client) => client
-                .send_text_on_connection(payload, rate_keys, epoch)
+                .send_text_on_connection(payload, None, epoch)
                 .await
                 .map_err(HyperliquidWsError::from),
             None => Err(HyperliquidWsError::ClientError(
@@ -1084,8 +1085,6 @@ impl FeedHandler {
             .connection_epoch();
 
         let key = subscription_to_key(&subscription);
-        let rate_key = self.rate_limits.message_key();
-        let rate_keys = Some(std::slice::from_ref(&rate_key));
 
         if replace {
             // Keeps the stream desired for reconnect replay; its unsubscribe ack is then stale
@@ -1094,7 +1093,7 @@ impl FeedHandler {
             let request = HyperliquidWsRequest::Unsubscribe {
                 subscription: subscription.clone(),
             };
-            self.send_book_request(&request, rate_keys, epoch).await?;
+            self.send_book_request(&request, epoch).await?;
         } else {
             self.subscriptions.mark_subscribe(&key);
 
@@ -1110,7 +1109,7 @@ impl FeedHandler {
         }
 
         let request = HyperliquidWsRequest::Subscribe { subscription };
-        if let Err(e) = self.send_book_request(&request, rate_keys, epoch).await {
+        if let Err(e) = self.send_book_request(&request, epoch).await {
             self.subscriptions.mark_failure(&key);
             return Err(e);
         }
@@ -1152,13 +1151,13 @@ impl FeedHandler {
             .client
             .as_ref()
             .ok_or(Some(OrderDenial::Disconnected))?;
-        let rate_key = self.rate_limits.message_key();
+
         tokio::select! {
             biased;
             denial = post.guard.invalidated() => return Err(Some(denial)),
             () = cancellation.cancelled() => return Err(None),
             () = tokio::time::sleep_until(deadline) => return Err(None),
-            () = self.rate_limits.messages.until_key_ready(&rate_key) => {}
+            () = self.rate_limits.acquire_message() => {}
         }
         if !post.claim_write() {
             return Err(None);
@@ -3584,9 +3583,9 @@ pub(super) mod tests {
         let manager = retry_manager_with_backoff();
         let cancellation_token = CancellationToken::new();
         let limits = Arc::new(WebSocketRateLimits::new());
-        let rate_key = limits.message_key();
+
         for _ in 0..HYPERLIQUID_WS_MESSAGES_PER_MINUTE {
-            assert!(limits.messages.check_key(&rate_key).is_ok());
+            limits.acquire_message().await;
         }
         let sends = Arc::new(AtomicUsize::new(0));
         let send_count = Arc::clone(&sends);

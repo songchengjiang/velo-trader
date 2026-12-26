@@ -89,6 +89,7 @@ const VAULT_TOKEN_PREFIX: &str = "vntls:";
 
 #[derive(Clone, Debug)]
 pub struct HyperliquidLiveOptions {
+    pub perp_dex_scope: PerpDexScope,
     pub environment: VenueEnvironment,
     pub account_id: Option<AccountId>,
     pub account_profile: AccountProfile,
@@ -113,6 +114,7 @@ impl Default for HyperliquidLiveOptions {
             account_id: None,
             account_profile: AccountProfile::default(),
             connect_execution: true,
+            perp_dex_scope: PerpDexScope::AutoAll,
             ws_action_limit: DEFAULT_WS_ACTION_LIMIT,
             book_feed: BookFeedMode::default(),
             base_url_http: None,
@@ -259,6 +261,7 @@ impl HyperliquidAdapter {
                 .maybe_base_url_exchange(derived_exchange_url)
                 .build();
             let exec_velo = HyperliquidExecutionVeloConfig {
+                perp_dex_scope: opts.perp_dex_scope.clone(),
                 action_limit: opts.ws_action_limit,
                 gates: exec_gates.clone(),
                 handle_slot: exec_handle_slot.clone(),
@@ -781,55 +784,38 @@ impl HyperliquidAdapter {
         // One REST request per builder DEX exhausts the shared budget before an
         // emergency sweep can finish. Use the same reader as account recovery.
         // Only actual snapshots count. Backfill every missing DEX over REST.
-        let (mut snapshots, states, gaps) = if let Some(id) = scope {
+        let (snapshots, states) = if let Some(id) = scope {
             let inst = instruments
                 .iter()
                 .find(|i| i.id() == id)
                 .ok_or_else(|| invalid_snapshot(format!("Missing instrument {id}")))?;
             let dex = perp_dex_from_coin(inst.raw_symbol().as_str());
-            (BTreeMap::new(), BTreeMap::new(), vec![dex])
+            HyperliquidWebSocketClient::scoped_progress();
+            let payload = timeout(
+                PER_DEX_QUERY_TIMEOUT,
+                handle.frontend_open_orders(dex.as_deref()),
+            )
+            .await
+            .map_err(|_| transport_err("frontendOpenOrders timed out"))?
+            .map_err(map_transport_error)?;
+            (BTreeMap::from([(dex, payload)]), BTreeMap::new())
         } else {
-            let dexes = self.refresh_perp_dexs(instruments).await?;
-            let names: Vec<_> = dexes.iter().filter_map(Option::as_deref).collect();
-            let (rows, states) = handle
-                .ws_client
-                .account_snapshots(&handle.account_address, &names)
-                .await;
-            let missing = missing_order_snapshots(dexes, states.keys().cloned(), &rows);
-            (rows, states, missing)
+            handle
+                .http_client
+                .mirror_rows(&handle.account_address, &handle.ws_client, &[], &[])
+                .await
+                .map_err(|e| invalid_snapshot(format!("venue_positions_incomplete: {e}")))?
         };
-        // Default open orders always come from REST, not a missing WS reply.
-        HyperliquidWebSocketClient::snapshot_backfill(
-            snapshots.len() + gaps.len(),
-            gaps.iter().flatten().count(),
-        );
         let by_coin: HashMap<ustr::Ustr, &InstrumentAny> = instruments
             .iter()
             .map(|i| (i.raw_symbol().inner(), i))
             .collect();
-        let results = run_bounded_concurrent(gaps, MAX_DEX_QUERY_CONCURRENCY, |dex| {
-            let handle = handle.clone();
-            async move {
-                let label = dex.clone().unwrap_or_else(|| "default".to_owned());
-                let payload = timeout(
-                    PER_DEX_QUERY_TIMEOUT,
-                    handle.frontend_open_orders(dex.as_deref()),
-                )
-                .await
-                .map_err(|_| {
-                    transport_err(format!("frontendOpenOrders timed out for dex '{label}'"))
-                })?
-                .map_err(map_transport_error)?;
-                Ok::<_, VenueError>((dex, payload))
-            }
-        })
-        .await;
-        for res in results {
-            let (dex, payload) = res?;
-            snapshots.insert(dex, payload);
-        }
         let builders = snapshots.keys().flatten().cloned().collect();
+        // Preserve the single-DEX proof order. With only REST orders there
+        // is no WS order image to reuse: sample positions after TWAP preflight
+        // and recheck the terminal evidence before certifying a flat account.
         if scope.is_none()
+            && snapshots.keys().any(Option::is_some)
             && let Some(client_id) = close_client
             && snapshots.iter().all(|(dex, rows)| {
                 states.contains_key(dex) && rows.as_array().is_some_and(Vec::is_empty)
@@ -1048,6 +1034,7 @@ fn parse_valid_clearinghouse_state(raw_state: Value) -> Result<ClearinghouseStat
     serde_json::from_value(raw_state).map_err(|e| format!("Malformed clearinghouseState: {e}"))
 }
 
+#[cfg(test)]
 fn missing_order_snapshots(
     directory: Vec<Option<String>>,
     clearinghouses: impl Iterator<Item = Option<String>>,
@@ -1293,7 +1280,7 @@ fn parse_decimal_field(v: &Value, label: &str) -> VenueResult<Decimal> {
     Decimal::from_str_exact(s)
         .map_err(|e| invalid_snapshot(format!("Invalid decimal for {label}: {e}")))
 }
-fn perp_dex_from_coin(coin: &str) -> Option<String> {
+pub fn perp_dex_from_coin(coin: &str) -> Option<String> {
     if coin.starts_with(VAULT_TOKEN_PREFIX) {
         return None;
     }
@@ -1344,6 +1331,14 @@ where
         .map(|slot| slot.expect("bounded-concurrent result"))
         .collect()
 }
+
+pub use nautilus_hyperliquid::velo::{
+    MIRROR_MAX_OPEN_ORDER_SUBSCRIPTIONS, PerpDexScope, parse_perp_dex_scope, resolve_perp_dex_scope,
+};
+
+pub use nautilus_hyperliquid::{
+    http::client::ScopedExecutionSnapshot, websocket::client::MirrorStatus,
+};
 
 #[cfg(test)]
 mod tests {
@@ -1436,6 +1431,7 @@ mod tests {
             None,
         );
         exec_slot.set(HyperliquidExecutionHandle {
+            perp_dex_scope: PerpDexScope::AutoAll,
             ws_client: ws,
             http_client: http.clone(),
             gates: exec_gates.clone(),
@@ -1530,7 +1526,74 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn snapshot_rounds_reuse_one_connection_and_drain_old_data_before_resubscribe() {
+    async fn scoped_builder_dex_nuke_queries_only_target_builder_dex() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let adapter = build_test_adapter(
+            &format!("http://{}/info", listener.local_addr().unwrap()),
+            "ws://127.0.0.1:1/ws",
+        );
+        let handle = adapter.execution_handle().unwrap();
+        let inst = make_perp("d0:ETH");
+        handle.http_client.cache_instrument(&inst);
+        let server = tokio::spawn(async move {
+            let mut calls = Vec::new();
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let request: Value = loop {
+                    let n = stream.read_buf(&mut buf).await.unwrap();
+                    assert_ne!(n, 0);
+                    if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                        && let Ok(req) = serde_json::from_slice(&buf[i + 4..])
+                    {
+                        break req;
+                    }
+                };
+                assert_eq!(request["dex"], "d0");
+                let kind = request["type"].as_str().unwrap();
+                let data=match kind {
+                    "frontendOpenOrders"=>json!([]),
+                    "clearinghouseState"=>json!({"assetPositions":[{"type":"oneWay","position":{
+                        "coin":"d0:ETH","szi":"1","entryPx":"42","positionValue":"42","marginUsed":"1",
+                        "unrealizedPnl":"0","returnOnEquity":"0","leverage":{"type":"cross","value":1},
+                        "cumFunding":{"allTime":"0","sinceOpen":"0","sinceChange":"0"}
+                    }}]}),
+                    _=>panic!("unexpected {request}"),
+                }.to_string();
+                calls.push(kind.to_string());
+                stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",data.len()).as_bytes()).await.unwrap();
+            }
+            calls.sort();
+            calls
+        });
+        let sweep = adapter
+            .query_order_sweep(std::slice::from_ref(&inst), Some(inst.id()), None)
+            .await
+            .unwrap();
+        assert!(sweep.orders.is_empty() && sweep.image.is_none());
+        let image = handle
+            .verify_scoped_execution_snapshot(ClientId::from("HYPERLIQUID"), Some("d0"), false)
+            .await
+            .unwrap();
+        assert_eq!(image.dex.as_deref(), Some("d0"));
+        assert!(image.mass.reports_complete());
+        assert_eq!(
+            image.mass.position_reports()[&inst.id()][0].signed_decimal_qty,
+            Decimal::ONE
+        );
+        assert_eq!(handle.ws_client.mirror_status(), MirrorStatus::Disconnected);
+        assert_eq!(
+            server.await.unwrap(),
+            [
+                "clearinghouseState",
+                "frontendOpenOrders",
+                "frontendOpenOrders"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_rounds_reuse_one_connection_and_drain_data_before_pong() {
         use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::{accept_async, tungstenite::Message};
 
@@ -1541,45 +1604,61 @@ mod tests {
         );
         let server = tokio::spawn(async move {
             let mut socket = accept_async(ws.accept().await.unwrap().0).await.unwrap();
+            let mut user = Value::Null;
             for round in 1..=2 {
-                for method in ["subscribe", "unsubscribe"] {
-                    for _ in 0..2 {
+                if round == 1 {
+                    for kind in ["allDexsClearinghouseState", "openOrders"] {
                         let msg = socket.next().await.unwrap().unwrap();
                         let req: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
-                        assert_eq!(req["method"], method);
-                        let sub = &req["subscription"];
-                        let user = &sub["user"];
-                        let frame = if method == "unsubscribe" {
-                            // A late order update is not a new subscription snapshot.
-                            let late = json!({"channel":"openOrders","data":{
-                                "user":user,"dex":"d0","orders":[{"oid":999}]}});
-                            socket.send(Message::text(late.to_string())).await.unwrap();
-                            json!({"channel":"subscriptionResponse","data":req})
-                        } else if sub["type"] == "openOrders" {
-                            json!({"channel":"openOrders","data":{
-                                "user":user,"dex":"d0","orders":[{"oid":round}]}})
-                        } else {
-                            json!({"channel":"allDexsClearinghouseState","data":{
-                                "user":user,"clearinghouseStates":[["",{"time":round}]]}})
-                        };
-                        socket.send(Message::text(frame.to_string())).await.unwrap();
+                        assert_eq!(req["method"], "subscribe");
+                        assert_eq!(req["subscription"]["type"], kind);
+                        user = req["subscription"]["user"].clone();
                     }
+                } else {
+                    let msg = socket.next().await.unwrap().unwrap();
+                    let req: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+                    assert_eq!(req["method"], "ping");
                 }
+                for frame in [
+                    json!({"channel":"openOrders","data":{"user":user,"dex":"d0","orders":[{"oid":round}]}}),
+                    json!({"channel":"allDexsClearinghouseState","data":{"user":user,"clearinghouseStates":[["",{"time":round,"assetPositions":[]}]]}}),
+                ] {
+                    socket.send(Message::text(frame.to_string())).await.unwrap();
+                }
+                if round == 1 {
+                    let msg = socket.next().await.unwrap().unwrap();
+                    let req: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+                    assert_eq!(req["method"], "ping");
+                }
+                socket
+                    .send(Message::text(json!({"channel":"pong"}).to_string()))
+                    .await
+                    .unwrap();
             }
+            let _ = socket.next().await;
         });
         let handle = adapter.execution_handle().unwrap();
         for round in 1..=2 {
             let client = handle.ws_client.clone();
             let (orders, states) = timeout(
                 Duration::from_secs(3),
-                client.account_snapshots(&handle.account_address, &["d0"]),
+                client.mirror_barrier_read(
+                    &handle.account_address,
+                    &BTreeSet::from(["d0".to_owned()]),
+                ),
             )
             .await
+            .unwrap()
             .unwrap();
             assert_eq!(orders[&Some("d0".to_string())][0]["oid"], round);
             assert_eq!(states[&None]["time"], round);
         }
-        server.await.unwrap();
+        drop(handle);
+        drop(adapter);
+        timeout(Duration::from_secs(3), server)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
@@ -1622,20 +1701,30 @@ mod tests {
                             .collect(),
                     ),
                     ("frontendOpenOrders", "") => json!([]),
-                    ("frontendOpenOrders", "d1") => json!([]),
+                    ("frontendOpenOrders","d0")=>json!([{"coin":"d0:ETH","oid":7,"side":"B","sz":"1","origSz":"1","timestamp":1700000000000u64,"limitPx":"42"}]),
+                    ("frontendOpenOrders", "d1"|"d2") => json!([]),
+                    ("clearinghouseState","")=>json!({"crossMarginSummary":{
+                            "accountValue":"100","totalRawUsd":"100","totalMarginUsed":"1","totalNtlPos":"1"
+                        },"withdrawable":"99","assetPositions":[{"type":"oneWay","position":{
+                            "coin":"BTC","szi":"0.01","entryPx":"100","positionValue":"1","marginUsed":"1",
+                            "unrealizedPnl":"0","returnOnEquity":"0","leverage":{"type":"cross","value":1},
+                            "cumFunding":{"allTime":"0","sinceOpen":"0","sinceChange":"0"}
+                        }}]}),
                     ("spotClearinghouseState", "") => json!({"balances":[]}),
                     ("userAbstraction", "") => json!("disabled"),
-                    ("clearinghouseState", "d2") => json!({"assetPositions":[]}),
+                    ("clearinghouseState", "d0"|"d1"|"d2") => json!({"assetPositions":[]}),
                     _ => panic!("unexpected account request {kind} {dex}"),
                 }
                 .to_string();
                 socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
-                if calls.len() == 6 {
+                if calls.len() == 11 {
                     return calls;
                 }
             }
             calls
         });
+        let account_address = handle.account_address.clone();
+        drop(handle);
         let ws_task = tokio::spawn(async move {
             let mut socket = accept_async(ws.accept().await.unwrap().0).await.unwrap();
             for _ in 0..=NAMED {
@@ -1643,7 +1732,7 @@ mod tests {
                 let sub: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
                 let sub = &sub["subscription"];
                 let user = &sub["user"];
-                assert_eq!(user, &handle.account_address);
+                assert_eq!(user, &account_address);
                 let frame = match sub["type"].as_str().unwrap() {
                     "allDexsClearinghouseState" => {
                         let mut states = vec![json!(["",{"crossMarginSummary":{
@@ -1668,18 +1757,24 @@ mod tests {
                         } else {
                             json!([])
                         };
-                        let owner = if dex == "d1" {
-                            json!("different-account")
-                        } else {
-                            user.clone()
-                        };
+                        if dex == "d1" {
+                            continue;
+                        }
+                        let owner = user;
                         json!({"channel":"openOrders","data":{"user":owner,"dex":dex,"orders":rows}})
                     }
                     _ => panic!("unexpected subscription"),
                 };
                 socket.send(Message::text(frame.to_string())).await.unwrap();
             }
-            socket.close(None).await.unwrap();
+            let msg = socket.next().await.unwrap().unwrap();
+            let req: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+            assert_eq!(req["method"], "ping");
+            socket
+                .send(Message::text(json!({"channel":"pong"}).to_string()))
+                .await
+                .unwrap();
+            let _ = socket.next().await;
         });
         let handle = adapter.execution_handle().unwrap();
         let snapshot = timeout(
@@ -1708,7 +1803,12 @@ mod tests {
         assert_eq!(mass.position_reports().len(), 1);
         assert!(mass.position_reports().contains_key(&make_perp("BTC").id()));
         assert!(mass.fill_reports().is_empty());
-        ws_task.await.unwrap();
+        drop(handle);
+        drop(adapter);
+        timeout(Duration::from_secs(3), ws_task)
+            .await
+            .unwrap()
+            .unwrap();
         let mut calls = timeout(Duration::from_secs(1), http_task)
             .await
             .unwrap()
@@ -1717,9 +1817,14 @@ mod tests {
         assert_eq!(
             calls,
             [
+                "clearinghouseState:",
+                "clearinghouseState:d0",
+                "clearinghouseState:d1",
                 "clearinghouseState:d2",
                 "frontendOpenOrders:",
+                "frontendOpenOrders:d0",
                 "frontendOpenOrders:d1",
+                "frontendOpenOrders:d2",
                 "perpDexs:",
                 "spotClearinghouseState:",
                 "userAbstraction:"

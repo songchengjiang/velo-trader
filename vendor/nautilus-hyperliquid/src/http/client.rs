@@ -128,6 +128,7 @@ use crate::{
 };
 
 mod snapshots;
+pub use snapshots::ScopedExecutionSnapshot;
 mod twap_opening;
 
 /// Validates, filters, deduplicates, and limits a Hyperliquid REST candle snapshot.
@@ -2120,6 +2121,15 @@ impl HyperliquidHttpClient {
     /// Returns `None` if the symbol is not found in the map.
     pub(crate) fn get_asset_index_for_symbol(&self, symbol: Ustr) -> Option<u32> {
         self.asset_indices.load().get(&symbol).copied()
+    }
+
+    pub(crate) fn builder_for_asset(&self, asset: u32) -> Option<Ustr> {
+        self.asset_indices.load().iter().find_map(|(coin, index)| {
+            if *index != asset {
+                return None;
+            }
+            perp_dex_from_activity_coin(coin)
+        })
     }
 
     /// Get the price precision for a cached instrument by symbol.

@@ -1332,8 +1332,8 @@ fn concurrent_polls_after_ready_do_not_reopen_a_verified_child_on_lagging_histor
         assert_eq!(state.native_twap.lock().unwrap().account_reads, reads);
 
         // Continue through cancellation and normal close with the quote
-        // stream still silent on the new connection. Each operation needs
-        // its own independent full image, even with a verified local owner.
+        // stream still silent on the new connection. Closing must verify
+        // a fresh scoped REST image without a second global barrier.
         state.native_twap.lock().unwrap().executed = Some("0.001");
         state.dex.builders.store(298, Ordering::Release);
         ctx.execute_manual_command(&Command::parse_repl("twap cancel 42 -s BTC").unwrap(), None)
@@ -1360,9 +1360,19 @@ fn concurrent_polls_after_ready_do_not_reopen_a_verified_child_on_lagging_histor
             .unwrap();
         assert_eq!(quote.ask_price.as_decimal(), Decimal::from(50_000));
         gate.open(gate.state().generation);
+        state.dex.requests.lock().unwrap().clear();
         close(&ctx, &state, "close -s BTC", Decimal::new(1, 3)).await;
-        assert_eq!(state.dex.rounds.load(Ordering::Acquire), 2);
-        assert_eq!(state.dex.messages.load(Ordering::Acquire), 2 * 299);
+        assert_eq!(state.dex.rounds.load(Ordering::Acquire), 1);
+        assert_eq!(state.dex.messages.load(Ordering::Acquire), 299);
+        let requests = state.dex.requests.lock().unwrap();
+        for kind in ["frontendOpenOrders", "clearinghouseState"] {
+            assert!(requests.iter().any(|(k, d)| k == kind && d.is_empty()));
+        }
+        assert!(
+            requests
+                .iter()
+                .all(|(k, _)| !matches!(k.as_str(), "perpDexs" | "userAbstraction"))
+        );
     });
 }
 

@@ -1331,21 +1331,28 @@ impl LiveNodeContext {
         let nuke = &self.execution.nuke_state;
         let mut active = nuke.subscribe();
         let changed = self.execution.twaps.borrow().state_changed.clone();
+        let mut connection = handle.gates.connection.subscribe();
+        let mut recovery = handle.gates.recovery.subscribe();
         let mut pending_hint = false;
         loop {
             if !pending_hint {
-                let due = {
+                let (urgent, steady) = {
                     let book = self.execution.twaps.borrow();
-                    !book.live.is_empty()
-                        || book.pending.is_some()
-                        || book.terminal_follow_up()
-                        || book.has_unclaimed_active()
+                    (
+                        book.pending.is_some()
+                            || book.terminal_follow_up()
+                            || book.has_unclaimed_active(),
+                        !book.live.is_empty(),
+                    )
                 };
+                let healthy =
+                    handle.gates.connection.state().ready && handle.gates.recovery.state().ready;
                 tokio::select! {
                     () = handle.gates.twap_activity.notified() => pending_hint = true,
                     () = changed.notified() => continue,
-                    () = tokio::time::sleep(Duration::from_secs(6)), if due
-                        && !nuke.is_in_progress() && !self.execution.risk_gate.reconcile_blocking() => {}
+                    _ = connection.changed() => continue,
+                    _ = recovery.changed() => continue,
+                    () = twap_watchdog(urgent, steady, healthy), if !nuke.is_in_progress() && !self.execution.risk_gate.reconcile_blocking() => {}
                 }
             }
             if active.wait_for(|v| !*v).await.is_err() {
@@ -1563,7 +1570,9 @@ impl LiveNodeContext {
                     .ok_or_else(|| invalid("Missing execution client"))?;
                 let (progress, ()) = tokio::join!(
                     self.twap_progress(history),
-                    handle.ws_client.prepare_account_reader(),
+                    handle
+                        .ws_client
+                        .prepare_account_mirror(&handle.account_address),
                 );
                 progress?
             } else {
@@ -2837,4 +2846,35 @@ impl LiveNodeContext {
             });
         }
     }
+}
+
+async fn twap_watchdog(urgent: bool, active: bool, healthy: bool) {
+    if !urgent && !active {
+        return std::future::pending().await;
+    }
+    tokio::time::sleep(Duration::from_secs(if urgent || !healthy { 6 } else { 30 })).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn monitor_twaps_uses_30s_steady_watchdog_and_6s_urgent_watchdog() {
+    use futures_util::poll;
+    let mut idle = Box::pin(twap_watchdog(false, false, true));
+    assert!(poll!(&mut idle).is_pending());
+    for (urgent, healthy, secs) in [(false, true, 30), (true, true, 6), (false, false, 6)] {
+        let mut due = Box::pin(twap_watchdog(urgent, true, healthy));
+        assert!(poll!(&mut due).is_pending());
+        tokio::time::advance(Duration::from_secs(secs - 1)).await;
+        assert!(poll!(&mut due).is_pending());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        due.await;
+        let now = tokio::time::Instant::now();
+        let activity = tokio::sync::Notify::new();
+        activity.notify_one();
+        tokio::select! {
+            ()=activity.notified()=>{},
+            ()=twap_watchdog(urgent,true,healthy)=>panic!("missed activity"),
+        }
+        assert_eq!(now, tokio::time::Instant::now());
+    }
+    assert!(poll!(&mut idle).is_pending());
 }

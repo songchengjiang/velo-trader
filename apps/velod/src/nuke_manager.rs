@@ -1258,6 +1258,38 @@ async fn run_kill_switch_inner(
         if !failure_reasons.contains(&reason.to_string()) {
             failure_reasons.push(reason.to_string());
         }
+        // An outside position itself invalidates the opening snapshot.
+        // Preserve that veto and the latch. A fresh, read-only proof may
+        // report exposure, but must never produce an executable target.
+        if scope.is_none()
+            && force_close
+            && matches!(reason, StaleAccountReason::ReconciliationPending { .. })
+            && let Some(handle) = ctx
+                .venue
+                .adapter
+                .as_ref()
+                .and_then(|a| a.execution_handle())
+            && let Some(outside) = handle.gates.out_of_scope_position()
+        {
+            let only_snapshot_veto = failure_reasons.len() == 1;
+            failure_reasons.push(outside.to_string());
+            match Box::pin(verify_quarantined_residuals(
+                ctx,
+                generation,
+                &sweep.builders,
+            ))
+            .await
+            {
+                Ok(rows) => {
+                    residual_positions = rows;
+                    verified_positions = only_snapshot_veto
+                        && !ctx.twap_in_flight()
+                        && ctx.invalid_twap_window().is_none()
+                        && ctx.uncovered_twaps(None).is_empty();
+                }
+                Err(detail) => failure_reasons.push(detail),
+            }
+        }
     }
     if ctx.twap_in_flight() && !failure_reasons.iter().any(|r| r == UNCONFIRMED_TWAP) {
         failure_reasons.push(UNCONFIRMED_TWAP.into());
@@ -1363,6 +1395,68 @@ async fn run_kill_switch_inner(
     Ok(report)
 }
 
+/// Report only a positive, independently confirmed exposure. A stale
+/// account cannot certify flatness, trade, or reuse its discovery image.
+async fn verify_quarantined_residuals(
+    ctx: &LiveNodeContext,
+    generation: AccountGeneration,
+    builders: &[String],
+) -> Result<Vec<NukeResidualPosition>, String> {
+    let handle = ctx
+        .venue
+        .adapter
+        .as_ref()
+        .and_then(|a| a.execution_handle())
+        .ok_or("missing execution client")?;
+    let revision = handle.gates.private_revision();
+    let touched: Vec<_> = handle.ws_client.touched_dexes().into_iter().collect();
+    let snapshot = HyperliquidWebSocketClient::snapshot_until(
+        Instant::now() + VENUE_QUERY_TIMEOUT,
+        Box::pin(handle.verify_execution_snapshot(
+            ClientId::from(ctx.primary_venue.as_str()),
+            builders,
+            &touched,
+        )),
+    )
+    .await
+    .map_err(|e| format!("venue_positions_timeout: {e}"))?
+    .map_err(|e| format!("venue_positions_incomplete: {e}"))?;
+    let proof = validate_close_snapshot(ctx, None, &snapshot, true)?;
+    if !matches!(
+        generation.current(ctx),
+        Err(StaleAccountReason::ReconciliationPending { .. })
+    ) || handle.gates.private_revision() != revision
+        || handle.gates.out_of_scope_position().is_none()
+    {
+        return Err("account_generation: changed during out-of-scope verification".into());
+    }
+    let mut outside = false;
+    let mut residuals = Vec::new();
+    for (id, qty) in proof.net {
+        if qty.is_zero() {
+            continue;
+        }
+        let dex = velo_venues::hyperliquid::perp_dex_from_coin(id.symbol.as_str());
+        outside |= !handle.perp_dex_scope.allows_dex(dex.as_deref());
+        residuals.push(NukeResidualPosition {
+            instrument: id.to_string(),
+            side: if qty.is_sign_positive() {
+                "buy"
+            } else {
+                "sell"
+            }
+            .into(),
+            quantity: qty.abs(),
+            unattributed: true,
+        });
+    }
+    if !outside {
+        return Err("venue_positions_incomplete: unconfirmed out-of-scope exposure".into());
+    }
+    residuals.sort_by(|a, b| a.instrument.cmp(&b.instrument));
+    Ok(residuals)
+}
+
 pub(crate) struct CloseTarget {
     pub(crate) inst: InstrumentAny,
     pub(crate) side: OrderSide,
@@ -1419,18 +1513,45 @@ async fn read_close_snapshot_including(
         .and_then(|a| a.execution_handle())
         .ok_or("missing execution client")?;
     let revision = handle.gates.private_revision();
-    let snapshot = HyperliquidWebSocketClient::snapshot_until(
-        deadline,
-        handle.verify_execution_snapshot(ClientId::from(ctx.primary_venue.as_str()), builders),
-    )
-    .await
-    .map_err(|detail| format!("venue_positions_timeout: {detail}"))?
-    .map_err(|e| format!("venue_positions_incomplete: {e}"))?;
+    let client_id = ClientId::from(ctx.primary_venue.as_str());
+    let read = async {
+        if let Some(id) = scope {
+            let (dex, spot) = {
+                let cache = ctx.node.cache.borrow();
+                let inst = cache
+                    .instrument(&id)
+                    .ok_or_else(|| format!("missing instrument {id}"))?;
+                match inst {
+                    InstrumentAny::CryptoPerpetual(_) => (
+                        velo_venues::hyperliquid::perp_dex_from_coin(inst.raw_symbol().as_str()),
+                        false,
+                    ),
+                    _ => (None, true),
+                }
+            };
+            let scoped =
+                Box::pin(handle.verify_scoped_execution_snapshot(client_id, dex.as_deref(), spot))
+                    .await
+                    .map_err(|e| e.to_string())?;
+            validate_close_mass(ctx, scope, &scoped.mass, require_cancelled)
+        } else {
+            let touched: Vec<_> = handle.ws_client.touched_dexes().into_iter().collect();
+            let snapshot =
+                Box::pin(handle.verify_execution_snapshot(client_id, builders, &touched))
+                    .await
+                    .map_err(|e| e.to_string())?;
+            validate_close_snapshot(ctx, scope, &snapshot, require_cancelled)
+        }
+    };
+    let snapshot = HyperliquidWebSocketClient::snapshot_until(deadline, Box::pin(read))
+        .await
+        .map_err(|detail| format!("venue_positions_timeout: {detail}"))?
+        .map_err(|e| format!("venue_positions_incomplete: {e}"))?;
     generation.current(ctx).map_err(|e| e.to_string())?;
     if revision != handle.gates.private_revision() {
         return Err("account_generation: private stream changed during verification".into());
     }
-    validate_close_snapshot(ctx, scope, &snapshot, require_cancelled).map(Some)
+    Ok(Some(snapshot))
 }
 
 fn validate_close_snapshot(
@@ -1439,10 +1560,20 @@ fn validate_close_snapshot(
     snapshot: &AccountSnapshot,
     require_cancelled: bool,
 ) -> Result<CloseSnapshot, String> {
-    let mass = &snapshot.mass;
+    if snapshot.account.account_id != ctx.account_id {
+        return Err("venue_positions_incomplete: invalid account snapshot".into());
+    }
+    validate_close_mass(ctx, scope, &snapshot.mass, require_cancelled)
+}
+
+fn validate_close_mass(
+    ctx: &LiveNodeContext,
+    scope: Option<InstrumentId>,
+    mass: &nautilus_model::reports::ExecutionMassStatus,
+    require_cancelled: bool,
+) -> Result<CloseSnapshot, String> {
     if mass.venue != ctx.primary_venue
         || mass.account_id != ctx.account_id
-        || snapshot.account.account_id != ctx.account_id
         || !mass.reports_complete()
         || mass.lookback_start() != Some(mass.ts_init)
     {

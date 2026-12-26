@@ -38,7 +38,7 @@ fn exercise(residual: bool) {
                 "{report:?}"
             );
             assert_eq!(state.dex.rounds.load(Ordering::Relaxed), 2, "{report:?}");
-            assert_eq!(state.dex.messages.load(Ordering::Relaxed), 2 * DEXES);
+            assert_eq!(state.dex.messages.load(Ordering::Relaxed), DEXES + 1);
             if residual {
                 assert_eq!(
                     report.state,
@@ -66,7 +66,7 @@ fn exercise(residual: bool) {
                         && repeat.canceled_orders.is_empty()
                 );
                 assert_eq!(state.dex.rounds.load(Ordering::Relaxed), 3);
-                assert_eq!(state.dex.messages.load(Ordering::Relaxed), 3 * DEXES);
+                assert_eq!(state.dex.messages.load(Ordering::Relaxed), DEXES + 2);
             }
             Ok(())
         })
@@ -91,7 +91,10 @@ fn six_full_images_fit_the_shared_budget_and_still_observe_new_exposure() {
                     .await?
                     .unwrap();
                 assert_eq!(state.dex.rounds.load(Ordering::Relaxed), round);
-                assert_eq!(state.dex.messages.load(Ordering::Relaxed), round * DEXES);
+                assert_eq!(
+                    state.dex.messages.load(Ordering::Relaxed),
+                    DEXES - 1 + round
+                );
                 assert!(report.close_attempts.is_empty());
                 if round == 6 {
                     assert_eq!(
@@ -198,7 +201,7 @@ fn cancellation_or_concurrent_change_invalidates_the_sweep() {
                     assert!(report.close_attempts.is_empty());
                 } else {
                     assert_eq!(state.dex.rounds.load(Ordering::Relaxed), 3, "{report:?}");
-                    assert_eq!(state.dex.messages.load(Ordering::Relaxed), 3 * 2 * 3);
+                    assert_eq!(state.dex.messages.load(Ordering::Relaxed), 2 + 3);
                     assert!(!report.residual_positions.is_empty(), "{report:?}");
                 }
                 Ok(())
@@ -222,15 +225,19 @@ fn disconnected_symbol_close_cannot_send_after_the_sweep() {
             open_owned(&ctx, &state, "0.008").await;
             state.dex.builders.store(DEXES - 1, Ordering::Release);
             state.dex.stall_builder.store(true, Ordering::Release);
+            let (entered, started) = tokio::sync::oneshot::channel();
+            let (release, wait) = tokio::sync::oneshot::channel();
+            *state.dex.scoped_pause.lock().unwrap() = Some((entered, wait));
             let (cancel, receiver) = tokio::sync::watch::channel(false);
             let command = Command::parse_repl("close -s BTC").unwrap();
             let (result, ()) = timeout(BUDGET, async {
                 tokio::join!(
                     ctx.execute_manual_command_with_cancel(&command, None, Some(receiver)),
                     async {
-                        state.dex.round_started.notified().await;
-                        assert_eq!(state.dex.rounds.load(Ordering::Acquire), 1);
+                        started.await.unwrap();
+                        assert_eq!(state.dex.rounds.load(Ordering::Acquire), 0);
                         cancel.send_replace(true);
+                        let _ = release.send(());
                     }
                 )
             })
@@ -239,7 +246,7 @@ fn disconnected_symbol_close_cannot_send_after_the_sweep() {
                 result.unwrap_err().code,
                 CLOSE_UNSUBMITTED_DISCONNECTED_CODE
             );
-            assert_eq!(state.dex.rounds.load(Ordering::Relaxed), 1);
+            assert_eq!(state.dex.rounds.load(Ordering::Relaxed), 0);
             assert!(state.native_twap.lock().unwrap().exits.is_empty());
             Ok(())
         })
@@ -258,11 +265,9 @@ fn missing_builder_times_out_latched_with_ws_and_rest_progress() {
             ready(&ctx).await;
             state.dex.builders.store(2, Ordering::Release);
             state.dex.stall_builder.store(true, Ordering::Release);
-            // Scope the order sweep so the timeout occurs in read_close_snapshot.
-            let btc = ctx.resolve_instrument("BTC").unwrap().id();
             let report = ctx
                 .nuke_manager()
-                .execute_nuke(false, true, Some(btc))
+                .execute_nuke(false, true, None)
                 .await
                 .unwrap();
             assert_eq!(
@@ -273,7 +278,8 @@ fn missing_builder_times_out_latched_with_ws_and_rest_progress() {
             assert!(report.latched && report.verified_at_ms.is_none());
             let failure = report.failure_reasons.join(" ");
             for field in [
-                "venue_positions_timeout",
+                "venue_open_orders_",
+                "timeout",
                 "phase=rest_backfill",
                 "dex_count=3",
                 "ws_received=2",
@@ -284,6 +290,232 @@ fn missing_builder_times_out_latched_with_ws_and_rest_progress() {
             ] {
                 assert!(failure.contains(field), "missing {field}: {failure}");
             }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        http.abort();
+        ws.abort();
+    });
+}
+
+#[test]
+fn scoped_close_and_nuke_bypass_299_dex_fanout_with_dex_count_one() {
+    use velo_command::command::Command;
+    for action in ["close -s BTC", "nuke -s BTC", "nuke -s BTC --force"] {
+        run_isolated_local_test(move || async move {
+            let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
+            host.run_hosted(move |ctx| async move {
+                ready(&ctx).await;
+                let id = ctx.resolve_instrument("BTC").unwrap().id();
+                let _market = ctx.subscribe_manual_market(id).unwrap();
+                open_owned(&ctx, &state, "0.008").await;
+                state.dex.builders.store(DEXES - 1, Ordering::Release);
+                state.dex.requests.lock().unwrap().clear();
+                if action.starts_with("close") {
+                    ctx.execute_manual_command_with_cancel(
+                        &Command::parse_repl(action).unwrap(),
+                        None,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                } else {
+                    let report = ctx
+                        .nuke_manager()
+                        .execute_nuke(false, action.ends_with("--force"), Some(id))
+                        .await
+                        .unwrap();
+                    assert_eq!(report.state, NukeTaskState::CompletedLatched, "{report:?}");
+                }
+                assert_eq!(state.dex.messages.load(Ordering::Acquire), 0);
+                let calls = state.dex.requests.lock().unwrap().clone();
+                assert!(calls.iter().any(|(kind, _)| kind == "frontendOpenOrders"));
+                assert!(
+                    calls.iter().all(|(kind, dex)| dex.is_empty()
+                        && !matches!(kind.as_str(), "perpDexs" | "userAbstraction")),
+                    "{action} {calls:?}"
+                );
+                if action != "nuke -s BTC" {
+                    assert!(calls.iter().any(|(kind, _)| kind == "clearinghouseState"));
+                    assert_eq!(state.native_twap.lock().unwrap().exits.len(), 1);
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+            http.abort();
+            ws.abort();
+        });
+    }
+}
+
+#[test]
+fn persistent_mirror_bootstraps_once_and_serves_five_consecutive_force_nukes() {
+    run_isolated_local_test(|| async {
+        let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
+        state.dex.builders.store(DEXES - 1, Ordering::Release);
+        host.run_hosted(move |ctx| async move {
+            ready(&ctx).await;
+            let id = ctx.resolve_instrument("BTC").unwrap().id();
+            let _market = ctx.subscribe_manual_market(id).unwrap();
+            open_owned(&ctx, &state, "0.008").await;
+            for oid in [87, 88] {
+                let protection = json!({
+                    "coin":"BTC","oid":oid,"side":"A","sz":"0.008","origSz":"0.008","reduceOnly":true,
+                    "timestamp":1700000000000u64,"limitPx":"51000"
+                });
+                state.native_twap.lock().unwrap().orders.push(protection);
+            }
+            let manager = ctx.nuke_manager();
+            for i in 0..6 {
+                let report = manager.execute_nuke(true, true, None).await.unwrap();
+                assert_eq!(report.state, NukeTaskState::CompletedLatched, "{report:?}");
+                assert!(report.latched && report.verified_at_ms.is_some());
+                assert_eq!(
+                    report.position_verification,
+                    velo_command::protocol::NukePositionVerification::VerifiedFlat
+                );
+                assert_eq!(report.close_attempts.len(), usize::from(i == 0));
+                assert_eq!(report.canceled_orders.len(), if i == 0 { 2 } else { 0 });
+                assert!(report.residual_positions.is_empty());
+            }
+            let messages = state.dex.messages.load(Ordering::Acquire);
+            assert_eq!(state.dex.connections.load(Ordering::Acquire), 1);
+            assert!((DEXES..400).contains(&messages), "{messages}");
+            let command = velo_command::command::Command::parse_repl("close -s BTC").unwrap();
+            let flat = ctx.execute_manual_command_with_cancel(&command, None, None).await.unwrap_err();
+            assert_eq!(flat.code, "no_open_position");
+            assert_eq!(state.dex.messages.load(Ordering::Acquire), messages);
+            assert_eq!(state.native_twap.lock().unwrap().exits.len(), 1);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        http.abort();
+        ws.abort();
+    });
+}
+
+#[test]
+fn mirror_disconnect_overflow_and_error_frame_fail_closed_latched() {
+    for fault in [1, 2, 3] {
+        run_isolated_local_test(move || async move {
+            let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
+            host.run_hosted(move |ctx| async move {
+                ready(&ctx).await;
+                state.dex.builders.store(DEXES - 1, Ordering::Release);
+                state.dex.fault.store(fault, Ordering::Release);
+                state.dex.requests.lock().unwrap().clear();
+                let report = ctx
+                    .nuke_manager()
+                    .execute_nuke(true, true, None)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    report.state,
+                    NukeTaskState::HaltedForManualReview,
+                    "{report:?}"
+                );
+                assert!(report.latched && report.verified_at_ms.is_none());
+                assert!(report.close_attempts.is_empty());
+                assert_eq!(
+                    report.position_verification,
+                    velo_command::protocol::NukePositionVerification::Unverified
+                );
+                assert!(
+                    state
+                        .dex
+                        .requests
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .all(|(_, dex)| dex.is_empty())
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+            http.abort();
+            ws.abort();
+        });
+    }
+}
+
+#[test]
+fn out_of_scope_nuke_reports_fresh_unattributed_residual_and_never_closes_it() {
+    run_isolated_local_test(|| async {
+        use velo_venues::hyperliquid::PerpDexScope;
+        let (host, _dir, http, ws, state) = mock_host_with_scope(
+            None,
+            false,
+            None,
+            None,
+            false,
+            BookFeedMode::Snapshot,
+            PerpDexScope::Explicit { dexes: vec![] },
+        )
+        .await;
+        state.dex.named_market.store(true, Ordering::Release);
+        state.dex.builders.store(805, Ordering::Release);
+        host.run_hosted(move |ctx| async move {
+            ready(&ctx).await;
+            let handle = ctx
+                .venue
+                .adapter
+                .as_ref()
+                .unwrap()
+                .execution_handle()
+                .unwrap();
+            let barrier = || async {
+                handle
+                    .ws_client
+                    .mirror_barrier_read(&handle.account_address, &Default::default())
+                    .await
+                    .unwrap()
+            };
+            state.dex.external_position.store(true, Ordering::Release);
+            let _ = barrier().await;
+            assert!(!handle.gates.opening.account_snapshot_current());
+            assert!(
+                ctx.reconcile_account_recovery()
+                    .await
+                    .unwrap_err()
+                    .contains("out_of_scope_dex_position")
+            );
+            let report = ctx
+                .nuke_manager()
+                .execute_nuke(true, true, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                report.state,
+                NukeTaskState::HaltedForManualReview,
+                "{report:?}"
+            );
+            assert!(
+                report.latched
+                    && report.verified_at_ms.is_none()
+                    && report.close_attempts.is_empty()
+            );
+            assert_eq!(
+                report.position_verification,
+                velo_command::protocol::NukePositionVerification::VerifiedWithResiduals,
+                "{report:?}"
+            );
+            assert_eq!(report.residual_positions.len(), 1);
+            let residual = &report.residual_positions[0];
+            assert!(
+                residual.unattributed && residual.instrument.contains("d0:ETH"),
+                "{report:?}"
+            );
+            assert_eq!(residual.side, "sell");
+            assert_eq!(residual.quantity, Decimal::ONE);
+            state.dex.external_position.store(false, Ordering::Release);
+            let _ = barrier().await;
+            assert!(handle.gates.out_of_scope_position().is_none());
+            ctx.reconcile_account_recovery().await.unwrap();
+            assert!(handle.gates.opening.account_snapshot_current());
             Ok(())
         })
         .await

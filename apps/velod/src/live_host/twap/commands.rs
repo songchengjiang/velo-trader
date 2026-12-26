@@ -629,6 +629,7 @@ impl LiveNodeContext {
         side: Side,
         args: &TwapArgs,
     ) -> Result<ExchangeResult, CommandError> {
+        self.check_dex_scope(inst, !args.reduce_only)?;
         if !(TWAP_MIN_MINUTES..=TWAP_MAX_MINUTES).contains(&args.minutes) {
             return Err(invalid("TWAP duration must be 5 to 10080 whole minutes"));
         }

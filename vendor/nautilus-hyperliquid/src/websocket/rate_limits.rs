@@ -35,7 +35,96 @@ use crate::common::{
     rate_limits::HyperliquidRouteScope,
 };
 
-const MESSAGE_RATE_KEY: &str = "hyperliquid:ws:messages";
+use crate::common::consts::WS_CRITICAL_MESSAGE_RESERVE;
+use tokio::{
+    sync::Mutex as AsyncMutex,
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum WsPriority {
+    #[default]
+    Critical,
+    Background,
+}
+
+struct WsBucketState {
+    tokens: f64,
+    last: Instant,
+}
+
+struct WsMessageLimiter {
+    critical: AsyncMutex<()>,
+    background: AsyncMutex<()>,
+    state: AsyncMutex<WsBucketState>,
+}
+
+impl WsMessageLimiter {
+    const CAPACITY: f64 = HYPERLIQUID_WS_MESSAGES_PER_MINUTE as f64;
+    const REFILL: f64 = Self::CAPACITY / 60.0;
+
+    fn new() -> Self {
+        Self {
+            critical: AsyncMutex::new(()),
+            background: AsyncMutex::new(()),
+            state: AsyncMutex::new(WsBucketState {
+                tokens: Self::CAPACITY,
+                last: Instant::now(),
+            }),
+        }
+    }
+
+    async fn acquire(&self, priority: WsPriority) {
+        let (_lane, reserve) = match priority {
+            WsPriority::Critical => (self.critical.lock().await, 0.0),
+            WsPriority::Background => (
+                self.background.lock().await,
+                f64::from(WS_CRITICAL_MESSAGE_RESERVE),
+            ),
+        };
+        loop {
+            let mut state = self.state.lock().await;
+            let now = Instant::now();
+            state.tokens = (state.tokens + (now - state.last).as_secs_f64() * Self::REFILL)
+                .min(Self::CAPACITY);
+            state.last = now;
+            let deficit = 1.0 + reserve - state.tokens;
+            if deficit <= 0.0 {
+                state.tokens -= 1.0;
+                return;
+            }
+            drop(state);
+            tokio::time::sleep(
+                Duration::from_secs_f64(deficit / Self::REFILL).max(Duration::from_nanos(1)),
+            )
+            .await;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn ws_limiter_reserves_200_messages_for_critical_lane() {
+    let limits = WebSocketRateLimits::new();
+    let start = Instant::now();
+    for _ in 0..1800 {
+        limits
+            .acquire_message_with_priority(WsPriority::Background)
+            .await;
+    }
+    let mut queued: Vec<_> = (0..50)
+        .map(|_| Box::pin(limits.acquire_message_with_priority(WsPriority::Background)))
+        .collect();
+    for wait in &mut queued {
+        assert!(futures_util::poll!(wait.as_mut()).is_pending());
+    }
+    for _ in 0..200 {
+        limits.acquire_message().await;
+    }
+    assert_eq!(start, Instant::now());
+    queued.remove(0).await;
+    assert!(start.elapsed() >= Duration::from_millis(6030));
+}
+
 const CONNECTION_RATE_KEY: &str = "hyperliquid:ws:connections";
 
 type NetworkRateLimiter = RateLimiter<Ustr, MonotonicClock>;
@@ -44,7 +133,7 @@ type WebSocketLimitRegistry = Mutex<AHashMap<HyperliquidRouteScope, Weak<WebSock
 static WS_LIMITS: LazyLock<WebSocketLimitRegistry> = LazyLock::new(|| Mutex::new(AHashMap::new()));
 
 pub(super) struct WebSocketRateLimits {
-    pub(super) messages: Arc<NetworkRateLimiter>,
+    messages: Arc<WsMessageLimiter>,
     pub(super) connections: Arc<NetworkRateLimiter>,
     pub(super) connection_slots: Arc<tokio::sync::Semaphore>,
     pub(super) post_slots: Arc<tokio::sync::Semaphore>,
@@ -67,10 +156,7 @@ struct SubscriptionCounts {
 impl WebSocketRateLimits {
     pub(super) fn new() -> Self {
         Self {
-            messages: Arc::new(Self::network_limiter(
-                MESSAGE_RATE_KEY,
-                HYPERLIQUID_WS_MESSAGES_PER_MINUTE,
-            )),
+            messages: Arc::new(WsMessageLimiter::new()),
             connections: Arc::new(Self::network_limiter(
                 CONNECTION_RATE_KEY,
                 HYPERLIQUID_WS_CONNECTIONS_PER_MINUTE,
@@ -93,16 +179,17 @@ impl WebSocketRateLimits {
         )
     }
 
-    pub(super) fn message_key(&self) -> Ustr {
-        Ustr::from(MESSAGE_RATE_KEY)
-    }
-
     pub(super) fn connection_key(&self) -> Ustr {
         Ustr::from(CONNECTION_RATE_KEY)
     }
 
     pub(super) async fn acquire_message(&self) {
-        self.messages.until_key_ready(&self.message_key()).await;
+        self.acquire_message_with_priority(WsPriority::Critical)
+            .await;
+    }
+
+    pub(super) async fn acquire_message_with_priority(&self, priority: WsPriority) {
+        self.messages.acquire(priority).await;
     }
 
     pub(super) fn reserve_subscription(
@@ -311,15 +398,16 @@ mod tests {
     }
 
     #[rstest]
-    fn websocket_message_and_connection_rates_match_official_limits() {
+    #[tokio::test(start_paused = true)]
+    async fn websocket_message_and_connection_rates_match_official_limits() {
         let limits = WebSocketRateLimits::new();
-        let message_key = limits.message_key();
+
         let connection_key = limits.connection_key();
 
         for _ in 0..HYPERLIQUID_WS_MESSAGES_PER_MINUTE {
-            assert!(limits.messages.check_key(&message_key).is_ok());
+            limits.acquire_message().await;
         }
-        assert!(limits.messages.check_key(&message_key).is_err());
+        assert!(futures_util::poll!(Box::pin(limits.acquire_message())).is_pending());
 
         for _ in 0..HYPERLIQUID_WS_CONNECTIONS_PER_MINUTE {
             assert!(limits.connections.check_key(&connection_key).is_ok());
