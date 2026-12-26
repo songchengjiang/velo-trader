@@ -18,8 +18,33 @@ where
     F: FnOnce(LiveNodeContext, Arc<MockLiveState>) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + 'static,
 {
-    run_isolated_local_test(move || async move {
+    with_market_mode(false, run);
+}
+
+fn with_market_mode<F, Fut>(unified: bool, run: F)
+where
+    F: FnOnce(LiveNodeContext, Arc<MockLiveState>) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + 'static,
+{
+    market_fixture(unified, false, run);
+}
+
+fn with_venue_clock<F, Fut>(run: F)
+where
+    F: FnOnce(LiveNodeContext, Arc<MockLiveState>) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + 'static,
+{
+    market_fixture(false, true, run);
+}
+
+fn market_fixture<F, Fut>(unified: bool, controlled_time: bool, run: F)
+where
+    F: FnOnce(LiveNodeContext, Arc<MockLiveState>) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + 'static,
+{
+    run_node_fixture(controlled_time, move || async move {
         let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
+        state.unified.store(unified, Ordering::Release);
         host.run_hosted(move |ctx| async move {
             ready(&ctx).await;
             state.fill_both_legs.store(true, Ordering::Release);
@@ -100,7 +125,11 @@ fn opposing_totals_alone_never_verify_force_even_without_targets() {
             );
             assert_halted(&ctx, &state).await;
             if !owned {
+                // The failed force left an unretired terminal plan. Its
+                // missing detail has to pass reconciliation before retry.
+                assert!(ctx.risk_gate().reconcile_blocking());
                 details(&state, time, "0.002");
+                ctx.reconcile_account_recovery().await.unwrap();
                 let report = manager.execute_nuke(true, true, None).await.unwrap();
                 assert_eq!(report.state, NukeTaskState::CompletedLatched, "{report:?}");
                 assert!(report.verified_at_ms.is_some());
@@ -646,14 +675,14 @@ fn force_cannot_spend_a_later_buy_against_an_earlier_opening() {
 #[test]
 fn verified_summary_intervals_connect_only_their_own_endpoints() {
     for gap in [false, true] {
-        with_market(move |ctx, state| async move {
+        with_venue_clock(move |ctx, state| async move {
             let gate = ctx.risk_gate();
             let mut all = Vec::new();
             for (index, net) in ["0.002", "0.004", "0.006", "0.008"].into_iter().enumerate() {
                 place(&ctx, &state, BUY).await;
                 let id = 42 + index as u64;
                 let time = state.native_twap.lock().unwrap().starts[&id];
-                tokio::time::sleep(Duration::from_millis(4)).await;
+                VenueClock::advance(4);
                 let start = ["0", "0.002", "0.004", if gap { "0.007" } else { "0.006" }][index];
                 let fill = child(id, id + 900, false, time + 1, start);
                 all.push(fill.clone());
@@ -678,6 +707,7 @@ fn verified_summary_intervals_connect_only_their_own_endpoints() {
             reconnect_account(&ctx);
             for add in [vec![], vec![all[1].clone()], all] {
                 state.native_twap.lock().unwrap().slices.extend(add);
+                refill_query_budget().await;
                 query_account_twaps(&ctx).await;
                 let res = ctx.reconcile_account_recovery().await;
                 assert_eq!(res.is_err(), gap, "{res:?}");
@@ -734,6 +764,7 @@ fn cumulative_projections_match_complete_compensations_across_reports() {
                     reconnect_account(&ctx);
                 }
                 if pass == 2 {
+                    refill_query_budget().await;
                     query_account_twaps(&ctx).await;
                 }
                 let res = ctx.reconcile_account_recovery().await;
@@ -763,4 +794,12 @@ fn cumulative_projections_match_complete_compensations_across_reports() {
             }
         });
     }
+}
+
+// These are independent evidence windows. Refill the normal query bucket
+// using the virtual clock, preserving the emergency reserve.
+async fn refill_query_budget() {
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(12)).await;
+    tokio::time::resume();
 }

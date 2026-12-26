@@ -258,7 +258,7 @@ fn finalize_node(builder: LiveNodeBuilder, args: FinalizeArgs) -> anyhow::Result
             risk_gate: args.risk_gate,
             audit_log: args.audit_log,
             quote_audit: Rc::default(),
-            reconcile_lock: Rc::new(tokio::sync::Mutex::new(())),
+            reconcile_lock: Rc::default(),
             twaps: Rc::default(),
             execution_revision: Rc::default(),
             last_reconcile_error: Rc::new(RefCell::new(None)),

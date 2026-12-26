@@ -612,6 +612,7 @@ struct ColdExecution {
 
 // Immutable after the cold read. Never synthesize orders or position owners.
 pub(super) struct ColdWindow {
+    pub(super) native: Vec<velo_venues::hyperliquid::WsTwapSliceFillData>,
     from: u64,
     through: Option<u64>,
     rows: HashMap<ExecutionId, ColdExecution>,
@@ -620,6 +621,7 @@ pub(super) struct ColdWindow {
 impl ColdWindow {
     pub(super) fn new(from: u64, through: impl Into<Option<u64>>) -> Self {
         Self {
+            native: Vec::new(),
             from,
             through: through.into(),
             rows: HashMap::new(),

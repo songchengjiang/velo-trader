@@ -331,9 +331,13 @@ impl LiveNodeContext {
                     }
                     Some(inst)
                 };
-                let mut batch = self
-                    .close_positions(inst.as_ref(), *amount, *ttl_ms, cancel)
-                    .await?;
+                let mut batch = velo_venues::hyperliquid::critical(self.close_positions(
+                    inst.as_ref(),
+                    *amount,
+                    *ttl_ms,
+                    cancel,
+                ))
+                .await?;
                 // Preserve the single-order reply for single-leg symbol closes.
                 result.exchange = Some(if !all && batch.items.len() <= 1 {
                     match batch.items.pop().map(|item| item.outcome) {
@@ -1526,10 +1530,10 @@ impl LiveNodeContext {
         generation: AccountGeneration,
     ) -> Result<(), CommandError> {
         let id = target.inst.id();
-        if !generation.current(self) {
+        if let Err(reason) = generation.current(self) {
             return Err(CommandError::new(
                 "recovery_in_progress",
-                "Account generation changed before close",
+                reason.to_string(),
             ));
         }
         let cache = self.node.cache.borrow();

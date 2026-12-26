@@ -59,8 +59,9 @@ use crate::{
         query::InfoRequest,
     },
     websocket::{
-        OrderDenial, OrderGate, OrderGuard, client::HyperliquidWebSocketClient,
-        messages::WsBasicOrderData,
+        OrderDenial, OrderGate, OrderGuard,
+        client::HyperliquidWebSocketClient,
+        messages::{WsBasicOrderData, WsTwapHistoryData},
     },
 };
 
@@ -112,11 +113,52 @@ pub(crate) struct LedgerFingerprint {
 }
 
 impl LedgerFingerprint {
+    fn log_changes(&self, other: &Self) {
+        if self.positions != other.positions {
+            log::warn!("Account ledger changed: positions");
+        }
+        if self.total_raw_usd != other.total_raw_usd {
+            log::warn!("Account ledger changed: total_raw_usd");
+        }
+        for (usdc, category) in [(true, "spot_usdc_realized"), (false, "spot_non_usdc")] {
+            let matches = |row: &&(ustr::Ustr, Decimal)| (row.0.as_str() == "USDC") == usdc;
+            if self
+                .spot_totals
+                .iter()
+                .filter(matches)
+                .ne(other.spot_totals.iter().filter(matches))
+            {
+                log::warn!("Account ledger changed: {category}");
+            }
+        }
+    }
+
     pub(crate) fn from_state(
         state: &crate::http::models::ClearinghouseState,
         spot: &crate::http::models::SpotClearinghouseState,
         mode: crate::common::enums::HyperliquidAccountAbstraction,
     ) -> Self {
+        Self::from_snapshot(state, spot, mode, Decimal::ZERO)
+    }
+
+    pub(crate) fn from_snapshot(
+        state: &crate::http::models::ClearinghouseState,
+        spot: &crate::http::models::SpotClearinghouseState,
+        mode: crate::common::enums::HyperliquidAccountAbstraction,
+        named_dex_upnl: Decimal,
+    ) -> Self {
+        // Only UnifiedAccount is confirmed marked. The private stream sees
+        // the default DEX only. Unexplained builder PnL must fail comparison.
+        let upnl = if mode == crate::common::enums::HyperliquidAccountAbstraction::UnifiedAccount {
+            named_dex_upnl
+                + state
+                    .asset_positions
+                    .iter()
+                    .map(|row| row.position.unrealized_pnl)
+                    .sum::<Decimal>()
+        } else {
+            Decimal::ZERO
+        };
         let spot_collateral = mode.uses_spot_collateral();
         let total_raw_usd = state.cross_margin_summary.as_ref().map(|s| s.total_raw_usd);
         let mut positions: Vec<_> = state
@@ -134,7 +176,16 @@ impl LedgerFingerprint {
                     || b.coin.as_str() != "USDC"
                     || total_raw_usd.is_none_or(|d| d.is_zero())
             })
-            .map(|b| (b.coin, b.total))
+            .map(|b| {
+                (
+                    b.coin,
+                    if b.coin.as_str() == "USDC" {
+                        (b.total - upnl).normalize()
+                    } else {
+                        b.total
+                    },
+                )
+            })
             .collect();
         positions.sort_unstable();
         spot_totals.sort_unstable();
@@ -151,7 +202,7 @@ impl LedgerFingerprint {
 #[derive(Clone, Debug)]
 pub struct AccountSnapshot {
     pub(crate) ledger_basis: LedgerFingerprint,
-    pub(crate) clearinghouse_ns: u64,
+    pub clearinghouse_ns: u64,
     pub mass: ExecutionMassStatus,
     pub account: AccountState,
     pub equity: Decimal,
@@ -315,6 +366,44 @@ mod valuation_tests {
     use super::*;
     use crate::http::models::ClearinghouseState;
 
+    #[tokio::test(start_paused = true)]
+    async fn cancel_watch_rejects_foreign_cross_generation_and_conflicting_events() {
+        let gates = HyperliquidExecutionGates::new();
+        gates.mark_connected();
+        let generation = gates.connection.state().generation;
+        let watch = gates.watch_twap_cancel(42);
+        let mut row: WsTwapHistoryData = serde_json::from_value(serde_json::json!({
+            "twapId":42,"time":1700000001,"status":{"status":"terminated"},
+            "state":{"user":"account","coin":"BTC","side":"B","sz":"0.002",
+                     "executedSz":"0.001","executedNtl":"50","minutes":5,
+                     "reduceOnly":false,"randomize":false,"timestamp":1700000000000u64}
+        }))
+        .unwrap();
+        let send = |user, row: &WsTwapHistoryData| {
+            gates.private_twap_history(user, std::slice::from_ref(row));
+        };
+        send("other", &row);
+        row.twap_id = Some(43);
+        send("account", &row);
+        assert!(watch.terminal(generation).unwrap().is_none());
+        row.twap_id = Some(42);
+        send("account", &row);
+        send("account", &row);
+        gates.twap_cancel_activity.notified().await;
+        assert_eq!(watch.terminal(generation).unwrap().as_ref(), Some(&row));
+        row.state.executed_sz = Decimal::ZERO;
+        send("account", &row);
+        assert!(watch.terminal(generation).is_err());
+        gates.mark_disconnected();
+        gates.mark_connected();
+        let next = gates.connection.state().generation;
+        assert_ne!(generation, next);
+        send("account", &row);
+        assert!(watch.terminal(next).unwrap().is_none());
+        let new = gates.watch_twap_cancel(42);
+        assert!(new.terminal(next).unwrap().is_none());
+    }
+
     #[test]
     fn mark_sequence_preserves_cash_but_funding_and_spot_transfers_do_not() {
         use crate::common::enums::HyperliquidAccountAbstraction as Mode;
@@ -328,7 +417,7 @@ mod valuation_tests {
             .map(|f| serde_json::from_value(f["data"]["clearinghouseState"].clone()).unwrap())
             .collect();
         let spot: SpotClearinghouseState = serde_json::from_value(serde_json::json!({"balances":[{"coin":"USDC","total":"1000","hold":"0","entryNtl":"0"}]})).unwrap();
-        for mode in [Mode::Disabled, Mode::UnifiedAccount, Mode::PortfolioMargin] {
+        for mode in [Mode::Disabled, Mode::PortfolioMargin] {
             let baseline = LedgerFingerprint::from_state(&states[0], &spot, mode);
             for state in &states {
                 assert_eq!(
@@ -350,6 +439,61 @@ mod valuation_tests {
                 assert_ne!(
                     LedgerFingerprint::from_state(&states[0], &transferred, mode),
                     baseline
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn paired_unified_marks_preserve_exact_cash_and_count_pnl_once() {
+        use crate::common::{
+            enums::HyperliquidAccountAbstraction as Mode, parse::compute_account_equity_usdc,
+        };
+        use crate::http::models::SpotClearinghouseState;
+        let pairs: Vec<Value> = serde_json::from_str(include_str!(
+            "../test_data/wire_corpus/unified_account_mark_drift_paired.json"
+        ))
+        .unwrap();
+        assert_eq!(pairs.len(), 5);
+        let mut baseline = None;
+        for pair in pairs {
+            let state: ClearinghouseState =
+                serde_json::from_value(pair["clearinghouseState"].clone()).unwrap();
+            let spot: SpotClearinghouseState =
+                serde_json::from_value(pair["spotClearinghouseState"].clone()).unwrap();
+            let mode = Mode::UnifiedAccount;
+            let fingerprint = LedgerFingerprint::from_state(&state, &spot, mode);
+            assert_eq!(fingerprint.spot_totals[0].1, Decimal::new(685_792_773, 6));
+            assert_eq!(
+                &fingerprint,
+                baseline.get_or_insert_with(|| fingerprint.clone())
+            );
+            let total = spot.balances[0].total;
+            let pnl = state.asset_positions[0].position.unrealized_pnl;
+            assert_eq!(
+                compute_account_equity_usdc(&state, &spot, mode),
+                Some(total)
+            );
+            assert_eq!(
+                compute_account_equity_usdc(&state, &spot, Mode::PortfolioMargin),
+                Some(total + pnl)
+            );
+            assert_eq!(
+                LedgerFingerprint::from_state(&state, &spot, Mode::PortfolioMargin).spot_totals[0]
+                    .1,
+                total
+            );
+            let unit = Decimal::new(1, 6);
+            assert_ne!(
+                fingerprint,
+                LedgerFingerprint::from_snapshot(&state, &spot, mode, unit)
+            );
+            for change in [Decimal::ONE, unit, -unit] {
+                let mut changed = spot.clone();
+                changed.balances[0].total += change;
+                assert_ne!(
+                    fingerprint,
+                    LedgerFingerprint::from_state(&state, &changed, mode)
                 );
             }
         }
@@ -397,7 +541,7 @@ mod valuation_tests {
                 gates
                     .check_reconciled_account(&read, &cache)
                     .unwrap_err()
-                    .contains("Account changed during snapshot collection")
+                    .contains("Account ledger changed during snapshot collection")
             );
         }
         read.ledger_basis = transferred;
@@ -816,9 +960,108 @@ mod valuation_tests {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum StartupPhase {
+    #[default]
+    Booting,
+    DataMetaFetching {
+        step: &'static str,
+    },
+    DataWsConnecting,
+    DataConnected,
+    ExecConnecting,
+    ExecConnected,
+    StartupReconciling,
+    HostReconciling,
+    Ready,
+    Failed {
+        phase: String,
+        error: String,
+    },
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct StartupProgress {
+    /// Edge notification after private startup executions are pinned for the node.
+    pub slice_staged: Arc<tokio::sync::Notify>,
+    phase: tokio::sync::watch::Sender<StartupPhase>,
+    since: Arc<parking_lot::Mutex<Option<std::time::Instant>>>,
+    // One handoff within the paired data/execution clients. Asset indices
+    // travel in InstrumentAny.info; merge_instruments restores those too.
+    pub(crate) instruments: Arc<parking_lot::Mutex<Option<Vec<InstrumentAny>>>>,
+}
+
+impl StartupProgress {
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<StartupPhase> {
+        self.phase.subscribe()
+    }
+    pub fn enter(&self, next: StartupPhase) {
+        self.phase.send_if_modified(|current| {
+            if matches!(current, StartupPhase::Failed { .. } | StartupPhase::Ready)
+                || *current == next
+            {
+                return false;
+            }
+            let now = std::time::Instant::now();
+            let elapsed_ms = self
+                .since
+                .lock()
+                .replace(now)
+                .map_or(0, |t| now.duration_since(t).as_millis());
+            log::info!(
+                "startup previous={current:?} phase={next:?} elapsed_ms={elapsed_ms} attempt=1"
+            );
+            *current = next;
+            true
+        });
+    }
+    pub fn fail(&self, error: impl std::fmt::Display) {
+        let phase = format!("{:?}", *self.phase.borrow());
+        self.enter(StartupPhase::Failed {
+            phase,
+            error: error.to_string(),
+        });
+    }
+}
+
+/// A single cancel attempt, armed before the action write. Only the caller
+/// owns it. Neither an unbounded history nor a reusable terminal cache.
+#[derive(Debug)]
+pub struct TwapCancelWatch {
+    id: u64,
+    generation: u64,
+    terminal: RwLock<Option<Result<WsTwapHistoryData, &'static str>>>,
+    activity: Arc<tokio::sync::Notify>,
+}
+
+impl TwapCancelWatch {
+    /// Read the private parent only on the connection that sent the cancel.
+    /// The caller must still verify identity, history, children and net position.
+    ///
+    /// # Errors
+    /// Returns an error on conflicting private terminal rows.
+    pub fn terminal(&self, generation: u64) -> Result<Option<WsTwapHistoryData>, &'static str> {
+        if generation != self.generation {
+            return Ok(None);
+        }
+        self.terminal.read().clone().transpose()
+    }
+}
+
+impl Drop for TwapCancelWatch {
+    fn drop(&mut self) {
+        // Defer this parent's ordinary monitor hint until the cancel owner
+        // commits or abandons the attempt (including a dropped future).
+        if self.terminal.get_mut().is_some() {
+            self.activity.notify_one();
+        }
+    }
+}
+
 /// Shared safety gates governing order submission and cancellations on one execution client.
 #[derive(Clone, Debug)]
 pub struct HyperliquidExecutionGates {
+    pub startup_progress: StartupProgress,
     /// Open only while the execution WebSocket transport is active.
     pub connection: OrderGate,
     /// Open only after startup/reconnect reconciliation has completed.
@@ -828,9 +1071,14 @@ pub struct HyperliquidExecutionGates {
     pub opening: OrderGate,
     /// Coalesced signal for refreshing the account view after private stream activity.
     pub account_activity: Arc<tokio::sync::Notify>,
+    /// Broadcast after a private ledger update, independent of the monitor permit.
+    pub ledger_updated: Arc<tokio::sync::Notify>,
     /// Wake only the TWAP history reader. Coalesce bursts of private transitions.
     pub twap_activity: Arc<tokio::sync::Notify>,
-    /// Latest true account equity in USDC (`accountValue` or unified spot USDC + perp uPnL).
+    pub twap_cancel_activity: Arc<tokio::sync::Notify>,
+    twap_cancels: Arc<RwLock<Vec<std::sync::Weak<TwapCancelWatch>>>>,
+    pub(crate) reconciled: Arc<tokio::sync::watch::Sender<Option<u64>>>,
+    /// Latest account equity in USDC. Unified spot USDC already includes perp uPnL.
     pub latest_equity_usdc: Arc<RwLock<Option<Decimal>>>,
     /// Tracks whether Hyperliquid `scheduleCancel` (DMS) was successfully armed in this session.
     pub dms_armed: Arc<AtomicBool>,
@@ -888,6 +1136,64 @@ impl Default for HyperliquidExecutionGates {
 }
 
 impl HyperliquidExecutionGates {
+    /// Register before dispatch so that a private terminal can precede its ACK.
+    #[must_use]
+    pub fn watch_twap_cancel(&self, id: u64) -> Arc<TwapCancelWatch> {
+        let watch = Arc::new(TwapCancelWatch {
+            id,
+            generation: self.connection.state().generation,
+            terminal: RwLock::default(),
+            activity: self.twap_activity.clone(),
+        });
+        let mut watches = self.twap_cancels.write();
+        watches.retain(|w| w.strong_count() != 0);
+        watches.push(Arc::downgrade(&watch));
+        watch
+    }
+
+    pub(crate) fn private_twap_history(&self, user: &str, rows: &[WsTwapHistoryData]) {
+        use crate::common::enums::HyperliquidTwapStatus;
+
+        let mut received = false;
+        let mut monitor = false;
+        let connection = self.connection.state();
+        for row in rows
+            .iter()
+            .filter(|r| r.state.user.eq_ignore_ascii_case(user))
+        {
+            received = true;
+            let mut matched = false;
+            if connection.ready && row.status.status == HyperliquidTwapStatus::Terminated {
+                for watch in self
+                    .twap_cancels
+                    .read()
+                    .iter()
+                    .filter_map(std::sync::Weak::upgrade)
+                {
+                    if Some(watch.id) == row.twap_id && watch.generation == connection.generation {
+                        matched = true;
+                        let mut terminal = watch.terminal.write();
+                        match terminal.as_ref() {
+                            None => *terminal = Some(Ok(row.clone())),
+                            Some(Ok(prev)) if prev != row => {
+                                *terminal = Some(Err("Conflicting private TWAP terminals"));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            monitor |= !matched;
+        }
+        if received {
+            log::info!("Private TWAP history update received");
+            if monitor {
+                self.twap_activity.notify_one();
+            }
+            self.twap_cancel_activity.notify_one();
+        }
+    }
+
     /// Creates a new gate set: `connection` and `recovery` start closed; `opening` starts open.
     #[must_use]
     pub fn new() -> Self {
@@ -896,11 +1202,16 @@ impl HyperliquidExecutionGates {
         let correction_gate = OrderGate::new(OrderDenial::Recovering);
         correction_gate.open(correction_gate.state().generation);
         Self {
+            startup_progress: StartupProgress::default(),
             connection: OrderGate::new(OrderDenial::Disconnected),
             recovery: OrderGate::new(OrderDenial::Recovering),
             opening,
             account_activity: Arc::default(),
+            ledger_updated: Arc::default(),
             twap_activity: Arc::default(),
+            twap_cancel_activity: Arc::default(),
+            twap_cancels: Arc::default(),
+            reconciled: Arc::default(),
             latest_equity_usdc: Arc::new(RwLock::new(None)),
             dms_armed: Arc::new(AtomicBool::new(false)),
             dms_rearm: Arc::default(),
@@ -1060,6 +1371,7 @@ impl HyperliquidExecutionGates {
                     *latest = Some(equity);
                 }
             }
+            self.ledger_updated.notify_waiters();
             if notify {
                 self.account_activity.notify_one();
             }
@@ -1067,6 +1379,16 @@ impl HyperliquidExecutionGates {
             self.set_latest_equity_usdc(equity);
         }
         Ok(())
+    }
+
+    /// Local emission stamp of the private ledger evidence awaiting verification.
+    #[must_use]
+    pub fn private_ledger_stamp(&self) -> Option<UnixNanos> {
+        self.position_check
+            .read()
+            .ledger_basis
+            .as_ref()
+            .map(|(time, _)| *time)
     }
 
     pub fn valuation_overflow(&self) -> bool {
@@ -1131,6 +1453,44 @@ impl HyperliquidExecutionGates {
             (connection.ready && connection.generation == check.generation)
                 .then_some((equity, snapshot)),
         )
+    }
+
+    pub(crate) fn note_mark_only(&self, state: &crate::http::models::ClearinghouseState) {
+        let conn = self.connection.state();
+        let mut pending = self.position_check.write();
+        if !conn.ready
+            || self.connection.state().generation != conn.generation
+            || pending.last_time.is_some_and(|(generation, time)| {
+                generation == conn.generation && state.time.is_none_or(|t| t < time)
+            })
+        {
+            return;
+        }
+        let check = PositionCheck::from_state(
+            state,
+            conn.generation,
+            self.private_revision(),
+            LedgerFingerprint::default(),
+        );
+        pending.liquidations = Some(Arc::new(check));
+        self.account_activity.notify_one();
+    }
+
+    pub fn position_discrepancy_pending(
+        &self,
+        cache: &Cache,
+        account: AccountId,
+        venue: Venue,
+    ) -> bool {
+        self.position_check
+            .read()
+            .discrepancy
+            .as_ref()
+            .is_some_and(|check| {
+                check.generation == self.connection.state().generation
+                    && check.revision == self.private_revision()
+                    && !check.matches_cache(cache, account, venue, None)
+            })
     }
 
     pub fn take_position_discrepancy(
@@ -1255,25 +1615,23 @@ impl HyperliquidExecutionGates {
                 && check.revision == read.revision
                 && !check.matches_cache(cache, read.account, read.venue, None)
         });
-        let ledger_changed = pending
-            .ledger_basis
-            .as_ref()
-            .is_some_and(|(emitted, check)| {
-                check.generation == read.generation
-                    && (*emitted > read.boundary
-                        || pending.conflict_generation == Some(read.generation))
-                    && check.ledger_basis != read.ledger_basis
-            });
-        if ledger_changed {
+        let ledger_changed = pending.ledger_basis.as_ref().filter(|(emitted, check)| {
+            check.generation == read.generation
+                && (*emitted > read.boundary
+                    || pending.conflict_generation == Some(read.generation))
+                && check.ledger_basis != read.ledger_basis
+        });
+        if let Some((_, check)) = ledger_changed {
+            check.ledger_basis.log_changes(&read.ledger_basis);
             pending.conflict_generation = Some(read.generation);
         }
-        if positions_changed || ledger_changed {
+        if positions_changed || ledger_changed.is_some() {
             self.opening.confirm_account_snapshot(u64::MAX);
             self.account_activity.notify_one();
             return Err(if positions_changed {
                 "Private positions disagree with account snapshot, retrying".into()
             } else {
-                "Account changed during snapshot collection, retrying".into()
+                "Account ledger changed during snapshot collection, retrying".into()
             });
         }
         Ok(())
@@ -1334,6 +1692,12 @@ impl HyperliquidExecutionGates {
         pending.positions = None;
         pending.discrepancy = None;
         pending.conflict_generation = None;
+        self.reconciled.send_replace(Some(read.generation));
+        log::info!(
+            "Account snapshot committed generation={} revision={}",
+            read.generation,
+            read.revision
+        );
         Ok(())
     }
 
@@ -1925,6 +2289,8 @@ impl Default for HyperliquidExecutionVeloConfig {
 /// Market-data health gates for [`crate::data::HyperliquidDataClient`].
 #[derive(Clone, Debug)]
 pub struct HyperliquidDataGates {
+    pub(crate) subscriptions: Arc<RwLock<Option<nautilus_network::websocket::SubscriptionState>>>,
+    pub startup_progress: StartupProgress,
     /// Global market-data WebSocket readiness gate.
     pub market: OrderGate,
     /// Per-instrument freshness gates (closed on stale stream or disconnect, opened on fresh data).
@@ -1940,10 +2306,20 @@ impl Default for HyperliquidDataGates {
 }
 
 impl HyperliquidDataGates {
+    pub fn quote_confirmed(&self, coin: &str) -> bool {
+        self.subscriptions.read().as_ref().is_some_and(|s| {
+            s.confirmed()
+                .get(&ustr::Ustr::from("bbo"))
+                .is_some_and(|coins| coins.contains(&ustr::Ustr::from(coin)))
+        })
+    }
+
     /// Creates a new data gate tracker (initially closed until connected).
     #[must_use]
     pub fn new() -> Self {
         Self {
+            startup_progress: StartupProgress::default(),
+            subscriptions: Arc::default(),
             market: OrderGate::new(OrderDenial::MarketDisconnected),
             instruments: Arc::new(DashMap::new()),
             connected: Arc::new(AtomicBool::new(false)),

@@ -472,23 +472,21 @@ fn truncated_slice_window_holds_until_complete_evidence() {
     });
 }
 
-// A cache update or a simulated reconnect can precede the execution
-// and connection gates. Only resample those two transient results.
-// In particular, never retry a quantity, identity or timeline error.
+// A private execution or generation change invalidates the image in
+// flight. Join the recovery for that new boundary through the account lock.
+// A second invalidation or any evidence error must fail the test.
 async fn recover_when_stable(ctx: &LiveNodeContext) -> Result<(), String> {
-    for attempt in 1..=2 {
-        let result = ctx.reconcile_account_recovery().await;
-        if !matches!(
-            result.as_ref().map_err(String::as_str),
-            Err("Execution changed during account recovery, retrying"
-                | "Account recovery has not completed on this connection")
-        ) {
-            return result;
+    let result = ctx.reconcile_account_recovery().await;
+    match result.as_ref().map_err(String::as_str) {
+        Err(
+            "Execution changed during account recovery, retrying"
+            | "Account recovery has not completed on this connection",
+        ) => {
+            eprintln!("Transient recovery sample 1: {result:?}");
+            ctx.reconcile_account_recovery().await
         }
-        eprintln!("Transient recovery sample {attempt}: {result:?}");
-        tokio::time::sleep(Duration::from_millis(90)).await;
+        _ => result,
     }
-    ctx.reconcile_account_recovery().await
 }
 
 #[test]
@@ -1943,9 +1941,12 @@ fn failed_sweep_read(confirmation: bool, failure: FailedRead) {
                 "{first:?}"
             );
             end_parent(&state, "0");
+            let blocked = matches!(failure, FailedRead::Contradiction);
+            if !blocked && ctx.risk_gate().reconcile_blocking() {
+                ctx.reconcile_account_recovery().await.unwrap();
+            }
             let retry = manager.execute_nuke(true, true, None).await.unwrap();
             let recovery = ctx.reconcile_account_recovery().await;
-            let blocked = matches!(failure, FailedRead::Contradiction);
             if blocked {
                 assert_conflict_retry(&retry, recovery);
             } else {
@@ -2468,6 +2469,9 @@ fn r3_slice_window(last: &'static str, offset: u64, conflicted: bool) {
                 p.rows = Some(vec![(42, "terminated"), (43, "terminated")]);
                 p.history_row = None;
             }
+            if !conflicted && ctx.risk_gate().reconcile_blocking() {
+                ctx.reconcile_account_recovery().await.unwrap();
+            }
             let retry = manager.execute_nuke(true, true, None).await.unwrap();
             let recovery = ctx.reconcile_account_recovery().await;
             assert_eq!(ctx.risk_gate().reconcile_blocking(), conflicted);
@@ -2628,14 +2632,14 @@ fn active_before_cancel_legal_replays_recover() {
 
 // A prior parent read must also constrain cancellation confirmation.
 fn r4_confirm(force: bool, previous: &'static str, ms: u64, conflict: bool) {
-    run_isolated_local_test(move || async move {
+    run_node_fixture(ms == 2300 && !force, move || async move {
         let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
         host.run_hosted(move |ctx| async move {
             ready(&ctx).await;
             place(&ctx, &state, BUY).await;
             if ms == 2300 && !force {
                 let start = state.native_twap.lock().unwrap().start.unwrap();
-                tokio::time::sleep(Duration::from_millis(2400)).await;
+                VenueClock::advance(2400);
                 assert!(start + ms <= get_atomic_clock_realtime().get_time_ms());
             }
             *state.twap_reads.lock().unwrap() = Some(vec![]);
@@ -2669,6 +2673,11 @@ fn r4_confirm(force: bool, previous: &'static str, ms: u64, conflict: bool) {
                 })
                 .collect();
             end_parent(&state, "0");
+            if !conflict && !force {
+                // Ordinary zero-fill cancellation has no position snapshot.
+                assert!(ctx.risk_gate().reconcile_blocking());
+                ctx.reconcile_account_recovery().await.unwrap();
+            }
             let retry = manager.execute_nuke(true, true, None).await.unwrap();
             let recovery = ctx.reconcile_account_recovery().await;
             let gate = ctx.risk_gate().reconcile_blocking();
@@ -2775,11 +2784,24 @@ fn r4_query(
                 };
                 let gate = ctx.risk_gate().reconcile_blocking();
                 let trace = state.twap_reads.lock().unwrap().take().unwrap();
-                assert_eq!(trace.len(), 2);
+                // A contradiction wakes account recovery immediately, even
+                // while the read-only query is awaiting its slice response.
+                let histories: Vec<_> = trace.iter().filter(|r| r[0] == "twapHistory").collect();
+                let slices: Vec<_> = trace
+                    .iter()
+                    .filter(|r| r[0] == "userTwapSliceFills")
+                    .collect();
                 assert_eq!(trace[0][0], "twapHistory");
-                assert_eq!(trace[0][1][0]["state"]["executedSz"], qty);
-                assert_eq!(trace[0][1][0]["time"], start + when);
-                assert_eq!(trace[1][1].as_array().unwrap().len(), 3);
+                assert_eq!(histories.len() + slices.len(), trace.len());
+                assert!((1..=1 + usize::from(conflict)).contains(&histories.len()));
+                assert!((1..=histories.len()).contains(&slices.len()));
+                for row in histories {
+                    assert_eq!(row[1][0]["state"]["executedSz"], qty);
+                    assert_eq!(row[1][0]["time"], start + when);
+                }
+                for row in slices {
+                    assert_eq!(row[1].as_array().unwrap().len(), 3);
+                }
                 let recovery = ctx.reconcile_account_recovery().await;
                 let after = ctx.risk_gate().reconcile_blocking();
                 assert_eq!(rows[0].status, status);
@@ -2889,7 +2911,7 @@ fn mixed_cancel_preserves_each_conflict_and_confirms_its_sibling() {
                         let mut partial = rows("terminated");
                         partial[1].1 = "activated";
                         p.rows_after_cancel = Some(partial);
-                        p.slice_pause = Some((poll, wait));
+                        p.post_cancel_pause = Some((poll, wait));
                     }
                     let (report, ()) =
                         tokio::join!(manager.execute_nuke(true, force, None), async {
@@ -2910,7 +2932,7 @@ fn mixed_cancel_preserves_each_conflict_and_confirms_its_sibling() {
                         .iter()
                         .find(|o| o.venue_order_id.as_deref() == Some("twap:43"))
                         .unwrap();
-                    assert_eq!(good.status, "canceled");
+                    assert_eq!(good.status, "canceled", "{report:?}");
                     assert!(good.message.is_none());
                     assert_eq!(
                         report
@@ -3175,7 +3197,7 @@ fn check_partial_confirmation(case: SecondPoll, force: bool, reverse: bool) {
                 let mut partial = ends();
                 partial[2].1 = "activated";
                 p.rows_after_cancel = Some(order(partial));
-                p.slice_pause = Some((poll1, wait1));
+                p.post_cancel_pause = Some((poll1, wait1));
             }
             let (first, ()) = tokio::join!(manager.execute_nuke(true, force, None), async {
                 timeout(Duration::from_secs(5), entered1)
@@ -3249,6 +3271,7 @@ fn check_partial_confirmation(case: SecondPoll, force: bool, reverse: bool) {
                 p.slices.clear();
                 p.history_row = None;
             }
+            let pending = ctx.risk_gate().reconcile_blocking();
             let retry = manager.execute_nuke(true, !force, None).await.unwrap();
             let recovery = ctx.reconcile_account_recovery().await;
             let bad: &[u64] = match case {
@@ -3280,8 +3303,10 @@ fn check_partial_confirmation(case: SecondPoll, force: bool, reverse: bool) {
             for (report, retried) in [(&first, false), (&retry, true)] {
                 assert!(report.latched && report.close_attempts.is_empty());
                 assert_eq!(report.canceled_orders.len(), 3);
-                if case == Clean || (retried && bad.is_empty()) {
-                    assert_eq!(report.state, CompletedLatched);
+                if retried && bad.is_empty() {
+                    assert_recovered_cancel(&ctx, report, pending).await;
+                } else if case == Clean {
+                    assert_eq!(report.state, CompletedLatched, "{report:?}");
                     assert!(report.verified_at_ms.is_some() && report.failure_reasons.is_empty());
                 } else {
                     assert_eq!(report.state, HaltedForManualReview);
@@ -3307,7 +3332,7 @@ fn check_partial_confirmation(case: SecondPoll, force: bool, reverse: bool) {
                     if id == 44 && !retried && case != Clean {
                         assert_eq!(good.status, "unconfirmed");
                     } else {
-                        assert_eq!(good.status, "canceled");
+                        assert_eq!(good.status, "canceled", "{report:?}");
                         assert!(good.message.is_none());
                     }
                 }
@@ -3543,6 +3568,7 @@ fn r6_partition(mode: ChildWindow, force: bool, reverse: bool) {
                 p.rows_after_cancel = Some(rows("terminated", "terminated"));
                 p.slices = vec![one, two];
             }
+            let pending = ctx.risk_gate().reconcile_blocking();
             let retry = manager
                 .execute_nuke(
                     true,
@@ -3584,16 +3610,14 @@ fn r6_partition(mode: ChildWindow, force: bool, reverse: bool) {
             if mode == Transient {
                 assert_eq!(first.state, HaltedForManualReview);
                 assert!(first.verified_at_ms.is_none() && !first.failure_reasons.is_empty());
-                assert_eq!(retry.state, CompletedLatched);
-                assert!(retry.verified_at_ms.is_some() && retry.failure_reasons.is_empty());
                 rec.unwrap();
+                assert_recovered_cancel(&ctx, &retry, pending).await;
                 assert!(!ctx.risk_gate().reconcile_blocking());
             } else if matches!(mode, Independent | Untracked) {
-                for report in [&first, &retry] {
-                    assert_eq!(report.state, CompletedLatched);
-                    assert!(report.verified_at_ms.is_some() && report.failure_reasons.is_empty());
-                }
+                assert_eq!(first.state, CompletedLatched, "{first:?}");
+                assert!(first.verified_at_ms.is_some() && first.failure_reasons.is_empty());
                 rec.unwrap();
+                assert_recovered_cancel(&ctx, &retry, pending).await;
                 assert!(!ctx.risk_gate().reconcile_blocking());
             } else {
                 for report in [&first, &retry] {
@@ -3719,6 +3743,7 @@ fn r6_isolate(same: bool, reassign: bool) {
                 p.rows_after_cancel = Some(rows("terminated"));
                 p.slices = vec![child];
             }
+            let pending = ctx.risk_gate().reconcile_blocking();
             let retry = manager.execute_nuke(true, false, None).await.unwrap();
             let rec = ctx.reconcile_account_recovery().await;
             assert!(
@@ -3732,9 +3757,8 @@ fn r6_isolate(same: bool, reassign: bool) {
             );
             if !reassign {
                 assert_eq!(first.state, HaltedForManualReview);
-                assert_eq!(retry.state, CompletedLatched);
-                assert!(retry.verified_at_ms.is_some() && retry.failure_reasons.is_empty());
                 rec.unwrap();
+                assert_recovered_cancel(&ctx, &retry, pending).await;
                 assert!(!ctx.risk_gate().reconcile_blocking());
                 return Ok(());
             }
@@ -4101,7 +4125,9 @@ fn check_first_start(first: FirstRead, shift: i64, valid: bool, repeat: bool) {
                 );
                 assert_eq!(report.verified_at_ms.is_some(), valid);
                 assert_eq!(report.failure_reasons.is_empty(), valid);
-                assert_local_risk(&ctx, true);
+                // A certified, zero-execution terminal plan retires under
+                // the emergency latch. An invalid start retains its hold.
+                assert_local_risk(&ctx, !valid);
             }
             if !valid {
                 if repeat {
@@ -4674,6 +4700,11 @@ mod late_cancel {
             // Use the same loopback HTTP and WS services with a short post
             // deadline and an explicit per-test audit sink.
             let state = Arc::new(MockLiveState {
+                exit_seen: Default::default(),
+                resubscribed: Default::default(),
+                unified: Default::default(),
+                mark_cents: Default::default(),
+                spot_reads: Default::default(),
                 settlement: tokio::sync::watch::channel(Value::Null).0,
                 btc_quote: tokio::sync::watch::channel((50_000, 0)).0,
                 btc_book: tokio::sync::watch::channel((50_000, 0)).0,
@@ -5363,5 +5394,36 @@ mod late_cancel {
     #[test]
     fn hidden_43_after_the_final_window_does_not_block_42() {
         during_submit_then_hidden(60_000, false);
+    }
+}
+
+// Cancellation still reaches the venue during recovery. A command issued
+// while an external terminal plan is outstanding cannot claim verification.
+async fn assert_recovered_cancel(
+    ctx: &LiveNodeContext,
+    retry: &velo_command::protocol::NukeReport,
+    pending: bool,
+) {
+    assert!(retry.latched && retry.close_attempts.is_empty());
+    if pending {
+        assert_eq!(retry.state, HaltedForManualReview, "{retry:?}");
+        assert!(retry.verified_at_ms.is_none());
+        assert!(
+            retry
+                .failure_reasons
+                .iter()
+                .any(|reason| reason.contains("reconciliation pending")),
+            "{retry:?}"
+        );
+        let verified = ctx
+            .nuke_manager()
+            .execute_nuke(true, false, None)
+            .await
+            .unwrap();
+        assert_eq!(verified.state, CompletedLatched, "{verified:?}");
+        assert!(verified.verified_at_ms.is_some() && verified.failure_reasons.is_empty());
+    } else {
+        assert_eq!(retry.state, CompletedLatched, "{retry:?}");
+        assert!(retry.verified_at_ms.is_some() && retry.failure_reasons.is_empty());
     }
 }

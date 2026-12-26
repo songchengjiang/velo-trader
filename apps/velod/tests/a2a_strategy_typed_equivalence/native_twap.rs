@@ -11,6 +11,16 @@ use velod::live_host::LiveNodeContext;
 
 #[derive(Default)]
 pub(super) struct MockPlans {
+    pub cancel_frame: Option<(Vec<Value>, Arc<tokio::sync::Notify>)>,
+    pub private_ack: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    pub startup_stall: Option<&'static str>,
+    pub startup_entered: Arc<tokio::sync::Notify>,
+    pub metas: usize,
+    pub history_reads: usize,
+    pub slice_reads: usize,
+    pub history_barrier: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    pub mark_jump: Option<usize>,
+    pub transfer: bool,
     pub history_field: Option<(&'static str, Value)>,
     history_updates: std::collections::HashMap<u64, (&'static str, u64)>,
     pub history_row: Option<(usize, u64, &'static str)>,
@@ -24,6 +34,11 @@ pub(super) struct MockPlans {
     pub executed_by_id: std::collections::HashMap<u64, &'static str>,
     pub exits: Vec<Decimal>,
     pub fill_next_limit: bool,
+    // Arm the next slice barrier only once the exchange has seen a cancel.
+    pub post_cancel_pause: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
     pub slice_pause: Option<(
         tokio::sync::oneshot::Sender<()>,
         tokio::sync::oneshot::Receiver<()>,
@@ -390,9 +405,11 @@ async fn ready(ctx: &LiveNodeContext) {
         .await
         .unwrap();
     timeout(Duration::from_secs(5), async {
-        while ctx.require_current_account().is_err() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+        if let Some(gate) = &ctx.venue.recovery_gate {
+            gate.subscribe().wait_for(|s| s.ready).await.unwrap();
         }
+        ctx.wait_for_reconciliation().await;
+        ctx.require_current_account().unwrap();
     })
     .await
     .unwrap();

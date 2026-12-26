@@ -9,6 +9,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify, parseArgs, parseEnv, stripVTControlCharacters } from "node:util";
 import { readMarket, runTestnet } from "./acceptance-hyperliquid-smoke.mjs";
+import { retryAfter, TwapBudget } from "./acceptance-hyperliquid-budget.mjs";
 import { runTwapTestnet } from "./acceptance-hyperliquid-twap.mjs";
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -131,10 +132,25 @@ function processExit(code, signal) {
 }
 
 export function verifyStreamEvidence(evidence) {
-  // Older evidence files predate the stream counter.
-  if (Object.hasOwn(evidence, "wsDecodeErrors")) {
+  // TWAP certification requires positive evidence for both checks. Other
+  // scenarios can still verify older files that predate the stream counters.
+  const required = evidence.scenario === "twap";
+  if (required || Object.hasOwn(evidence, "wsDecodeErrors")) {
     assert.equal(evidence.wsDecodeErrors, 0, "Daemon output contained Error parsing WebSocket message");
   }
+  if (required || Object.hasOwn(evidence, "nettingOpenErrors")) {
+    assert.equal(evidence.nettingOpenErrors, 0, "Daemon output contained Cannot open NETTING position");
+  }
+}
+
+// Cancellation alone makes no flatness claim. Legacy force replies lack proof.
+export function verifyNukeResult(report) {
+  if (!report.force_close_all) return;
+  if (report.position_verification === "verified_with_residuals") {
+    throw new Error("交易所仍有持仓");
+  }
+  assert.equal(report.position_verification, "verified_flat", "残仓尚未核实，交易所可能仍有持仓");
+  assert.deepEqual(report.residual_positions, [], "强平回执与残仓明细矛盾");
 }
 
 export class Session {
@@ -151,6 +167,7 @@ export class Session {
     this.stdoutLines = 0;
     this.waiters = new Set();
     this.wsDecodeErrors = 0;
+    this.nettingOpenErrors = 0;
   }
 
   binary(name) {
@@ -209,7 +226,17 @@ export class Session {
 
   captureDiagnostic(line) {
     // Count complete lines across daemon restarts, independent of the bounded diagnostic tail.
-    if (stripVTControlCharacters(line).includes("Error parsing WebSocket message")) this.wsDecodeErrors++;
+    const diagnostic = stripVTControlCharacters(line);
+    if (diagnostic.includes("Error parsing WebSocket message")) this.wsDecodeErrors++;
+    if (diagnostic.includes("Cannot open NETTING position")) this.nettingOpenErrors++;
+    if (this.budget) {
+      const debit = diagnostic.match(/hyperliquid_rest_debit weight=(\d+)/);
+      if (debit) this.budget.debit(Number(debit[1]));
+      if (/Private TWAP history update received|OrderFilled\(|Account snapshot committed/.test(diagnostic)) {
+        this.records.push({ event: "account_activity" });
+        this.notify();
+      }
+    }
     this.captureDmsError(line);
   }
 
@@ -282,6 +309,7 @@ export class Session {
       throw error;
     }
     assert.equal(reply.simulated, false, `CLI reply must come from ${this.network.name} execution`);
+    if (reply.result?.exchange?.kind === "nuke") verifyNukeResult(reply.result.exchange.data);
     return { result: reply.result, exitCode, stdout: output.stdout };
   }
 
@@ -413,9 +441,14 @@ async function main() {
       Object.assign(env, readEnvironment(network));
       const user = env.HYPERLIQUID_ACCOUNT_ADDRESS;
       assert(/^0x[a-fA-F0-9]{40}$/.test(user), "Invalid testnet account address");
+      if (scenario === "twap") {
+        session.budget = new TwapBudget({ path: join(target, "hl-testnet-weight.json") });
+        env.VELO_HL_WEIGHT_TRACE = "1";
+      }
+      const fetchInfo = session.budget ? meteredInfo(session.budget) : venueInfo;
       const venue = {
-        get: (type, params = {}) => venueInfo(network, JSON.stringify({ type, user, ...params }), env),
-        order: (id) => queryVenueOrderStatus({ network, user, expectedCoin: "BTC", id, env }),
+        get: (type, params = {}) => fetchInfo(network, JSON.stringify({ type, user, ...params }), env),
+        order: (id) => queryVenueOrderStatus({ network, user, expectedCoin: "BTC", id, env, fetchInfo }),
       };
       const run = scenario === "twap" ? runTwapTestnet : runTestnet;
       await run({ session, venue, scenario, emit, guard, dmsTimeout: args["dms-timeout-secs"] });
@@ -435,6 +468,7 @@ async function main() {
     try { await session.stop(); } finally {
       for (const signal of ["SIGINT", "SIGTERM"]) process.off(signal, interrupt);
       evidence.wsDecodeErrors = session.wsDecodeErrors;
+      evidence.nettingOpenErrors = session.nettingOpenErrors;
       evidence.finishedAt = new Date().toISOString();
       save();
       console.log(JSON.stringify({ status: evidence.status, evidence: evidencePath }));
@@ -489,6 +523,10 @@ export function resolveVenueInfoUrl(network, envObj = process.env) {
   return trimmed.endsWith("/info") ? trimmed : `${trimmed}/info`;
 }
 
+function meteredInfo(budget) {
+  return (network, body, env) => budget.read(JSON.parse(body).type, () => venueInfo(network, body, env));
+}
+
 export async function venueInfo(network, body, envObj = process.env) {
   const response = await fetch(resolveVenueInfoUrl(network, envObj), {
     method: "POST",
@@ -497,6 +535,11 @@ export async function venueInfo(network, body, envObj = process.env) {
     body,
     signal: AbortSignal.timeout(7_000),
   });
+  if (response.status === 429) {
+    const error = new Error("Public " + network.name + " info query returned HTTP 429");
+    error.retryAfterMs = retryAfter(response.headers?.get("retry-after"));
+    throw error;
+  }
   assert(response.ok, `Public ${network.name} info query returned HTTP ${response.status}`);
   return nativeJson(await response.text());
 }
@@ -806,11 +849,13 @@ async function verifyEvidence() {
     : evidence.instrument === market), `Expected Hyperliquid ${network.name} acceptance evidence`);
   const accountKey = network.credentials[1];
   const user = readEnvironment(network, [accountKey])[accountKey];
-  const get = (type, params = {}) => venueInfo(network, JSON.stringify({ type, user, ...params }));
-  const orderStatus = (id) => queryVenueOrderStatus({ network, user, expectedCoin: coin, id });
+  const fetchInfo = network.name === "testnet" && evidence.scenario === "twap"
+    ? meteredInfo(new TwapBudget({ path: join(repo, "target", "hl-testnet-weight.json") })) : venueInfo;
+  const get = (type, params = {}) => fetchInfo(network, JSON.stringify({ type, user, ...params }));
+  const orderStatus = (id) => queryVenueOrderStatus({ network, user, expectedCoin: coin, id, fetchInfo });
 
   const checks = [];
-  let sliceFills;
+  let sliceFills, terminalHistory;
   const appendOrd = async (role, id, status, quantity) => {
     const row = await orderStatus(id);
     const observed = row?.status ?? "unknown";
@@ -850,7 +895,7 @@ async function verifyEvidence() {
       }
     }
     if (item.stage === "twap" && item.twapId && (item.status === "passed" || twapTerminal.test(item.status))) {
-      const seen = (await directTwaps()).find((row) => identifier(row.twap_id) === item.twapId);
+      const seen = (terminalHistory ??= await directTwaps()).find((row) => identifier(row.twap_id) === item.twapId);
       const observed = seen?.status ?? "unknown";
       let executed = numeric(seen?.executed);
       if (item.slices) {
@@ -875,7 +920,7 @@ async function verifyEvidence() {
     if (item.stage === "position" && item.status === "passed" && item.twap?.twapId) {
       const { twapId, venueStatus, quantity } = item.twap;
       assert(identifier(twapId), "Position evidence has an invalid TWAP ID");
-      const seen = (await directTwaps()).find((row) => identifier(row.twap_id) === twapId);
+      const seen = (terminalHistory ??= await directTwaps()).find((row) => identifier(row.twap_id) === twapId);
       const observed = seen?.status ?? "unknown";
       checks.push({ role: "reduce_twap", id: twapId, expected: venueStatus, observed,
         quantity: seen?.size ?? null, matches: observed === venueStatus && twapTerminal.test(observed)

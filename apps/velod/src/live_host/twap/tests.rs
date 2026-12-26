@@ -132,6 +132,81 @@ fn active(id: u64) -> VenueTwap {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn cancel_wait_observes_latched_terminal_before_ack_and_after_stale_read() {
+    use std::cell::Cell;
+    use tokio::sync::Notify;
+
+    for early in [true, false] {
+        let ack = Notify::new();
+        let armed = Notify::new();
+        let activity = Notify::new();
+        let terminal = Cell::new(false);
+        let start = Instant::now();
+        let mut history = vec![active(42)];
+        let (result, ()) = tokio::join!(
+            async {
+                ack.notified().await;
+                sync::wait_for_cancel_history(
+                    &activity,
+                    &mut history,
+                    |rows| {
+                        assert!(rows[0].is_active());
+                        armed.notify_one();
+                        Ok(terminal.get())
+                    },
+                    || async { panic!("a latched terminal needs no second REST request") },
+                )
+                .await
+            },
+            async {
+                if early {
+                    terminal.set(true);
+                    activity.notify_one();
+                    activity.notified().await;
+                    ack.notify_one();
+                } else {
+                    ack.notify_one();
+                    armed.notified().await;
+                    terminal.set(true);
+                    activity.notify_one();
+                }
+            }
+        );
+        result.unwrap();
+        assert_eq!(Instant::now(), start);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_wait_without_private_terminal_or_rest_proof_fails_closed() {
+    use tokio::sync::Notify;
+
+    let armed = Notify::new();
+    let activity = Notify::new();
+    let mut history = vec![active(42)];
+    let (result, ()) = tokio::join!(
+        sync::wait_for_cancel_history(
+            &activity,
+            &mut history,
+            |rows| {
+                armed.notify_one();
+                Ok(!rows[0].is_active())
+            },
+            || async { panic!("no event should trigger a REST refresh") },
+        ),
+        async {
+            armed.notified().await;
+            tokio::time::advance(crate::live_host::VENUE_QUERY_TIMEOUT).await;
+        }
+    );
+    assert_eq!(
+        result.unwrap_err().message,
+        "TWAP cancellation terminal not confirmed"
+    );
+    assert!(history[0].is_active());
+}
+
 #[test]
 fn opposing_summaries_need_a_new_unambiguous_boundary_in_either_delivery_order() {
     let one = Decimal::new(1, 3);
@@ -765,7 +840,7 @@ fn unknown_ack_reuses_original_reservation_until_verified_terminal_snapshot() {
                 verify(1);
             }
             let terminal = stage_history(ctx, vec![end.clone()]).await.unwrap();
-            assert!(terminal.needs_fresh_positions());
+            assert!(terminal.needs_fresh_positions(0, true));
             verify(1);
             ctx.apply_twap_snapshot(terminal);
             verify(0);
@@ -4508,4 +4583,28 @@ fn repair_history_links_local_ordinary_prefix_and_uncached_suffix() {
         .insert("BTC", child, ordinary.qty, price, None)
         .unwrap();
     assert!(!evidence.matches(&window, child.qty));
+}
+
+#[tokio::test(start_paused = true)]
+async fn verified_local_retirement_commits_book_and_reservation_together() {
+    let mut book = TwapBook::default();
+    let guard =
+        VeloRiskGuard::in_memory_with_config(velo_storage::PersistedRiskConfig::default()).unwrap();
+    let hold = pending(InstrumentId::from("BTC-USD-PERP.HYPERLIQUID")).hold;
+    guard.admit(std::slice::from_ref(&hold.order)).unwrap();
+    let row = completed(1);
+    book.live.insert(1, hold);
+    book.local_ids.insert(1);
+    book.observe(&[row.clone_without_slices()]);
+    book.observe_slices(&row);
+    book.retire_verified_local("BTC", &guard);
+    assert_eq!(guard.status().open_orders_count, 1);
+    assert!(book.live.contains_key(&1));
+    let plan = book.progress.get_mut(&1).unwrap();
+    plan.covered = row.executed_quantity;
+    plan.verified_children = plan.highest.slices.len();
+    book.retire_verified_local("BTC", &guard);
+    assert!(book.live.is_empty() && book.terminal.contains(&1));
+    assert!(!book.changed(&[row]));
+    assert_eq!(guard.status().open_orders_count, 0);
 }

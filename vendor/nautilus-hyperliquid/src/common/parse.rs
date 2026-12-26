@@ -1254,7 +1254,8 @@ pub fn parse_combined_account_balances_and_margins(
 ///
 /// Unlike `AccountBalance.total` (which uses `total_raw_usd` and turns negative when longs are open),
 /// this returns `cross_margin_summary.account_value` for standard perp accounts and
-/// `spot USDC total + perp unrealized PnL` for unified/portfolio margin accounts.
+/// spot USDC (already marked) for unified accounts. Portfolio margin retains
+/// the previous spot plus perp PnL formula pending separate venue evidence.
 #[must_use]
 pub fn compute_account_equity_usdc(
     perp_state: &ClearinghouseState,
@@ -1266,6 +1267,9 @@ pub fn compute_account_equity_usdc(
         .iter()
         .find(|b| b.coin.as_str() == "USDC")
         .map(|b| b.total);
+    if abstraction == HyperliquidAccountAbstraction::UnifiedAccount {
+        return spot_usdc;
+    }
     if abstraction.uses_spot_collateral() {
         let upnl: Decimal = perp_state
             .asset_positions

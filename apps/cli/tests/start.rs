@@ -179,20 +179,27 @@ async fn nuke_prints_the_report_and_only_verified_completion_succeeds() {
         ("halted_for_manual_review", None, false),
         ("canceling", None, false),
         ("completed_latched", None, false),
+        ("completed_latched", Some(2), false), // legacy reply without proof
+        ("completed_latched", Some(2), false), // explicit Unverified
         ("completed_latched", Some(2), true),
     ]
     .into_iter()
     .enumerate()
     {
         let cli = Cli::new(&format!("nuke-{i}"));
-        let report: velo_command::protocol::NukeReport =
-            serde_json::from_value(serde_json::json!({
-                "task_id":"nuke-check","account_id":"a","state":state,"latched":true,
-                "created_at_ms":1,"updated_at_ms":2,"verified_at_ms":verified,
-                "force_close_all":true,"scope":{"kind":"all"},
-                "failure_reasons":if i==0 { vec!["venue_positions_timeout"] } else { vec![] }
-            }))
-            .unwrap();
+        let mut body = serde_json::json!({
+            "task_id":"nuke-check","account_id":"a","state":state,"latched":true,
+            "created_at_ms":1,"updated_at_ms":2,"verified_at_ms":verified,
+            "force_close_all":true,"scope":{"kind":"all"},
+            "position_verification": if success { "verified_flat" } else {"unverified"},
+            "failure_reasons":if i==0 { vec!["venue_positions_timeout"] } else { vec![] }
+        });
+        if i == 3 {
+            body.as_object_mut()
+                .unwrap()
+                .remove("position_verification");
+        }
+        let report: velo_command::protocol::NukeReport = serde_json::from_value(body).unwrap();
         let exchange = ExchangeResult::Nuke(report.clone());
         let expected = serde_json::to_value(&exchange).unwrap();
         let (server, _) = mock_daemon(
@@ -232,6 +239,9 @@ async fn nuke_prints_the_report_and_only_verified_completion_succeeds() {
                     text.contains("nuke-check") && text.contains("latched=true"),
                     "{text}"
                 );
+                if !success {
+                    assert!(text.contains("残仓尚未核实"), "{text}");
+                }
                 if i == 0 {
                     assert!(text.contains("venue_positions_timeout"), "{text}");
                 }

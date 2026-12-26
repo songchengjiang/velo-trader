@@ -52,7 +52,7 @@ pub use velo_engine_core::projections::{instrument_to_info, order_to_status_repo
 const ORDER_ACK_TIMEOUT: Duration = Duration::from_secs(15);
 const VENUE_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 const CLOSE_RECEIPT_WAIT: Duration = Duration::from_secs(1);
-const INITIAL_RECONCILE_GRACE: Duration = Duration::from_secs(4);
+const INITIAL_RECONCILE_GRACE: Duration = Duration::from_secs(15);
 const ORDER_EVENT_PATTERN: &str = "events.order.*";
 const MAX_NATIVE_CANCEL_ORDERS: usize = 100;
 
@@ -110,17 +110,53 @@ pub struct NautilusHandles {
     clock: Rc<RefCell<dyn nautilus_common::clock::Clock>>,
 }
 
+// The account monitor must not take a FIFO ticket in front of the next
+// foreground verification while another command is still collecting data.
+// Both observers and holders run on the node's LocalSet.
+#[derive(Default)]
+struct ReconcileLock {
+    inner: tokio::sync::Mutex<()>,
+    released: tokio::sync::Notify,
+}
+
+struct ReconcilePermit<'a> {
+    _guard: tokio::sync::MutexGuard<'a, ()>,
+    released: &'a tokio::sync::Notify,
+}
+
+impl Drop for ReconcilePermit<'_> {
+    fn drop(&mut self) {
+        self.released.notify_waiters();
+    }
+}
+
+impl ReconcileLock {
+    async fn lock(&self) -> ReconcilePermit<'_> {
+        ReconcilePermit {
+            _guard: self.inner.lock().await,
+            released: &self.released,
+        }
+    }
+
+    fn try_lock(&self) -> Result<ReconcilePermit<'_>, tokio::sync::TryLockError> {
+        Ok(ReconcilePermit {
+            _guard: self.inner.try_lock()?,
+            released: &self.released,
+        })
+    }
+}
+
 /// The same risk gate, revision and recovery controls are shared by every actor on this node.
 #[derive(Clone)]
 pub struct ExecutionControls {
     pub risk_gate: VeloRiskGuard,
     pub audit_log: velo_storage::AuditLog,
     pub quote_audit: Rc<tokio::sync::OnceCell<velo_storage::AuditLog>>,
-    reconcile_lock: Rc<tokio::sync::Mutex<()>>,
+    reconcile_lock: Rc<ReconcileLock>,
     twaps: Rc<RefCell<twap::TwapBook>>,
     state_version: std::sync::Arc<std::sync::atomic::AtomicU64>,
     execution_revision: Rc<std::cell::Cell<u64>>,
-    last_reconcile_error: Rc<RefCell<Option<String>>>,
+    pub(crate) last_reconcile_error: Rc<RefCell<Option<String>>>,
     fault_orders: Rc<RefCell<fault_orders::FaultOrders>>,
     pub(crate) nuke_state: Rc<crate::nuke_manager::NukeManagerState>,
 }

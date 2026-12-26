@@ -128,6 +128,7 @@ use crate::{
 };
 
 mod snapshots;
+mod twap_opening;
 
 /// Validates, filters, deduplicates, and limits a Hyperliquid REST candle snapshot.
 ///
@@ -512,7 +513,10 @@ impl HyperliquidRawHttpClient {
     }
 
     fn retry_after_ms(headers: &HashMap<String, String>) -> Option<u64> {
-        let retry_after = headers.get(RETRY_AFTER_HEADER)?;
+        let retry_after = headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(RETRY_AFTER_HEADER))?
+            .1;
         parse_retry_after(retry_after, jiff::Timestamp::now())
             .map(|delay| delay.as_millis().min(u128::from(u64::MAX)) as u64)
     }
@@ -767,6 +771,7 @@ impl HyperliquidRawHttpClient {
                 Ok(response) => {
                     let retry_after_ms = Self::retry_after_ms(&response.headers);
                     let error = if response.status.as_u16() == 429 {
+                        self.info_limiter.rejected(retry_after_ms).await;
                         Error::rate_limit("info", base_w, retry_after_ms)
                     } else {
                         let body = String::from_utf8_lossy(&response.body);
@@ -902,6 +907,7 @@ impl HyperliquidRawHttpClient {
             }
         } else if response.status.as_u16() == 429 {
             let ra = Self::retry_after_ms(&response.headers);
+            self.exchange_limiter.rejected(ra).await;
             Err(Error::rate_limit("exchange", w, ra))
         } else {
             let error_body = String::from_utf8_lossy(&response.body);
@@ -1028,6 +1034,7 @@ impl HyperliquidRawHttpClient {
             }
         } else if response.status.as_u16() == 429 {
             let ra = Self::retry_after_ms(&response.headers);
+            self.exchange_limiter.rejected(ra).await;
             Err(Error::rate_limit("exchange", w, ra))
         } else {
             let error_body = String::from_utf8_lossy(&response.body);
@@ -1763,9 +1770,24 @@ impl HyperliquidHttpClient {
         Vec<HyperliquidInstrumentDef>,
         AHashSet<HyperliquidProductType>,
     )> {
+        let spot = self.inner.get_spot_meta().await;
+        let metas = self.inner.load_all_perp_metas().await;
+        let outcomes = self.inner.get_outcome_meta().await;
+        self.instrument_defs(spot, metas, outcomes).await
+    }
+
+    async fn instrument_defs(
+        &self,
+        spot: Result<SpotMeta>,
+        metas: Result<Vec<PerpMeta>>,
+        outcomes: Result<OutcomeMeta>,
+    ) -> Result<(
+        Vec<HyperliquidInstrumentDef>,
+        AHashSet<HyperliquidProductType>,
+    )> {
         let mut defs: Vec<HyperliquidInstrumentDef> = Vec::new();
         let mut loaded = AHashSet::new();
-        let spot_meta = match self.inner.get_spot_meta().await {
+        let spot_meta = match spot {
             Ok(spot_meta) => Some(spot_meta),
             Err(e) => {
                 log::warn!("Failed to load Hyperliquid spot metadata: {e}");
@@ -1774,7 +1796,7 @@ impl HyperliquidHttpClient {
         };
 
         // Load all perp dexes: index 0 = standard, index 1+ = HIP-3
-        match self.inner.load_all_perp_metas().await {
+        match metas {
             Ok(all_metas) => {
                 for (dex_index, meta) in all_metas.iter().enumerate() {
                     let base = perp_dex_asset_index_base(dex_index);
@@ -1854,7 +1876,7 @@ impl HyperliquidHttpClient {
         // HIP-4 outcome metadata is best-effort: the venue may not expose it
         // and the response shape is still firming up. Treat any error as a
         // soft skip so missing outcomes do not break perp/spot loading.
-        match self.inner.get_outcome_meta().await {
+        match outcomes {
             Ok(outcome_meta) => match parse_outcome_instruments(&outcome_meta) {
                 Ok(outcome_defs) => {
                     log::debug!(
@@ -1928,6 +1950,57 @@ impl HyperliquidHttpClient {
     /// Fetch all available instruments together with the market status of each.
     pub(crate) async fn request_instruments_with_statuses(&self) -> Result<InstrumentSnapshot> {
         let (defs, loaded) = self.load_instrument_defs().await?;
+        self.snapshot_from_defs(defs, loaded)
+    }
+
+    pub(crate) async fn bootstrap_metadata(
+        &self,
+        progress: &crate::velo::StartupProgress,
+    ) -> Result<(InstrumentSnapshot, Vec<PerpMeta>, Vec<Option<PerpDex>>)> {
+        async fn fetch<T>(
+            step: &'static str,
+            secs: u64,
+            read: impl Future<Output = Result<T>>,
+        ) -> Result<T> {
+            let started = tokio::time::Instant::now();
+            let result = tokio::time::timeout(Duration::from_secs(secs), read)
+                .await
+                .unwrap_or_else(|_| {
+                    Err(Error::exchange(format!(
+                        "DataMetaFetching {step} timed out after {secs}s"
+                    )))
+                });
+            log::info!(
+                "phase=DataMetaFetching step={step} attempt=1 elapsed_ms={} err={:?}",
+                started.elapsed().as_millis(),
+                result.as_ref().err()
+            );
+            result.map_err(|e| Error::exchange(format!("DataMetaFetching {step}: {e}")))
+        }
+        progress.enter(crate::velo::StartupPhase::DataMetaFetching {
+            step: "spotMeta,allPerpMetas,perpDexs,outcomeMeta",
+        });
+        let mut raw = (*self.inner).clone();
+        raw.info_max_retries = 0;
+        let (spot, metas, dexes, outcomes) = tokio::join!(
+            fetch("spotMeta", 6, raw.get_spot_meta()),
+            fetch("allPerpMetas", 6, raw.load_all_perp_metas()),
+            fetch("perpDexs", 6, raw.load_perp_dexs()),
+            fetch("outcomeMeta", 3, raw.get_outcome_meta())
+        );
+        let metas = metas?;
+        let dexes = dexes?;
+        let (defs, loaded) = self
+            .instrument_defs(Ok(spot?), Ok(metas.clone()), outcomes)
+            .await?;
+        Ok((self.snapshot_from_defs(defs, loaded)?, metas, dexes))
+    }
+
+    fn snapshot_from_defs(
+        &self,
+        defs: Vec<HyperliquidInstrumentDef>,
+        loaded: AHashSet<HyperliquidProductType>,
+    ) -> Result<InstrumentSnapshot> {
         self.cache_asset_indices_from_defs(&defs);
 
         let def_statuses: AHashMap<Ustr, MarketStatusAction> = defs
@@ -1989,6 +2062,14 @@ impl HyperliquidHttpClient {
             }
         };
 
+        Ok(self.dex_mapping(&all_metas, perp_dexs.as_deref()))
+    }
+
+    pub(crate) fn dex_mapping(
+        &self,
+        all_metas: &[PerpMeta],
+        perp_dexs: Option<&[Option<PerpDex>]>,
+    ) -> AHashMap<String, Vec<Option<InstrumentId>>> {
         let raw_symbol_to_id =
             self.instruments
                 .load()
@@ -2001,7 +2082,7 @@ impl HyperliquidHttpClient {
         let mut mapping = AHashMap::new();
 
         for (dex_index, meta) in all_metas.iter().enumerate() {
-            let dex_name = resolve_perp_dex_name(dex_index, meta, perp_dexs.as_deref());
+            let dex_name = resolve_perp_dex_name(dex_index, meta, perp_dexs);
             let mut instrument_ids = Vec::with_capacity(meta.universe.len());
 
             for asset in &meta.universe {
@@ -2020,7 +2101,7 @@ impl HyperliquidHttpClient {
             mapping.insert(dex_name, instrument_ids);
         }
 
-        Ok(mapping)
+        mapping
     }
 
     /// Get asset index for a symbol from the cached map.
@@ -3467,6 +3548,36 @@ impl HyperliquidHttpClient {
             .fetch_fill_window(user, start_ms, end, &mut Vec::new())
             .await?;
         self.checked_account_fills(fills, instrument_id)
+    }
+
+    pub(crate) async fn info_user_fills_by_time(
+        &self,
+        user: &str,
+        start_ms: u64,
+    ) -> Result<HyperliquidFills> {
+        // Keep the first millisecond inclusive across pages. A saturated
+        // boundary must fail closed instead of dropping same-time trades.
+        let mut cursor = start_ms;
+        let mut result = Vec::new();
+        loop {
+            let req = InfoRequest::user_fills_by_time(user, cursor, None);
+            let page: HyperliquidFills =
+                serde_json::from_value(self.send_info_request_raw(&req).await?)
+                    .map_err(Error::Serde)?;
+            let full = page.len() >= HYPERLIQUID_RECENT_HISTORY_LIMIT;
+            let last = page.iter().map(|f| f.time).max().unwrap_or(cursor);
+            result.extend(
+                page.into_iter()
+                    .filter(|f| f.time >= cursor && (!full || f.time < last)),
+            );
+            if !full {
+                return Ok(result);
+            }
+            if last <= cursor {
+                return Err(Error::bad_request("Ambiguous reconnect fill boundary"));
+            }
+            cursor = last;
+        }
     }
 
     async fn fetch_fill_window(

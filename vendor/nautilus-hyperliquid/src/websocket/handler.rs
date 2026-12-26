@@ -30,8 +30,10 @@ use nautilus_core::{AtomicTime, Params, nanos::UnixNanos, time::get_atomic_clock
 use nautilus_live::book::snapshot::SnapshotGate;
 use nautilus_model::{
     data::{Bar, BarType, CustomData, Data, DataType},
+    enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
     identifiers::{AccountId, InstrumentId, TradeId},
     instruments::{Instrument, InstrumentAny},
+    reports::{FillReport, OrderStatusReport},
     types::Price,
 };
 use nautilus_network::{
@@ -74,6 +76,70 @@ use crate::{
         HyperliquidImpactPrices,
     },
 };
+
+// Only the outer private TWAP channel certifies the source. An embedded
+// twapId on an ordinary user fill is insufficient to permit opening.
+pub(crate) fn is_verified_opening_twap_slice(fill: &super::messages::WsFillData) -> bool {
+    use crate::common::enums::{HyperliquidFillDirection as Dir, HyperliquidSide as Side};
+    if fill.liquidation.is_some() || fill.cloid.is_some() || fill.sz <= Decimal::ZERO {
+        return false;
+    }
+    let start = fill.start_position;
+    match (fill.dir, fill.side) {
+        (Dir::OpenLong, Side::Buy) => start >= Decimal::ZERO,
+        (Dir::OpenShort, Side::Sell) => start <= Decimal::ZERO,
+        (Dir::LongToShort, Side::Sell) => start > Decimal::ZERO && fill.sz > start,
+        (Dir::ShortToLong, Side::Buy) => start < Decimal::ZERO && fill.sz > start.abs(),
+        _ => false,
+    }
+}
+
+pub(crate) fn opening_twap_order(fills: &[FillReport]) -> Option<OrderStatusReport> {
+    let first = fills.first()?;
+    let mut worst = first.last_px;
+    let mut qty = first.last_qty;
+    let mut value = qty.as_decimal().checked_mul(worst.as_decimal())?;
+    let mut start = first.ts_event;
+    let mut end = start;
+    for fill in &fills[1..] {
+        qty = qty.checked_add(fill.last_qty)?;
+        value = value.checked_add(
+            fill.last_qty
+                .as_decimal()
+                .checked_mul(fill.last_px.as_decimal())?,
+        )?;
+        worst = match first.order_side {
+            OrderSide::Buy => worst.max(fill.last_px),
+            OrderSide::Sell => worst.min(fill.last_px),
+        };
+        start = start.min(fill.ts_event);
+        end = end.max(fill.ts_event);
+    }
+    if worst.raw() <= 0 {
+        return None;
+    }
+    Some(
+        OrderStatusReport::new(
+            first.account_id,
+            first.instrument_id,
+            None,
+            first.venue_order_id,
+            first.order_side.into(),
+            OrderType::Limit,
+            TimeInForce::Ioc,
+            OrderStatus::Filled,
+            qty,
+            qty,
+            start,
+            end,
+            first.ts_init,
+            None,
+        )
+        .with_reduce_only(false)
+        .with_price(worst)
+        .with_avg_px(value.checked_div(qty.as_decimal())?),
+    )
+}
 
 const HEARTBEAT_MESSAGE: &str = r#"{"method":"ping"}"#;
 const CANDLE_COMPLETION_GRACE_NS: u64 = 2_000_000_000;
@@ -272,6 +338,7 @@ pub(super) struct FeedHandler {
     out_tx: tokio::sync::mpsc::UnboundedSender<NautilusWsMessage>,
     account_id: Option<AccountId>,
     subscriptions: SubscriptionState,
+    pub(super) subscription_change: Arc<tokio::sync::Notify>,
     all_mids_data_types: AllMidsDataTypeCache,
     post_router: Arc<PostRouter>,
     rate_limits: Arc<WebSocketRateLimits>,
@@ -335,6 +402,7 @@ impl FeedHandler {
             out_tx,
             account_id,
             subscriptions,
+            subscription_change: Arc::default(),
             all_mids_data_types: AllMidsDataTypeCache::default(),
             post_router,
             rate_limits,
@@ -639,7 +707,7 @@ impl FeedHandler {
                                         self.confirm_compact_request(&data.subscription, &data.method);
                                         let key = subscription_response_key(&data.subscription, &self.subscriptions);
                                         match data.method.as_str() {
-                                            "subscribe" => self.subscriptions.confirm_subscribe(&key),
+                                            "subscribe" => { self.subscriptions.confirm_subscribe(&key); self.subscription_change.notify_waiters(); },
                                             "unsubscribe" => {
                                                 let was_pending = self
                                                     .subscriptions
@@ -647,6 +715,7 @@ impl FeedHandler {
                                                     .iter()
                                                     .any(|topic| topic == &key);
                                                 self.subscriptions.confirm_unsubscribe(&key);
+                self.subscription_change.notify_waiters();
 
                                                 if was_pending {
                                                     self.rate_limits.release_subscription(
@@ -953,6 +1022,7 @@ impl FeedHandler {
                 log::error!("Cannot subscribe to {key}: {e}");
                 self.subscriptions.mark_unsubscribe(&key);
                 self.subscriptions.confirm_unsubscribe(&key);
+                self.subscription_change.notify_waiters();
                 continue;
             }
 
@@ -1034,6 +1104,7 @@ impl FeedHandler {
             {
                 self.subscriptions.mark_unsubscribe(&key);
                 self.subscriptions.confirm_unsubscribe(&key);
+                self.subscription_change.notify_waiters();
                 return Err(HyperliquidWsError::ClientError(e));
             }
         }
@@ -1380,7 +1451,13 @@ impl FeedHandler {
                         let key = Ustr::from(&cloid.to_ascii_lowercase());
                         report.client_order_id = cloid_cache.lock().get(&key).copied();
                     }
-                    batch.ws_with_parent(fill, parent, report, instrument.size_precision());
+                    batch.ws_with_parent(
+                        fill,
+                        parent,
+                        is_verified_opening_twap_slice(fill),
+                        report,
+                        instrument.size_precision(),
+                    );
                 }
                 Err(_) => {
                     batch.reject(fill.oid);
@@ -1389,12 +1466,35 @@ impl FeedHandler {
             }
         }
 
-        let (reports, _) = user_fills.ids.resolve(batch);
-        let exec_reports: Vec<_> = reports
-            .into_iter()
-            .filter(|r| user_fills.seen.insert(r.trade_id))
-            .map(ExecutionReport::Fill)
-            .collect();
+        let (reports, _) = user_fills.ids.resolve_with_proof(batch);
+        let mut groups = AHashMap::<_, usize>::new();
+        let mut ordered: Vec<(bool, Vec<FillReport>)> = Vec::new();
+        for (report, opening) in reports {
+            if !user_fills.seen.insert(report.trade_id) {
+                continue;
+            }
+            if opening {
+                let key = (
+                    report.instrument_id,
+                    report.venue_order_id,
+                    report.order_side,
+                );
+                if let Some(&index) = groups.get(&key) {
+                    ordered[index].1.push(report);
+                    continue;
+                }
+                groups.insert(key, ordered.len());
+            }
+            ordered.push((opening, vec![report]));
+        }
+        let mut exec_reports = Vec::with_capacity(ordered.len());
+        for (opening, fills) in ordered {
+            if opening && let Some(order) = opening_twap_order(&fills) {
+                exec_reports.push(ExecutionReport::OrderWithFills(Box::new(order), fills));
+            } else {
+                exec_reports.extend(fills.into_iter().map(ExecutionReport::Fill));
+            }
+        }
 
         if exec_reports.is_empty() {
             None
@@ -3587,6 +3687,45 @@ pub(super) mod tests {
         assert_eq!(sends.load(Ordering::SeqCst), 1);
     }
 
+    #[test]
+    fn opening_slice_requires_consistent_economic_direction() {
+        use crate::common::enums::{HyperliquidFillDirection as Dir, HyperliquidSide as Side};
+        let wire = include_str!("../../test_data/wire_corpus/ws_user_twap_slice_fill.json");
+        let frame: serde_json::Value = serde_json::from_str(wire).unwrap();
+        let mut fill: super::super::messages::WsFillData =
+            serde_json::from_value(frame["data"]["twapSliceFills"][0]["fill"].clone()).unwrap();
+        fill.sz = 2.into();
+        for (dir, side, start, valid) in [
+            (Dir::OpenLong, Side::Buy, 0, true),
+            (Dir::OpenShort, Side::Sell, -1, true),
+            (Dir::OpenLong, Side::Sell, 0, false),
+            (Dir::OpenShort, Side::Buy, 0, false),
+            (Dir::OpenLong, Side::Buy, -1, false),
+            (Dir::OpenShort, Side::Sell, 1, false),
+            (Dir::LongToShort, Side::Sell, 1, true),
+            (Dir::ShortToLong, Side::Buy, -1, true),
+            (Dir::LongToShort, Side::Sell, 2, false),
+            (Dir::ShortToLong, Side::Buy, -2, false),
+            (Dir::LongToShort, Side::Buy, 1, false),
+            (Dir::ShortToLong, Side::Sell, -1, false),
+            (Dir::CloseShort, Side::Buy, -2, false),
+            (Dir::CloseLong, Side::Sell, 2, false),
+            (Dir::AutoDeleveraging, Side::Buy, 0, false),
+        ] {
+            fill.dir = dir;
+            fill.side = side;
+            fill.start_position = start.into();
+            assert_eq!(
+                super::is_verified_opening_twap_slice(&fill),
+                valid,
+                "{dir:?}"
+            );
+        }
+        fill.dir = Dir::OpenLong;
+        fill.cloid = Some("external".to_owned());
+        assert!(!super::is_verified_opening_twap_slice(&fill));
+    }
+
     #[tokio::test]
     async fn private_slice_parent_must_agree_before_dispatch_and_dedup() {
         use super::{ExecutionReport, FrameContext, WsUserEventData};
@@ -3622,7 +3761,26 @@ pub(super) mod tests {
         let Some(NautilusWsMessage::ExecutionReports(reports)) = dispatch(&slice) else {
             panic!()
         };
-        assert!(matches!(reports.as_slice(), [ExecutionReport::Fill(_)]));
+        let [ExecutionReport::OrderWithFills(order, fills)] = reports.as_slice() else {
+            panic!()
+        };
+        assert_eq!(fills.len(), 1);
+        assert_eq!(order.price, Some(fills[0].last_px));
+        assert_eq!(order.quantity, fills[0].last_qty);
+        assert!(!order.reduce_only && order.client_order_id.is_none());
+        assert_eq!(order.order_type, super::OrderType::Limit);
+        assert_eq!(order.time_in_force, super::TimeInForce::Ioc);
+        assert_eq!(order.order_status, super::OrderStatus::Filled);
+        let mut split = [fills[0].clone(), fills[0].clone()];
+        split[1].last_px = super::Price::from("49472.0");
+        for (side, worst) in [(super::OrderSide::Buy, 1), (super::OrderSide::Sell, 0)] {
+            split[0].order_side = side;
+            split[1].order_side = side;
+            let grouped = super::opening_twap_order(&split).unwrap();
+            assert_eq!(grouped.price, Some(split[worst].last_px));
+            assert_eq!(grouped.avg_px, Some(49471.into()));
+            assert_eq!(grouped.filled_qty, split[0].last_qty + split[1].last_qty);
+        }
         slice.fill.twap_id = Some(serde_json::json!(22247));
         assert!(dispatch(&slice).is_none());
     }

@@ -41,14 +41,25 @@ type WeightedLimiterRegistry = Mutex<AHashMap<HyperliquidRouteScope, Weak<Weight
 static REST_LIMITERS: LazyLock<WeightedLimiterRegistry> =
     LazyLock::new(|| Mutex::new(AHashMap::new()));
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Priority {
+    Critical,
+    #[default]
+    Normal,
+}
+tokio::task_local! { static PRIORITY: Priority; }
+
+pub async fn critical<T>(read: impl Future<Output = T>) -> T {
+    PRIORITY.scope(Priority::Critical, Box::pin(read)).await
+}
+
 #[derive(Debug)]
 pub struct WeightedLimiter {
     capacity: f64,       // tokens per minute (e.g., 1200)
     refill_per_sec: f64, // capacity / 60
     state: tokio::sync::Mutex<State>,
-    // FIFO for expensive operations only. Cheap reads (quotes, clearinghouses,
-    // status) and post-response debits never wait behind an entire batch.
-    heavy: tokio::sync::Mutex<()>,
+    normal: tokio::sync::Mutex<()>,
+    critical: tokio::sync::Mutex<()>,
     open_orders: tokio::sync::Mutex<()>,
 }
 
@@ -56,6 +67,7 @@ pub struct WeightedLimiter {
 struct State {
     tokens: f64,
     last_refill: tokio::time::Instant,
+    retry_at: Option<tokio::time::Instant>,
 }
 
 impl WeightedLimiter {
@@ -64,44 +76,81 @@ impl WeightedLimiter {
         Self {
             capacity: cap,
             refill_per_sec: cap / 60.0,
-            heavy: tokio::sync::Mutex::new(()),
+            normal: tokio::sync::Mutex::new(()),
+            critical: tokio::sync::Mutex::new(()),
             open_orders: tokio::sync::Mutex::new(()),
             state: tokio::sync::Mutex::new(State {
                 tokens: cap,
                 last_refill: tokio::time::Instant::now(),
+                retry_at: None,
             }),
         }
     }
 
-    /// At most one background DEX request can queue ahead of a balance
-    /// request. Release the turn before HTTP so a warm bucket still supports
-    /// concurrent requests and a slow DEX cannot block unrelated reads.
-    pub async fn acquire_open_orders(&self, weight: u32) {
-        let _turn = self.open_orders.lock().await;
-        self.acquire(weight).await;
+    /// An explicit 429 invalidates the local burst estimate. Preserve
+    /// existing debt and the emergency lane. A supplied Retry-After applies
+    /// to the whole route, including concurrent info and exchange clients.
+    pub(crate) async fn rejected(&self, retry_after_ms: Option<u64>) {
+        let mut st = self.state.lock().await;
+        Self::refill_locked(&mut st, self.refill_per_sec, self.capacity);
+        st.tokens = st.tokens.min(self.reserve());
+        if let Some(ms) = retry_after_ms {
+            let until = tokio::time::Instant::now() + Duration::from_millis(ms);
+            st.retry_at = Some(st.retry_at.map_or(until, |old| old.max(until)));
+        }
     }
 
-    /// Acquire `weight` tokens, sleeping until available.
-    pub async fn acquire(&self, weight: u32) {
-        let need = weight as f64;
-        let _turn = if weight >= 20 {
-            Some(self.heavy.lock().await)
-        } else {
-            None
-        };
+    fn reserve(&self) -> f64 {
+        if self.capacity >= 1200.0 { 200.0 } else { 0.0 }
+    }
 
+    pub async fn acquire_open_orders(&self, weight: u32) {
+        self.acquire_inner(weight, true).await;
+    }
+
+    pub async fn acquire(&self, weight: u32) {
+        self.acquire_inner(weight, false).await;
+    }
+
+    async fn acquire_inner(&self, weight: u32, orders: bool) {
+        let _wait = crate::websocket::HyperliquidWebSocketClient::rate_wait();
+        let priority = PRIORITY.try_with(|p| *p).unwrap_or_default();
+        // The two FIFOs share one real token balance, including per-item
+        // debt. Never hold a normal turn across an emergency admission.
+        let _turn = match priority {
+            Priority::Critical => Some(self.critical.lock().await),
+            Priority::Normal if orders => Some(self.open_orders.lock().await),
+            Priority::Normal if weight >= 20 => Some(self.normal.lock().await),
+            _ => None,
+        };
+        let need = f64::from(weight);
+        let reserve = if priority == Priority::Normal {
+            self.reserve().min((self.capacity - need).max(0.0))
+        } else {
+            0.0
+        };
         loop {
             let mut st = self.state.lock().await;
             Self::refill_locked(&mut st, self.refill_per_sec, self.capacity);
-
-            if st.tokens >= need {
+            if let Some(until) = st.retry_at.take()
+                && until > tokio::time::Instant::now()
+            {
+                st.retry_at = Some(until);
+                drop(st);
+                tokio::time::sleep_until(until).await;
+                continue;
+            }
+            let deficit = need + reserve - st.tokens;
+            if deficit <= 0.0 {
                 st.tokens -= need;
+                trace_debit(weight);
                 return;
             }
-            let deficit = need - st.tokens;
-            let secs = deficit / self.refill_per_sec;
             drop(st);
-            tokio::time::sleep(Duration::from_secs_f64(secs.max(0.01))).await;
+            tokio::time::sleep(Duration::from_secs_f64(
+                (deficit / self.refill_per_sec).max(0.001),
+            ))
+            .await;
         }
     }
 
@@ -113,6 +162,7 @@ impl WeightedLimiter {
         let mut st = self.state.lock().await;
         Self::refill_locked(&mut st, self.refill_per_sec, self.capacity);
         st.tokens -= extra as f64;
+        trace_debit(extra);
     }
 
     pub async fn snapshot(&self) -> RateLimitSnapshot {
@@ -131,6 +181,16 @@ impl WeightedLimiter {
             st.tokens = (st.tokens + dt * per_sec).min(cap);
             st.last_refill = now;
         }
+    }
+}
+
+// Opt-in, anonymous request accounting for the testnet parent process.
+// It spans daemon restarts and includes retries, backfills and history pages.
+fn trace_debit(weight: u32) {
+    static TRACE: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("VELO_HL_WEIGHT_TRACE").is_some());
+    if *TRACE {
+        log::info!("hyperliquid_rest_debit weight={weight}");
     }
 }
 
@@ -578,6 +638,36 @@ mod tests {
             }),
         };
         assert_eq!(exchange_weight(&update_leverage), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn throttle_deadline_and_burst_debt_are_shared_across_lanes() {
+        let limiter = WeightedLimiter::per_minute(1200);
+        limiter.rejected(Some(2500)).await;
+        limiter.rejected(Some(100)).await;
+        let now = tokio::time::Instant::now();
+        critical(limiter.acquire(1)).await;
+        assert_eq!(now.elapsed(), Duration::from_millis(2500));
+        limiter.rejected(None).await;
+        let now = tokio::time::Instant::now();
+        limiter.acquire(20).await;
+        assert_eq!(now.elapsed(), Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn critical_reconcile_bypasses_normal_rate_limit_backlog() {
+        let limiter = WeightedLimiter::per_minute(1200);
+        limiter.acquire(1000).await;
+        let start = tokio::time::Instant::now();
+        let waiting =
+            futures_util::future::join_all((0..20).map(|_| limiter.acquire_open_orders(20)));
+        tokio::pin!(waiting);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        critical(limiter.acquire_open_orders(20)).await;
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(limiter.snapshot().await.tokens, 180);
+        waiting.await;
+        assert_eq!(limiter.snapshot().await.tokens, 200);
     }
 
     #[tokio::test(start_paused = true)]

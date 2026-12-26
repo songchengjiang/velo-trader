@@ -417,6 +417,20 @@ fn write_recovery_status(out: &mut impl Write, r: &RecoveryStatus) -> io::Result
         writeln!(out, "  funding=unsettled (no settlement source)")?;
     }
     if let Some(n) = &r.nuke_task {
+        writeln!(out, "  position_verification={:?}", n.position_verification)?;
+        if n.force_close_all
+            && matches!(
+                n.position_verification,
+                velo_command::protocol::NukePositionVerification::Unverified
+                    | velo_command::protocol::NukePositionVerification::NotApplicable
+            )
+        {
+            writeln!(
+                out,
+                "  Unverified positions. 残仓尚未核实，交易所可能仍有持仓。"
+            )?;
+        }
+
         writeln!(
             out,
             "  last_nuke: {} | state={:?} | latched={}",
@@ -510,6 +524,20 @@ fn write_nuke_report(out: &mut impl Write, r: &NukeReport) -> io::Result<()> {
         r.close_attempts.len(),
         r.residual_positions.len()
     )?;
+
+    writeln!(out, "  position_verification={:?}", r.position_verification)?;
+    if r.force_close_all
+        && matches!(
+            r.position_verification,
+            velo_command::protocol::NukePositionVerification::Unverified
+                | velo_command::protocol::NukePositionVerification::NotApplicable
+        )
+    {
+        writeln!(
+            out,
+            "  Unverified positions. 残仓尚未核实，交易所可能仍有持仓。"
+        )?;
+    }
     for p in &r.frozen_participants {
         writeln!(out, "  frozen {}: {} runs", p.participant, p.frozen_count)?;
     }

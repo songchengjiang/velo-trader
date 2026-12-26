@@ -340,11 +340,22 @@ impl LiveNodeContext {
     }
 
     pub(super) fn start_history_read(&self) -> HistoryRead<'_> {
+        self.history_reader(false)
+    }
+
+    pub(super) fn history_reader(&self, query: bool) -> HistoryRead<'_> {
         let mut book = self.execution.twaps.borrow_mut();
-        book.overlapping_reads += u64::from(book.readers != 0);
+        // Queries still fence pruning and exit authorization. For
+        // reconciliation, evidence writes and failed/cancelled EvidenceRead
+        // already advance observation. Starting a query adds no evidence.
+        if query {
+            book.query_readers += 1;
+        } else {
+            book.overlapping_reads += u64::from(book.readers != book.query_readers);
+            book.observation += 1;
+        }
         book.readers += 1;
-        book.observation += 1;
-        HistoryRead(self)
+        HistoryRead { ctx: self, query }
     }
 
     pub(super) async fn twap_history(&self, closing: bool) -> Result<Vec<VenueTwap>, CommandError> {
@@ -368,6 +379,59 @@ impl LiveNodeContext {
         Ok(history)
     }
 
+    async fn shared_twap_progress(&self) -> Result<Vec<VenueTwap>, CommandError> {
+        let generation = (
+            self.venue
+                .connection_gate
+                .as_ref()
+                .map(|g| g.state().generation),
+            self.venue
+                .recovery_gate
+                .as_ref()
+                .map(|g| g.state().generation),
+            self.execution.nuke_state.nuke_epoch.get(),
+        );
+        // Only the leader owns a strong reference. Cancellation closes
+        // every receiver without caching a result or leaving a stuck flight.
+        let follower = self
+            .execution
+            .twaps
+            .borrow()
+            .query_flight
+            .upgrade()
+            .filter(|f| f.generation == generation)
+            .map(|f| f.result.subscribe());
+        if let Some(mut rx) = follower {
+            rx.changed()
+                .await
+                .map_err(|_| invalid("Concurrent TWAP query cancelled"))?;
+            return rx
+                .borrow_and_update()
+                .clone()
+                .expect("leader published result");
+        }
+        let adapter = self.venue.require_adapter(self.primary_venue)?;
+        let flight = Rc::new(QueryFlight {
+            generation,
+            result: tokio::sync::watch::channel(None).0,
+        });
+        self.execution.twaps.borrow_mut().query_flight = Rc::downgrade(&flight);
+        let _reading = self.history_reader(true);
+        let result = venue_query(
+            self.read_twap_progress(adapter.as_ref(), true),
+            "exchange_query_timeout",
+            "TWAP progress query timed out",
+        )
+        .await;
+        if let Ok(history) = &result {
+            self.notify_query_progress(history);
+        }
+        if flight.result.receiver_count() > 0 {
+            flight.result.send_replace(Some(result.clone()));
+        }
+        result
+    }
+
     pub(in crate::live_host) async fn query_twaps(
         &self,
         instrument: Option<&InstrumentAny>,
@@ -377,17 +441,7 @@ impl LiveNodeContext {
             return Err(invalid("TWAP ID must be positive"));
         }
         self.require_live_twap()?;
-        let _reading = self.start_history_read();
-        let history = venue_query(
-            self.read_twap_progress(
-                self.venue.require_adapter(self.primary_venue)?.as_ref(),
-                true,
-            ),
-            "exchange_query_timeout",
-            "TWAP progress query timed out",
-        )
-        .await?;
-        self.request_sync_if_changed(&history);
+        let history = self.shared_twap_progress().await?;
         Ok(history
             .into_iter()
             .filter(|r| {
@@ -688,6 +742,7 @@ impl LiveNodeContext {
             .borrow_mut()
             .position_basis
             .insert(inst.raw_symbol().to_string(), basis);
+        self.execution.twaps.borrow().state_changed.notify_one();
         self.execution.twaps.borrow_mut().pending = Some(PendingTwap {
             hold: TwapHold {
                 order: risk,
@@ -761,6 +816,7 @@ impl LiveNodeContext {
             }
             let canceled = pending.cancel_on_ack;
             book.bind_ack(id, pending, ack_ms);
+            book.state_changed.notify_one();
             if book.conflicts.contains(&id) {
                 drop(book);
                 self.block_twap_conflict();
@@ -911,13 +967,31 @@ impl LiveNodeContext {
             ));
         }
         self.execution.risk_gate.admit_cancel(1)?;
-        let outcome = self
-            .venue
-            .require_adapter(self.primary_venue)?
-            .cancel_twap(inst, id)
-            .await;
+        let adapter = self.venue.require_adapter(self.primary_venue)?;
+        // The private feed and action receipt are independent. Arm before
+        // either can arrive, but only an ACK installs the terminal fence.
+        let watch = adapter
+            .execution_handle()
+            .ok_or_else(|| invalid("Missing execution client"))?
+            .gates
+            .watch_twap_cancel(id);
+        let outcome = adapter.cancel_twap(inst, id).await;
         // An ACK or a missing receipt leaves racing fills unverified.
         if matches!(outcome, Ok(()) | Err(VenueError::OutcomeUnknown { .. })) {
+            if outcome.is_ok() {
+                let mut book = self.execution.twaps.borrow_mut();
+                // A directly acknowledged opening can already have a child
+                // in flight while both summaries still report zero.
+                if book.live.get(&id).is_some_and(|hold| {
+                    (hold.start_window.is_some() && !hold.order.reduce_only)
+                        || book
+                            .progress
+                            .get(&id)
+                            .is_some_and(|p| !p.highest.executed_quantity.is_zero())
+                }) {
+                    book.awaiting_terminal.insert(id, watch);
+                }
+            }
             self.request_twap_sync();
         }
         outcome.map_err(venue_err_to_cmd)?;

@@ -20,9 +20,9 @@ fn time_pair(state: &MockLiveState, offset: i64) -> u64 {
 #[test]
 fn every_child_needs_its_own_venue_start_even_when_the_net_is_flat() {
     for offset in [-1, 0, 1] {
-        with_market(move |ctx, state| async move {
+        with_venue_clock(move |ctx, state| async move {
             place(&ctx, &state, BUY).await;
-            tokio::time::sleep(Duration::from_millis(8)).await;
+            VenueClock::advance(8);
             let start = time_pair(&state, offset);
             for attempt in 0..2 {
                 let report = ctx
@@ -44,6 +44,12 @@ fn every_child_needs_its_own_venue_start_even_when_the_net_is_flat() {
                     }
                 } else {
                     assert_eq!(report.state, NukeTaskState::CompletedLatched);
+                    if attempt == 0 {
+                        // A flat endpoint has no direct position fills to
+                        // retire the local parent under the emergency latch.
+                        assert!(ctx.risk_gate().reconcile_blocking());
+                        ctx.reconcile_account_recovery().await.unwrap();
+                    }
                 }
             }
             assert!(state.native_twap.lock().unwrap().exits.is_empty());

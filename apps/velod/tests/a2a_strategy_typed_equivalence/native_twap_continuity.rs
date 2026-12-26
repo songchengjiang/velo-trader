@@ -51,11 +51,11 @@ fn bridge(state: &MockLiveState, time: u64, sale: Value, size: &'static str) {
 #[test]
 fn repeated_submissions_cannot_erase_a_missing_sale_before_a_flat_read() {
     for (followers, early, force) in [(1, false, true), (2, false, false), (2, true, false)] {
-        with_market(move |ctx, state| async move {
+        with_venue_clock(move |ctx, state| async move {
             place(&ctx, &state, BUY).await;
             recover_when_stable(&ctx).await.unwrap();
             let time = get_atomic_clock_realtime().get_time_ms();
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            VenueClock::advance(10);
             zero_followers(&ctx, &state, followers).await;
             let held = Decimal::from(103 * (followers + 1));
             assert_eq!(ctx.risk_gate().status().total_open_notional, held);
@@ -80,6 +80,7 @@ fn repeated_submissions_cannot_erase_a_missing_sale_before_a_flat_read() {
                     );
                 }
             }
+            refill_query_budget().await;
             bridge(&state, time, child(41, 921, true, time + 1, "0"), "0.002");
             query_account_twaps(&ctx).await;
             settle_twice(&ctx, true).await;

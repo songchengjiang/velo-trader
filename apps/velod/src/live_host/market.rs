@@ -168,22 +168,46 @@ impl LiveNodeContext {
             return self.cached_quote(inst);
         }
         let market = self.subscribe_manual_market(inst.id())?;
-        market
-            .wait_for("quote", || {
-                let id = inst.id();
-                let cache = self.node.cache.borrow();
-                let quote = market
-                    .current(&market.quote)
-                    .and_then(|_| cache.quote(&id).copied());
-                // BBO is change-driven. A two-sided L2 update can arrive first or
-                // be newer. Preserve its venue and receive times without writing a tick.
-                let book = market
-                    .current(&market.book)
-                    .and_then(|received| cache.order_book(&id).map(|b| (b, received)));
-                self.check_cached_quote(super::queries::best_top(quote, book)?)
-                    .ok()
-            })
-            .await
+        let stream = market.wait_for("quote", || {
+            let id = inst.id();
+            let cache = self.node.cache.borrow();
+            let quote = market
+                .current(&market.quote)
+                .and_then(|_| cache.quote(&id).copied());
+            // BBO is change-driven. A two-sided L2 update can arrive first or
+            // be newer. Preserve its venue and receive times without writing a tick.
+            let book = market
+                .current(&market.book)
+                .and_then(|received| cache.order_book(&id).map(|b| (b, received)));
+            self.check_cached_quote(super::queries::best_top(quote, book)?)
+                .ok()
+        });
+        if !self.venue.live_execution_enabled {
+            return stream.await;
+        }
+
+        // Account recovery can finish before the quote subscription is
+        // admitted. Race one read-only snapshot against the original wait.
+        // Never seed the cache, mark the stream ready or update order risk.
+        tokio::pin!(stream);
+        tokio::select! {
+            biased;
+            result = &mut stream => result,
+            snapshot = async {
+                if let Some(gate)=&market.gate {
+                    wait_for_quote_fallback(gate,||self.venue.adapter.as_ref().is_some_and(|a|a.quote_confirmed(inst.raw_symbol().as_str()))).await;
+                }
+                self.query_venue_quote(inst).await
+            } => {
+                if let Some(top) = super::queries::best_top(snapshot.ok(), None)
+                    && top.instrument_id == inst.id()
+                    && self.fresh_for_valuation(&top)
+                {
+                    return Ok(top);
+                }
+                stream.await
+            }
+        }
     }
 
     pub(super) async fn manual_book(
@@ -200,4 +224,40 @@ impl LiveNodeContext {
             .await?;
         self.query_book_from_cache(inst, depth)
     }
+}
+
+async fn wait_for_quote_fallback(gate: &OrderGate, confirmed: impl FnOnce() -> bool) {
+    let mut state = gate.subscribe();
+    let initial = *state.borrow_and_update();
+    if initial.ready && confirmed() {
+        let _ = state
+            .wait_for(|s| !s.ready || s.generation != initial.generation)
+            .await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn market_quote_fallback_driven_by_gate_state_not_2s_sleep() {
+    let gate = OrderGate::new(velo_venues::OrderDenial::MarketDisconnected);
+    let now = tokio::time::Instant::now();
+    gate.close();
+    wait_for_quote_fallback(&gate, || true).await;
+    gate.open(gate.state().generation);
+    wait_for_quote_fallback(&gate, || false).await;
+    assert_eq!(tokio::time::Instant::now(), now);
+    let fallback = wait_for_quote_fallback(&gate, || true);
+    tokio::pin!(fallback);
+    tokio::select! {
+        biased;
+        ()=&mut fallback=>panic!("healthy subscription started a REST hedge"),
+        ()=tokio::time::advance(Duration::from_secs(3))=>{}
+    }
+    tokio::select! {
+        biased;
+        ()=&mut fallback=>panic!("REST hedge on elapsed time"),
+        ()=std::future::ready(())=>{}
+    }
+    gate.close();
+    fallback.await;
+    assert_eq!(now.elapsed(), Duration::from_secs(3));
 }

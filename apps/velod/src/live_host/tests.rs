@@ -517,7 +517,10 @@ mod account_burst {
                 assert_eq!(balance(), Decimal::from(101));
                 exchange.release.notify_one();
                 let err = finish(recovery).unwrap_err();
-                assert!(err.contains("Account changed"), "{err}");
+                assert_eq!(
+                    err,
+                    "Account ledger changed during snapshot collection, retrying"
+                );
                 assert_eq!(gates.latest_equity_usdc(), Some(70.into()));
             }
             _ => unreachable!(),

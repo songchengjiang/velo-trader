@@ -30,7 +30,10 @@ use daemon::SessionClient;
 
 const PAPER_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 const EXCHANGE_COMMAND_TIMEOUT: Duration = Duration::from_secs(25);
-const EXCHANGE_CLOSE_TIMEOUT: Duration = Duration::from_secs(40);
+// Single-symbol closes perform the same complete venue check as --all.
+// Leave time for the final IPC frame after the daemon's batch deadline.
+const EXCHANGE_CLOSE_TIMEOUT: Duration =
+    Duration::from_secs(velo_command::protocol::CLOSE_BATCH_DEADLINE_BUDGET.as_secs() + 6);
 const NUKE_CLI_TIMEOUT: Duration =
     Duration::from_secs(STRATEGY_STOP_TIMEOUT.as_secs() + EXCHANGE_CLOSE_TIMEOUT.as_secs());
 
@@ -414,7 +417,12 @@ async fn execute_one_command(
             }
             let incomplete_error = match &result.exchange {
                 Some(ExchangeResult::Nuke(r))
-                    if r.state != NukeTaskState::CompletedLatched || r.verified_at_ms.is_none() =>
+                    if r.state != NukeTaskState::CompletedLatched
+                        || r.verified_at_ms.is_none()
+                        || (r.force_close_all
+                            && (r.position_verification
+                                != velo_command::protocol::NukePositionVerification::VerifiedFlat
+                                || !r.residual_positions.is_empty())) =>
                 {
                     Some("Nuke did not complete verification")
                 }
@@ -567,7 +575,7 @@ fn is_idempotent(cmd: &Command) -> bool {
 pub(crate) fn command_timeout(environment: Environment, cmd: &Command) -> Duration {
     match cmd {
         Command::Nuke { .. } => NUKE_CLI_TIMEOUT,
-        Command::Close { all: true, .. } => EXCHANGE_CLOSE_TIMEOUT,
+        Command::Close { .. } => EXCHANGE_CLOSE_TIMEOUT,
         _ if environment == Environment::Paper => PAPER_COMMAND_TIMEOUT,
         _ => EXCHANGE_COMMAND_TIMEOUT,
     }

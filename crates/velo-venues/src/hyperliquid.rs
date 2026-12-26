@@ -2,7 +2,11 @@
 
 mod twap;
 
-pub use nautilus_hyperliquid::{velo::AccountSnapshot, websocket::HyperliquidWebSocketClient};
+pub use nautilus_hyperliquid::{
+    http::rate_limits::critical,
+    velo::{AccountSnapshot, StartupPhase, StartupProgress, TwapCancelWatch},
+    websocket::{HyperliquidWebSocketClient, messages::WsTwapSliceFillData},
+};
 pub use twap::{VenueTwap, VenueTwapRequest};
 
 use std::{
@@ -220,10 +224,11 @@ impl HyperliquidAdapter {
             routing.clone(),
         )?;
 
-        let (exec_gates, exec_handle_slot) = (
+        let (mut exec_gates, exec_handle_slot) = (
             HyperliquidExecutionGates::new().with_market_gate(data_gates.market.clone()),
             HyperliquidExecutionHandleSlot::new(),
         );
+        exec_gates.startup_progress = data_gates.startup_progress.clone();
         let mut resolved_account_address = None;
         if opts.connect_execution {
             let creds = creds.ok_or_else(|| VenueError::Credentials {
@@ -359,6 +364,16 @@ impl HyperliquidAdapter {
             .as_ref()
             .and_then(HyperliquidExecutionGates::latest_equity_usdc)
     }
+    #[must_use]
+    pub fn startup_progress(&self) -> StartupProgress {
+        self.data_gates.startup_progress.clone()
+    }
+
+    #[must_use]
+    pub fn quote_confirmed(&self, coin: &str) -> bool {
+        self.data_gates.quote_confirmed(coin)
+    }
+
     #[must_use]
     pub fn market_gate(&self) -> Option<OrderGate> {
         Some(self.data_gates.market.clone())

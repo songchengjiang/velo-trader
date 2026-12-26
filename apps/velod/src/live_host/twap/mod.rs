@@ -79,6 +79,8 @@ pub(super) struct TwapBook {
     pending_sweeps: HashSet<(ClientOrderId, u64)>,
     // A terminal observation alone cannot retire a reservation.
     terminal: HashSet<u64>,
+    // A cancel ACK can beat the private terminal event and its REST image.
+    awaiting_terminal: HashMap<u64, std::sync::Arc<velo_venues::hyperliquid::TwapCancelWatch>>,
     // Keep provenance after a hold is retired. Later local submissions
     // can encounter new external parents alongside old local ones.
     local_ids: HashSet<u64>,
@@ -100,7 +102,16 @@ pub(super) struct TwapBook {
     // TWAP observation can change without an account read and vice versa.
     pub(super) completed_recoveries: u64,
     pub(super) completed_target: u64,
+    pub(super) completed_start_observation: u64,
+    pub(super) completed_generation: crate::nuke_manager::AccountGeneration,
+    // A failed attempt can finish before the reconnect stream is ready.
+    // Only publication advances the native opening recovery boundary.
+    pub(super) published_generation: crate::nuke_manager::AccountGeneration,
     pub(super) readers: usize,
+    pub(super) query_readers: usize,
+    pub(super) non_query_readers_idle: Rc<tokio::sync::Notify>,
+    state_changed: Rc<tokio::sync::Notify>,
+    query_flight: std::rc::Weak<QueryFlight>,
     overlapping_reads: u64,
     slice_read: Option<SliceRead>,
     // A failed or cancelled read invalidates even a successful response
@@ -121,12 +132,24 @@ struct SliceRead {
 
 // A history read can be waiting for slice fills even after the exchange
 // has returned the raw candidates. Cancellation must retire the reader too.
-struct HistoryRead<'a>(&'a LiveNodeContext);
+struct QueryFlight {
+    generation: (Option<u64>, Option<u64>, u64),
+    result: tokio::sync::watch::Sender<Option<Result<Vec<VenueTwap>, CommandError>>>,
+}
+
+struct HistoryRead<'a> {
+    ctx: &'a LiveNodeContext,
+    query: bool,
+}
 
 impl Drop for HistoryRead<'_> {
     fn drop(&mut self) {
-        let mut book = self.0.execution.twaps.borrow_mut();
+        let mut book = self.ctx.execution.twaps.borrow_mut();
         book.readers -= 1;
+        book.query_readers -= usize::from(self.query);
+        if !self.query && book.readers == book.query_readers {
+            book.non_query_readers_idle.notify_waiters();
+        }
     }
 }
 
@@ -696,10 +719,11 @@ impl TwapBook {
     // more after release even when the history itself did not change.
     fn terminal_follow_up(&self) -> bool {
         self.slice_read.as_ref().is_some_and(|last| !last.retried)
-            && self
-                .progress
-                .values()
-                .any(|p| !p.highest.is_active() && p.highest.executed_quantity < p.highest.quantity)
+            && self.progress.values().any(|p| {
+                !self.terminal.contains(&p.highest.twap_id)
+                    && !p.highest.is_active()
+                    && p.highest.executed_quantity < p.highest.quantity
+            })
     }
 
     fn has_uncovered_terminal(&self) -> bool {
@@ -784,15 +808,33 @@ impl TwapBook {
                 self.live.get(&row.twap_id).map_or_else(
                     || row.is_active(),
                     |hold| {
-                        // New fills and children required verification above.
-                        // Compare a replay to the hold on the same clock as
-                        // the snapshot, keeping the incoming quantity intact.
-                        let latest = self
+                        if !row.is_active() {
+                            return true;
+                        }
+                        let Some(plan) = self
                             .progress
                             .get(&row.twap_id)
                             .filter(|p| p.highest.is_active() && same_plan(&p.highest, row))
-                            .map_or(row.updated_at_ms, |p| p.snapshot_time(row));
-                        !row.is_active() || !hold.matches_as_of(row, latest)
+                        else {
+                            return !hold.matches_as_of(row, row.updated_at_ms);
+                        };
+                        // The raw activation can still report zero after the
+                        // snapshot has committed a child. Compare that replay
+                        // on the same basis as project_snapshot, without
+                        // projecting over a new or contradictory parent.
+                        let replay = row.slices.is_empty()
+                            && row.executed_quantity < plan.highest.executed_quantity
+                            && hold.last.as_ref().is_some_and(|prev| {
+                                row.updated_at_ms <= prev.updated_at_ms
+                                    && prev.executed_quantity == plan.highest.executed_quantity
+                            })
+                            && !plan.contradicts(row)
+                            && !plan.needs_verification()
+                            && plan.complete_children();
+                        !hold.matches_as_of(
+                            if replay { &plan.highest } else { row },
+                            plan.snapshot_time(row),
+                        )
                     },
                 )
             })
@@ -806,10 +848,13 @@ struct CertifiedCoin {
     ordinary_image: Option<(Decimal, OrdinaryFills)>,
 }
 
+#[derive(Default)]
 pub(super) struct TwapSnapshot {
     cold_fills: HashMap<String, Rc<ColdWindow>>,
     raced: bool,
-    has_progress: bool,
+    unsafe_to_reuse: bool,
+    needs_flat_start: bool,
+    last_terminal_ms: Option<u64>,
     history: Vec<VenueTwap>,
     restored: HashMap<u64, ProposedRiskOrder>,
     binding: Option<(ClientOrderId, u64)>,
@@ -827,9 +872,13 @@ impl TwapSnapshot {
         self.verified_revision == Some(ctx.execution.execution_revision.get())
     }
 
-    pub(super) fn needs_fresh_positions(&self) -> bool {
-        // Neither history timestamps nor the age of an HTTP response prove coverage.
-        self.has_progress
+    pub(super) fn needs_fresh_positions(&self, clearinghouse_ns: u64, flat: bool) -> bool {
+        self.raced
+            || self.unsafe_to_reuse
+            || (self.needs_flat_start && !flat)
+            || self
+                .last_terminal_ms
+                .is_some_and(|last| last >= clearinghouse_ns / 1_000_000)
     }
 }
 

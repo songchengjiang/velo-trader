@@ -100,19 +100,53 @@ struct PlanSignature {
     reduce_only: bool,
 }
 
+// Only the serialized live-node fixtures change the venue clock. Switch modes
+// outside the runtime so startup, WS ACKs and history all see the same clock.
+struct VenueClock;
+
+impl VenueClock {
+    fn freeze() -> Self {
+        nautilus_core::time::get_atomic_clock_realtime().make_static();
+        Self
+    }
+
+    fn advance(ms: u64) {
+        let clock = nautilus_core::time::get_atomic_clock_realtime();
+        clock.set_time(nautilus_core::UnixNanos::from_millis(
+            clock.get_time_ms() + ms,
+        ));
+    }
+}
+
+impl Drop for VenueClock {
+    fn drop(&mut self) {
+        nautilus_core::time::get_atomic_clock_realtime().make_realtime();
+    }
+}
+
 fn run_isolated_local_test<F, Fut>(f: F)
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + 'static,
+{
+    run_node_fixture(false, f);
+}
+
+fn run_node_fixture<F, Fut>(controlled_time: bool, f: F)
 where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + 'static,
 {
     let _guard = NODE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::thread::spawn(move || {
+        let _clock = controlled_time.then(VenueClock::freeze);
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
         let local = tokio::task::LocalSet::new();
-        local.block_on(&rt, f());
+        // LocalSet and Runtime both move their input before the first poll.
+        local.block_on(&rt, Box::pin(f()));
     })
     .join()
     .expect("isolated local test thread panicked");
@@ -309,20 +343,42 @@ fn run_headless_backtest_json(args: &[&str]) -> Value {
     serde_json::from_slice(&out.stdout).expect("valid JSON from velo bt run --json")
 }
 
+fn order_changes() -> (Arc<tokio::sync::Notify>, impl Drop) {
+    use nautilus_common::msgbus::{self, TypedHandler};
+    use nautilus_model::events::OrderEventAny;
+    struct Subscription(TypedHandler<OrderEventAny>);
+    impl Drop for Subscription {
+        fn drop(&mut self) {
+            msgbus::unsubscribe_order_events("events.order.*".into(), &self.0);
+        }
+    }
+    let changed = Arc::new(tokio::sync::Notify::new());
+    let wake = changed.clone();
+    let handler = TypedHandler::from(move |_: &OrderEventAny| wake.notify_one());
+    msgbus::subscribe_order_events("events.order.*".into(), handler.clone(), None);
+    (changed, Subscription(handler))
+}
+
 #[derive(Default)]
 struct MockDexSweep {
     builders: AtomicUsize,
     rounds: AtomicUsize,
+    round_started: tokio::sync::Notify,
     messages: AtomicUsize,
     residual_round: AtomicUsize,
     stall_builder: std::sync::atomic::AtomicBool,
 }
 
 struct MockLiveState {
+    unified: std::sync::atomic::AtomicBool,
+    mark_cents: AtomicUsize,
+    spot_reads: AtomicUsize,
     settlement: tokio::sync::watch::Sender<Value>,
     btc_quote: tokio::sync::watch::Sender<(u64, u64)>,
     btc_book: tokio::sync::watch::Sender<(u64, u64)>,
     btc_l2_subscriptions: AtomicUsize,
+    resubscribed: tokio::sync::Notify,
+    exit_seen: tokio::sync::Notify,
     btc_mark: tokio::sync::watch::Sender<u64>,
     book_reads: AtomicUsize,
     rest_book_override: Mutex<Option<Value>>,
@@ -346,6 +402,10 @@ struct MockLiveState {
 }
 
 impl MockLiveState {
+    fn spot(total: &str) -> Value {
+        json!({"balances":[{"coin":"USDC","total":total,"hold":"0","entryNtl":"0"}]})
+    }
+
     fn clearinghouse(&self, qty: Option<&str>) -> Value {
         json!({
             "assetPositions": match qty {
@@ -458,6 +518,22 @@ async fn spawn_minimal_mock_http(
                 let body_bytes = &buf[end..buf.len().min(end + content_len)];
                 let req_json: Value = serde_json::from_slice(body_bytes).unwrap_or(Value::Null);
                 let req_type = req_json.get("type").and_then(Value::as_str).unwrap_or("");
+                let stall = {
+                    let mut plans = state.native_twap.lock().unwrap();
+                    if req_type == "allPerpMetas" {
+                        plans.metas += 1;
+                    }
+                    if plans.startup_stall == Some(req_type) {
+                        plans.startup_entered.notify_one();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if stall {
+                    let _ = stream.read(&mut tmp).await;
+                    return;
+                }
                 if state.dex.stall_builder.load(Ordering::Acquire)
                     && req_json["dex"] == "d1"
                     && req_type == "frontendOpenOrders"
@@ -541,7 +617,22 @@ async fn spawn_minimal_mock_http(
                                 .collect(),
                         ),
                         "clearinghouseState" => {
-                            state.clearinghouse(*state.current_qty.lock().unwrap())
+                            let mut state_image =
+                                state.clearinghouse(*state.current_qty.lock().unwrap());
+                            let tick = state.mark_cents.load(Ordering::Acquire);
+                            if tick > 0
+                                && let Some(position) = state_image["assetPositions"].get_mut(0)
+                            {
+                                position["position"]["unrealizedPnl"] =
+                                    json!(format!("0.{tick:02}"));
+                            }
+                            if let Some(index) = state.native_twap.lock().unwrap().mark_jump
+                                && let Some(position) = state_image["assetPositions"].get_mut(0)
+                            {
+                                position["position"]["unrealizedPnl"] =
+                                    json!(if index > 1 { "-0.000960" } else { "-0.001920" });
+                            }
+                            state_image
                         }
                         "activeAssetData" => json!({
                             "user": "0x0000000000000000000000000000000000000001",
@@ -561,6 +652,25 @@ async fn spawn_minimal_mock_http(
                                     nautilus_core::time::get_atomic_clock_realtime().get_time_ms(),
                                 )
                             }),
+                        "spotClearinghouseState" if state.unified.load(Ordering::Acquire) => {
+                            state.spot_reads.fetch_add(1, Ordering::Relaxed);
+                            let mut plans = state.native_twap.lock().unwrap();
+                            if let Some(index) = plans.mark_jump.as_mut() {
+                                *index += 1;
+                                MockLiveState::spot(if *index <= 2 {
+                                    "684.809949"
+                                } else if plans.transfer {
+                                    "684.810910"
+                                } else {
+                                    "684.810909"
+                                })
+                            } else {
+                                MockLiveState::spot(&format!(
+                                    "100000.{:02}",
+                                    state.mark_cents.load(Ordering::Acquire)
+                                ))
+                            }
+                        }
                         "spotClearinghouseState" => json!({ "balances": [] }),
                         "userAbstraction" => {
                             // AccountSnapshot has collected both orders and positions by now.
@@ -574,7 +684,11 @@ async fn spawn_minimal_mock_http(
                                 ready.send(()).unwrap();
                                 resume.await.unwrap();
                             }
-                            json!("disabled")
+                            json!(if state.unified.load(Ordering::Acquire) {
+                                "unifiedAccount"
+                            } else {
+                                "disabled"
+                            })
                         }
                         // Only the closing fill survives in a bounded history window.
                         "historicalOrders" if btc_position.is_some() => json!([{
@@ -617,6 +731,7 @@ async fn spawn_minimal_mock_http(
                             json!(state.native_twap.lock().unwrap().orders)
                         }
                         "userTwapSliceFills" => {
+                            state.native_twap.lock().unwrap().slice_reads += 1;
                             let pause = state.native_twap.lock().unwrap().slice_pause.take();
                             if let Some((entered, resume)) = pause {
                                 entered.send(()).unwrap();
@@ -649,7 +764,19 @@ async fn spawn_minimal_mock_http(
                         "userFills" | "historicalOrders" | "userFunding" => {
                             json!([])
                         }
-                        "twapHistory" => native_twap::history(&state, &req_json["user"]),
+                        "twapHistory" => {
+                            let rows = native_twap::history(&state, &req_json["user"]);
+                            let barrier = {
+                                let mut plans = state.native_twap.lock().unwrap();
+                                plans.history_reads += 1;
+                                plans.history_barrier.take()
+                            };
+                            if let Some((entered, resume)) = barrier {
+                                entered.notify_one();
+                                resume.notified().await;
+                            }
+                            rows
+                        }
                         _ => json!({}),
                     }
                 };
@@ -681,6 +808,21 @@ async fn spawn_minimal_mock_ws(
         while let Ok((stream, _)) = listener.accept().await {
             let state = Arc::clone(&state);
             tokio::spawn(async move {
+                let hang_ws = {
+                    let plans = state.native_twap.lock().unwrap();
+                    if plans.startup_stall == Some("ws") {
+                        plans.startup_entered.notify_one();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if hang_ws {
+                    let mut stream = stream;
+                    let mut buf = [0; 1024];
+                    while matches!(stream.read(&mut buf).await,Ok(n) if n>0) {}
+                    return;
+                }
                 let Ok(mut ws) = accept_async(stream).await else {
                     return;
                 };
@@ -741,7 +883,9 @@ async fn spawn_minimal_mock_ws(
                             let fill = claimed_fill.borrow_and_update().clone();
                             let parent = state.native_twap.lock().unwrap().slices.iter()
                                 .find(|s| s["fill"] == fill).map(|s| s["twapId"].clone());
-                            let data = if let Some(id) = parent {
+                            let data = if fill.is_array() {
+                                json!({"twapSliceFills":fill})
+                            } else if let Some(id) = parent {
                                 let mut fill = fill;
                                 fill["twapId"] = Value::Null;
                                 json!({"twapSliceFills":[{"twapId":id,"fill":fill}]})
@@ -753,12 +897,17 @@ async fn spawn_minimal_mock_ws(
                             continue;
                         }
                         Ok(()) = settlement.changed(), if account_user.is_some() => {
-                            let frame = json!({
-                                "channel":"clearinghouseState",
-                                "data":{"user":account_user, "dex":"",
-                                        "clearinghouseState":settlement.borrow_and_update().clone()}
-                            });
-                            ws.send(Message::Text(frame.to_string().into())).await.unwrap();
+                            let update = settlement.borrow_and_update().clone();
+                            let frames = match update {
+                                Value::Array(frames) => frames,
+                                _ => vec![json!({
+                                    "channel":"clearinghouseState",
+                                    "data":{"user":account_user,"dex":"","clearinghouseState":update}
+                                })],
+                            };
+                            for frame in frames {
+                                ws.send(Message::Text(frame.to_string().into())).await.unwrap();
+                            }
                             continue;
                         }
                         () = state.report_flat.notified(), if account_user.is_some() => {
@@ -798,6 +947,20 @@ async fn spawn_minimal_mock_ws(
                             {
                                 state.dex.messages.fetch_add(1, Ordering::Relaxed);
                             }
+                            if sub_type == "spotState" {
+                                let pause = state.native_twap.lock().unwrap().private_ack.take();
+                                if let Some((entered, release)) = pause {
+                                    let fill = state.native_twap.lock().unwrap().slices.clone();
+                                    entered.notify_one();
+                                    ws.send(Message::text(
+                                        json!({"channel":"user","data":{"twapSliceFills":fill}})
+                                            .to_string(),
+                                    ))
+                                    .await
+                                    .unwrap();
+                                    release.notified().await;
+                                }
+                            }
                             let ack = json!({
                                 "channel": "subscriptionResponse",
                                 "data": { "method": val["method"], "subscription": sub }
@@ -813,6 +976,7 @@ async fn spawn_minimal_mock_ws(
                                 btc_streams.insert(sub_type.to_owned());
                                 if sub_type == "l2" {
                                     state.btc_l2_subscriptions.fetch_add(1, Ordering::SeqCst);
+                                    state.resubscribed.notify_one();
                                 }
                             }
                             if sub_type == "clearinghouseState" {
@@ -826,10 +990,18 @@ async fn spawn_minimal_mock_ws(
                                 }
                                 let snap = json!({"channel":"openOrders","data":{
                                     "user":sub["user"],"dex":sub["dex"],"orders":[] }});
-                                ws.send(Message::text(snap.to_string())).await.unwrap();
+                                if let Err(error) = ws.send(Message::text(snap.to_string())).await {
+                                    // Cancellation deliberately drops the sweep socket.
+                                    assert!(
+                                        state.dex.stall_builder.load(Ordering::Acquire),
+                                        "{error}"
+                                    );
+                                    break;
+                                }
                             }
                             if sub_type == "allDexsClearinghouseState" && builders > 0 {
                                 let round = state.dex.rounds.fetch_add(1, Ordering::SeqCst) + 1;
+                                state.dex.round_started.notify_one();
                                 let qty =
                                     if round == state.dex.residual_round.load(Ordering::Acquire) {
                                         Some("0.001")
@@ -838,7 +1010,12 @@ async fn spawn_minimal_mock_ws(
                                     } else {
                                         *state.current_qty.lock().unwrap()
                                     };
-                                let mut rows = vec![json!(["", state.clearinghouse(qty)])];
+                                let mut image = state.clearinghouse(qty);
+                                if state.native_twap.lock().unwrap().mark_jump.is_some() {
+                                    image["assetPositions"][0]["position"]["unrealizedPnl"] =
+                                        json!("-0.001920");
+                                }
+                                let mut rows = vec![json!(["", image])];
                                 rows.extend(
                                     (0..builders)
                                         .map(|i| json!([format!("d{i}"),{"assetPositions":[]}])),
@@ -917,8 +1094,23 @@ async fn spawn_minimal_mock_ws(
                                     json!({"type":"twapOrder","data":{"status":{"running":{"twapId":twap_id}}}})
                                 }
                                 "twapCancel" => {
+                                    let frame =
+                                        state.native_twap.lock().unwrap().cancel_frame.take();
+                                    if let Some((frames, received)) = frame {
+                                        for frame in frames {
+                                            ws.send(Message::Text(frame.to_string().into()))
+                                                .await
+                                                .unwrap();
+                                        }
+                                        // Prove delivery before replying, even if the terminal
+                                        // notification has been consumed before the ACK.
+                                        received.notified().await;
+                                    }
                                     let mut plans = state.native_twap.lock().unwrap();
                                     plans.cancels += 1;
+                                    if let Some(pause) = plans.post_cancel_pause.take() {
+                                        plans.slice_pause = Some(pause);
+                                    }
                                     if let Some(rows) = plans.rows_after_cancel.take() {
                                         plans.rows = Some(rows);
                                     } else if plans.terminate_on_cancel {
@@ -992,6 +1184,7 @@ async fn spawn_minimal_mock_ws(
                                             let mut p = state.native_twap.lock().unwrap();
                                             if o["r"].as_bool() == Some(true) && is_ioc {
                                                 p.exits.push(Decimal::from_str_exact(&sz).unwrap());
+                                                state.exit_seen.notify_one();
                                             }
                                             !is_ioc && std::mem::take(&mut p.fill_next_limit)
                                         };
@@ -1419,10 +1612,15 @@ async fn mock_host(
     book_feed: BookFeedMode,
 ) -> MockHost {
     let state = Arc::new(MockLiveState {
+        unified: Default::default(),
+        mark_cents: Default::default(),
+        spot_reads: Default::default(),
         settlement: tokio::sync::watch::channel(Value::Null).0,
         btc_quote: tokio::sync::watch::channel((50_000, 0)).0,
         btc_book: tokio::sync::watch::channel((50_000, 0)).0,
         btc_l2_subscriptions: AtomicUsize::new(0),
+        resubscribed: Default::default(),
+        exit_seen: Default::default(),
         btc_mark: tokio::sync::watch::channel(50_000).0,
         book_reads: AtomicUsize::new(0),
         rest_book_override: Mutex::default(),
@@ -1545,22 +1743,19 @@ fn check_ts_depth(paper: bool, deltas: bool, feed: BookFeedMode) {
     run_isolated_local_test(move || async move {
         let compact = feed == BookFeedMode::Compact;
         let (host, dir, http, ws, state) = mock_host(None, false, None, None, paper, feed).await;
+        // Shutdown still flushes risk.state.json after the hosted future
+        // returns. Keep the TempDir alive through stop_and_dispose.
+        let path = dir.path().join("depth.ts");
         host.run_hosted(move |ctx| async move {
             ctx.wait_until_running(Duration::from_secs(5)).await?;
             timeout(Duration::from_secs(5), async {
-                while ctx
-                    .venue
-                    .recovery_gate
-                    .as_ref()
-                    .is_some_and(|g| !g.state().ready)
-                {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                if let Some(gate) = &ctx.venue.recovery_gate {
+                    gate.subscribe().wait_for(|s| s.ready).await.unwrap();
                 }
             })
             .await?;
             let instrument = ctx.resolve_instrument("BTC").unwrap();
             let id = instrument.id();
-            let path = dir.path().join("depth.ts");
             let source = r#"
                 function sample(ctx, tag) {
                     const b = ctx.book(undefined, 2), query = ctx.query.book(undefined, 2);
@@ -1642,7 +1837,10 @@ fn check_ts_depth(paper: bool, deltas: bool, feed: BookFeedMode) {
             assert!(matches!(reply, StepReply::StepDone { .. }), "{reply:?}");
 
             let mut owner = None;
-            let mut previous_ms = 0;
+            // Six ordered fixture timestamps, all in the past and within
+            // the configured freshness budget even on a zero-latency loopback.
+            let mut previous_ms =
+                nautilus_core::time::get_atomic_clock_realtime().get_time_ms() - 6;
             // Gate each WS send on receipt of the prior frame. Both arrival
             // orders and a final BBO with no corresponding L2 are intentional.
             for (ask, events) in [
@@ -1662,11 +1860,7 @@ fn check_ts_depth(paper: bool, deltas: bool, feed: BookFeedMode) {
                 // Keep equal timestamps within one BBO/L2 pair only. On a
                 // fast loopback two different pairs can otherwise share a
                 // millisecond, where the BBO deliberately takes precedence.
-                let clock = nautilus_core::time::get_atomic_clock_realtime();
-                while clock.get_time_ms() <= previous_ms {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
-                let time = clock.get_time_ms();
+                let time = previous_ms + 1;
                 previous_ms = time;
                 for &event in events {
                     match event {
@@ -1719,10 +1913,11 @@ fn check_ts_depth(paper: bool, deltas: bool, feed: BookFeedMode) {
                 let subs = state.btc_l2_subscriptions.load(Ordering::SeqCst);
                 state.btc_book.send_replace((0, previous_ms - 1));
                 timeout(Duration::from_secs(4), async {
-                    while state.btc_l2_subscriptions.load(Ordering::SeqCst) <= subs
-                        || mailbox.depth() == 0
-                    {
-                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    while state.btc_l2_subscriptions.load(Ordering::SeqCst) <= subs {
+                        state.resubscribed.notified().await;
+                    }
+                    while mailbox.depth() == 0 {
+                        mailbox.notified().await;
                     }
                 })
                 .await
@@ -1784,6 +1979,7 @@ fn check_ts_depth(paper: bool, deltas: bool, feed: BookFeedMode) {
                 };
                 for &(count, price) in cases {
                     let order = ioc(price, if compact { "0.60000" } else { "0.01000" });
+                    let (changed, _sub) = order_changes();
                     ctx.dispatch_strategy_trade_fire_and_forget(sid, &order, &instrument)
                         .unwrap();
                     timeout(Duration::from_secs(4), async {
@@ -1799,7 +1995,7 @@ fn check_ts_depth(paper: bool, deltas: bool, feed: BookFeedMode) {
                             if done == count {
                                 break;
                             }
-                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            changed.notified().await;
                         }
                     })
                     .await?;
@@ -1828,9 +2024,7 @@ fn check_ts_depth(paper: bool, deltas: bool, feed: BookFeedMode) {
             }
             if compact {
                 // A recovered, wider L2 outranks the narrow BBO until the next quote.
-                let time = nautilus_core::time::get_atomic_clock_realtime()
-                    .get_time_ms()
-                    .max(previous_ms + 1);
+                let time = previous_ms + 1;
                 state.btc_book.send_replace((50_033, time));
                 let mut batch = StepBatch::default();
                 timeout(Duration::from_secs(4), async {
@@ -1884,6 +2078,7 @@ fn check_ts_depth(paper: bool, deltas: bool, feed: BookFeedMode) {
                 assert_eq!(err.code, "spread_too_wide");
                 // A conflicting BBO at the very same millisecond takes precedence.
                 // A subsequent BBO must keep advancing the selected top as well.
+                let reads = state.book_reads.load(Ordering::Relaxed);
                 for (ask, at) in [(50_034, time), (50_035, time + 1)] {
                     state.btc_quote.send_replace((ask, at));
                     let mut batch = StepBatch::default();
@@ -1896,6 +2091,7 @@ fn check_ts_depth(paper: bool, deltas: bool, feed: BookFeedMode) {
                     let quote = batch.quotes[0];
                     assert_eq!(ctx.cached_quote(&instrument).unwrap(), quote);
                     assert_eq!(ctx.query_quote(&instrument).await.unwrap(), quote);
+                    assert_eq!(state.book_reads.load(Ordering::Relaxed), reads);
                     assert_eq!(
                         ctx.query_book_from_cache(&instrument, 2)
                             .unwrap()
@@ -1947,9 +2143,12 @@ fn live_strategy_pauses_revoke_pending_openings_without_affecting_siblings() {
                 .unwrap();
             let gates = &handle.gates;
             timeout(Duration::from_secs(4), async {
-                while !gates.recovery.state().ready {
-                    tokio::task::yield_now().await;
-                }
+                gates
+                    .recovery
+                    .subscribe()
+                    .wait_for(|s| s.ready)
+                    .await
+                    .unwrap();
             })
             .await?;
             let sid = StrategyId::from("VELO-STRAT-PAUSE");
@@ -1998,6 +2197,100 @@ fn live_strategy_pauses_revoke_pending_openings_without_affecting_siblings() {
             risk.set_strategy_paused(sid.as_str(), false).unwrap();
             assert!(queued.check().is_err());
             assert!(acquire().is_ok());
+            Ok(())
+        })
+        .await
+        .unwrap();
+        http.abort();
+        ws.abort();
+    });
+}
+
+#[test]
+fn manual_quote_after_reconnect_hedges_once_without_seeding_order_prices() {
+    use velo_command::command::Command;
+    run_isolated_local_test(|| async {
+        let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
+        host.run_hosted(move |ctx| async move {
+            ctx.wait_until_running(Duration::from_secs(5)).await?;
+            ctx.risk_gate()
+                .set_price_freshness_budget(Some(Duration::from_secs(10)));
+            let btc = ctx.resolve_instrument("BTC").unwrap();
+            let _stream = ctx.subscribe_manual_market(btc.id()).unwrap();
+            let query = Command::parse_repl("query quote -s BTC").unwrap();
+            let updated = Arc::new(tokio::sync::Notify::new());
+            let quote = updated.clone();
+            let book = updated.clone();
+            use nautilus_common::msgbus::{self, TypedHandler};
+            let on_quote = TypedHandler::from(move |_: &QuoteTick| quote.notify_one());
+            let on_book = TypedHandler::from(move |_: &nautilus_model::data::OrderBookDeltas| {
+                book.notify_one()
+            });
+            msgbus::subscribe_quotes("data.quotes.*".into(), on_quote.clone(), None);
+            msgbus::subscribe_book_deltas("data.book.deltas.*".into(), on_book.clone(), None);
+            state.btc_tick(50_012, true);
+            timeout(Duration::from_secs(3), async {
+                loop {
+                    let ready = {
+                        let cache = ctx.node.cache.borrow();
+                        cache
+                            .quote(&btc.id())
+                            .is_some_and(|q| q.ask_price.as_decimal() == Decimal::from(50_012))
+                            && cache
+                                .order_book(&btc.id())
+                                .and_then(|b| b.best_ask_price())
+                                .is_some_and(|px| px.as_decimal() == Decimal::from(50_012))
+                    };
+                    if ready {
+                        break;
+                    }
+                    updated.notified().await;
+                }
+            })
+            .await?;
+            msgbus::unsubscribe_quotes("data.quotes.*".into(), &on_quote);
+            msgbus::unsubscribe_book_deltas("data.book.deltas.*".into(), &on_book);
+            let gate = ctx.venue.market_gate.as_ref().unwrap();
+            gate.close();
+
+            assert!(ctx.cached_quote(&btc).is_err());
+            let before = state.book_reads.load(Ordering::SeqCst);
+            let top = ctx
+                .execute_manual_command(&query, None)
+                .await
+                .unwrap()
+                .quote
+                .unwrap();
+            assert_eq!(top.ask_price.as_decimal(), Decimal::from(50_000));
+            assert_eq!(state.book_reads.load(Ordering::SeqCst), before + 1);
+            assert!(ctx.cached_quote(&btc).is_err());
+            assert_eq!(
+                ctx.node
+                    .cache
+                    .borrow()
+                    .quote(&btc.id())
+                    .unwrap()
+                    .ask_price
+                    .as_decimal(),
+                Decimal::from(50_012)
+            );
+
+            *state.rest_book_override.lock().unwrap() =
+                Some(MockLiveState::rest_book(1_700_000_000_000));
+            let err = ctx.execute_manual_command(&query, None).await.unwrap_err();
+            assert_eq!(err.code, "market_data_unavailable");
+            assert_eq!(state.book_reads.load(Ordering::SeqCst), before + 2);
+            assert!(ctx.cached_quote(&btc).is_err());
+            gate.open(gate.state().generation);
+            state.btc_tick(50_013, true);
+            let fresh = ctx
+                .execute_manual_command(&query, None)
+                .await
+                .unwrap()
+                .quote
+                .unwrap();
+            assert_eq!(fresh.ask_price.as_decimal(), Decimal::from(50_013));
+            assert_eq!(state.book_reads.load(Ordering::SeqCst), before + 2);
             Ok(())
         })
         .await
@@ -2330,9 +2623,12 @@ fn live_recovery_keeps_a_newer_identical_report_but_blocks_account_changes() {
                 .unwrap();
             let gates = &handle.gates;
             timeout(Duration::from_secs(4), async {
-                while !gates.recovery.state().ready {
-                    tokio::task::yield_now().await;
-                }
+                gates
+                    .recovery
+                    .subscribe()
+                    .wait_for(|s| s.ready)
+                    .await
+                    .unwrap();
             })
             .await?;
             let original = ctx.query_account_from_cache().unwrap();
@@ -2362,7 +2658,7 @@ fn live_recovery_keeps_a_newer_identical_report_but_blocks_account_changes() {
                     assert!(
                         result
                             .unwrap_err()
-                            .contains("Account changed during snapshot")
+                            .contains("Cached account state diverged during snapshot")
                     );
                     assert!(ctx.execution.risk_gate.reconcile_blocking());
                     assert_eq!(

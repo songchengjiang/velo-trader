@@ -82,10 +82,12 @@ fn stale_and_previous_connection_books_never_seed_risk_prices() {
 }
 
 fn exercise(case: Case) {
-    run_isolated_local_test(move || async move {
+    run_node_fixture(matches!(case, Case::CloseExpired(_)), move || async move {
         let (host, dir, http, ws, state) =
             mock_host(None, false, None, None, true, BookFeedMode::Compact).await;
-        host.run_hosted(move |ctx| run_case(ctx, case, dir, state))
+        // Host shutdown must finish persisting risk before TempDir drops.
+        let strategy_dir = dir.path().to_owned();
+        host.run_hosted(move |ctx| run_case(ctx, case, strategy_dir, state))
             .await
             .unwrap();
         http.abort();
@@ -96,7 +98,7 @@ fn exercise(case: Case) {
 async fn run_case(
     ctx: LiveNodeContext,
     case: Case,
-    dir: TempDir,
+    dir: std::path::PathBuf,
     state: Arc<MockLiveState>,
 ) -> anyhow::Result<()> {
     ctx.wait_until_running(Duration::from_secs(5)).await?;
@@ -124,21 +126,29 @@ async fn run_case(
         telemetry.clone(),
     ))
     .unwrap();
+    use nautilus_common::msgbus::{self, TypedHandler};
+    let changed = Arc::new(tokio::sync::Notify::new());
+    let wake = changed.clone();
+    let book =
+        TypedHandler::from(move |_: &nautilus_model::data::OrderBookDeltas| wake.notify_one());
+    msgbus::subscribe_book_deltas("data.book.deltas.*".into(), book.clone(), None);
     let _market = ctx.subscribe_manual_market(id).unwrap();
     timeout(Duration::from_secs(5), async {
         while state.btc_l2_subscriptions.load(Ordering::SeqCst) == 0 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            state.resubscribed.notified().await;
         }
         state.btc_tick(50_001, false);
         while ctx.cached_quote(&inst).is_err() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            changed.notified().await;
         }
     })
     .await?;
+    msgbus::unsubscribe_book_deltas("data.book.deltas.*".into(), &book);
     let top = ctx.cached_quote(&inst).unwrap();
     let reads = state.book_reads.load(Ordering::SeqCst);
     let manual = |s| Manual::parse_repl(s).unwrap();
     if !matches!(case, Case::Bracket | Case::Strategy) {
+        let (changed, _orders) = order_changes();
         // Open with a marketable limit. This must leave Cache.quote empty.
         ctx.execute_manual_command(&manual("limit buy 0.01 50002 -t ioc"), Some("BTC"))
             .await
@@ -151,7 +161,7 @@ async fn run_case(
                 .positions_open_count(None, Some(&id), None, None, None)
                 == 0
             {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                changed.notified().await;
             }
         })
         .await?;
@@ -196,7 +206,7 @@ async fn run_case(
             }
         }
         Case::Strategy => {
-            let trade = ts_market(dir.path(), id, &mailbox).await;
+            let trade = ts_market(&dir, id, &mailbox).await;
             ctx.dispatch_strategy_trade_fire_and_forget(sid, &trade, &inst)
                 .unwrap();
         }
@@ -252,7 +262,7 @@ async fn check_expired_close(
     let id = inst.id();
     let budget = Duration::from_millis(200);
     ctx.risk_gate().set_price_freshness_budget(Some(budget));
-    tokio::time::sleep(budget + Duration::from_millis(10)).await;
+    VenueClock::advance(210);
     assert_eq!(ctx.cached_quote(inst).unwrap_err().code, "quote_stale");
     assert!(ctx.node.cache.borrow().quote(&id).is_none());
 
@@ -329,6 +339,7 @@ async fn check_expired_close(
 }
 
 async fn wait_for_market_fill(ctx: &LiveNodeContext, id: InstrumentId) -> anyhow::Result<()> {
+    let (changed, _orders) = order_changes();
     timeout(Duration::from_secs(3), async {
         loop {
             let status = ctx
@@ -343,7 +354,7 @@ async fn wait_for_market_fill(ctx: &LiveNodeContext, id: InstrumentId) -> anyhow
                 assert_eq!(status, OrderStatus::Filled);
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            changed.notified().await;
         }
     })
     .await?;

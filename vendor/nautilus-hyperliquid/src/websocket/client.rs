@@ -189,6 +189,7 @@ pub struct HyperliquidWebSocketClient {
     out_rx: Option<tokio::sync::mpsc::UnboundedReceiver<NautilusWsMessage>>,
     auth_tracker: AuthTracker,
     subscriptions: SubscriptionState,
+    subscription_change: Arc<tokio::sync::Notify>,
     book_feed: HyperliquidBookFeed,
     book_streams: BookStreamRegistry,
     trade_streams: TradeStreamRegistry,
@@ -233,6 +234,7 @@ impl Clone for HyperliquidWebSocketClient {
             out_rx: None,
             auth_tracker: self.auth_tracker.clone(),
             subscriptions: self.subscriptions.clone(),
+            subscription_change: self.subscription_change.clone(),
             book_feed: self.book_feed,
             book_streams: self.book_streams.clone(),
             trade_streams: self.trade_streams.clone(),
@@ -316,6 +318,7 @@ impl HyperliquidWebSocketClient {
             signal: Arc::new(AtomicBool::new(false)),
             auth_tracker: AuthTracker::new(),
             subscriptions: SubscriptionState::new(':'),
+            subscription_change: Arc::default(),
             book_feed,
             book_streams: BookStreamRegistry::default(),
             trade_streams: TradeStreamRegistry::default(),
@@ -460,7 +463,7 @@ impl HyperliquidWebSocketClient {
             headers,
             heartbeat_interval_secs: None,
             heartbeat_payload: None,
-            connect_timeout_ms: Some(15_000),
+            connect_timeout_ms: Some(6_000),
             reconnect_delay_initial_ms: Some(250),
             reconnect_delay_max_ms: Some(5_000),
             reconnect_backoff_factor: Some(2.0),
@@ -575,6 +578,7 @@ impl HyperliquidWebSocketClient {
         let signal = Arc::clone(&self.signal);
         let account_id = self.account_id;
         let subscriptions = self.subscriptions.clone();
+        let subscription_change = self.subscription_change.clone();
         let book_streams = self.book_streams.clone();
         let cmd_tx_for_reconnect = cmd_tx.clone();
         let cloid_cache = Arc::clone(&self.cloid_cache);
@@ -600,6 +604,7 @@ impl HyperliquidWebSocketClient {
                 client_id,
             );
 
+            handler.subscription_change = subscription_change;
             handler.user_fills.ids = fill_ids;
             let resubscribe_all = || {
                 let topics = subscriptions.all_topics();
@@ -740,7 +745,7 @@ impl HyperliquidWebSocketClient {
             self.release_limit_reservations();
         });
 
-        let result = tokio::time::timeout(HTTP_TIMEOUT, initialized)
+        let result = tokio::time::timeout(Duration::from_secs(3), initialized)
             .await
             .context("Hyperliquid WebSocket handler initialization timed out")
             .and_then(|result| {
@@ -986,14 +991,20 @@ impl HyperliquidWebSocketClient {
         let guard = if let Some(expiry) = expires_after {
             let now = nautilus_core::time::get_atomic_clock_realtime().get_time_ms();
             let denial = OrderDenial::PostQueueTimeout;
-            let err = |reason| PostRequestError::BeforeDispatch(HyperliquidError::OrderNotSent(reason));
+            let err =
+                |reason| PostRequestError::BeforeDispatch(HyperliquidError::OrderNotSent(reason));
             let deadline = tokio::time::Instant::now()
                 .checked_add(Duration::from_millis(expiry.saturating_sub(now)))
                 .ok_or_else(|| err(denial))?;
-            timed = guard.cloned().map_or_else(|| OrderGuard::acquire([]), Ok)
-                .and_then(|g| g.with_pre_send_deadline(deadline, denial)).map_err(err)?;
+            timed = guard
+                .cloned()
+                .map_or_else(|| OrderGuard::acquire([]), Ok)
+                .and_then(|g| g.with_pre_send_deadline(deadline, denial))
+                .map_err(err)?;
             Some(&timed)
-        } else { guard };
+        } else {
+            guard
+        };
         if let Some(guard) = guard {
             guard.check().map_err(|denial| {
                 PostRequestError::BeforeDispatch(HyperliquidError::OrderNotSent(denial))
@@ -1399,9 +1410,15 @@ impl HyperliquidWebSocketClient {
         signer: &HyperliquidHttpClient,
         action: &HyperliquidExchangeAction,
     ) -> HyperliquidResult<HyperliquidExchangeResponse> {
-        self.post_action_raw(signer, action, self.post_timeout, None, Cost::action(action))
-            .await
-            .map_err(PostRequestError::into_error)
+        self.post_action_raw(
+            signer,
+            action,
+            self.post_timeout,
+            None,
+            Cost::action(action),
+        )
+        .await
+        .map_err(PostRequestError::into_error)
     }
 
     fn response_bytes(response: &HyperliquidExchangeResponse) -> usize {
@@ -1616,7 +1633,14 @@ impl HyperliquidWebSocketClient {
             && matches!(request, PostRequest::Action { .. })
         {
             return writer
-                .submit(self.post_ids.next(), request, epoch, timeout, guard, priority)
+                .submit(
+                    self.post_ids.next(),
+                    request,
+                    epoch,
+                    timeout,
+                    guard,
+                    priority,
+                )
                 .await;
         }
         if let Some(guard) = guard {
@@ -1896,13 +1920,32 @@ impl HyperliquidWebSocketClient {
         self.subscriptions.len()
     }
 
+    pub(crate) fn subscription_state(&self) -> SubscriptionState {
+        self.subscriptions.clone()
+    }
+
     pub(crate) async fn wait_for_subscriptions_confirmed(
         &self,
         timeout: Duration,
     ) -> anyhow::Result<()> {
+        self.wait_for_subscription_set(timeout, 0).await
+    }
+
+    pub(crate) async fn wait_for_subscription_set(
+        &self,
+        timeout: Duration,
+        minimum: usize,
+    ) -> anyhow::Result<()> {
         tokio::time::timeout(timeout, async {
-            while !self.subscriptions.pending_subscribe_topics().is_empty() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+            loop {
+                let changed = self.subscription_change.notified();
+                // Commands queued to the writer may not be registered as pending yet.
+                if self.subscription_count() >= minimum
+                    && self.subscriptions.pending_subscribe_topics().is_empty()
+                {
+                    break;
+                }
+                changed.await;
             }
         })
         .await
@@ -3415,7 +3458,7 @@ pub(crate) mod tests {
         assert_eq!(
             tokio::time::Instant::now() - started,
             if timeout {
-                HTTP_TIMEOUT
+                Duration::from_secs(3)
             } else {
                 Duration::ZERO
             },

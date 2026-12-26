@@ -38,7 +38,7 @@ fn exercise(residual: bool) {
                 "{report:?}"
             );
             assert_eq!(state.dex.rounds.load(Ordering::Relaxed), 2, "{report:?}");
-            assert_eq!(state.dex.messages.load(Ordering::Relaxed), 4 * DEXES);
+            assert_eq!(state.dex.messages.load(Ordering::Relaxed), 2 * DEXES);
             if residual {
                 assert_eq!(
                     report.state,
@@ -66,7 +66,43 @@ fn exercise(residual: bool) {
                         && repeat.canceled_orders.is_empty()
                 );
                 assert_eq!(state.dex.rounds.load(Ordering::Relaxed), 3);
-                assert_eq!(state.dex.messages.load(Ordering::Relaxed), 6 * DEXES);
+                assert_eq!(state.dex.messages.load(Ordering::Relaxed), 3 * DEXES);
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        http.abort();
+        ws.abort();
+    });
+}
+
+#[test]
+fn six_full_images_fit_the_shared_budget_and_still_observe_new_exposure() {
+    run_isolated_local_test(|| async {
+        let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
+        host.run_hosted(move |ctx| async move {
+            ready(&ctx).await;
+            state.dex.builders.store(DEXES - 1, Ordering::Release);
+            state.dex.residual_round.store(6, Ordering::Release);
+            let manager = ctx.nuke_manager();
+            for round in 1..=6 {
+                let report = timeout(BUDGET, manager.execute_nuke(true, true, None))
+                    .await?
+                    .unwrap();
+                assert_eq!(state.dex.rounds.load(Ordering::Relaxed), round);
+                assert_eq!(state.dex.messages.load(Ordering::Relaxed), round * DEXES);
+                assert!(report.close_attempts.is_empty());
+                if round == 6 {
+                    assert_eq!(
+                        report.state,
+                        NukeTaskState::HaltedForManualReview,
+                        "{report:?}"
+                    );
+                    assert!(!report.residual_positions.is_empty());
+                } else {
+                    assert_eq!(report.state, NukeTaskState::CompletedLatched, "{report:?}");
+                }
             }
             Ok(())
         })
@@ -126,6 +162,13 @@ fn cancellation_or_concurrent_change_invalidates_the_sweep() {
                                 .mark_disconnected();
                         } else {
                             state.dex.builders.store(1, Ordering::Release);
+                            // A new venue fact invalidates the sweep. Concurrent
+                            // reads of the same empty history do not.
+                            {
+                                let mut plans = state.native_twap.lock().unwrap();
+                                plans.start = Some(1_699_999_999_000);
+                                plans.rows = Some(vec![(77, "terminated")]);
+                            }
                             query_account_twaps(&ctx).await;
                         }
                         resume.send(()).unwrap();
@@ -166,6 +209,45 @@ fn cancellation_or_concurrent_change_invalidates_the_sweep() {
             ws.abort();
         });
     }
+}
+
+#[test]
+fn disconnected_symbol_close_cannot_send_after_the_sweep() {
+    use velo_command::{command::Command, protocol::CLOSE_UNSUBMITTED_DISCONNECTED_CODE};
+
+    run_isolated_local_test(|| async {
+        let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
+        host.run_hosted(move |ctx| async move {
+            ready(&ctx).await;
+            open_owned(&ctx, &state, "0.008").await;
+            state.dex.builders.store(DEXES - 1, Ordering::Release);
+            state.dex.stall_builder.store(true, Ordering::Release);
+            let (cancel, receiver) = tokio::sync::watch::channel(false);
+            let command = Command::parse_repl("close -s BTC").unwrap();
+            let (result, ()) = timeout(BUDGET, async {
+                tokio::join!(
+                    ctx.execute_manual_command_with_cancel(&command, None, Some(receiver)),
+                    async {
+                        state.dex.round_started.notified().await;
+                        assert_eq!(state.dex.rounds.load(Ordering::Acquire), 1);
+                        cancel.send_replace(true);
+                    }
+                )
+            })
+            .await?;
+            assert_eq!(
+                result.unwrap_err().code,
+                CLOSE_UNSUBMITTED_DISCONNECTED_CODE
+            );
+            assert_eq!(state.dex.rounds.load(Ordering::Relaxed), 1);
+            assert!(state.native_twap.lock().unwrap().exits.is_empty());
+            Ok(())
+        })
+        .await
+        .unwrap();
+        http.abort();
+        ws.abort();
+    });
 }
 
 #[test]

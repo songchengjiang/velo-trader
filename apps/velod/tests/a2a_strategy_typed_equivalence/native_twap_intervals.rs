@@ -2,6 +2,8 @@
 use super::*;
 
 async fn settle(ctx: &LiveNodeContext, state: &MockLiveState, qty: Option<&'static str>) {
+    // Distinct account cuts need distinct report timestamps.
+    VenueClock::advance(1);
     *state.current_qty.lock().unwrap() = qty;
     ctx.reconcile_account_recovery().await.unwrap();
 }
@@ -9,7 +11,7 @@ async fn settle(ctx: &LiveNodeContext, state: &MockLiveState, qty: Option<&'stat
 async fn first_buy(ctx: &LiveNodeContext, state: &MockLiveState) -> u64 {
     place(ctx, state, BUY).await;
     let time = state.native_twap.lock().unwrap().starts[&42];
-    tokio::time::sleep(Duration::from_millis(10)).await;
+    VenueClock::advance(10);
     end_parent(state, "0.002");
     settle(ctx, state, Some("0.002")).await;
     time
@@ -26,7 +28,7 @@ async fn next_parent(ctx: &LiveNodeContext, state: &MockLiveState, sell: bool) -
             p.sides.insert(43, "A");
         }
     }
-    tokio::time::sleep(Duration::from_millis(5)).await;
+    VenueClock::advance(5);
     settle(ctx, state, (!sell).then_some("0.004")).await;
     time
 }
@@ -59,7 +61,7 @@ fn flat_after_two_cuts(start: &'static str, valid: bool) {
     // Keep the full-detail control on a fresh loopback session so the
     // two preceding sweeps do not exhaust the venue request budget.
     for (direct, complete) in [(true, false), (false, false), (false, true)] {
-        with_market(move |ctx, state| async move {
+        with_venue_clock(move |ctx, state| async move {
             let buy = first_buy(&ctx, &state).await;
             let sell = next_parent(&ctx, &state, true).await;
             assert!(buy + 1 < sell);
@@ -71,7 +73,8 @@ fn flat_after_two_cuts(start: &'static str, valid: bool) {
                 assert_eq!(result.is_ok(), valid, "{result:?}");
                 assert_eq!(gate.reconcile_blocking(), !valid);
                 if !valid {
-                    assert!(result.unwrap_err().contains("TWAP fill gap"));
+                    let error = result.unwrap_err();
+                    assert!(error.contains("TWAP fill gap"), "{error}");
                     assert_eq!(
                         open_limit(&ctx, "0.002").await.unwrap_err(),
                         "recovery_in_progress"
@@ -88,12 +91,23 @@ fn flat_after_two_cuts(start: &'static str, valid: bool) {
                 let result = ctx.reconcile_account_recovery().await;
                 assert_eq!(result.is_ok(), valid, "{result:?}");
                 if !valid {
-                    assert!(result.unwrap_err().contains("TWAP fill gap"));
+                    let error = result.unwrap_err();
+                    assert!(error.contains("TWAP fill gap"), "{error}");
                 }
             }
-            for _ in 0..2 {
-                check_force(&ctx, valid, direct).await;
+            check_force(&ctx, valid, direct).await;
+            if direct {
+                // The late child was seen for the first time by force. No
+                // local position exists to certify it in the emergency path.
+                assert!(gate.reconcile_blocking());
+                let recovery = ctx.reconcile_account_recovery().await;
+                if valid {
+                    recovery.unwrap();
+                } else {
+                    assert!(recovery.unwrap_err().contains("TWAP fill gap"));
+                }
             }
+            check_force(&ctx, valid, false).await;
             assert_eq!(gate.status().total_open_notional, Decimal::ZERO);
             assert!(state.native_twap.lock().unwrap().exits.is_empty());
         });
@@ -113,7 +127,7 @@ fn force_retains_the_verified_sell_after_a_valid_late_buy() {
 #[test]
 fn a_later_buy_cannot_fund_the_original_buy_or_an_earlier_external_trade() {
     for (parent, start, valid) in [(42, "0", true), (42, "0.002", false), (41, "0.004", false)] {
-        with_market(move |ctx, state| async move {
+        with_venue_clock(move |ctx, state| async move {
             let t = first_buy(&ctx, &state).await;
             let second = next_parent(&ctx, &state, false).await;
             assert!(t + 1 < second);
@@ -147,10 +161,10 @@ fn fragment(id: u64, oid: u64, time: u64, start: &str) -> Value {
 #[test]
 fn out_of_order_partial_details_keep_each_parent_quantity_at_its_own_cut() {
     for wrong_parent in [false, true] {
-        with_market(move |ctx, state| async move {
+        with_venue_clock(move |ctx, state| async move {
             place(&ctx, &state, BUY).await;
             let t = state.native_twap.lock().unwrap().starts[&42];
-            tokio::time::sleep(Duration::from_millis(12)).await;
+            VenueClock::advance(12);
             for (status, amount, net) in [
                 ("activated", "0.001", "0.002"),
                 ("terminated", "0.002", "0.004"),
@@ -192,6 +206,7 @@ fn out_of_order_partial_details_keep_each_parent_quantity_at_its_own_cut() {
             .enumerate()
             {
                 state.native_twap.lock().unwrap().slices = rows;
+                refill_query_budget().await;
                 query_account_twaps(&ctx).await;
                 reconnect_account(&ctx);
                 let result = ctx.reconcile_account_recovery().await;
@@ -209,7 +224,7 @@ fn out_of_order_partial_details_keep_each_parent_quantity_at_its_own_cut() {
 #[test]
 fn an_independent_private_trade_must_follow_both_summary_cuts() {
     for early in [false, true] {
-        with_market(move |ctx, state| async move {
+        with_venue_clock(move |ctx, state| async move {
             import_limit(&ctx, &state, false, false).await;
             let t = first_buy(&ctx, &state).await;
             let second = next_parent(&ctx, &state, false).await;
@@ -236,10 +251,10 @@ fn an_independent_private_trade_must_follow_both_summary_cuts() {
 #[test]
 fn a_shared_cut_can_only_use_an_already_started_sibling_for_the_missing_prefix() {
     for available in [true, false] {
-        with_market(move |ctx, state| async move {
+        with_venue_clock(move |ctx, state| async move {
             place(&ctx, &state, BUY).await;
             let t = state.native_twap.lock().unwrap().starts[&42];
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            VenueClock::advance(10);
             let other = if available { t + 1 } else { t + 5 };
             {
                 let mut p = state.native_twap.lock().unwrap();
@@ -265,7 +280,7 @@ fn a_shared_cut_can_only_use_an_already_started_sibling_for_the_missing_prefix()
 
 #[test]
 fn a_private_fill_between_two_submissions_survives_reverse_detail_delivery() {
-    with_market(move |ctx, state| async move {
+    with_venue_clock(move |ctx, state| async move {
         import_limit(&ctx, &state, false, false).await;
         let buy = first_buy(&ctx, &state).await;
         private_buy(&ctx, &state, buy + 3, "0.002").await;
@@ -278,7 +293,7 @@ fn a_private_fill_between_two_submissions_survives_reverse_detail_delivery() {
             p.executed_by_id.insert(43, "0.002");
             p.starts[&43]
         };
-        tokio::time::sleep(Duration::from_millis(4)).await;
+        VenueClock::advance(4);
         settle(&ctx, &state, Some("0.005")).await;
         let first = child(42, 780, false, buy + 1, "0");
         let last = child(43, 781, false, later + 1, "0.003");

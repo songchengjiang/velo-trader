@@ -602,8 +602,20 @@ pub enum NukeScope {
     Instrument { instrument: String },
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NukePositionVerification {
+    #[default]
+    NotApplicable,
+    Unverified,
+    VerifiedFlat,
+    VerifiedWithResiduals,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct NukeReport {
+    #[serde(default)]
+    pub position_verification: NukePositionVerification,
     pub task_id: String,
     pub account_id: String,
     pub state: NukeTaskState,
@@ -630,6 +642,8 @@ pub struct NukeReport {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct NukeStatusSummary {
+    #[serde(default)]
+    pub position_verification: NukePositionVerification,
     pub task_id: String,
     pub state: NukeTaskState,
     pub force_close_all: bool,
@@ -644,6 +658,7 @@ impl NukeReport {
     #[must_use]
     pub fn to_status_summary(&self, currently_latched: bool) -> NukeStatusSummary {
         NukeStatusSummary {
+            position_verification: self.position_verification,
             task_id: self.task_id.clone(),
             state: self.state,
             force_close_all: self.force_close_all,
