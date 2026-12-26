@@ -184,6 +184,7 @@ impl LiveNodeContext {
         let mut observation = self.twap_observation();
         let target_seq = risk.reconcile_dirty_seq();
         let generation = crate::nuke_manager::AccountGeneration::capture(self);
+        let _queries = super::twap::RecoveryQueries(self);
         let result =
             velo_venues::hyperliquid::critical(self.sync_reconciled_account(&mut observation))
                 .await;

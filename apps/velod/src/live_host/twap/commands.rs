@@ -379,6 +379,113 @@ impl LiveNodeContext {
         Ok(history)
     }
 
+    // Within a reconnect, readers may join the same observed progress
+    // until recovery publishes. Never let a query vouch for recovery,
+    // an exit, a fresh generation or a subsequent execution.
+    pub(super) fn recovery_read(&self) -> Option<RecoveryRead> {
+        let handle = self.venue.adapter.as_ref()?.execution_handle()?;
+        let connection = handle.gates.connection.state();
+        let book = self.execution.twaps.borrow();
+        if connection.generation == 0
+            || self.is_nuke_in_progress()
+            || book.published_generation == crate::nuke_manager::AccountGeneration::capture(self)
+            || book.live.is_empty()
+            || book.pending.is_some()
+            || !book.awaiting_terminal.is_empty()
+            || !book.conflicts.is_empty()
+            || book.invalid_window.is_some()
+        {
+            return None;
+        }
+        Some(RecoveryRead {
+            connection: connection.generation,
+            private: handle.gates.private_revision(),
+            activity: handle.gates.twap_revision(),
+            execution: self.execution.execution_revision.get(),
+            failures: book.failed_reads,
+            epoch: self.execution.nuke_state.nuke_epoch.get(),
+            recovery: book.completed_recoveries,
+            observation: book.observation,
+        })
+    }
+
+    // The first read-only observer after a reconciliation can join a
+    // verified partial through a new FIFO cut. A gap, update, zero-fill
+    // or terminal always falls through to independent REST evidence.
+    async fn committed_partial(&self, id: Option<u64>) -> Option<Vec<VenueTwap>> {
+        let id = id?;
+        let proof = self.execution.twaps.borrow_mut().active_read.take()?;
+        let current = || {
+            let book = self.execution.twaps.borrow();
+            !self.is_nuke_in_progress()
+                && book.published_generation.current(self).is_ok()
+                && book.pending.is_none()
+                && book.invalid_window.is_none()
+                && book.conflicts.is_empty()
+                && book.awaiting_terminal.is_empty()
+                && book.recovery_cancels.is_empty()
+                && proof.ids.contains(&id)
+                && book.live.contains_key(&id)
+                && book.observation == proof.observation
+                && proof.execution == self.execution.execution_revision.get()
+                && proof.epoch == self.execution.nuke_state.nuke_epoch.get()
+                && proof.at.elapsed() < Duration::from_secs(2)
+                && Some(proof.stream) == self.twap_stream()
+        };
+        if !current() {
+            return None;
+        }
+        let handle = self.venue.adapter.as_ref()?.execution_handle()?;
+        tokio::time::timeout_at(
+            proof.at + Duration::from_secs(2),
+            handle
+                .ws_client
+                .mirror_barrier_read(&handle.account_address, &Default::default()),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        if !current() {
+            return None;
+        }
+        let book = self.execution.twaps.borrow();
+        let p = book.progress.get(&id)?;
+        (p.highest.is_active()
+            && !p.highest.executed_quantity.is_zero()
+            && !p.needs_verification()
+            && p.complete_children())
+        .then(|| vec![p.highest.clone()])
+    }
+
+    async fn reconnecting_plan(&self, id: Option<u64>) -> Option<Vec<VenueTwap>> {
+        let id = id?;
+        let key = self.recovery_read()?;
+        let (published, wait) = {
+            let book = self.execution.twaps.borrow();
+            if !book.live.contains_key(&id) {
+                return None;
+            }
+            if let Some((observed, rows)) = &book.recovery_query {
+                return (*observed == key).then(|| rows.clone());
+            }
+            (book.recovery_progress.clone(), book.completed_recoveries)
+        };
+        // No observer owns the recovery lock. Join its actual read, bounded
+        // by the venue deadline, and fall back to an independent query if lost.
+        let mut nuke = self.execution.nuke_state.subscribe();
+        tokio::select! {
+            _ = nuke.changed() => return None,
+            ready = tokio::time::timeout(super::super::VENUE_QUERY_TIMEOUT, published.notified()) => ready.ok()?,
+        }
+        let current = self.recovery_read()?;
+        let book = self.execution.twaps.borrow();
+        let (observed, rows) = book.recovery_query.as_ref()?;
+        (key.connection == current.connection
+            && wait == book.completed_recoveries
+            && current == *observed)
+            .then(|| rows.clone())
+    }
+
     async fn shared_twap_progress(&self) -> Result<Vec<VenueTwap>, CommandError> {
         let generation = (
             self.venue
@@ -418,7 +525,7 @@ impl LiveNodeContext {
         self.execution.twaps.borrow_mut().query_flight = Rc::downgrade(&flight);
         let _reading = self.history_reader(true);
         let result = venue_query(
-            self.read_twap_progress(adapter.as_ref(), true),
+            Box::pin(self.read_twap_progress(adapter.as_ref(), true)),
             "exchange_query_timeout",
             "TWAP progress query timed out",
         )
@@ -441,7 +548,13 @@ impl LiveNodeContext {
             return Err(invalid("TWAP ID must be positive"));
         }
         self.require_live_twap()?;
-        let history = self.shared_twap_progress().await?;
+        let history = match self.reconnecting_plan(id).await {
+            Some(history) => history,
+            None => match self.committed_partial(id).await {
+                Some(history) => history,
+                None => self.shared_twap_progress().await?,
+            },
+        };
         Ok(history
             .into_iter()
             .filter(|r| {

@@ -1142,19 +1142,89 @@ impl LiveNodeContext {
         Ok(history)
     }
 
+    pub(crate) fn twap_stream(&self) -> Option<TwapStream> {
+        let handle = self.venue.adapter.as_ref()?.execution_handle()?;
+        let connection = handle.gates.connection.state();
+        connection.ready.then_some(TwapStream {
+            connection: connection.generation,
+            private: handle.gates.twap_revision(),
+            mirror: handle.ws_client.twap_mirror_revision()?,
+        })
+    }
+
+    pub(crate) fn settled_twaps(&self) -> bool {
+        let book = self.execution.twaps.borrow();
+        book.live.is_empty()
+            && book.pending.is_none()
+            && book.recovery_cancels.is_empty()
+            && book.awaiting_terminal.is_empty()
+            && book.invalid_window.is_none()
+            && book.conflicts.is_empty()
+            && book.evicted_through.is_none()
+            && book.progress.iter().all(|(id, p)| {
+                book.terminal.contains(id)
+                    && !p.highest.is_active()
+                    && !p.needs_verification()
+                    && p.complete_children()
+            })
+    }
+
+    // The caller must cross the mirror FIFO after obtaining this stamp.
+    // It can eliminate discovery, never authorize a close or verify a write.
+    pub(crate) fn quiet_twap_stream(&self) -> Option<TwapStream> {
+        let stamp = self.twap_stream()?;
+        let book = self.execution.twaps.borrow();
+        (book.quiet_history == Some((stamp, book.observation)) && self.settled_twaps())
+            .then_some(stamp)
+    }
+
+    fn note_twap_read(&self, stamp: Option<TwapStream>, history: &[VenueTwap]) {
+        let mut book = self.execution.twaps.borrow_mut();
+        book.quiet_history = stamp
+            .filter(|s| {
+                Some(*s) == self.twap_stream()
+                    && history
+                        .iter()
+                        .all(|p| !p.is_active() && !p.slices_truncated)
+            })
+            .map(|s| (s, book.observation));
+    }
+
     pub(crate) async fn read_twap_progress(
         &self,
         adapter: &HyperliquidAdapter,
         notify: bool,
     ) -> Result<Vec<VenueTwap>, VenueError> {
-        let mut history = self.read_native_history(adapter).await?;
-        self.record_twap_evidence(&history);
-        if notify {
-            self.notify_query_progress(&history);
+        let stamp = self.twap_stream();
+        let parent = async {
+            let rows = self.read_native_history(adapter).await?;
+            self.record_twap_evidence(&rows);
+            if notify {
+                self.notify_query_progress(&rows);
+            } else {
+                self.guard_unclaimed_twaps();
+            }
+            Ok::<_, VenueError>(rows)
+        };
+        // Both requests start strictly after any write. Only a completely
+        // settled book can overlap transport. Still consume the parent
+        // first and process every raw child, including rejected siblings.
+        let before = self.twap_observation();
+        let history = if !notify && self.can_overlap_children() {
+            let (rows, page) = tokio::join!(parent, adapter.read_twap_slice_page());
+            let mut rows = rows?;
+            self.consume_twap_page(adapter, &mut rows, Some(page))
+                .await?;
+            if self.twap_observation() != before || stamp != self.twap_stream() {
+                self.refresh_twap_slices(adapter, &mut rows).await?;
+            }
+            rows
         } else {
-            self.guard_unclaimed_twaps();
-        }
-        self.refresh_twap_slices(adapter, &mut history).await?;
+            let mut rows = parent.await?;
+            self.refresh_twap_slices(adapter, &mut rows).await?;
+            rows
+        };
+        self.note_twap_read(stamp, &history);
         Ok(history)
     }
 
@@ -1218,6 +1288,10 @@ impl LiveNodeContext {
         self.record_slice_claims(claims);
     }
 
+    pub(crate) fn can_overlap_children(&self) -> bool {
+        self.settled_twaps() && !self.execution.twaps.borrow().progress.is_empty()
+    }
+
     // All callers record raw history before awaiting children. Missing
     // identities participate only in fill verification, never in binding,
     // release, conflict resolution or cancellation confirmation.
@@ -1225,6 +1299,15 @@ impl LiveNodeContext {
         &self,
         adapter: &HyperliquidAdapter,
         history: &mut [VenueTwap],
+    ) -> Result<SliceWindow, VenueError> {
+        self.consume_twap_page(adapter, history, None).await
+    }
+
+    pub(crate) async fn consume_twap_page(
+        &self,
+        adapter: &HyperliquidAdapter,
+        history: &mut [VenueTwap],
+        page: Option<Result<serde_json::Value, VenueError>>,
     ) -> Result<SliceWindow, VenueError> {
         let visible: HashSet<_> = history.iter().map(|r| r.twap_id).collect();
         let (mut retained, floor) = {
@@ -1240,32 +1323,40 @@ impl LiveNodeContext {
         let read = EvidenceRead::begin(self);
         let mut claims = SliceClaims::default();
         let mut rejected = BTreeSet::new();
-        let result = adapter
-            .query_twap_slice_window_with_evidence(
-                history,
-                &mut retained,
-                floor,
-                |id, coin, child| {
-                    // A raw history row below the eviction watermark can
-                    // fail admission even though it appeared in this read.
-                    if !self.execution.twaps.borrow().progress.contains_key(&id) {
-                        return;
-                    }
-                    let key = FillKey {
-                        oid: child.oid,
-                        time: child.time,
-                        tid: child.tid,
-                        side: child.side,
-                        qty: child.qty,
-                    };
-                    claims.add(id, coin, key, child.start_position);
-                },
-                |rows, ids| {
-                    rejected = ids;
-                    self.check_rejected_archives(rows.values(), &mut rejected);
-                },
-            )
-            .await;
+        let result =
+            if history.is_empty() && retained.is_empty() && floor.is_none() && page.is_none() {
+                Ok(None)
+            } else {
+                let raw = match page {
+                    Some(page) => page?,
+                    None => adapter.read_twap_slice_page().await?,
+                };
+                HyperliquidAdapter::apply_twap_slice_page(
+                    history,
+                    &mut retained,
+                    raw,
+                    floor,
+                    |id, coin, child| {
+                        // A raw history row below the eviction watermark can
+                        // fail admission even though it appeared in this read.
+                        if !self.execution.twaps.borrow().progress.contains_key(&id) {
+                            return;
+                        }
+                        let key = FillKey {
+                            oid: child.oid,
+                            time: child.time,
+                            tid: child.tid,
+                            side: child.side,
+                            qty: child.qty,
+                        };
+                        claims.add(id, coin, key, child.start_position);
+                    },
+                    |rows, ids| {
+                        rejected = ids;
+                        self.check_rejected_archives(rows.values(), &mut rejected);
+                    },
+                )
+            };
         claims.disputed.extend(rejected);
         let cutoff = match result {
             Ok(cutoff) => cutoff,
@@ -1554,12 +1645,14 @@ impl LiveNodeContext {
         &self,
         observation: &mut u64,
     ) -> Result<TwapSnapshot, CommandError> {
+        let stamp = self.twap_stream();
         let overlaps = self.execution.twaps.borrow().overlapping_reads;
         let (mut history, window) = {
             let _reading = self.history_reader(false);
             // Registering this reader advances the observation itself.
             // Joiners see that advance, before any venue evidence arrives.
             *observation = self.twap_observation();
+            let recovery = self.recovery_read();
             let mut history = self.read_history(false).await?;
             if !self.execution.twaps.borrow().awaiting_terminal.is_empty() {
                 self.confirm_cancellations(&mut history).await?;
@@ -1576,7 +1669,19 @@ impl LiveNodeContext {
                 );
                 progress?
             } else {
-                self.twap_progress(history).await?
+                let progress = self.twap_progress(history).await?;
+                if let Some(mut key) = recovery
+                    && progress.1.is_some()
+                    && progress.0.iter().all(|p| !p.slices_truncated)
+                {
+                    key.observation = self.twap_observation();
+                    if self.recovery_read() == Some(key) {
+                        let mut book = self.execution.twaps.borrow_mut();
+                        book.recovery_query = Some((key, progress.0.clone()));
+                        book.recovery_progress.notify_waiters();
+                    }
+                }
+                progress
             }
         };
         // Only account snapshots need cached progress. The monitor must
@@ -1613,6 +1718,12 @@ impl LiveNodeContext {
             }
         }
         let mut snapshot = self.prepare_twap_snapshot(history).await?;
+        if window.is_some()
+            && self.execution.twaps.borrow().awaiting_terminal.is_empty()
+            && snapshot.history.iter().all(|p| !p.slices_truncated)
+        {
+            snapshot.read_stream = stamp;
+        }
         snapshot.cold_fills = self.cold_twap_fills().await?;
         snapshot.raced = self.execution.twaps.borrow().overlapping_reads != overlaps;
         snapshot.window = window;
@@ -1855,6 +1966,7 @@ impl LiveNodeContext {
             clearinghouse_times_ns: HashMap::new(),
             verified_revision: None,
             window: None,
+            read_stream: None,
         })
     }
 
@@ -2772,10 +2884,21 @@ impl LiveNodeContext {
         book.state_changed.notify_one();
         book.published_generation = crate::nuke_manager::AccountGeneration::capture(self);
         book.position_basis.extend(snapshot.settled);
+        book.active_read = None;
+        let active: HashSet<_> = snapshot
+            .history
+            .iter()
+            .filter(|p| p.is_active())
+            .map(|p| p.twap_id)
+            .collect();
         for row in snapshot.history {
             let id = row.twap_id;
-            if !row.is_active() {
-                book.awaiting_terminal.remove(&id);
+            if !row.is_active()
+                && let Some(watch) = book.awaiting_terminal.remove(&id)
+                && can_prune
+                && let Some(gate) = &self.venue.connection_gate
+            {
+                watch.committed_terminal(gate.state().generation);
             }
             if book.terminal.contains(&id) {
                 continue;
@@ -2826,6 +2949,22 @@ impl LiveNodeContext {
             // overwrite a newly re-anchored cumulative after this commit.
             book.observation += 1;
             book.prune_certified(self, snapshot.certified, snapshot.window.as_ref());
+            let stream = snapshot
+                .read_stream
+                .filter(|s| Some(*s) == self.twap_stream());
+            book.quiet_history = stream
+                .filter(|_| active.is_empty())
+                .map(|s| (s, book.observation));
+            book.active_read = stream
+                .filter(|_| !active.is_empty())
+                .map(|stream| ActiveRead {
+                    ids: active,
+                    stream,
+                    observation: book.observation,
+                    execution: self.execution.execution_revision.get(),
+                    epoch: self.execution.nuke_state.nuke_epoch.get(),
+                    at: tokio::time::Instant::now(),
+                });
         }
 
         // Only consuming the original pending attempt can schedule a send.

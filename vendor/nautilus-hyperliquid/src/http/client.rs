@@ -733,6 +733,8 @@ impl HyperliquidRawHttpClient {
 
     async fn send_info_request(&self, request: &InfoRequest) -> Result<Value> {
         require_loopback(&self.base_info).map_err(Error::bad_request)?;
+        use crate::http::rate_limits::INFO_DEBIT;
+        let endpoint = request.request_type.as_str();
         let base_w = info_base_weight(request);
         let mut attempt = 0_u32;
 
@@ -741,7 +743,12 @@ impl HyperliquidRawHttpClient {
                 request.request_type,
                 crate::common::enums::HyperliquidInfoRequestType::FrontendOpenOrders
             ) {
-                self.info_limiter.acquire_open_orders(base_w).await;
+                INFO_DEBIT
+                    .scope(
+                        (endpoint, "base"),
+                        self.info_limiter.acquire_open_orders(base_w),
+                    )
+                    .await;
                 // Waiting for shared quota is not part of the per-DEX HTTP
                 // deadline. The caller bounds the entire sweep separately.
                 tokio::time::timeout(
@@ -751,7 +758,9 @@ impl HyperliquidRawHttpClient {
                 .await
                 .map_err(|_| Error::Timeout)?
             } else {
-                self.info_limiter.acquire(base_w).await;
+                INFO_DEBIT
+                    .scope((endpoint, "base"), self.info_limiter.acquire(base_w))
+                    .await;
                 self.http_roundtrip_info(request).await
             };
 
@@ -761,7 +770,9 @@ impl HyperliquidRawHttpClient {
                         serde_json::from_slice(&response.body).map_err(Error::Serde)?;
                     let extra = info_extra_weight(request, &val);
                     if extra > 0 {
-                        self.info_limiter.debit_extra(extra).await;
+                        INFO_DEBIT
+                            .scope((endpoint, "rows"), self.info_limiter.debit_extra(extra))
+                            .await;
                         log::debug!(
                             "Info debited extra weight: endpoint={request:?}, base_w={base_w}, extra={extra}"
                         );

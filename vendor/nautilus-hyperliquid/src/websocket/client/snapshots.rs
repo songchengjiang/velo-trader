@@ -269,6 +269,10 @@ pub(crate) struct MirrorHealth {
     pub scope_error: Option<String>,
     validated: bool,
     watched: Names,
+    twap_history_seen: bool,
+    twap_slices_seen: bool,
+    pause_consumer: Option<Arc<tokio::sync::Notify>>,
+    twap_revision: u64,
 }
 
 #[derive(Debug, Default)]
@@ -337,6 +341,26 @@ impl HyperliquidWebSocketClient {
 
     pub fn touched_dexes(&self) -> Names {
         self.account_mirror.touched.read().clone()
+    }
+
+    /// A change detector only. The baseline must come from validated REST,
+    /// and a consumer needs a subsequent successful FIFO barrier on this socket.
+    pub fn twap_mirror_revision(&self) -> Option<(u64, u64)> {
+        let gates = self.account_gates();
+        let health = gates.mirror.read();
+        let MirrorStatus::Ready { generation, .. } = health.status else {
+            return None;
+        };
+        (health.twap_history_seen && health.twap_slices_seen && health.twap_revision != u64::MAX)
+            .then_some((generation, health.twap_revision))
+    }
+
+    /// Loopback stress harness. Hold the consumer on the next barrier until
+    /// the network producer has actually exhausted all 4096 queue slots.
+    #[doc(hidden)]
+    pub fn pause_loopback_mirror_until_full(&self) {
+        assert!(self.url().starts_with("ws://127.0.0.1:"));
+        self.account_gates().mirror.write().pause_consumer = Some(Arc::default());
     }
 
     pub fn mirror_status(&self) -> MirrorStatus {
@@ -572,6 +596,28 @@ impl Image {
                 }
             }
             Some("subscriptionResponse") => {}
+            Some(channel @ ("userTwapHistory" | "userTwapSliceFills")) => {
+                let history = channel == "userTwapHistory";
+                let field = if history { "history" } else { "twapSliceFills" };
+                if !data["user"]
+                    .as_str()
+                    .is_some_and(|u| u.eq_ignore_ascii_case(&actor.user))
+                    || !data[field].is_array()
+                {
+                    return Err(MalformedFrame);
+                }
+                // Never infer a terminal or a quantity from these notifications.
+                // Even duplicate or empty updates invalidate a prior proof.
+                let mut health = actor.gates.mirror.write();
+                health.twap_revision = health.twap_revision.saturating_add(1);
+                if data["isSnapshot"] == true {
+                    if history {
+                        health.twap_history_seen = true;
+                    } else {
+                        health.twap_slices_seen = true;
+                    }
+                }
+            }
             Some("error") => {
                 log::error!("Account mirror error: {data}");
                 return Err(VenueErrorFrame);
@@ -702,11 +748,15 @@ impl Actor {
         let (tx, messages) = mpsc::channel(4096);
         let overflow = Arc::new(AtomicBool::new(false));
         let full = overflow.clone();
+        let gates = self.gates.clone();
         let handler: MessageHandler = Arc::new(move |msg| {
             if let Ok(Message::Text(text)) = Message::try_from(msg) {
                 let frame = serde_json::from_str(&text).unwrap_or(Value::Null);
                 if tx.try_send(frame).is_err() {
                     full.store(true, Ordering::Release);
+                    if let Some(wait) = &gates.mirror.read().pause_consumer {
+                        wait.notify_one();
+                    }
                 }
             }
         });
@@ -733,6 +783,15 @@ impl Actor {
             keepalive,
         };
         session.subscribe(self, None).await?;
+        for channel in ["userTwapHistory", "userTwapSliceFills"] {
+            session
+                .send_subscription(
+                    self,
+                    channel.to_owned(),
+                    json!({"type":channel,"user":self.user}),
+                )
+                .await?;
+        }
         Ok(session)
     }
 
@@ -782,7 +841,12 @@ impl Actor {
                 };
                 if session.is_none() {
                     generation = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
-                    self.gates.mirror.write().status = MirrorStatus::Bootstrapping { generation };
+                    {
+                        let mut health = self.gates.mirror.write();
+                        health.status = MirrorStatus::Bootstrapping { generation };
+                        health.twap_history_seen = false;
+                        health.twap_slices_seen = false;
+                    }
                     session = Some(self.connect().await?);
                     log::info!("Account mirror connected generation={generation}");
                 }
@@ -862,6 +926,14 @@ impl Session {
                 json!({"type":"allDexsClearinghouseState","user":actor.user}),
             ),
         };
+        self.send_subscription(actor, key, sub).await?;
+        if let Some(d) = dex {
+            self.image.subscribed.insert(d);
+        }
+        Ok(())
+    }
+
+    async fn send_subscription(&mut self, actor: &Actor, key: String, sub: Value) -> Result<()> {
         if !matches!(
             actor.limits.reserve_key(
                 self.reservations.id,
@@ -888,11 +960,7 @@ impl Session {
                 None,
             )
             .await
-            .map_err(|_| Disconnected)?;
-        if let Some(d) = dex {
-            self.image.subscribed.insert(d);
-        }
-        Ok(())
+            .map_err(|_| Disconnected)
     }
 
     async fn extend(&mut self, actor: &Actor, mut names: Names) -> Result<()> {
@@ -933,6 +1001,13 @@ impl Session {
                 self.extend(actor, Names::new()).await?;
             }
             let target = self.ping(actor).await?;
+            let paused = actor.gates.mirror.read().pause_consumer.clone();
+            if let Some(wait) = paused {
+                timeout(PING_TIMEOUT, wait.notified())
+                    .await
+                    .map_err(|_| PingTimeout)?;
+                actor.gates.mirror.write().pause_consumer = None;
+            }
             while self.image.barrier_pending(target) {
                 self.receive(actor).await?;
             }
@@ -1147,6 +1222,9 @@ mod tests {
             "allDexsClearinghouseState"
         );
         respond(&mut peer,json!({"channel":"allDexsClearinghouseState","data":{"user":"me","clearinghouseStates":[["",{"assetPositions":[]}]]}})).await;
+        for channel in ["userTwapHistory", "userTwapSliceFills"] {
+            assert_eq!(read(&mut peer).await["subscription"]["type"], channel);
+        }
         (client, peer)
     }
 

@@ -110,8 +110,9 @@ impl HyperliquidHttpClient {
         Ok(image)
     }
 
-    /// Complete an order-free discovery round through the same validation as
-    /// reconnect. The directory is rechecked even if the WS rows look complete.
+    /// Finish this exact mirror read. An order-free, flat perp image needs
+    /// spot positions but no collateral mode, equity or second directory.
+    /// Any open perp still goes through the full paired valuation path.
     pub async fn execution_snapshot_from_sweep(
         &self,
         user: &str,
@@ -120,7 +121,7 @@ impl HyperliquidHttpClient {
         started: UnixNanos,
         orders: DexRows,
         states: DexRows,
-    ) -> anyhow::Result<AccountSnapshot> {
+    ) -> anyhow::Result<ExecutionMassStatus> {
         ensure!(
             orders.contains_key(&None)
                 && orders
@@ -129,6 +130,30 @@ impl HyperliquidHttpClient {
             "Expected a complete empty order sweep"
         );
         HyperliquidWebSocketClient::snapshot_account_phase();
+        if states
+            .values()
+            .all(|row| row["assetPositions"].as_array().is_some_and(Vec::is_empty))
+        {
+            let parsed = self.parse_dex_clearinghouse_positions(started, states)?;
+            ensure!(
+                parsed.default_state.is_some(),
+                "Missing default clearinghouse"
+            );
+            let account = self.account_id.context("Account ID not set")?;
+            let spot = self.info_spot_clearinghouse_state(user).await?;
+            ensure!(
+                spot["balances"].is_array() && spot.get("error").is_none(),
+                "Incomplete spot state"
+            );
+            let positions =
+                self.spot_position_reports(&serde_json::from_value(spot)?, account, None);
+            ensure!(positions.complete, "Incomplete spot position reports");
+            let mut mass =
+                ExecutionMassStatus::new(client_id, account, *HYPERLIQUID_VENUE, started, None);
+            mass.set_report_window(Some(started), true);
+            mass.add_position_reports(positions.reports);
+            return Ok(mass);
+        }
         self.execution_snapshot(
             user,
             ws,
@@ -138,6 +163,7 @@ impl HyperliquidHttpClient {
             Some((started, orders, states)),
         )
         .await
+        .map(|snapshot| snapshot.mass)
     }
 
     async fn mirror_directory(
@@ -484,13 +510,11 @@ impl HyperliquidHttpClient {
             .map_or_else(|| self.clock.get_time_ns(), |s| s.0);
         let collect = async {
             if let Some((_, orders, states)) = sweep {
-                let (_, targets) = self.mirror_directory(ws, required).await?;
+                // The immediately preceding mirror_rows already validated the
+                // directory. Never call this branch across a write.
                 ensure!(
-                    targets
-                        .into_iter()
-                        .map(Some)
-                        .all(|d| orders.contains_key(&d) && states.contains_key(&d)),
-                    "DEX directory changed or incomplete sweep"
+                    orders.keys().all(|d| states.contains_key(d)),
+                    "Incomplete sweep"
                 );
                 Ok((orders, states))
             } else {

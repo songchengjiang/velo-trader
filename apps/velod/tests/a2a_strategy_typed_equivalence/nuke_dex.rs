@@ -149,7 +149,7 @@ fn cancellation_or_concurrent_change_invalidates_the_sweep() {
                 } else {
                     let (tx, rx) = tokio::sync::oneshot::channel();
                     let (resume, wait) = tokio::sync::oneshot::channel();
-                    state.native_twap.lock().unwrap().pause = Some((tx, wait));
+                    state.dex.scoped_pause.lock().unwrap().replace((tx, wait));
                     tokio::join!(manager.execute_nuke(true, true, None), async {
                         timeout(BUDGET, rx).await.unwrap().unwrap();
                         // The first sweep saw d1. Removing it from both
@@ -355,6 +355,12 @@ fn persistent_mirror_bootstraps_once_and_serves_five_consecutive_force_nukes() {
     run_isolated_local_test(|| async {
         let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
         state.dex.builders.store(DEXES - 1, Ordering::Release);
+        state.dex.twap_stream.store(true, Ordering::Release);
+        {
+            let mut plans = state.native_twap.lock().unwrap();
+            plans.start = Some(1_700_000_000_000);
+            plans.rows = Some(vec![(77, "terminated")]);
+        }
         host.run_hosted(move |ctx| async move {
             ready(&ctx).await;
             let id = ctx.resolve_instrument("BTC").unwrap().id();
@@ -369,6 +375,7 @@ fn persistent_mirror_bootstraps_once_and_serves_five_consecutive_force_nukes() {
             }
             let manager = ctx.nuke_manager();
             for i in 0..6 {
+                state.dex.requests.lock().unwrap().clear();
                 let report = manager.execute_nuke(true, true, None).await.unwrap();
                 assert_eq!(report.state, NukeTaskState::CompletedLatched, "{report:?}");
                 assert!(report.latched && report.verified_at_ms.is_some());
@@ -378,8 +385,27 @@ fn persistent_mirror_bootstraps_once_and_serves_five_consecutive_force_nukes() {
                 );
                 assert_eq!(report.close_attempts.len(), usize::from(i == 0));
                 assert_eq!(report.canceled_orders.len(), if i == 0 { 2 } else { 0 });
+                let calls=state.dex.requests.lock().unwrap();
+                let count=|kind| calls.iter().filter(|(k,_)|k==kind).count();
+                if i==0 {
+                    // Each write still has its own full verification.
+                    assert_eq!(count("twapHistory"),2,"{calls:?}");
+                    assert_eq!(count("userTwapSliceFills"),2,"{calls:?}");
+                    assert_eq!(count("frontendOpenOrders"),3,"{calls:?}");
+                } else {
+                    assert_eq!(count("twapHistory")+count("userTwapSliceFills")+count("userAbstraction"),0,"{calls:?}");
+                    assert_eq!(count("perpDexs"),1);
+                    assert_eq!(count("frontendOpenOrders"),1);
+                    assert_eq!(count("clearinghouseState"),1);
+                    assert_eq!(count("spotClearinghouseState"),1);
+                    assert_eq!(calls.len(),4,"expected 44w, got {calls:?}");
+                }
                 assert!(report.residual_positions.is_empty());
             }
+            state.dex.fault.store(5,Ordering::Release);
+            state.dex.requests.lock().unwrap().clear();
+            let _ = manager.execute_nuke(true,true,None).await.unwrap();
+            assert!(state.dex.requests.lock().unwrap().iter().any(|(k,_)|k=="twapHistory"));
             let messages = state.dex.messages.load(Ordering::Acquire);
             assert_eq!(state.dex.connections.load(Ordering::Acquire), 1);
             assert!((DEXES..400).contains(&messages), "{messages}");
@@ -399,12 +425,22 @@ fn persistent_mirror_bootstraps_once_and_serves_five_consecutive_force_nukes() {
 
 #[test]
 fn mirror_disconnect_overflow_and_error_frame_fail_closed_latched() {
-    for fault in [1, 2, 3] {
+    for fault in [1, 2, 3, 4] {
         run_isolated_local_test(move || async move {
             let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
             host.run_hosted(move |ctx| async move {
                 ready(&ctx).await;
                 state.dex.builders.store(DEXES - 1, Ordering::Release);
+                if fault == 4 {
+                    ctx.venue
+                        .adapter
+                        .as_ref()
+                        .unwrap()
+                        .execution_handle()
+                        .unwrap()
+                        .ws_client
+                        .pause_loopback_mirror_until_full();
+                }
                 state.dex.fault.store(fault, Ordering::Release);
                 state.dex.requests.lock().unwrap().clear();
                 let report = ctx
@@ -419,6 +455,15 @@ fn mirror_disconnect_overflow_and_error_frame_fail_closed_latched() {
                 );
                 assert!(report.latched && report.verified_at_ms.is_none());
                 assert!(report.close_attempts.is_empty());
+                if fault == 4 {
+                    assert!(
+                        report
+                            .failure_reasons
+                            .iter()
+                            .any(|why| why.contains("ChannelOverflow")),
+                        "{report:?}"
+                    );
+                }
                 assert_eq!(
                     report.position_verification,
                     velo_command::protocol::NukePositionVerification::Unverified
@@ -516,6 +561,121 @@ fn out_of_scope_nuke_reports_fresh_unattributed_residual_and_never_closes_it() {
             assert!(handle.gates.out_of_scope_position().is_none());
             ctx.reconcile_account_recovery().await.unwrap();
             assert!(handle.gates.opening.account_snapshot_current());
+            Ok(())
+        })
+        .await
+        .unwrap();
+        http.abort();
+        ws.abort();
+    });
+}
+
+#[test]
+fn incremental_dex_listing_discovers_and_cancels_the_new_order() {
+    run_isolated_local_test(|| async {
+        let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
+        state.dex.listing.store(true, Ordering::Release);
+        state.dex.builders.store(298, Ordering::Release);
+        host.run_hosted(move |ctx| async move {
+            ready(&ctx).await;
+            assert_eq!(state.dex.subscribed.lock().unwrap().len(), 298);
+            state.dex.requests.lock().unwrap().clear();
+            state.native_twap.lock().unwrap().orders.push(json!({
+                "coin":"d298:ETH","oid":88,"side":"B","sz":"1","origSz":"1","reduceOnly":false,
+                "timestamp":1700000000000u64,"limitPx":"90","orderType":"Limit","tif":"Gtc"
+            }));
+            state.dex.builders.store(299, Ordering::Release);
+            let report = ctx
+                .nuke_manager()
+                .execute_nuke(true, true, None)
+                .await
+                .unwrap();
+            assert_eq!(report.state, NukeTaskState::CompletedLatched, "{report:?}");
+            assert_eq!(report.canceled_orders.len(), 1);
+            assert_eq!(
+                report.canceled_orders[0].venue_order_id.as_deref(),
+                Some("88")
+            );
+            assert_eq!(report.canceled_orders[0].status, "canceled");
+            assert_eq!(state.dex.connections.load(Ordering::Acquire), 1);
+            assert_eq!(&state.dex.subscribed.lock().unwrap()[298..], ["d298"]);
+            assert!(state.native_twap.lock().unwrap().orders.is_empty());
+            let sent = state.dex.canceled.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0]["cancels"][0]["o"], 88);
+            assert_eq!(sent[0]["cancels"][0]["a"], 3_090_000);
+            let requests = state.dex.requests.lock().unwrap();
+            assert!(requests.iter().any(|(op, _)| op == "perpDexs"));
+            assert!(
+                requests
+                    .iter()
+                    .filter(|(op, d)| op == "frontendOpenOrders" && d == "d298")
+                    .count()
+                    >= 2
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+        http.abort();
+        ws.abort();
+    });
+}
+
+#[test]
+fn scoped_force_overlaps_settled_reads_and_checks_both_sides_of_close() {
+    run_isolated_local_test(|| async {
+        let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
+        {
+            let mut plans = state.native_twap.lock().unwrap();
+            plans.start = Some(1_700_000_000_000);
+            plans.rows = Some(vec![(77, "terminated")]);
+        }
+        host.run_hosted(move |ctx| async move {
+            ready(&ctx).await;
+            let id = ctx.resolve_instrument("BTC").unwrap().id();
+            let _quotes = ctx.subscribe_manual_market(id).unwrap();
+            open_owned(&ctx, &state, "0.008").await;
+            state.dex.builders.store(DEXES - 1, Ordering::Release);
+            state.dex.requests.lock().unwrap().clear();
+            let (parent, release) = (
+                Arc::new(tokio::sync::Notify::new()),
+                Arc::new(tokio::sync::Notify::new()),
+            );
+            let (child, seen) = tokio::sync::oneshot::channel();
+            let (resume, wait) = tokio::sync::oneshot::channel();
+            {
+                let mut p = state.native_twap.lock().unwrap();
+                p.history_barrier = Some((parent.clone(), release.clone()));
+                p.slice_pause = Some((child, wait));
+            }
+            let manager = ctx.nuke_manager();
+            let (report, ()) = tokio::join!(manager.execute_nuke(false, true, Some(id)), async {
+                // Neither endpoint can complete before the other reaches the server.
+                parent.notified().await;
+                timeout(BUDGET, seen).await.unwrap().unwrap();
+                assert!(state.native_twap.lock().unwrap().exits.is_empty());
+                release.notify_one();
+                resume.send(()).unwrap();
+            });
+            let report = report.unwrap();
+            assert_eq!(report.state, NukeTaskState::CompletedLatched, "{report:?}");
+            assert_eq!(report.close_attempts.len(), 1);
+            let calls = state.dex.requests.lock().unwrap();
+            for (name, n) in [
+                ("twapHistory", 2),
+                ("userTwapSliceFills", 2),
+                ("frontendOpenOrders", 3),
+                ("clearinghouseState", 2),
+                ("perpDexs", 0),
+                ("userAbstraction", 0),
+            ] {
+                assert_eq!(
+                    calls.iter().filter(|(op, _)| op == name).count(),
+                    n,
+                    "{name} {calls:?}"
+                );
+            }
             Ok(())
         })
         .await

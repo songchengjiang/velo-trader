@@ -76,7 +76,7 @@ use crate::{
 pub struct OrderSweep {
     pub orders: Vec<VenueOpenOrder>,
     pub builders: Vec<String>,
-    pub image: Option<Box<AccountSnapshot>>,
+    pub image: Option<Box<nautilus_model::reports::ExecutionMassStatus>>,
 }
 
 /// Zero disables scheduleCancel. A positive timeout requires venue confirmation.
@@ -1607,7 +1607,12 @@ mod tests {
             let mut user = Value::Null;
             for round in 1..=2 {
                 if round == 1 {
-                    for kind in ["allDexsClearinghouseState", "openOrders"] {
+                    for kind in [
+                        "allDexsClearinghouseState",
+                        "userTwapHistory",
+                        "userTwapSliceFills",
+                        "openOrders",
+                    ] {
                         let msg = socket.next().await.unwrap().unwrap();
                         let req: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
                         assert_eq!(req["method"], "subscribe");
@@ -1727,13 +1732,19 @@ mod tests {
         drop(handle);
         let ws_task = tokio::spawn(async move {
             let mut socket = accept_async(ws.accept().await.unwrap().0).await.unwrap();
-            for _ in 0..=NAMED {
+            for _ in 0..NAMED + 3 {
                 let msg = socket.next().await.unwrap().unwrap();
                 let sub: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
                 let sub = &sub["subscription"];
                 let user = &sub["user"];
                 assert_eq!(user, &account_address);
                 let frame = match sub["type"].as_str().unwrap() {
+                    "userTwapHistory" => {
+                        json!({"channel":"userTwapHistory","data":{"user":user,"history":[],"isSnapshot":true}})
+                    }
+                    "userTwapSliceFills" => {
+                        json!({"channel":"userTwapSliceFills","data":{"user":user,"twapSliceFills":[],"isSnapshot":true}})
+                    }
                     "allDexsClearinghouseState" => {
                         let mut states = vec![json!(["",{"crossMarginSummary":{
                             "accountValue":"100","totalRawUsd":"100","totalMarginUsed":"1","totalNtlPos":"1"

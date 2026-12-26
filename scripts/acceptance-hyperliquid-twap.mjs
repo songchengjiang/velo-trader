@@ -224,7 +224,10 @@ export async function runTwapTestnet({ session, venue, guard, emit, dmsTimeout =
         if (cancelAttempts.has(id)) continue;
         try { await cancel(id); } catch { /* Resolve only from fresh venue evidence below. */ }
       }
-      const active = pending.size ? (await snapshot()).active : [];
+      // Only a non-ACK can require a decision here. ACKs still have to
+      // reach terminal in verifiedNet, before any close is permitted.
+      const needsDecision = [...pending].some(id => cancelAttempts.get(id) !== "ack");
+      const active = needsDecision ? (await snapshot()).active : [];
       for (const id of active) {
         const outcome = cancelAttempts.get(id);
         if (outcome === "throttled") {

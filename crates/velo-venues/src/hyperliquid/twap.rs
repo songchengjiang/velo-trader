@@ -656,9 +656,31 @@ impl HyperliquidAdapter {
         if history.is_empty() && retained.is_empty() && evicted_through.is_none() {
             return Ok(None);
         }
+        let response = self.read_twap_slice_page().await?;
+        Self::apply_twap_slice_page(
+            history,
+            retained,
+            response,
+            evicted_through,
+            on_claim,
+            on_invalid,
+        )
+    }
+
+    /// Transport only. A page never proves anything before parent validation.
+    pub async fn read_twap_slice_page(&self) -> VenueResult<Value> {
         let handle = self.require_exec_handle()?;
-        let response =
-            query_account(&handle, HyperliquidInfoRequestType::UserTwapSliceFills).await?;
+        query_account(&handle, HyperliquidInfoRequestType::UserTwapSliceFills).await
+    }
+
+    pub fn apply_twap_slice_page(
+        history: &mut [VenueTwap],
+        retained: &mut [VenueTwap],
+        response: Value,
+        evicted_through: Option<u64>,
+        on_claim: impl FnMut(u64, &str, &VenueTwapSlice),
+        on_invalid: impl FnOnce(&HashMap<u64, VenueTwap>, BTreeSet<u64>),
+    ) -> VenueResult<Option<u64>> {
         update_progress_with_evidence(
             history,
             retained,

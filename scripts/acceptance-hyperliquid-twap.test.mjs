@@ -152,7 +152,7 @@ function scenario(problem, race = false) {
         if (cmd.endsWith(" ETH")) throw fault("instrument_mismatch");
         const row = current();
         if (row.twapId === 2 && problem === "lost-cancel") throw fault("twap_cancel_outcome_unknown");
-        if (row.twapId === 3 && ++attempt === 1) {
+        if (row.twapId === 3 && ++attempt === 1 && problem !== "info-only") {
           if (problem === "terminal") row.status.status = "terminated";
           throw limited("twap_cancel_rejected", "exchange");
         }
@@ -191,6 +191,21 @@ test("all four TWAP phases including a halted partial IOC and halted reduction",
   await s.run();
   assert.deepEqual(s.events.filter(e => e.stage === "twap").map(e => e.mode),
     ["immediate", "partial", "full", "reduce"]);
+  assert.equal(s.events.at(-1).stage, "twap_flat");
+});
+
+test("a cleanup ACK goes directly to independent net checks before and after the IOC", async () => {
+  const s = scenario("info-only");
+  await assert.rejects(s.run(), { code: "venue_transport_error" });
+  const calls = s.calls.slice(s.calls.indexOf("twap cancel 3 -s BTC") + 1);
+  const close = calls.findIndex(command => command.startsWith("limit sell "));
+  assert(close > 0);
+  for (const endpoint of ["twapHistory", "clearinghouseState", "openOrders", "frontendOpenOrders",
+    "userTwapSliceFills", "userFillsByTime"]) {
+    assert.equal(calls.slice(0, close).filter(x => x === endpoint).length, 2, endpoint);
+    assert.equal(calls.slice(close).filter(x => x === endpoint).length, 1, endpoint);
+  }
+  assert.deepEqual(s.state(), { net: 0, attempt: 1, closes: 2 });
   assert.equal(s.events.at(-1).stage, "twap_flat");
 });
 
