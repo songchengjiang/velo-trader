@@ -1928,10 +1928,21 @@ impl HyperliquidWebSocketClient {
         &self,
         timeout: Duration,
     ) -> anyhow::Result<()> {
+        self.wait_for_subscription_set(timeout, 0).await
+    }
+
+    pub(crate) async fn wait_for_subscription_set(
+        &self,
+        timeout: Duration,
+        minimum: usize,
+    ) -> anyhow::Result<()> {
         tokio::time::timeout(timeout, async {
             loop {
                 let changed = self.subscription_change.notified();
-                if self.subscriptions.pending_subscribe_topics().is_empty() {
+                // Commands queued to the writer may not be registered as pending yet.
+                if self.subscription_count() >= minimum
+                    && self.subscriptions.pending_subscribe_topics().is_empty()
+                {
                     break;
                 }
                 changed.await;

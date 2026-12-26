@@ -228,9 +228,8 @@ fn disconnected_symbol_close_cannot_send_after_the_sweep() {
                 tokio::join!(
                     ctx.execute_manual_command_with_cancel(&command, None, Some(receiver)),
                     async {
-                        while state.dex.rounds.load(Ordering::Acquire) == 0 {
-                            tokio::time::sleep(Duration::from_millis(5)).await;
-                        }
+                        state.dex.round_started.notified().await;
+                        assert_eq!(state.dex.rounds.load(Ordering::Acquire), 1);
                         cancel.send_replace(true);
                     }
                 )

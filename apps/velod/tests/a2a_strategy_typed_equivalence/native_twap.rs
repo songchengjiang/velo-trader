@@ -11,6 +11,7 @@ use velod::live_host::LiveNodeContext;
 
 #[derive(Default)]
 pub(super) struct MockPlans {
+    pub private_ack: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     pub startup_stall: Option<&'static str>,
     pub startup_entered: Arc<tokio::sync::Notify>,
     pub metas: usize,
@@ -403,9 +404,11 @@ async fn ready(ctx: &LiveNodeContext) {
         .await
         .unwrap();
     timeout(Duration::from_secs(5), async {
-        while ctx.require_current_account().is_err() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+        if let Some(gate) = &ctx.venue.recovery_gate {
+            gate.subscribe().wait_for(|s| s.ready).await.unwrap();
         }
+        ctx.wait_for_reconciliation().await;
+        ctx.require_current_account().unwrap();
     })
     .await
     .unwrap();

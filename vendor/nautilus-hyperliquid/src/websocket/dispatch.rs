@@ -253,6 +253,9 @@ pub struct WsDispatchState {
     /// Bounded FIFO dedup to bound memory while keeping recent trade ids
     /// deduped across reconnects.
     emitted_trades: Mutex<FifoCache<TradeId, DEDUP_CAPACITY>>,
+    // During Velo cold start the node thread owns delivery. In particular
+    // it cannot drain the runner queue while awaiting mass status.
+    pub(crate) startup_slices: Mutex<Option<StartupSlices>>,
     materialized_slices: Mutex<FifoCache<VenueOrderId, 1024>>,
     /// Raw Hyperliquid CLOIDs whose terminal state has already been dispatched.
     terminal_cloids: Mutex<FifoCache<Ustr, DEDUP_CAPACITY>>,
@@ -312,6 +315,7 @@ impl Default for WsDispatchState {
             pending_submission_rejections: DashMap::new(),
             filled_orders: DashSet::default(),
             emitted_trades: Mutex::new(FifoCache::new()),
+            startup_slices: Mutex::default(),
             materialized_slices: Mutex::new(FifoCache::new()),
             terminal_cloids: Mutex::new(FifoCache::new()),
             closed_venue_order_ids: Mutex::new(FifoCache::new()),
@@ -337,7 +341,36 @@ impl Default for WsDispatchState {
     }
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct StartupSlices {
+    pub(crate) generation: Option<u64>,
+    pub(crate) orders: Vec<(OrderStatusReport, Vec<FillReport>)>,
+    pub(crate) invalid: bool,
+}
+
 impl WsDispatchState {
+    pub(crate) fn stage_opening(
+        &self,
+        batch: Option<&mut StartupSlices>,
+        order: &OrderStatusReport,
+        fills: &[FillReport],
+    ) -> bool {
+        let (Some(batch), Some(gates)) = (batch, &self.gates) else {
+            return false;
+        };
+        let conn = gates.connection.state();
+        if !conn.ready
+            || *batch.generation.get_or_insert(conn.generation) != conn.generation
+            || batch.orders.len() >= DEDUP_CAPACITY
+        {
+            batch.invalid = true;
+        } else {
+            batch.orders.push((order.clone(), fills.to_vec()));
+        }
+        gates.startup_progress.slice_staged.notify_waiters();
+        true
+    }
+
     pub(crate) fn note_execution(&self) {
         if let Some(gates) = &self.gates {
             gates.note_execution();

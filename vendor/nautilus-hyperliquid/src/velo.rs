@@ -943,6 +943,8 @@ pub enum StartupPhase {
 
 #[derive(Clone, Debug, Default)]
 pub struct StartupProgress {
+    /// Edge notification after private startup executions are pinned for the node.
+    pub slice_staged: Arc<tokio::sync::Notify>,
     phase: tokio::sync::watch::Sender<StartupPhase>,
     since: Arc<parking_lot::Mutex<Option<std::time::Instant>>>,
     // One handoff within the paired data/execution clients. Asset indices
@@ -996,6 +998,8 @@ pub struct HyperliquidExecutionGates {
     pub opening: OrderGate,
     /// Coalesced signal for refreshing the account view after private stream activity.
     pub account_activity: Arc<tokio::sync::Notify>,
+    /// Broadcast after a private ledger update, independent of the monitor permit.
+    pub ledger_updated: Arc<tokio::sync::Notify>,
     /// Wake only the TWAP history reader. Coalesce bursts of private transitions.
     pub twap_activity: Arc<tokio::sync::Notify>,
     pub twap_cancel_activity: Arc<tokio::sync::Notify>,
@@ -1071,6 +1075,7 @@ impl HyperliquidExecutionGates {
             recovery: OrderGate::new(OrderDenial::Recovering),
             opening,
             account_activity: Arc::default(),
+            ledger_updated: Arc::default(),
             twap_activity: Arc::default(),
             twap_cancel_activity: Arc::default(),
             reconciled: Arc::default(),
@@ -1233,6 +1238,7 @@ impl HyperliquidExecutionGates {
                     *latest = Some(equity);
                 }
             }
+            self.ledger_updated.notify_waiters();
             if notify {
                 self.account_activity.notify_one();
             }
@@ -1554,6 +1560,11 @@ impl HyperliquidExecutionGates {
         pending.discrepancy = None;
         pending.conflict_generation = None;
         self.reconciled.send_replace(Some(read.generation));
+        log::info!(
+            "Account snapshot committed generation={} revision={}",
+            read.generation,
+            read.revision
+        );
         Ok(())
     }
 

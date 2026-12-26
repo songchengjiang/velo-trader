@@ -28,6 +28,7 @@ async fn push_fill(ctx: &LiveNodeContext, state: &MockLiveState, fill: Value) {
         .as_u64()
         .unwrap()
         .to_string();
+    let (changed, _sub) = order_changes();
     state.claimed_fill.send_replace(fill);
     timeout(Duration::from_secs(3), async {
         loop {
@@ -45,7 +46,7 @@ async fn push_fill(ctx: &LiveNodeContext, state: &MockLiveState, fill: Value) {
             {
                 break;
             }
-            tokio::task::yield_now().await;
+            changed.notified().await;
         }
     })
     .await
@@ -61,7 +62,7 @@ async fn force(ctx: &LiveNodeContext, state: &MockLiveState, expected: Decimal) 
     let report = tokio::select! {
         report = &mut run => report.unwrap(),
         () = async {
-            while state.native_twap.lock().unwrap().exits.len() == count { tokio::task::yield_now().await; }
+            while state.native_twap.lock().unwrap().exits.len() == count { state.exit_seen.notified().await; }
             *state.current_qty.lock().unwrap() = None;
         } => run.await.unwrap(),
     };
@@ -141,8 +142,12 @@ fn ws_first_slice_cancel_ready_and_force_or_direct_force() {
             matching["crossMarginSummary"]["accountValue"] = json!("100000.01");
             state.settlement.send_replace(matching);
             timeout(Duration::from_secs(2), async {
-                while handle.gates.latest_equity_usdc() != Some(Decimal::new(10000001, 2)) {
-                    tokio::task::yield_now().await;
+                loop {
+                    let updated = handle.gates.ledger_updated.notified();
+                    if handle.gates.latest_equity_usdc() == Some(Decimal::new(10000001, 2)) {
+                        break;
+                    }
+                    updated.await;
                 }
             })
             .await
@@ -188,6 +193,7 @@ fn ws_opening_diagnostics_are_clean() {
             "owner::ws_first_slice_",
             "owner::ws_split_first_slice_",
             "owner::startup_replays_real_",
+            "owner::startup_first_slice_",
             "owner::reconnect_missed_active_",
         ])
         .output()
@@ -197,7 +203,7 @@ fn ws_opening_diagnostics_are_clean() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(output.status.success() && log.contains("4 passed"), "{log}");
+    assert!(output.status.success() && log.contains("6 passed"), "{log}");
     for error in [
         "Cannot open NETTING position",
         "Generated inferred fill",
@@ -317,6 +323,96 @@ fn ws_unverified_fills_cannot_open_flat_netting_positions() {
             );
         });
     }
+}
+
+#[test]
+fn startup_first_slice_before_mass_status() {
+    startup_slice_overlap(true);
+}
+
+#[test]
+fn startup_first_slice_during_snapshot() {
+    startup_slice_overlap(false);
+}
+
+fn startup_slice_overlap(early: bool) {
+    run_isolated_local_test(move || async move {
+        let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
+        let t = 1_699_999_999_000;
+        let mut row = child(42, 711, false, t + 1, "0");
+        row["fill"]["sz"] = json!("0.001");
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (tx, read) = tokio::sync::oneshot::channel();
+        let (resume, rx) = tokio::sync::oneshot::channel();
+        {
+            let mut p = state.native_twap.lock().unwrap();
+            p.start = Some(t);
+            p.history_offset_ms = Some(10);
+            p.rows = Some(vec![(42, "activated")]);
+            p.terminate_on_cancel = true;
+            p.executed = Some("0.001");
+            p.slices = vec![row.clone()];
+            if early {
+                p.private_ack = Some((entered.clone(), release.clone()));
+            }
+            p.slice_pause = Some((tx, rx));
+        }
+        *state.current_qty.lock().unwrap() = Some("0.001");
+        let (ctx, mut hosted) = host.spawn_hosted(None);
+        let progress = ctx.venue.adapter.as_ref().unwrap().startup_progress();
+        let staged = progress.slice_staged.notified();
+        let (result, ()) = tokio::join!(
+            hosted.wait_until_ready(&ctx, Duration::from_secs(40)),
+            async {
+                timeout(Duration::from_secs(12), async {
+                    if early {
+                        entered.notified().await;
+                        staged.await;
+                        release.notify_one();
+                        read.await.unwrap();
+                        assert_eq!(
+                            ctx.node
+                                .cache
+                                .borrow()
+                                .positions_open_refs(None, None, None, None, None)
+                                .len(),
+                            1
+                        );
+                    } else {
+                        read.await.unwrap();
+                        state.claimed_fill.send_replace(json!([row]));
+                        staged.await;
+                        assert!(
+                            ctx.node
+                                .cache
+                                .borrow()
+                                .positions_open_refs(None, None, None, None, None)
+                                .is_empty()
+                        );
+                    }
+                    resume.send(()).unwrap();
+                })
+                .await
+                .unwrap();
+            }
+        );
+        result.unwrap();
+        assert_direct_open(&ctx, Decimal::new(1, 3), 1);
+        assert_eq!(state.native_twap.lock().unwrap().submits, 0);
+        let report = ctx
+            .nuke_manager()
+            .execute_nuke(true, false, None)
+            .await
+            .unwrap();
+        assert_eq!(report.state, CompletedLatched, "{report:?}");
+        ctx.reconcile_account_recovery().await.unwrap();
+        reject_both(&ctx, &state).await;
+        assert!(state.native_twap.lock().unwrap().exits.is_empty());
+        hosted.stop_and_dispose().await.unwrap();
+        http.abort();
+        ws.abort();
+    });
 }
 
 #[test]
@@ -1027,7 +1123,15 @@ fn exact_b_mark_drift_converges_in_one_read() {
                 } else {
                     state.settlement.send_replace(frame);
                 }
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                timeout(Duration::from_secs(3), async {
+                    loop {
+                        let updated = handle.gates.ledger_updated.notified();
+                        if handle.gates.latest_equity_usdc() == Some(Decimal::new(10000000 + tick as i64, 2)) {
+                            break;
+                        }
+                        updated.await;
+                    }
+                }).await.unwrap();
             }
             assert_eq!(
                 handle.gates.latest_equity_usdc(),
@@ -1068,11 +1172,15 @@ fn unified_deposits_funding_and_token_transfers_block_verification() {
             let gates = &handle.gates;
             let wait_for_image = |previous| async move {
                 timeout(Duration::from_secs(3), async {
-                    while gates
-                        .private_ledger_stamp()
-                        .is_none_or(|now| Some(now) == previous)
-                    {
-                        tokio::task::yield_now().await;
+                    loop {
+                        let updated = gates.ledger_updated.notified();
+                        if gates
+                            .private_ledger_stamp()
+                            .is_some_and(|now| Some(now) != previous)
+                        {
+                            break;
+                        }
+                        updated.await;
                     }
                 })
                 .await
@@ -1232,12 +1340,11 @@ fn concurrent_polls_after_ready_do_not_reopen_a_verified_child_on_lagging_histor
             .await
             .unwrap();
         timeout(Duration::from_secs(6), async {
-            while !matches!(
+            ctx.wait_for_reconciliation().await;
+            assert_eq!(
                 ctx.recovery_status().state,
                 velo_command::protocol::RecoveryState::Ready
-            ) {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
+            );
         })
         .await
         .unwrap();
@@ -1316,8 +1423,12 @@ fn cash_conflict_retries_only_the_same_socket_repair() {
                 }
                 state.settlement.send_replace(frame);
                 timeout(Duration::from_secs(2), async {
-                    while handle.gates.latest_equity_usdc() != Some(99999.into()) {
-                        tokio::task::yield_now().await;
+                    loop {
+                        let updated = handle.gates.ledger_updated.notified();
+                        if handle.gates.latest_equity_usdc() == Some(99999.into()) {
+                            break;
+                        }
+                        updated.await;
                     }
                 })
                 .await
@@ -1337,8 +1448,12 @@ fn cash_conflict_retries_only_the_same_socket_repair() {
                     .settlement
                     .send_replace(state.clearinghouse(Some("0.002")));
                 timeout(Duration::from_secs(2), async {
-                    while handle.gates.latest_equity_usdc() != Some(100000.into()) {
-                        tokio::task::yield_now().await;
+                    loop {
+                        let updated = handle.gates.ledger_updated.notified();
+                        if handle.gates.latest_equity_usdc() == Some(100000.into()) {
+                            break;
+                        }
+                        updated.await;
                     }
                 })
                 .await
@@ -1389,9 +1504,8 @@ fn isolated_b_cancel_during_recovery_waits_for_the_new_generation() {
         ));
         resume.send(()).unwrap();
         timeout(Duration::from_secs(4), async {
-            while !matches!(ctx.recovery_status().state, RecoveryState::Ready) {
-                tokio::task::yield_now().await;
-            }
+            ctx.wait_for_reconciliation().await;
+            assert_eq!(ctx.recovery_status().state, RecoveryState::Ready);
         })
         .await
         .unwrap();
@@ -1633,6 +1747,17 @@ fn stale_background_twap_poll_cannot_interrupt_in_flight_nuke_force() {
     });
 }
 
+// A blocking channel keeps Tokio from auto-advancing the paused clock
+// while real loopback I/O is outstanding. The watchdog can only fail.
+async fn without_clock_advance(event: impl Future<Output = ()>, message: &str) {
+    let (done, wait) = std::sync::mpsc::channel();
+    let watchdog = tokio::task::spawn_blocking(move || wait.recv_timeout(Duration::from_secs(4)));
+    tokio::select! {
+        () = event => done.send(()).unwrap(),
+        _ = watchdog => panic!("{message}"),
+    }
+}
+
 #[test]
 fn twap_activity_during_nuke_is_latched_not_dropped() {
     with_market(|ctx, state| async move {
@@ -1655,11 +1780,8 @@ fn twap_activity_during_nuke_is_latched_not_dropped() {
         let (started, proceed) = pause_history(&state);
         tokio::time::pause();
         let now = tokio::time::Instant::now();
-        // Keep the runtime runnable so it cannot auto-advance a watchdog.
-        tokio::select! {
-            ()=started.notified()=>proceed.notify_one(),
-            ()=async{let start=std::time::Instant::now();while start.elapsed()<Duration::from_secs(4){tokio::task::yield_now().await;}}=>panic!("TWAP hint dropped"),
-        }
+        without_clock_advance(started.notified(), "TWAP hint dropped").await;
+        proceed.notify_one();
         assert_eq!(tokio::time::Instant::now(), now);
         assert!(state.native_twap.lock().unwrap().history_barrier.is_none());
         tokio::time::resume();
@@ -1855,8 +1977,12 @@ fn unified_snapshot_rebrackets_across_mid_read_mark_tick_without_false_ledger_co
                     {"channel":"spotState","data":{"spotState":MockLiveState::spot("684.809949")}}
                 ]));
                 timeout(Duration::from_secs(3), async {
-                    while handle.gates.latest_equity_usdc() != Some(Decimal::new(684809949, 6)) {
-                        tokio::task::yield_now().await;
+                    loop {
+                        let updated = handle.gates.ledger_updated.notified();
+                        if handle.gates.latest_equity_usdc() == Some(Decimal::new(684809949, 6)) {
+                            break;
+                        }
+                        updated.await;
                     }
                 })
                 .await
@@ -1900,10 +2026,7 @@ fn nuke_with_unretired_external_twap_never_reports_fake_ready() {
         );
         tokio::time::pause();
         let now = tokio::time::Instant::now();
-        tokio::select! {
-            ready=rx=>ready.unwrap(),
-            ()=async{let start=std::time::Instant::now();while start.elapsed()<Duration::from_secs(4){tokio::task::yield_now().await;}}=>panic!("missing recovery wakeup"),
-        }
+        without_clock_advance(async { rx.await.unwrap() }, "missing recovery wakeup").await;
         assert_eq!(tokio::time::Instant::now(), now);
         tokio::time::resume();
         resume.send(()).unwrap();

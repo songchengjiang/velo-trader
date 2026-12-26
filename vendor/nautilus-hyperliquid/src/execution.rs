@@ -3138,7 +3138,18 @@ impl ExecutionClient for HyperliquidExecutionClient {
         let setup = async {
             self.start_address_quota_poll()?;
             self.start_scheduled_cancel().await?;
-            self.start_ws_stream().await
+            if self.velo_gates.opening.requires_account_snapshot() {
+                *self.ws_dispatch_state.startup_slices.lock() = Some(Default::default());
+            }
+            self.start_ws_stream().await?;
+            // Do not take the opening cut until private subscriptions are live.
+            if self.velo_gates.opening.requires_account_snapshot() {
+                // The private socket owns orderUpdates, userEvents, perp and spot.
+                self.ws_client
+                    .wait_for_subscription_set(Duration::from_secs(6), 4)
+                    .await?;
+            }
+            Ok::<_, anyhow::Error>(())
         }
         .await;
 
@@ -3367,6 +3378,30 @@ impl ExecutionClient for HyperliquidExecutionClient {
                 connection.ready,
                 "Disconnected before startup reconciliation"
             );
+            // Apply the pre-read prefix synchronously, before sampling the
+            // revision. The runner cannot drain WS reports during this read.
+            let mut early = std::collections::HashSet::new();
+            let prefix = {
+                let mut slot = self.ws_dispatch_state.startup_slices.lock();
+                let batch = slot.get_or_insert_with(Default::default);
+                anyhow::ensure!(
+                    !batch.invalid && batch.generation.is_none_or(|g| g == connection.generation),
+                    "Stale private TWAP opening generation"
+                );
+                std::mem::take(&mut batch.orders)
+            };
+            for (order, fills) in &prefix {
+                for fill in fills {
+                    anyhow::ensure!(
+                        early.insert(fill.trade_id)
+                            && !self.http_client.fill_ids.opening_applied(fill)?,
+                        "Duplicate startup slice"
+                    );
+                }
+                self.ws_dispatch_state
+                    .first_slice_order(order.venue_order_id);
+            }
+            self.http_client.deliver_twap_openings(prefix)?;
             let revision = self.velo_gates.private_revision();
             let snapshot = self
                 .http_client
@@ -3375,22 +3410,73 @@ impl ExecutionClient for HyperliquidExecutionClient {
             let openings = if snapshot.mass.position_reports().is_empty() {
                 Vec::new()
             } else {
-                Box::pin(self.http_client.startup_twap_openings(&account_address, &snapshot))
-                    .await
-                    .unwrap_or_else(|error| {
-                        log::warn!("Cannot establish native TWAP opening history: {error:#}");
-                        Vec::new()
-                    })
+                Box::pin(
+                    self.http_client
+                        .startup_twap_openings(&account_address, &snapshot),
+                )
+                .await
+                .unwrap_or_else(|error| {
+                    log::warn!("Cannot establish native TWAP opening history: {error:#}");
+                    Vec::new()
+                })
             };
             let current = self.velo_gates.connection.state();
             anyhow::ensure!(
                 current.ready && current.generation == connection.generation,
                 "Connection changed during startup reconciliation"
             );
-            if !openings.is_empty() {
-                anyhow::ensure!(self.velo_gates.private_revision() == revision,
-                    "Execution changed during startup TWAP history");
-                self.http_client.deliver_twap_openings(openings)?;
+            {
+                // Serialize the final handoff with the private dispatcher.
+                // The prefix needs real engine receipts. In-flight orders
+                // need an exact match against the same audited REST window.
+                let mut slot = self.ws_dispatch_state.startup_slices.lock();
+                let batch = slot.take().unwrap_or_default();
+                anyhow::ensure!(
+                    !batch.invalid && batch.generation.is_none_or(|g| g == connection.generation),
+                    "Stale private TWAP opening generation"
+                );
+                let mut pending = std::collections::HashSet::new();
+                for (_, fills) in batch.orders {
+                    for fill in fills {
+                        anyhow::ensure!(
+                            pending.insert(fill.trade_id),
+                            "Duplicate pending startup slice"
+                        );
+                    }
+                }
+                if !openings.is_empty() || !early.is_empty() || !pending.is_empty() {
+                    anyhow::ensure!(
+                        self.velo_gates.private_revision() == revision,
+                        "Unrelated execution during startup TWAP verification"
+                    );
+                    let mut deliver = Vec::new();
+                    for (order, fills) in openings {
+                        let mut applied = 0;
+                        for fill in &fills {
+                            let seen = early.remove(&fill.trade_id);
+                            anyhow::ensure!(
+                                self.http_client.fill_ids.opening_applied(fill)? == seen,
+                                "Unconfirmed startup TWAP execution"
+                            );
+                            applied += usize::from(seen);
+                            pending.remove(&fill.trade_id);
+                        }
+                        anyhow::ensure!(
+                            applied == 0 || applied == fills.len(),
+                            "Partial startup order receipt"
+                        );
+                        if applied == 0 {
+                            self.ws_dispatch_state
+                                .first_slice_order(order.venue_order_id);
+                            deliver.push((order, fills));
+                        }
+                    }
+                    anyhow::ensure!(
+                        early.is_empty() && pending.is_empty(),
+                        "Inconsistent private TWAP opening history"
+                    );
+                    self.http_client.deliver_twap_openings(deliver)?;
+                }
             }
             let mass = snapshot.mass.clone();
             self.velo_gates
@@ -4507,6 +4593,7 @@ impl HyperliquidExecutionClient {
                             if rows.iter().any(|row| {
                                 row.state.user.eq_ignore_ascii_case(&subscription_address)
                             }) {
+                                log::info!("Private TWAP history update received");
                                 velo_gates.twap_activity.notify_one();
                                 velo_gates.twap_cancel_activity.notify_one();
                             }
@@ -6849,6 +6936,7 @@ fn handoff_execution(
             }
         }
         ExecutionReport::OrderWithFills(order, fills) => {
+            let mut slot = state.startup_slices.lock();
             let count = fills.len();
             fills.retain(|fill| !state.trade_emitted(&fill.trade_id) && handoff(fill, false));
             if fills.is_empty() {
@@ -6860,6 +6948,9 @@ fn handoff_execution(
                     return false;
                 };
                 **order = live;
+            }
+            if state.stage_opening(slot.as_mut(), order, fills) {
+                return false;
             }
         }
     }
@@ -7368,12 +7459,18 @@ mod tests {
             });
 
         let drive = async {
-            tokio::time::sleep(interval + Duration::from_millis(1)).await;
+            tokio::time::advance(interval + Duration::from_millis(1)).await;
             assert!(observed.try_recv().is_err());
 
             tokio::time::resume();
             upgrades.add_permits(1);
-            wait_until_async(|| async { ws_client.is_active() }, Duration::from_secs(5)).await;
+            assert!(matches!(
+                tokio::time::timeout(Duration::from_secs(5), client.ws_client.next_event())
+                    .await
+                    .unwrap(),
+                Some(crate::websocket::NautilusWsMessage::Reconnected)
+            ));
+            assert!(ws_client.is_active());
             tokio::time::pause();
 
             assert_eq!(observed.recv().await, Some(1));
@@ -7388,7 +7485,7 @@ mod tests {
             }
 
             tokio::time::pause();
-            tokio::time::sleep(interval).await;
+            tokio::time::advance(interval).await;
             assert!(observed.try_recv().is_err());
             tokio::time::resume();
         };

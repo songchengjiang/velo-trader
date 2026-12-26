@@ -245,7 +245,7 @@ async function twapCleanup({ rejection, invalidQuote = false, rateLimit } = {}) 
         return { ...plan, instrument };
       }
       if (cmd.startsWith("cancel twap ")) {
-        if (rateLimit) await venue.get("twapHistory");
+        assert(!rateLimit, "Fault must fire before the first cancellation");
         return { twap_id: 7 };
       }
       if (cmd === "twap cancel 7 -s BTC") {
@@ -266,9 +266,14 @@ async function twapCleanup({ rejection, invalidQuote = false, rateLimit } = {}) 
   if (rateLimit) {
     await assert.rejects(runTwapTestnet({ session, venue, guard() {}, emit(name, data) {
       events.push(name);
+      if (name === "twap_placed") {
+        // Fail between placement and dispatch, like the controlled QA injection.
+        cleanup.push(name);
+        throw first429;
+      }
       if (name === "twap_cleanup_unverified") warnings.push(data);
     } }), error => error === first429);
-    assert.deepEqual(cleanup.slice(0, 3), ["twapHistory", "twap cancel 7 -s BTC", "clearinghouseState"]);
+    assert.deepEqual(cleanup.slice(0, 3), ["twap_placed", "twap cancel 7 -s BTC", "clearinghouseState"]);
     assert.equal(events.includes("twap_cancel_ack"), rateLimit !== "both");
     assert.equal(events.includes("twap_cancel_unconfirmed"), rateLimit === "both");
     if (rateLimit === "once") {

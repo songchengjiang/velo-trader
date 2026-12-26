@@ -26,7 +26,23 @@ where
     F: FnOnce(LiveNodeContext, Arc<MockLiveState>) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + 'static,
 {
-    run_isolated_local_test(move || async move {
+    market_fixture(unified, false, run);
+}
+
+fn with_venue_clock<F, Fut>(run: F)
+where
+    F: FnOnce(LiveNodeContext, Arc<MockLiveState>) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + 'static,
+{
+    market_fixture(false, true, run);
+}
+
+fn market_fixture<F, Fut>(unified: bool, controlled_time: bool, run: F)
+where
+    F: FnOnce(LiveNodeContext, Arc<MockLiveState>) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + 'static,
+{
+    run_node_fixture(controlled_time, move || async move {
         let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
         state.unified.store(unified, Ordering::Release);
         host.run_hosted(move |ctx| async move {
@@ -659,14 +675,14 @@ fn force_cannot_spend_a_later_buy_against_an_earlier_opening() {
 #[test]
 fn verified_summary_intervals_connect_only_their_own_endpoints() {
     for gap in [false, true] {
-        with_market(move |ctx, state| async move {
+        with_venue_clock(move |ctx, state| async move {
             let gate = ctx.risk_gate();
             let mut all = Vec::new();
             for (index, net) in ["0.002", "0.004", "0.006", "0.008"].into_iter().enumerate() {
                 place(&ctx, &state, BUY).await;
                 let id = 42 + index as u64;
                 let time = state.native_twap.lock().unwrap().starts[&id];
-                tokio::time::sleep(Duration::from_millis(4)).await;
+                VenueClock::advance(4);
                 let start = ["0", "0.002", "0.004", if gap { "0.007" } else { "0.006" }][index];
                 let fill = child(id, id + 900, false, time + 1, start);
                 all.push(fill.clone());

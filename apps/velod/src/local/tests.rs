@@ -43,8 +43,14 @@ fn paper_info() -> DaemonInfo {
 async fn close_observes_disconnect_before_a_slow_verification_can_submit() {
     let (client, stream) = tokio::io::duplex(512);
     let incoming = RefCell::new(Incoming::new(stream));
-    let run = supervise_close(&incoming, |cancel| async move {
-        tokio::time::sleep(velo_command::protocol::CLOSE_BATCH_DEADLINE_BUDGET).await;
+    let run = supervise_close(&incoming, |mut cancel| async move {
+        tokio::time::timeout(
+            velo_command::protocol::CLOSE_BATCH_DEADLINE_BUDGET,
+            cancel.changed(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         *cancel.borrow()
     });
     tokio::pin!(run);

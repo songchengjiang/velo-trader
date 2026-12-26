@@ -392,6 +392,14 @@ impl LiveNodeContext {
         }
     }
 
+    /// Await the completion of account reconciliation after a dirty event.
+    /// The permit is released after both the ledger and status have been published.
+    pub async fn wait_for_reconciliation(&self) {
+        while !matches!(self.recovery_status().state, RecoveryState::Ready) {
+            self.execution.reconcile_lock.released.notified().await;
+        }
+    }
+
     pub async fn recovery_status_async(&self) -> RecoveryStatus {
         self.recovery_status()
     }

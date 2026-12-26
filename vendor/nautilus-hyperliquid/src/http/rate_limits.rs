@@ -67,6 +67,7 @@ pub struct WeightedLimiter {
 struct State {
     tokens: f64,
     last_refill: tokio::time::Instant,
+    retry_at: Option<tokio::time::Instant>,
 }
 
 impl WeightedLimiter {
@@ -81,8 +82,26 @@ impl WeightedLimiter {
             state: tokio::sync::Mutex::new(State {
                 tokens: cap,
                 last_refill: tokio::time::Instant::now(),
+                retry_at: None,
             }),
         }
+    }
+
+    /// An explicit 429 invalidates the local burst estimate. Preserve
+    /// existing debt and the emergency lane. A supplied Retry-After applies
+    /// to the whole route, including concurrent info and exchange clients.
+    pub(crate) async fn rejected(&self, retry_after_ms: Option<u64>) {
+        let mut st = self.state.lock().await;
+        Self::refill_locked(&mut st, self.refill_per_sec, self.capacity);
+        st.tokens = st.tokens.min(self.reserve());
+        if let Some(ms) = retry_after_ms {
+            let until = tokio::time::Instant::now() + Duration::from_millis(ms);
+            st.retry_at = Some(st.retry_at.map_or(until, |old| old.max(until)));
+        }
+    }
+
+    fn reserve(&self) -> f64 {
+        if self.capacity >= 1200.0 { 200.0 } else { 0.0 }
     }
 
     pub async fn acquire_open_orders(&self, weight: u32) {
@@ -105,17 +124,26 @@ impl WeightedLimiter {
             _ => None,
         };
         let need = f64::from(weight);
-        let reserve = if priority == Priority::Normal && self.capacity >= 1200.0 {
-            200.0_f64.min((self.capacity - need).max(0.0))
+        let reserve = if priority == Priority::Normal {
+            self.reserve().min((self.capacity - need).max(0.0))
         } else {
             0.0
         };
         loop {
             let mut st = self.state.lock().await;
             Self::refill_locked(&mut st, self.refill_per_sec, self.capacity);
+            if let Some(until) = st.retry_at.take()
+                && until > tokio::time::Instant::now()
+            {
+                st.retry_at = Some(until);
+                drop(st);
+                tokio::time::sleep_until(until).await;
+                continue;
+            }
             let deficit = need + reserve - st.tokens;
             if deficit <= 0.0 {
                 st.tokens -= need;
+                trace_debit(weight);
                 return;
             }
             drop(st);
@@ -134,6 +162,7 @@ impl WeightedLimiter {
         let mut st = self.state.lock().await;
         Self::refill_locked(&mut st, self.refill_per_sec, self.capacity);
         st.tokens -= extra as f64;
+        trace_debit(extra);
     }
 
     pub async fn snapshot(&self) -> RateLimitSnapshot {
@@ -152,6 +181,16 @@ impl WeightedLimiter {
             st.tokens = (st.tokens + dt * per_sec).min(cap);
             st.last_refill = now;
         }
+    }
+}
+
+// Opt-in, anonymous request accounting for the testnet parent process.
+// It spans daemon restarts and includes retries, backfills and history pages.
+fn trace_debit(weight: u32) {
+    static TRACE: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("VELO_HL_WEIGHT_TRACE").is_some());
+    if *TRACE {
+        log::info!("hyperliquid_rest_debit weight={weight}");
     }
 }
 
@@ -599,6 +638,20 @@ mod tests {
             }),
         };
         assert_eq!(exchange_weight(&update_leverage), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn throttle_deadline_and_burst_debt_are_shared_across_lanes() {
+        let limiter = WeightedLimiter::per_minute(1200);
+        limiter.rejected(Some(2500)).await;
+        limiter.rejected(Some(100)).await;
+        let now = tokio::time::Instant::now();
+        critical(limiter.acquire(1)).await;
+        assert_eq!(now.elapsed(), Duration::from_millis(2500));
+        limiter.rejected(None).await;
+        let now = tokio::time::Instant::now();
+        limiter.acquire(20).await;
+        assert_eq!(now.elapsed(), Duration::from_secs(1));
     }
 
     #[tokio::test(start_paused = true)]

@@ -2634,14 +2634,14 @@ fn active_before_cancel_legal_replays_recover() {
 
 // A prior parent read must also constrain cancellation confirmation.
 fn r4_confirm(force: bool, previous: &'static str, ms: u64, conflict: bool) {
-    run_isolated_local_test(move || async move {
+    run_node_fixture(ms == 2300 && !force, move || async move {
         let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
         host.run_hosted(move |ctx| async move {
             ready(&ctx).await;
             place(&ctx, &state, BUY).await;
             if ms == 2300 && !force {
                 let start = state.native_twap.lock().unwrap().start.unwrap();
-                tokio::time::sleep(Duration::from_millis(2400)).await;
+                VenueClock::advance(2400);
                 assert!(start + ms <= get_atomic_clock_realtime().get_time_ms());
             }
             *state.twap_reads.lock().unwrap() = Some(vec![]);
@@ -4702,6 +4702,8 @@ mod late_cancel {
             // Use the same loopback HTTP and WS services with a short post
             // deadline and an explicit per-test audit sink.
             let state = Arc::new(MockLiveState {
+                exit_seen: Default::default(),
+                resubscribed: Default::default(),
                 unified: Default::default(),
                 mark_cents: Default::default(),
                 spot_reads: Default::default(),

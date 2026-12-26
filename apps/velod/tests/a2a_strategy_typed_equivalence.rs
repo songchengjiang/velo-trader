@@ -100,13 +100,46 @@ struct PlanSignature {
     reduce_only: bool,
 }
 
+// Only the serialized live-node fixtures change the venue clock. Switch modes
+// outside the runtime so startup, WS ACKs and history all see the same clock.
+struct VenueClock;
+
+impl VenueClock {
+    fn freeze() -> Self {
+        nautilus_core::time::get_atomic_clock_realtime().make_static();
+        Self
+    }
+
+    fn advance(ms: u64) {
+        let clock = nautilus_core::time::get_atomic_clock_realtime();
+        clock.set_time(nautilus_core::UnixNanos::from_millis(
+            clock.get_time_ms() + ms,
+        ));
+    }
+}
+
+impl Drop for VenueClock {
+    fn drop(&mut self) {
+        nautilus_core::time::get_atomic_clock_realtime().make_realtime();
+    }
+}
+
 fn run_isolated_local_test<F, Fut>(f: F)
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + 'static,
+{
+    run_node_fixture(false, f);
+}
+
+fn run_node_fixture<F, Fut>(controlled_time: bool, f: F)
 where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + 'static,
 {
     let _guard = NODE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::thread::spawn(move || {
+        let _clock = controlled_time.then(VenueClock::freeze);
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -310,10 +343,27 @@ fn run_headless_backtest_json(args: &[&str]) -> Value {
     serde_json::from_slice(&out.stdout).expect("valid JSON from velo bt run --json")
 }
 
+fn order_changes() -> (Arc<tokio::sync::Notify>, impl Drop) {
+    use nautilus_common::msgbus::{self, TypedHandler};
+    use nautilus_model::events::OrderEventAny;
+    struct Subscription(TypedHandler<OrderEventAny>);
+    impl Drop for Subscription {
+        fn drop(&mut self) {
+            msgbus::unsubscribe_order_events("events.order.*".into(), &self.0);
+        }
+    }
+    let changed = Arc::new(tokio::sync::Notify::new());
+    let wake = changed.clone();
+    let handler = TypedHandler::from(move |_: &OrderEventAny| wake.notify_one());
+    msgbus::subscribe_order_events("events.order.*".into(), handler.clone(), None);
+    (changed, Subscription(handler))
+}
+
 #[derive(Default)]
 struct MockDexSweep {
     builders: AtomicUsize,
     rounds: AtomicUsize,
+    round_started: tokio::sync::Notify,
     messages: AtomicUsize,
     residual_round: AtomicUsize,
     stall_builder: std::sync::atomic::AtomicBool,
@@ -327,6 +377,8 @@ struct MockLiveState {
     btc_quote: tokio::sync::watch::Sender<(u64, u64)>,
     btc_book: tokio::sync::watch::Sender<(u64, u64)>,
     btc_l2_subscriptions: AtomicUsize,
+    resubscribed: tokio::sync::Notify,
+    exit_seen: tokio::sync::Notify,
     btc_mark: tokio::sync::watch::Sender<u64>,
     book_reads: AtomicUsize,
     rest_book_override: Mutex<Option<Value>>,
@@ -895,6 +947,20 @@ async fn spawn_minimal_mock_ws(
                             {
                                 state.dex.messages.fetch_add(1, Ordering::Relaxed);
                             }
+                            if sub_type == "spotState" {
+                                let pause = state.native_twap.lock().unwrap().private_ack.take();
+                                if let Some((entered, release)) = pause {
+                                    let fill = state.native_twap.lock().unwrap().slices.clone();
+                                    entered.notify_one();
+                                    ws.send(Message::text(
+                                        json!({"channel":"user","data":{"twapSliceFills":fill}})
+                                            .to_string(),
+                                    ))
+                                    .await
+                                    .unwrap();
+                                    release.notified().await;
+                                }
+                            }
                             let ack = json!({
                                 "channel": "subscriptionResponse",
                                 "data": { "method": val["method"], "subscription": sub }
@@ -910,6 +976,7 @@ async fn spawn_minimal_mock_ws(
                                 btc_streams.insert(sub_type.to_owned());
                                 if sub_type == "l2" {
                                     state.btc_l2_subscriptions.fetch_add(1, Ordering::SeqCst);
+                                    state.resubscribed.notify_one();
                                 }
                             }
                             if sub_type == "clearinghouseState" {
@@ -923,10 +990,18 @@ async fn spawn_minimal_mock_ws(
                                 }
                                 let snap = json!({"channel":"openOrders","data":{
                                     "user":sub["user"],"dex":sub["dex"],"orders":[] }});
-                                ws.send(Message::text(snap.to_string())).await.unwrap();
+                                if let Err(error) = ws.send(Message::text(snap.to_string())).await {
+                                    // Cancellation deliberately drops the sweep socket.
+                                    assert!(
+                                        state.dex.stall_builder.load(Ordering::Acquire),
+                                        "{error}"
+                                    );
+                                    break;
+                                }
                             }
                             if sub_type == "allDexsClearinghouseState" && builders > 0 {
                                 let round = state.dex.rounds.fetch_add(1, Ordering::SeqCst) + 1;
+                                state.dex.round_started.notify_one();
                                 let qty =
                                     if round == state.dex.residual_round.load(Ordering::Acquire) {
                                         Some("0.001")
@@ -1097,6 +1172,7 @@ async fn spawn_minimal_mock_ws(
                                             let mut p = state.native_twap.lock().unwrap();
                                             if o["r"].as_bool() == Some(true) && is_ioc {
                                                 p.exits.push(Decimal::from_str_exact(&sz).unwrap());
+                                                state.exit_seen.notify_one();
                                             }
                                             !is_ioc && std::mem::take(&mut p.fill_next_limit)
                                         };
@@ -1531,6 +1607,8 @@ async fn mock_host(
         btc_quote: tokio::sync::watch::channel((50_000, 0)).0,
         btc_book: tokio::sync::watch::channel((50_000, 0)).0,
         btc_l2_subscriptions: AtomicUsize::new(0),
+        resubscribed: Default::default(),
+        exit_seen: Default::default(),
         btc_mark: tokio::sync::watch::channel(50_000).0,
         book_reads: AtomicUsize::new(0),
         rest_book_override: Mutex::default(),
@@ -1659,13 +1737,8 @@ fn check_ts_depth(paper: bool, deltas: bool, feed: BookFeedMode) {
         host.run_hosted(move |ctx| async move {
             ctx.wait_until_running(Duration::from_secs(5)).await?;
             timeout(Duration::from_secs(5), async {
-                while ctx
-                    .venue
-                    .recovery_gate
-                    .as_ref()
-                    .is_some_and(|g| !g.state().ready)
-                {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                if let Some(gate) = &ctx.venue.recovery_gate {
+                    gate.subscribe().wait_for(|s| s.ready).await.unwrap();
                 }
             })
             .await?;
@@ -1752,7 +1825,10 @@ fn check_ts_depth(paper: bool, deltas: bool, feed: BookFeedMode) {
             assert!(matches!(reply, StepReply::StepDone { .. }), "{reply:?}");
 
             let mut owner = None;
-            let mut previous_ms = 0;
+            // Six ordered fixture timestamps, all in the past and within
+            // the configured freshness budget even on a zero-latency loopback.
+            let mut previous_ms =
+                nautilus_core::time::get_atomic_clock_realtime().get_time_ms() - 6;
             // Gate each WS send on receipt of the prior frame. Both arrival
             // orders and a final BBO with no corresponding L2 are intentional.
             for (ask, events) in [
@@ -1772,11 +1848,7 @@ fn check_ts_depth(paper: bool, deltas: bool, feed: BookFeedMode) {
                 // Keep equal timestamps within one BBO/L2 pair only. On a
                 // fast loopback two different pairs can otherwise share a
                 // millisecond, where the BBO deliberately takes precedence.
-                let clock = nautilus_core::time::get_atomic_clock_realtime();
-                while clock.get_time_ms() <= previous_ms {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
-                let time = clock.get_time_ms();
+                let time = previous_ms + 1;
                 previous_ms = time;
                 for &event in events {
                     match event {
@@ -1829,10 +1901,11 @@ fn check_ts_depth(paper: bool, deltas: bool, feed: BookFeedMode) {
                 let subs = state.btc_l2_subscriptions.load(Ordering::SeqCst);
                 state.btc_book.send_replace((0, previous_ms - 1));
                 timeout(Duration::from_secs(4), async {
-                    while state.btc_l2_subscriptions.load(Ordering::SeqCst) <= subs
-                        || mailbox.depth() == 0
-                    {
-                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    while state.btc_l2_subscriptions.load(Ordering::SeqCst) <= subs {
+                        state.resubscribed.notified().await;
+                    }
+                    while mailbox.depth() == 0 {
+                        mailbox.notified().await;
                     }
                 })
                 .await
@@ -1894,6 +1967,7 @@ fn check_ts_depth(paper: bool, deltas: bool, feed: BookFeedMode) {
                 };
                 for &(count, price) in cases {
                     let order = ioc(price, if compact { "0.60000" } else { "0.01000" });
+                    let (changed, _sub) = order_changes();
                     ctx.dispatch_strategy_trade_fire_and_forget(sid, &order, &instrument)
                         .unwrap();
                     timeout(Duration::from_secs(4), async {
@@ -1909,7 +1983,7 @@ fn check_ts_depth(paper: bool, deltas: bool, feed: BookFeedMode) {
                             if done == count {
                                 break;
                             }
-                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            changed.notified().await;
                         }
                     })
                     .await?;
@@ -1938,11 +2012,7 @@ fn check_ts_depth(paper: bool, deltas: bool, feed: BookFeedMode) {
             }
             if compact {
                 // A recovered, wider L2 outranks the narrow BBO until the next quote.
-                let clock = nautilus_core::time::get_atomic_clock_realtime();
-                while clock.get_time_ms() <= previous_ms {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
-                let time = clock.get_time_ms();
+                let time = previous_ms + 1;
                 state.btc_book.send_replace((50_033, time));
                 let mut batch = StepBatch::default();
                 timeout(Duration::from_secs(4), async {
@@ -1998,11 +2068,6 @@ fn check_ts_depth(paper: bool, deltas: bool, feed: BookFeedMode) {
                 // A subsequent BBO must keep advancing the selected top as well.
                 let reads = state.book_reads.load(Ordering::Relaxed);
                 for (ask, at) in [(50_034, time), (50_035, time + 1)] {
-                    // A future-dated tick correctly triggers a REST refresh.
-                    // Keep the tie and the next millisecond on the venue clock.
-                    while clock.get_time_ms() < at {
-                        tokio::time::sleep(Duration::from_millis(1)).await;
-                    }
                     state.btc_quote.send_replace((ask, at));
                     let mut batch = StepBatch::default();
                     timeout(Duration::from_secs(4), async {
@@ -2066,9 +2131,12 @@ fn live_strategy_pauses_revoke_pending_openings_without_affecting_siblings() {
                 .unwrap();
             let gates = &handle.gates;
             timeout(Duration::from_secs(4), async {
-                while !gates.recovery.state().ready {
-                    tokio::task::yield_now().await;
-                }
+                gates
+                    .recovery
+                    .subscribe()
+                    .wait_for(|s| s.ready)
+                    .await
+                    .unwrap();
             })
             .await?;
             let sid = StrategyId::from("VELO-STRAT-PAUSE");
@@ -2138,6 +2206,16 @@ fn manual_quote_after_reconnect_hedges_once_without_seeding_order_prices() {
             let btc = ctx.resolve_instrument("BTC").unwrap();
             let _stream = ctx.subscribe_manual_market(btc.id()).unwrap();
             let query = Command::parse_repl("query quote -s BTC").unwrap();
+            let updated = Arc::new(tokio::sync::Notify::new());
+            let quote = updated.clone();
+            let book = updated.clone();
+            use nautilus_common::msgbus::{self, TypedHandler};
+            let on_quote = TypedHandler::from(move |_: &QuoteTick| quote.notify_one());
+            let on_book = TypedHandler::from(move |_: &nautilus_model::data::OrderBookDeltas| {
+                book.notify_one()
+            });
+            msgbus::subscribe_quotes("data.quotes.*".into(), on_quote.clone(), None);
+            msgbus::subscribe_book_deltas("data.book.deltas.*".into(), on_book.clone(), None);
             state.btc_tick(50_012, true);
             timeout(Duration::from_secs(3), async {
                 loop {
@@ -2154,10 +2232,12 @@ fn manual_quote_after_reconnect_hedges_once_without_seeding_order_prices() {
                     if ready {
                         break;
                     }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    updated.notified().await;
                 }
             })
             .await?;
+            msgbus::unsubscribe_quotes("data.quotes.*".into(), &on_quote);
+            msgbus::unsubscribe_book_deltas("data.book.deltas.*".into(), &on_book);
             let gate = ctx.venue.market_gate.as_ref().unwrap();
             gate.close();
 
@@ -2531,9 +2611,12 @@ fn live_recovery_keeps_a_newer_identical_report_but_blocks_account_changes() {
                 .unwrap();
             let gates = &handle.gates;
             timeout(Duration::from_secs(4), async {
-                while !gates.recovery.state().ready {
-                    tokio::task::yield_now().await;
-                }
+                gates
+                    .recovery
+                    .subscribe()
+                    .wait_for(|s| s.ready)
+                    .await
+                    .unwrap();
             })
             .await?;
             let original = ctx.query_account_from_cache().unwrap();

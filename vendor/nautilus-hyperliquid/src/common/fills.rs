@@ -300,6 +300,32 @@ impl FillIds {
         Ok(true)
     }
 
+    // A startup receipt is meaningful only for the pinned native binding,
+    // never just an OID, a dispatch attempt or a speculative FIFO entry.
+    pub(crate) fn opening_applied(&self, report: &FillReport) -> anyhow::Result<bool> {
+        let state = self.registry().lock();
+        let id = report.trade_id;
+        let key = state
+            .reverse
+            .get(&id)
+            .context("Missing native opening identity")?;
+        let binding = state
+            .delivered
+            .get(key)
+            .or_else(|| state.recent.get(key))
+            .context("Missing native opening binding")?;
+        anyhow::ensure!(
+            key.account == report.account_id
+                && key.oid == report.venue_order_id
+                && binding.id == id
+                && binding.terms.instrument == report.instrument_id
+                && binding.twap_id.is_some_and(|parent| parent > 0)
+                && !state.dispatched.contains(&id),
+            "Conflicting native opening evidence"
+        );
+        Ok(state.applied.contains_key(&id))
+    }
+
     pub(crate) fn subscribe(&self, core: ExecutionClientCore) -> FillSubscription {
         let ids = self.clone();
         let handler = TypedHandler::from(move |event: &OrderEventAny| {

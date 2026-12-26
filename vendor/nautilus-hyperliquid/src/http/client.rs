@@ -513,7 +513,10 @@ impl HyperliquidRawHttpClient {
     }
 
     fn retry_after_ms(headers: &HashMap<String, String>) -> Option<u64> {
-        let retry_after = headers.get(RETRY_AFTER_HEADER)?;
+        let retry_after = headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(RETRY_AFTER_HEADER))?
+            .1;
         parse_retry_after(retry_after, jiff::Timestamp::now())
             .map(|delay| delay.as_millis().min(u128::from(u64::MAX)) as u64)
     }
@@ -768,6 +771,7 @@ impl HyperliquidRawHttpClient {
                 Ok(response) => {
                     let retry_after_ms = Self::retry_after_ms(&response.headers);
                     let error = if response.status.as_u16() == 429 {
+                        self.info_limiter.rejected(retry_after_ms).await;
                         Error::rate_limit("info", base_w, retry_after_ms)
                     } else {
                         let body = String::from_utf8_lossy(&response.body);
@@ -903,6 +907,7 @@ impl HyperliquidRawHttpClient {
             }
         } else if response.status.as_u16() == 429 {
             let ra = Self::retry_after_ms(&response.headers);
+            self.exchange_limiter.rejected(ra).await;
             Err(Error::rate_limit("exchange", w, ra))
         } else {
             let error_body = String::from_utf8_lossy(&response.body);
@@ -1029,6 +1034,7 @@ impl HyperliquidRawHttpClient {
             }
         } else if response.status.as_u16() == 429 {
             let ra = Self::retry_after_ms(&response.headers);
+            self.exchange_limiter.rejected(ra).await;
             Err(Error::rate_limit("exchange", w, ra))
         } else {
             let error_body = String::from_utf8_lossy(&response.body);
