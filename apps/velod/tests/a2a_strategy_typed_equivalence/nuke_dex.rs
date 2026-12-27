@@ -493,14 +493,17 @@ fn mirror_disconnect_overflow_and_error_frame_fail_closed_latched() {
 fn out_of_scope_nuke_reports_fresh_unattributed_residual_and_never_closes_it() {
     run_isolated_local_test(|| async {
         use velo_venues::hyperliquid::PerpDexScope;
-        let (host, _dir, http, ws, state) = mock_host_with_scope(
+        let (host, _dir, http, ws, state) = mock_host_with_options(
             None,
             false,
             None,
             None,
             false,
             BookFeedMode::Snapshot,
-            PerpDexScope::Explicit { dexes: vec![] },
+            HyperliquidLiveOptions {
+                perp_dex_scope: PerpDexScope::Explicit { dexes: vec![] },
+                ..Default::default()
+            },
         )
         .await;
         state.dex.named_market.store(true, Ordering::Release);

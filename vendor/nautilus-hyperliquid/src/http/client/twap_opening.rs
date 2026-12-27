@@ -3,6 +3,8 @@
 //! Reconstruct only a complete, isolated opening from flat. Order and fill
 //! reports enter the execution engine together before position reconciliation.
 
+use std::collections::HashMap;
+
 use anyhow::{Context, ensure};
 use nautilus_model::{
     enums::OrderSide,
@@ -10,6 +12,7 @@ use nautilus_model::{
     reports::{ExecutionMassStatus, FillReport, OrderStatusReport},
 };
 use rust_decimal::Decimal;
+use serde_json::Value;
 
 use super::{AHashSet, HyperliquidHttpClient, HyperliquidProductType};
 use crate::{
@@ -17,7 +20,11 @@ use crate::{
         enums::{HyperliquidInfoRequestType, HyperliquidSide},
         fills::FillBatch,
     },
-    http::query::{InfoRequest, InfoRequestParams, OpenOrdersParams},
+    http::{
+        error::Error,
+        query::{InfoRequest, InfoRequestParams, OpenOrdersParams},
+    },
+    velo::StartupTwapEvidence,
     websocket::{
         handler::{is_verified_opening_twap_slice, opening_twap_order},
         messages::WsTwapSliceFillData,
@@ -27,12 +34,91 @@ use crate::{
 
 type Opening = (OrderStatusReport, Vec<FillReport>);
 
+pub const FILL_HISTORY_LIMIT: usize = 10_000;
+const FILL_PAGE_SIZE: usize = super::HYPERLIQUID_RECENT_HISTORY_LIMIT;
+const MAX_FILL_PAGES: usize = 10;
+
 impl HyperliquidHttpClient {
+    /// Inclusive account window, shared by opening reconstruction and host verification.
+    /// Defer the entire last millisecond of a full page and require it to reappear.
+    ///
+    /// # Errors
+    /// Rejects invalid, non-advancing or potentially truncated windows.
+    pub async fn cold_fill_rows(
+        &self,
+        user: &str,
+        min_start: u64,
+        end: Option<u64>,
+    ) -> Result<Vec<Value>, Error> {
+        let gap = |from, reason: &str| {
+            let end = end.map_or_else(|| "latest".to_owned(), |ms| ms.to_string());
+            Error::decode(format!(
+                "TWAP fill gap in userFillsByTime [{from}, {end}] ms: {reason}"
+            ))
+        };
+        if min_start == 0 || end.is_some_and(|ms| ms < min_start) {
+            return Err(gap(min_start, "invalid time range"));
+        }
+        let mut cursor = min_start;
+        let mut rows = Vec::new();
+        let mut boundary = HashMap::<Value, usize>::new();
+        for _ in 0..MAX_FILL_PAGES {
+            // Never aggregate: the boundary is a multiset of exact wire rows.
+            let request = InfoRequest::user_fills_by_time(user, cursor, end);
+            let response = self.send_info_request_raw(&request).await?;
+            let Value::Array(page) = response else {
+                return Err(gap(cursor, "malformed page"));
+            };
+            if page.len() > FILL_PAGE_SIZE {
+                return Err(gap(cursor, "oversized page"));
+            }
+            let full = page.len() == FILL_PAGE_SIZE;
+            let mut last = cursor;
+            for row in &page {
+                let time = row["time"]
+                    .as_u64()
+                    .filter(|&t| t >= cursor && end.is_none_or(|ms| t <= ms))
+                    .ok_or_else(|| gap(cursor, "invalid or out-of-range time"))?;
+                last = last.max(time);
+                if time == cursor
+                    && let Some(count) = boundary.get_mut(row)
+                {
+                    *count = count.saturating_sub(1);
+                }
+            }
+            if boundary.values().any(|&count| count != 0) || (full && last == cursor) {
+                return Err(gap(cursor, "truncated or inconsistent page boundary"));
+            }
+            boundary.clear();
+            for row in page {
+                let time = row["time"].as_u64().expect("checked timestamp");
+                if full && time == last {
+                    *boundary.entry(row).or_default() += 1;
+                    continue;
+                }
+                rows.push(row);
+                if rows.len() >= FILL_HISTORY_LIMIT {
+                    return Err(gap(
+                        min_start,
+                        "account history may be truncated at 10000 fills",
+                    ));
+                }
+            }
+            if !full {
+                return Ok(rows);
+            }
+            cursor = last;
+        }
+        Err(gap(cursor, "truncated at page limit"))
+    }
+
     pub(crate) async fn startup_twap_openings(
         &self,
         user: &str,
         snapshot: &crate::velo::AccountSnapshot,
-    ) -> anyhow::Result<Vec<Opening>> {
+        generation: u64,
+        private_revision: u64,
+    ) -> anyhow::Result<(Vec<Opening>, Option<StartupTwapEvidence>)> {
         let mass = &snapshot.mass;
         let mut reports = Vec::new();
         let request = InfoRequest {
@@ -42,8 +128,19 @@ impl HyperliquidHttpClient {
                 dex: None,
             }),
         };
-        let rows: Vec<WsTwapSliceFillData> =
-            serde_json::from_value(self.send_info_request_raw(&request).await?)?;
+        // Fence the earlier of the two requests, not the end of pagination.
+        let fetched_at_ms = self.clock.get_time_ms();
+        let slices_raw = self.send_info_request_raw(&request).await?;
+        let rows: Vec<WsTwapSliceFillData> = serde_json::from_value(slices_raw.clone())?;
+        let mut evidence = StartupTwapEvidence {
+            generation,
+            private_revision,
+            fetched_at_ms,
+            slices_raw,
+            fills_from_ms: None,
+            fills_through_ms: None,
+            fills_raw: None,
+        };
         let positions = mass.position_reports();
         let capped = rows.len() >= super::HYPERLIQUID_RECENT_HISTORY_LIMIT;
         let mut markets = std::collections::BTreeMap::<_, Vec<_>>::new();
@@ -83,20 +180,35 @@ impl HyperliquidHttpClient {
             }
             // The ordinary endpoint can reveal a close/reopen which is
             // invisible to the TWAP history. Ambiguity keeps the fallback.
-            let raw = self
-                .send_info_request_raw(&InfoRequest::user_fills_by_time(user, from, None))
-                .await?;
-            let ordinary = raw.as_array().context("Invalid ordinary fill window")?;
-            if ordinary.len() >= super::HYPERLIQUID_RECENT_HISTORY_LIMIT
-                || ordinary
-                    .iter()
-                    .any(|f| f["coin"].as_str().is_none_or(|s| s == coin.as_str()))
-            {
+            if oldest == 0 {
                 continue;
             }
-            reports.extend(self.twap_opening_reports(mass, &slices[start..])?);
+            if evidence.fills_raw.is_none() {
+                match self.cold_fill_rows(user, oldest, None).await {
+                    Ok(rows) => {
+                        evidence.fills_from_ms = Some(oldest);
+                        evidence.fills_raw = Some(rows);
+                    }
+                    Err(error) => {
+                        log::warn!("Cannot verify ordinary executions during startup: {error}");
+                        break;
+                    }
+                }
+            }
+            if evidence.fills_raw.as_ref().is_some_and(|rows| {
+                rows.iter().any(|row| {
+                    row["time"].as_u64().is_none_or(|ms| ms >= from)
+                        && row["coin"].as_str().is_none_or(|s| s == coin.as_str())
+                })
+            }) {
+                continue;
+            }
+            match self.twap_opening_reports(mass, &slices[start..]) {
+                Ok(opening) => reports.extend(opening),
+                Err(error) => log::warn!("Cannot reconstruct startup TWAP for {coin}: {error:#}"),
+            }
         }
-        Ok(reports)
+        Ok((reports, Some(evidence)))
     }
 
     /// Prepare real, account-scoped opening executions only. The caller must

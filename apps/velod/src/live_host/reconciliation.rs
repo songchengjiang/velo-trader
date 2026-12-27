@@ -36,6 +36,18 @@ pub(crate) fn compute_effective_reconcile_grace(
     configured_grace.min(remaining.saturating_sub(READY_SIGNAL_HEADROOM.min(remaining / 4)))
 }
 
+// Each DEX stamps its own clearinghouse image. The later unified-account
+// bracket cannot advance the time of an earlier position observation.
+fn snapshot_bound_ms(image: &velo_venues::hyperliquid::AccountSnapshot) -> Option<u64> {
+    let mut oldest = image.clearinghouse_ns;
+    for position in image.mass.position_reports().values().flatten() {
+        if !position.quantity.is_zero() {
+            oldest = oldest.min(*image.liquidation_times_ns.get(&position.instrument_id)?);
+        }
+    }
+    (oldest != 0).then_some(oldest / 1_000_000)
+}
+
 impl LiveNodeContext {
     /// Carry the admission quote through Nautilus's command queue. This local
     /// guard is independent of the venue's expiresAfter and order time in force.
@@ -371,7 +383,7 @@ impl LiveNodeContext {
         {
             return Err(position.to_string());
         }
-        let (starting, initial) = gates.take_startup_snapshot(generation);
+        let (starting, mut initial) = gates.take_startup_snapshot(generation);
         // The first private stream is opened by the host after this function.
         if !starting && !recovery.ready {
             return Err("Waiting for private stream recovery".into());
@@ -382,18 +394,27 @@ impl LiveNodeContext {
         let revision = self.execution.execution_revision.get();
         let private = gates.private_revision();
         // A plan's terminal event must precede the position snapshot that releases its hold.
-        let mut twaps = Box::pin(self.twap_snapshot(observation))
+        let evidence = initial
+            .as_mut()
+            .and_then(|(_, _, evidence)| evidence.take())
+            .filter(|e| e.generation == generation && e.private_revision == private);
+        let mut twaps = Box::pin(self.twap_snapshot(observation, evidence))
             .await
             .map_err(|e| e.message)?;
-        let initial = initial.filter(|(_, image)| {
+        let initial = initial.filter(|(_, image, _)| {
             !twaps.needs_fresh_positions(
-                image.clearinghouse_ns,
+                snapshot_bound_ms(image),
                 image
                     .mass
                     .position_reports()
                     .values()
                     .flatten()
                     .all(|p| p.quantity.is_zero()),
+                image
+                    .mass
+                    .order_reports()
+                    .values()
+                    .any(|order| !order.order_status.is_closed()),
             )
         });
         let current = || {
@@ -406,7 +427,13 @@ impl LiveNodeContext {
                 && gates.private_revision() == private
         };
         let (mut snapshot, startup) = match initial {
-            Some((source, snapshot)) if source == private => (snapshot, true),
+            Some((source, snapshot, _))
+                if source == private
+                    && current()
+                    && self.execution.execution_revision.get() == revision =>
+            {
+                (snapshot, true)
+            }
             _ => {
                 let collect = async {
                     let mut snapshot = handle

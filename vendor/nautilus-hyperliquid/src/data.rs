@@ -175,6 +175,7 @@ impl HyperliquidDataClient {
             )?
         };
 
+        http_client.set_product_types(config.product_types.clone())?;
         if let Some(url) = &config.base_url_http {
             http_client.set_base_info_url(url.clone());
         }
@@ -594,6 +595,7 @@ impl HyperliquidDataClient {
             crate::velo::StartupPhase::DataMetaFetching { .. }
         ) {
             *progress.instruments.lock() = Some(instruments.clone());
+            progress.store_startup_perp_dexs(dexes.clone());
         }
 
         cache_instruments(

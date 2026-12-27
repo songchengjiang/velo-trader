@@ -4,7 +4,7 @@ mod twap;
 
 pub use nautilus_hyperliquid::{
     http::rate_limits::critical,
-    velo::{AccountSnapshot, StartupPhase, StartupProgress, TwapCancelWatch},
+    velo::{AccountSnapshot, StartupPhase, StartupProgress, StartupTwapEvidence, TwapCancelWatch},
     websocket::{HyperliquidWebSocketClient, messages::WsTwapSliceFillData},
 };
 pub use twap::{VenueTwap, VenueTwapRequest};
@@ -24,7 +24,7 @@ use nautilus_hyperliquid::{
         converters::hyperliquid_time_in_force_to_nautilus,
         enums::{
             HyperliquidEnvironment, HyperliquidInfoRequestType, HyperliquidLeverageType,
-            HyperliquidTimeInForce,
+            HyperliquidProductType, HyperliquidTimeInForce,
         },
         parse::{millis_to_nanos, parse_trigger_order_type, parse_trigger_order_type_label},
     },
@@ -102,6 +102,7 @@ pub struct HyperliquidLiveOptions {
     pub ws_post_timeout_secs: u64,
     pub normalize_prices: bool,
     pub include_builder_attribution: bool,
+    pub include_outcomes: bool,
     pub auto_open_recovery_on_connect: bool,
     pub scheduled_cancel_timeout_secs: Option<u64>,
     pub default_order_ttl_ms: Option<u64>,
@@ -123,6 +124,7 @@ impl Default for HyperliquidLiveOptions {
             ws_post_timeout_secs: 10,
             normalize_prices: false,
             include_builder_attribution: false,
+            include_outcomes: false,
             auto_open_recovery_on_connect: false,
             scheduled_cancel_timeout_secs: None,
             default_order_ttl_ms: None,
@@ -203,7 +205,12 @@ impl HyperliquidAdapter {
             BookFeedMode::Snapshot => HyperliquidBookFeed::L2Book,
             BookFeedMode::Compact => HyperliquidBookFeed::L2,
         };
+        let mut product_types = vec![HyperliquidProductType::Perp, HyperliquidProductType::Spot];
+        if opts.include_outcomes {
+            product_types.push(HyperliquidProductType::Outcome);
+        }
         let data_cfg = HyperliquidDataClientConfig::builder()
+            .product_types(product_types.clone())
             .environment(hl_env)
             .book_feed(book_feed)
             .stale_stream_recovery_enabled(true)
@@ -245,6 +252,7 @@ impl HyperliquidAdapter {
                 })
             });
             let exec_cfg = HyperliquidExecutionClientConfig::builder()
+                .product_types(product_types)
                 .account_id(account_id)
                 .environment(hl_env)
                 .private_key(SecretString::from(creds.api_secret.clone()))

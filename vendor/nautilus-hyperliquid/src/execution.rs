@@ -3415,21 +3415,34 @@ impl ExecutionClient for HyperliquidExecutionClient {
             }
             self.http_client.deliver_twap_openings(prefix)?;
             let revision = self.velo_gates.private_revision();
+            let progress = &self.velo_gates.startup_progress;
+            let max_age = Duration::from_secs(30);
+            let hints = crate::http::client::StartupSnapshotHints {
+                perp_dexs: progress.take_startup_perp_dexs(max_age),
+                abstraction: progress.take_startup_abstraction(connection.generation, max_age),
+            };
             let snapshot = self
                 .http_client
-                .current_execution_snapshot(&account_address, &self.ws_client, self.core.client_id)
-                .await?;
-            let openings = if snapshot.mass.position_reports().is_empty() {
-                Vec::new()
-            } else {
-                Box::pin(
-                    self.http_client
-                        .startup_twap_openings(&account_address, &snapshot),
+                .startup_execution_snapshot(
+                    &account_address,
+                    &self.ws_client,
+                    self.core.client_id,
+                    hints,
                 )
+                .await?;
+            let (openings, evidence) = if snapshot.mass.position_reports().is_empty() {
+                (Vec::new(), None)
+            } else {
+                Box::pin(self.http_client.startup_twap_openings(
+                    &account_address,
+                    &snapshot,
+                    connection.generation,
+                    revision,
+                ))
                 .await
                 .unwrap_or_else(|error| {
                     log::warn!("Cannot establish native TWAP opening history: {error:#}");
-                    Vec::new()
+                    (Vec::new(), None)
                 })
             };
             let current = self.velo_gates.connection.state();
@@ -3491,8 +3504,12 @@ impl ExecutionClient for HyperliquidExecutionClient {
                 }
             }
             let mass = snapshot.mass.clone();
-            self.velo_gates
-                .record_startup_snapshot(connection.generation, revision, snapshot);
+            self.velo_gates.record_startup_snapshot(
+                connection.generation,
+                revision,
+                snapshot,
+                evidence,
+            );
             return Ok(Some(mass));
         }
 
@@ -4291,7 +4308,15 @@ impl HyperliquidExecutionClient {
             return Err(e);
         }
 
+        let connection = self.velo_gates.connection.state();
         let (perp_state, spot_state, abstraction) = self.refresh_account_state().await?;
+        if connection.ready
+            && self.velo_gates.connection.state().generation == connection.generation
+        {
+            self.velo_gates
+                .startup_progress
+                .store_startup_abstraction(connection.generation, abstraction);
+        }
         ws_client
             .subscribe_account_state(
                 &subscription_address,

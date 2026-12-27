@@ -1,5 +1,7 @@
 use std::collections::BTreeSet;
 
+use velo_venues::hyperliquid::StartupTwapEvidence;
+
 use super::*;
 use crate::nuke_manager::SubmittedClose;
 
@@ -32,6 +34,15 @@ where
     })
     .await
     .map_err(|_| invalid("TWAP cancellation terminal not confirmed"))?
+}
+
+// History may report a whole second even for a millisecond-precision start.
+fn updated_upper_ms(updated: u64) -> u64 {
+    if updated.is_multiple_of(1000) {
+        updated.saturating_add(999)
+    } else {
+        updated
+    }
 }
 
 impl TwapBook {
@@ -1309,6 +1320,18 @@ impl LiveNodeContext {
         history: &mut [VenueTwap],
         page: Option<Result<serde_json::Value, VenueError>>,
     ) -> Result<SliceWindow, VenueError> {
+        self.consume_slice_page(adapter, history, page, false)
+            .await
+            .map(|window| window.expect("a fresh read always returns its window"))
+    }
+
+    async fn consume_slice_page(
+        &self,
+        adapter: &HyperliquidAdapter,
+        history: &mut [VenueTwap],
+        page: Option<Result<serde_json::Value, VenueError>>,
+        startup: bool,
+    ) -> Result<Option<SliceWindow>, VenueError> {
         let visible: HashSet<_> = history.iter().map(|r| r.twap_id).collect();
         let (mut retained, floor) = {
             let book = self.execution.twaps.borrow();
@@ -1371,6 +1394,19 @@ impl LiveNodeContext {
             self.record_rejected_slices(history.iter().chain(&retained), BTreeSet::new());
         })?;
         let disputed = self.record_slice_claims(claims);
+        // A partial handoff must not seed the fresh retry with cached children.
+        // Conflicting identities remain latched even when we discard the page.
+        if startup
+            && (!disputed.is_empty()
+                || history.iter().chain(&retained).any(|row| {
+                    row.is_active()
+                        || row.slices_truncated
+                        || row.slices.iter().map(|s| s.qty).sum::<Decimal>()
+                            != row.executed_quantity
+                }))
+        {
+            return Ok(None);
+        }
         let mut book = self.execution.twaps.borrow_mut();
         let before = book.observation;
         for row in history.iter().chain(&retained) {
@@ -1387,12 +1423,12 @@ impl LiveNodeContext {
             drop(book);
             self.block_twap_conflict();
         }
-        Ok(SliceWindow::new(
+        Ok(Some(SliceWindow::new(
             history,
             &retained,
             cutoff,
             get_atomic_clock_realtime().get_time_ms(),
-        ))
+        )))
     }
 
     // An uncovered parent still needs verification on every identical
@@ -1484,7 +1520,7 @@ impl LiveNodeContext {
                                 {
                                     return Ok(history);
                                 }
-                                self.twap_progress(history).await.map(|(history,_)| history)
+                                self.twap_progress(history, &mut None).await.map(|(history,_)| history)
                             }
                         } => Some(result),
                     }
@@ -1501,12 +1537,29 @@ impl LiveNodeContext {
         }
     }
 
+    fn startup_evidence_current(&self, evidence: &StartupTwapEvidence) -> bool {
+        let Some(handle) = self
+            .venue
+            .adapter
+            .as_ref()
+            .and_then(|a| a.execution_handle())
+        else {
+            return false;
+        };
+        let state = handle.gates.connection.state();
+        state.ready
+            && state.generation == evidence.generation
+            && handle.gates.private_revision() == evidence.private_revision
+            && self.execution.twaps.borrow().awaiting_terminal.is_empty()
+    }
+
     // The slice endpoint charges by returned row. Refresh at a new
     // boundary, on reconnect/private execution, or periodically for plans
     // which can advance without any change to their history row.
     async fn twap_progress(
         &self,
         mut history: Vec<VenueTwap>,
+        startup: &mut Option<StartupTwapEvidence>,
     ) -> Result<(Vec<VenueTwap>, Option<SliceWindow>), CommandError> {
         let generation = self
             .venue
@@ -1552,20 +1605,48 @@ impl LiveNodeContext {
             (!book.progress.is_empty() && !ambiguous_only && due, retry)
         };
         let mut window = None;
-        if refresh {
+        if !refresh {
+            *startup = None;
+        } else {
             // Leave a failed or cancelled read dirty for the retry.
             self.execution.twaps.borrow_mut().slice_read = None;
-            window = Some(
-                venue_query(
-                    self.refresh_twap_slices(
-                        self.venue.require_adapter(self.primary_venue)?.as_ref(),
-                        &mut history,
-                    ),
-                    "exchange_query_timeout",
-                    "TWAP slices timed out",
-                )
-                .await?,
-            );
+            let adapter = self.venue.require_adapter(self.primary_venue)?;
+            if let Some(evidence) = startup.as_mut()
+                && self.startup_evidence_current(evidence)
+                && history.iter().all(|row| {
+                    !row.is_active() && updated_upper_ms(row.updated_at_ms) < evidence.fetched_at_ms
+                })
+            {
+                let page = evidence.slices_raw.take();
+                let mut staged = history.clone();
+                let cached = self
+                    .consume_slice_page(&adapter, &mut staged, Some(Ok(page)), true)
+                    .await;
+                let book = self.execution.twaps.borrow();
+                if let Ok(Some(mut complete)) = cached
+                    && book.conflicts.is_empty()
+                    && book.invalid_window.is_none()
+                    && book
+                        .progress
+                        .values()
+                        .all(|p| p.archived || p.complete_children())
+                {
+                    complete.observed_ms = evidence.fetched_at_ms;
+                    history = staged;
+                    window = Some(complete);
+                }
+            }
+            if window.is_none() {
+                *startup = None;
+                window = Some(
+                    venue_query(
+                        self.refresh_twap_slices(&adapter, &mut history),
+                        "exchange_query_timeout",
+                        "TWAP slices timed out",
+                    )
+                    .await?,
+                );
+            }
             self.execution.twaps.borrow_mut().slice_read = Some(SliceRead {
                 visible,
                 at: Instant::now(),
@@ -1652,6 +1733,7 @@ impl LiveNodeContext {
     pub(in crate::live_host) async fn twap_snapshot(
         &self,
         observation: &mut u64,
+        mut startup: Option<StartupTwapEvidence>,
     ) -> Result<TwapSnapshot, CommandError> {
         let stamp = self.twap_stream();
         let overlaps = self.execution.twaps.borrow().overlapping_reads;
@@ -1664,6 +1746,7 @@ impl LiveNodeContext {
             *observation = self.twap_observation();
             let mut history = self.read_history(false).await?;
             if !self.execution.twaps.borrow().awaiting_terminal.is_empty() {
+                startup = None;
                 self.confirm_cancellations(&mut history).await?;
                 // A matching private terminal may have arrived during the
                 // parent read. Fence the subsequent independent slice page.
@@ -1676,14 +1759,14 @@ impl LiveNodeContext {
                     .execution_handle()
                     .ok_or_else(|| invalid("Missing execution client"))?;
                 let (progress, ()) = tokio::join!(
-                    self.twap_progress(history),
+                    self.twap_progress(history, &mut startup),
                     handle
                         .ws_client
                         .prepare_account_mirror(&handle.account_address),
                 );
                 progress?
             } else {
-                self.twap_progress(history).await?
+                self.twap_progress(history, &mut startup).await?
             }
         };
         let fresh_rows = history.len();
@@ -1727,7 +1810,7 @@ impl LiveNodeContext {
         {
             snapshot.read_stream = stamp;
         }
-        snapshot.cold_fills = self.cold_twap_fills().await?;
+        snapshot.cold_fills = self.cold_twap_fills(startup).await?;
         snapshot.raced = self.execution.twaps.borrow().overlapping_reads != overlaps;
         snapshot.window = window;
         // Publish only rows actually covered by this read, after all
@@ -1765,7 +1848,10 @@ impl LiveNodeContext {
 
     // One account read, limited to markets without an established basis. An
     // unsuccessful snapshot cannot seed a retry or emergency verification.
-    async fn cold_twap_fills(&self) -> Result<HashMap<String, Rc<ColdWindow>>, CommandError> {
+    async fn cold_twap_fills(
+        &self,
+        startup: Option<StartupTwapEvidence>,
+    ) -> Result<HashMap<String, Rc<ColdWindow>>, CommandError> {
         let mut starts = HashMap::new();
         let mut end = get_atomic_clock_realtime().get_time_ms();
         {
@@ -1787,7 +1873,14 @@ impl LiveNodeContext {
             let inst = self.resolve_instrument(&coin)?;
             markets.insert(coin, (inst, start));
         }
-        self.read_fill_windows(markets, Some(end)).await
+        let cached = startup
+            .filter(|e| self.startup_evidence_current(e))
+            .and_then(|e| Some((e.fills_from_ms?, e.fills_through_ms, e.fills_raw?)))
+            .filter(|(from, through, _)| {
+                markets.values().all(|(_, start)| from <= start)
+                    && through.is_none_or(|ms| ms >= end)
+            });
+        self.read_fill_windows(markets, Some(end), cached).await
     }
 
     async fn post_snapshot_windows(
@@ -1799,7 +1892,7 @@ impl LiveNodeContext {
         }
         let adapter = self.venue.require_adapter(self.primary_venue)?;
         let (mut windows, slices) = tokio::try_join!(
-            self.read_fill_windows(markets.clone(), None),
+            self.read_fill_windows(markets.clone(), None, None),
             venue_query(
                 adapter.query_post_snapshot_twap_slices(&markets),
                 "exchange_query_timeout",
@@ -1839,17 +1932,29 @@ impl LiveNodeContext {
         &self,
         markets: HashMap<String, (InstrumentAny, u64)>,
         end: Option<u64>,
+        cached: Option<(u64, Option<u64>, Vec<serde_json::Value>)>,
     ) -> Result<HashMap<String, Rc<ColdWindow>>, CommandError> {
         if markets.is_empty() {
             return Ok(HashMap::new());
         }
         let adapter = self.venue.require_adapter(self.primary_venue)?;
-        let mut fills = venue_query(
-            adapter.query_cold_fills(&markets, end),
-            "exchange_query_timeout",
-            "TWAP historical executions timed out",
-        )
-        .await?;
+        let (mut fills, end) = match cached {
+            Some((from, through, rows)) => (
+                adapter
+                    .parse_cold_fills_rows(&markets, from, through, rows)
+                    .map_err(venue_err_to_cmd)?,
+                through,
+            ),
+            None => (
+                venue_query(
+                    adapter.query_cold_fills(&markets, end),
+                    "exchange_query_timeout",
+                    "TWAP historical executions timed out",
+                )
+                .await?,
+                end,
+            ),
+        };
         let mut windows = HashMap::new();
         for (coin, (_, start)) in markets {
             let mut window = ColdWindow::new(start, end);
@@ -1966,13 +2071,6 @@ impl LiveNodeContext {
                             || row.slices.iter().any(|s| s.time == 0)
                     })
             },
-            // A new process has no covered quantity. Replaying a historical
-            // delta against a flat image is safe only with complete children,
-            // a strictly older terminal and the normal cold ledger checks.
-            needs_flat_start: {
-                let book = self.execution.twaps.borrow();
-                book.progress.values().any(PlanProgress::needs_verification)
-            },
             last_terminal_ms: self
                 .execution
                 .twaps
@@ -1980,12 +2078,7 @@ impl LiveNodeContext {
                 .progress
                 .values()
                 .map(|p| {
-                    let updated = p.highest.updated_at_ms;
-                    let upper = if updated.is_multiple_of(1000) {
-                        updated.saturating_add(999)
-                    } else {
-                        updated
-                    };
+                    let upper = updated_upper_ms(p.highest.updated_at_ms);
                     p.last_evidence_ms().max(upper).max(p.highest.started_at_ms)
                 })
                 .max(),

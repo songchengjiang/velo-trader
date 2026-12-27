@@ -57,6 +57,7 @@ impl HyperliquidDataClientConfig {
         stale_stream_max_targeted_resubscribes = None,
         book_snapshot_timeout_secs = None,
         book_feed = None,
+        product_types = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn py_new(
@@ -77,6 +78,7 @@ impl HyperliquidDataClientConfig {
         stale_stream_max_targeted_resubscribes: Option<u32>,
         book_snapshot_timeout_secs: Option<u64>,
         book_feed: Option<String>,
+        product_types: Option<Vec<crate::common::enums::HyperliquidProductType>>,
     ) -> PyResult<Self> {
         let defaults = Self::default();
         let book_feed = book_feed
@@ -90,6 +92,7 @@ impl HyperliquidDataClientConfig {
             base_url_http,
             base_url_ws,
             book_feed,
+            product_types: product_types.unwrap_or(defaults.product_types),
             proxy_url: proxy_url.map(SecretString::from),
             environment: environment.unwrap_or(defaults.environment),
             http_timeout_secs: http_timeout_secs.unwrap_or(defaults.http_timeout_secs),

@@ -905,7 +905,6 @@ pub(super) struct TwapSnapshot {
     cold_fills: HashMap<String, Rc<ColdWindow>>,
     raced: bool,
     unsafe_to_reuse: bool,
-    needs_flat_start: bool,
     last_terminal_ms: Option<u64>,
     history: Vec<VenueTwap>,
     restored: HashMap<u64, ProposedRiskOrder>,
@@ -925,13 +924,24 @@ impl TwapSnapshot {
         self.verified_revision == Some(ctx.execution.execution_revision.get())
     }
 
-    pub(super) fn needs_fresh_positions(&self, clearinghouse_ns: u64, flat: bool) -> bool {
+    pub(super) fn needs_fresh_positions(
+        &self,
+        min_snapshot_ms: Option<u64>,
+        flat: bool,
+        has_open_orders: bool,
+    ) -> bool {
+        let Some(bound) = min_snapshot_ms else {
+            return true;
+        };
         self.raced
             || self.unsafe_to_reuse
-            || (self.needs_flat_start && !flat)
+            || (!flat && has_open_orders)
+            || self.last_terminal_ms.is_some_and(|last| last >= bound)
             || self
-                .last_terminal_ms
-                .is_some_and(|last| last >= clearinghouse_ns / 1_000_000)
+                .cold_fills
+                .values()
+                .filter_map(|window| window.max_fill_ms())
+                .any(|ms| ms >= bound)
     }
 }
 

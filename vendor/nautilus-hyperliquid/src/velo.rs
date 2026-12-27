@@ -44,7 +44,10 @@ use serde_json::Value;
 
 use crate::{
     common::{
-        enums::{HyperliquidEnvironment, HyperliquidOrderStatus, HyperliquidProductType},
+        enums::{
+            HyperliquidAccountAbstraction, HyperliquidEnvironment, HyperliquidOrderStatus,
+            HyperliquidProductType,
+        },
         parse::normalize_or_validate_wire_price,
     },
     http::{
@@ -53,7 +56,8 @@ use crate::{
         models::{
             Cloid, HyperliquidExchangeAction, HyperliquidExchangeGrouping,
             HyperliquidExchangeModifyOrderRequest, HyperliquidExchangePlaceOrderRequest,
-            HyperliquidExchangeResponse, HyperliquidTrailingRetracement, RESPONSE_STATUS_OK,
+            HyperliquidExchangeResponse, HyperliquidTrailingRetracement, PerpDex,
+            RESPONSE_STATUS_OK,
         },
         parse::parse_order_status_report_from_basic,
         query::InfoRequest,
@@ -246,11 +250,25 @@ impl AccountSnapshot {
     }
 }
 
+/// Unfiltered venue evidence for the host's first reconciliation only.
+#[derive(Clone, Debug)]
+pub struct StartupTwapEvidence {
+    pub generation: u64,
+    pub private_revision: u64,
+    pub fetched_at_ms: u64,
+    pub slices_raw: Value,
+    pub fills_from_ms: Option<u64>,
+    pub fills_through_ms: Option<u64>,
+    pub fills_raw: Option<Vec<Value>>,
+}
+
+type StartupCandidate = (u64, AccountSnapshot, Option<StartupTwapEvidence>);
+
 #[derive(Debug)]
 struct StartupRead {
     generation: u64,
     recovery_generation: u64,
-    candidate: Option<(u64, AccountSnapshot)>,
+    candidate: Option<StartupCandidate>,
 }
 
 /// Matched private account data. A mark is derived from the same position
@@ -365,6 +383,44 @@ impl PositionCheck {
 mod valuation_tests {
     use super::*;
     use crate::http::models::ClearinghouseState;
+
+    #[test]
+    fn startup_handoffs_expire_once_and_do_not_cross_disconnects() {
+        let gates = HyperliquidExecutionGates::new();
+        gates.mark_connected();
+        let progress = &gates.startup_progress;
+        let generation = gates.connection.state().generation;
+        let mode = HyperliquidAccountAbstraction::UnifiedAccount;
+        let age = std::time::Duration::from_secs(30);
+        let store = || {
+            progress.store_startup_perp_dexs(vec![None]);
+            progress.store_startup_abstraction(generation, mode);
+        };
+        store();
+        assert!(progress.take_startup_perp_dexs(age).is_some());
+        assert_eq!(
+            progress.take_startup_abstraction(generation, age),
+            Some(mode)
+        );
+        assert!(progress.take_startup_perp_dexs(age).is_none());
+        assert!(progress.take_startup_abstraction(generation, age).is_none());
+        store();
+        assert!(
+            progress
+                .take_startup_abstraction(generation + 1, age)
+                .is_none()
+        );
+        assert!(progress.take_startup_abstraction(generation, age).is_none());
+        store();
+        progress.perp_dexs.lock().as_mut().unwrap().0 -= age;
+        progress.startup_abstraction.lock().as_mut().unwrap().0 -= age;
+        assert!(progress.take_startup_perp_dexs(age).is_none());
+        assert!(progress.take_startup_abstraction(generation, age).is_none());
+        store();
+        gates.mark_disconnected();
+        assert!(progress.take_startup_perp_dexs(age).is_none());
+        assert!(progress.take_startup_abstraction(generation, age).is_none());
+    }
 
     #[tokio::test(start_paused = true)]
     async fn cancel_watch_rejects_foreign_cross_generation_and_conflicting_events() {
@@ -993,6 +1049,8 @@ pub enum StartupPhase {
     },
 }
 
+type StartupSlot<T> = Arc<parking_lot::Mutex<Option<(std::time::Instant, T)>>>;
+
 #[derive(Clone, Debug, Default)]
 pub struct StartupProgress {
     /// Edge notification after private startup executions are pinned for the node.
@@ -1002,9 +1060,45 @@ pub struct StartupProgress {
     // One handoff within the paired data/execution clients. Asset indices
     // travel in InstrumentAny.info; merge_instruments restores those too.
     pub(crate) instruments: Arc<parking_lot::Mutex<Option<Vec<InstrumentAny>>>>,
+    perp_dexs: StartupSlot<Vec<Option<PerpDex>>>,
+    startup_abstraction: StartupSlot<(u64, HyperliquidAccountAbstraction)>,
 }
 
 impl StartupProgress {
+    pub(crate) fn store_startup_perp_dexs(&self, dexes: Vec<Option<PerpDex>>) {
+        *self.perp_dexs.lock() = Some((std::time::Instant::now(), dexes));
+    }
+
+    pub(crate) fn take_startup_perp_dexs(
+        &self,
+        max_age: std::time::Duration,
+    ) -> Option<Vec<Option<PerpDex>>> {
+        let (at, dexes) = self.perp_dexs.lock().take()?;
+        (at.elapsed() < max_age).then_some(dexes)
+    }
+
+    pub(crate) fn store_startup_abstraction(
+        &self,
+        generation: u64,
+        mode: HyperliquidAccountAbstraction,
+    ) {
+        *self.startup_abstraction.lock() = Some((std::time::Instant::now(), (generation, mode)));
+    }
+
+    pub(crate) fn take_startup_abstraction(
+        &self,
+        generation: u64,
+        max_age: std::time::Duration,
+    ) -> Option<HyperliquidAccountAbstraction> {
+        let (at, (source, mode)) = self.startup_abstraction.lock().take()?;
+        (source == generation && at.elapsed() < max_age).then_some(mode)
+    }
+
+    pub(crate) fn clear_startup_handoffs(&self) {
+        self.perp_dexs.lock().take();
+        self.startup_abstraction.lock().take();
+    }
+
     pub fn subscribe(&self) -> tokio::sync::watch::Receiver<StartupPhase> {
         self.phase.subscribe()
     }
@@ -1268,17 +1362,18 @@ impl HyperliquidExecutionGates {
         generation: u64,
         revision: u64,
         snapshot: AccountSnapshot,
+        twap_evidence: Option<StartupTwapEvidence>,
     ) {
         *self.startup.write() = Some(StartupRead {
             generation,
             recovery_generation: self.recovery.state().generation,
-            candidate: Some((revision, snapshot)),
+            candidate: Some((revision, snapshot, twap_evidence)),
         });
     }
 
     // Consume the image once. Publishing it may leave a newer dirty sequence
     // pending, so fresh reads still need the original closed recovery lease.
-    pub fn take_startup_snapshot(&self, generation: u64) -> (bool, Option<(u64, AccountSnapshot)>) {
+    pub fn take_startup_snapshot(&self, generation: u64) -> (bool, Option<StartupCandidate>) {
         let mut slot = self.startup.write();
         let Some(startup) = slot.as_mut().filter(|s| s.generation == generation) else {
             return (false, None);
@@ -1939,6 +2034,7 @@ impl HyperliquidExecutionGates {
     /// Marks the connection and recovery gates closed immediately upon disconnect.
     pub fn mark_disconnected(&self) {
         self.connection.close();
+        self.startup_progress.clear_startup_handoffs();
         self.mark_recovering();
         if self.opening.dms_deadline().is_some() {
             // A previous connection's acknowledgement cannot authorize a new opening.

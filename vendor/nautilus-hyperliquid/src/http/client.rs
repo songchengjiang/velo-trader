@@ -129,7 +129,9 @@ use crate::{
 
 mod snapshots;
 pub use snapshots::ScopedExecutionSnapshot;
+pub(crate) use snapshots::StartupSnapshotHints;
 mod twap_opening;
+pub use twap_opening::FILL_HISTORY_LIMIT;
 
 /// Validates, filters, deduplicates, and limits a Hyperliquid REST candle snapshot.
 ///
@@ -1784,7 +1786,11 @@ impl HyperliquidHttpClient {
     )> {
         let spot = self.inner.get_spot_meta().await;
         let metas = self.inner.load_all_perp_metas().await;
-        let outcomes = self.inner.get_outcome_meta().await;
+        let outcomes = if self.allows_product(HyperliquidProductType::Outcome) {
+            Some(self.inner.get_outcome_meta().await)
+        } else {
+            None
+        };
         self.instrument_defs(spot, metas, outcomes).await
     }
 
@@ -1792,7 +1798,7 @@ impl HyperliquidHttpClient {
         &self,
         spot: Result<SpotMeta>,
         metas: Result<Vec<PerpMeta>>,
-        outcomes: Result<OutcomeMeta>,
+        outcomes: Option<Result<OutcomeMeta>>,
     ) -> Result<(
         Vec<HyperliquidInstrumentDef>,
         AHashSet<HyperliquidProductType>,
@@ -1889,7 +1895,8 @@ impl HyperliquidHttpClient {
         // and the response shape is still firming up. Treat any error as a
         // soft skip so missing outcomes do not break perp/spot loading.
         match outcomes {
-            Ok(outcome_meta) => match parse_outcome_instruments(&outcome_meta) {
+            None => {}
+            Some(Ok(outcome_meta)) => match parse_outcome_instruments(&outcome_meta) {
                 Ok(outcome_defs) => {
                     log::debug!(
                         "Loaded Hyperliquid outcome definitions: count={}",
@@ -1902,7 +1909,7 @@ impl HyperliquidHttpClient {
                     log::warn!("Failed to parse Hyperliquid outcome instruments: {e}");
                 }
             },
-            Err(e) => {
+            Some(Err(e)) => {
                 log::debug!("Skipping Hyperliquid outcome metadata: {e}");
             }
         }
@@ -1989,8 +1996,13 @@ impl HyperliquidHttpClient {
             );
             result.map_err(|e| Error::exchange(format!("DataMetaFetching {step}: {e}")))
         }
+        let load_outcomes = self.allows_product(HyperliquidProductType::Outcome);
         progress.enter(crate::velo::StartupPhase::DataMetaFetching {
-            step: "spotMeta,allPerpMetas,perpDexs,outcomeMeta",
+            step: if load_outcomes {
+                "spotMeta,allPerpMetas,perpDexs,outcomeMeta"
+            } else {
+                "spotMeta,allPerpMetas,perpDexs"
+            },
         });
         let mut raw = (*self.inner).clone();
         raw.info_max_retries = 0;
@@ -1998,7 +2010,13 @@ impl HyperliquidHttpClient {
             fetch("spotMeta", 6, raw.get_spot_meta()),
             fetch("allPerpMetas", 6, raw.load_all_perp_metas()),
             fetch("perpDexs", 6, raw.load_perp_dexs()),
-            fetch("outcomeMeta", 3, raw.get_outcome_meta())
+            async {
+                if load_outcomes {
+                    Some(fetch("outcomeMeta", 3, raw.get_outcome_meta()).await)
+                } else {
+                    None
+                }
+            }
         );
         let metas = metas?;
         let dexes = dexes?;

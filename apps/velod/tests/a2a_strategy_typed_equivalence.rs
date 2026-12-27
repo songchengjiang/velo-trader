@@ -1730,7 +1730,7 @@ async fn mock_host(
     paper: bool,
     book_feed: BookFeedMode,
 ) -> MockHost {
-    mock_host_with_scope(
+    mock_host_with_options(
         btc_position,
         partial_order,
         max_order_notional,
@@ -1742,14 +1742,14 @@ async fn mock_host(
     .await
 }
 
-async fn mock_host_with_scope(
+async fn mock_host_with_options(
     btc_position: Option<&'static str>,
     partial_order: bool,
     max_order_notional: Option<Decimal>,
     max_market_exposure: Option<Decimal>,
     paper: bool,
     book_feed: BookFeedMode,
-    perp_dex_scope: velo_venues::hyperliquid::PerpDexScope,
+    options: HyperliquidLiveOptions,
 ) -> MockHost {
     let state = Arc::new(MockLiveState {
         unified: Default::default(),
@@ -1789,13 +1789,12 @@ async fn mock_host_with_scope(
     let venue = Venue::from("HYPERLIQUID");
 
     let options = HyperliquidLiveOptions {
-        perp_dex_scope,
         book_feed,
         normalize_prices: true,
         base_url_http: Some(format!("http://{http_addr}/info")),
         base_url_ws: Some(format!("ws://{ws_addr}/ws")),
         base_url_exchange: Some(format!("http://{http_addr}/exchange")),
-        ..HyperliquidLiveOptions::default()
+        ..options
     };
     if paper {
         let host = LiveNodeHost::build_paper(
@@ -2617,12 +2616,7 @@ fn live_startup_uses_current_positions_even_with_one_sided_fill_history() {
                 mock_live_host(Some(qty), partial, None, None).await;
             host.run_hosted(move |ctx| async move {
                 ctx.wait_until_running(Duration::from_secs(5)).await?;
-                let ready = timeout(Duration::from_secs(4), async {
-                    while ctx.execution.risk_gate.reconcile_blocking() {
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
-                })
-                .await;
+                let ready = timeout(Duration::from_secs(4), ctx.wait_for_reconciliation()).await;
                 assert!(ready.is_ok(), "{:?}", ctx.recovery_status().last_error);
                 let btc = ctx.resolve_instrument("BTC").unwrap().id();
                 let rows = ctx.query_positions_from_cache(Some(btc)).unwrap();
@@ -2655,7 +2649,12 @@ fn live_startup_uses_current_positions_even_with_one_sided_fill_history() {
                     assert_eq!(observer.status().open_orders_count, 0);
                     assert_eq!(observer.status().total_open_notional, Decimal::ZERO);
                 }
-                assert_eq!(state.order_snapshots.load(Ordering::Relaxed), 1);
+                // Non-flat inventory plus resting leaves requires a second image.
+                let refresh = !expected.is_zero() && !orders.is_empty();
+                assert_eq!(
+                    state.order_snapshots.load(Ordering::Relaxed),
+                    1 + usize::from(refresh)
+                );
                 assert_eq!(state.history_reads.load(Ordering::Relaxed), 0);
                 let status = ctx.execution.risk_gate.status();
                 assert_eq!(status.open_orders_count, orders.len());
@@ -2879,12 +2878,18 @@ fn live_reconnect_waits_for_private_replay_and_refreshes_once() {
                 .unwrap();
             let gates = &handle.gates;
             timeout(Duration::from_secs(4), async {
-                while !gates.recovery.state().ready {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
+                gates
+                    .recovery
+                    .subscribe()
+                    .wait_for(|s| s.ready)
+                    .await
+                    .unwrap();
+                ctx.wait_for_reconciliation().await;
             })
             .await?;
-            assert_eq!(state.order_snapshots.load(Ordering::Relaxed), 1);
+            // A partial order and nonzero inventory require fresh startup verification.
+            let startup_reads = 2;
+            assert_eq!(state.order_snapshots.load(Ordering::Relaxed), startup_reads);
             let old_account = ctx.query_account_from_cache().unwrap();
             let initial = ctx.execution.risk_gate.status().peak_equity;
             assert_eq!(initial, Some(Decimal::from(100_000)));
@@ -2899,17 +2904,17 @@ fn live_reconnect_waits_for_private_replay_and_refreshes_once() {
             gates.mark_connected();
             assert!(ctx.query_positions_from_cache(None).is_err());
             assert!(ctx.reconcile_account_recovery().await.is_err());
-            assert_eq!(state.order_snapshots.load(Ordering::Relaxed), 1);
+            assert_eq!(state.order_snapshots.load(Ordering::Relaxed), startup_reads);
             gates.mark_recovery_ready();
             assert!(!gates.opening.account_snapshot_current());
-            timeout(Duration::from_secs(5), async {
-                while ctx.query_positions_from_cache(None).is_err() {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .expect("reconnect did not release account reads");
-            assert_eq!(state.order_snapshots.load(Ordering::Relaxed), 2);
+            timeout(Duration::from_secs(5), ctx.wait_for_reconciliation())
+                .await
+                .expect("reconnect did not release account reads");
+            assert!(ctx.query_positions_from_cache(None).is_ok());
+            assert_eq!(
+                state.order_snapshots.load(Ordering::Relaxed),
+                startup_reads + 1
+            );
             assert_eq!(ctx.execution.risk_gate.status().peak_equity, initial);
             assert_eq!(ctx.execution.risk_gate.status().current_equity, initial);
             let (first, second) = tokio::join!(
@@ -2918,7 +2923,10 @@ fn live_reconnect_waits_for_private_replay_and_refreshes_once() {
             );
             first.unwrap();
             second.unwrap();
-            assert_eq!(state.order_snapshots.load(Ordering::Relaxed), 3);
+            assert_eq!(
+                state.order_snapshots.load(Ordering::Relaxed),
+                startup_reads + 2
+            );
             assert_eq!(
                 ctx.execution.risk_gate.status().total_open_notional,
                 Decimal::from(49)
@@ -3169,11 +3177,18 @@ fn reconnect_repairs_external_net_changes_without_replaying_resting_partials() {
                 .unwrap();
             let gates = &handle.gates;
             timeout(Duration::from_secs(5), async {
-                while !gates.recovery.state().ready {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
+                gates
+                    .recovery
+                    .subscribe()
+                    .wait_for(|s| s.ready)
+                    .await
+                    .unwrap();
+                ctx.wait_for_reconciliation().await;
             })
             .await?;
+            // A partial order and nonzero inventory require fresh startup verification.
+            let startup_reads = 2;
+            assert_eq!(state.order_snapshots.load(Ordering::Relaxed), startup_reads);
             let id = ctx.resolve_instrument("BTC").unwrap().id();
             for qty in ["0.002", "-0.001", "0", "0", "0.001", "0.001"] {
                 gates.mark_disconnected();
@@ -3181,12 +3196,7 @@ fn reconnect_repairs_external_net_changes_without_replaying_resting_partials() {
                 assert!(ctx.query_positions_from_cache(None).is_err());
                 gates.mark_connected();
                 gates.mark_recovery_ready();
-                let ready = timeout(Duration::from_secs(6), async {
-                    while ctx.query_positions_from_cache(None).is_err() {
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
-                })
-                .await;
+                let ready = timeout(Duration::from_secs(6), ctx.wait_for_reconciliation()).await;
                 assert!(
                     ready.is_ok(),
                     "{qty} failed: {:?}",
@@ -3205,7 +3215,10 @@ fn reconnect_repairs_external_net_changes_without_replaying_resting_partials() {
                 );
                 assert_eq!(ctx.execution.risk_gate.status().open_orders_count, 1);
             }
-            assert_eq!(state.order_snapshots.load(Ordering::Relaxed), 7);
+            assert_eq!(
+                state.order_snapshots.load(Ordering::Relaxed),
+                startup_reads + 6
+            );
             assert_eq!(state.history_reads.load(Ordering::Relaxed), 0);
             Ok(())
         })

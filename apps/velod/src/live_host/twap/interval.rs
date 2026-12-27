@@ -616,6 +616,7 @@ pub(super) struct ColdWindow {
     from: u64,
     through: Option<u64>,
     rows: HashMap<ExecutionId, ColdExecution>,
+    max_fill_ms: Option<u64>,
 }
 
 impl ColdWindow {
@@ -624,6 +625,7 @@ impl ColdWindow {
             native: Vec::new(),
             from,
             through: through.into(),
+            max_fill_ms: None,
             rows: HashMap::new(),
         }
     }
@@ -664,7 +666,12 @@ impl ColdWindow {
             ));
         }
         row.count += 1;
+        self.max_fill_ms = Some(self.max_fill_ms.map_or(key.time, |ms| ms.max(key.time)));
         Ok(())
+    }
+
+    pub(super) fn max_fill_ms(&self) -> Option<u64> {
+        self.max_fill_ms
     }
 
     // A row present on both endpoints is one execution. Preserve duplicate

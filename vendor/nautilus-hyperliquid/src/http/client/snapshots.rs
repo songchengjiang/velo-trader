@@ -23,6 +23,12 @@ use crate::{
     websocket::client::HyperliquidWebSocketClient,
 };
 
+#[derive(Default)]
+pub(crate) struct StartupSnapshotHints {
+    pub perp_dexs: Option<Vec<Option<super::PerpDex>>>,
+    pub abstraction: Option<super::HyperliquidAccountAbstraction>,
+}
+
 type DexRows = BTreeMap<Option<String>, serde_json::Value>;
 
 use nautilus_model::{
@@ -78,8 +84,8 @@ impl HyperliquidExecutionHandle {
             &self.account_address,
             &self.ws_client,
             client_id,
-            required,
-            touched_dexes,
+            (required, touched_dexes),
+            None,
             None,
         ))
         .await
@@ -95,13 +101,35 @@ impl HyperliquidHttpClient {
         ws: &HyperliquidWebSocketClient,
         client_id: ClientId,
     ) -> anyhow::Result<AccountSnapshot> {
+        self.observed_execution_snapshot(user, ws, client_id, None)
+            .await
+    }
+
+    pub(crate) async fn startup_execution_snapshot(
+        &self,
+        user: &str,
+        ws: &HyperliquidWebSocketClient,
+        client_id: ClientId,
+        hints: StartupSnapshotHints,
+    ) -> anyhow::Result<AccountSnapshot> {
+        self.observed_execution_snapshot(user, ws, client_id, Some(hints))
+            .await
+    }
+
+    async fn observed_execution_snapshot(
+        &self,
+        user: &str,
+        ws: &HyperliquidWebSocketClient,
+        client_id: ClientId,
+        hints: Option<StartupSnapshotHints>,
+    ) -> anyhow::Result<AccountSnapshot> {
         let image = HyperliquidWebSocketClient::observe_snapshot(self.execution_snapshot(
             user,
             ws,
             client_id,
-            &[],
-            &[],
+            (&[], &[]),
             None,
+            hints,
         ))
         .await?;
         if let Some(error) = ws.account_gates().mirror_error() {
@@ -158,9 +186,9 @@ impl HyperliquidHttpClient {
             user,
             ws,
             client_id,
-            &[],
-            &[],
+            (&[], &[]),
             Some((started, orders, states)),
+            None,
         )
         .await
         .map(|snapshot| snapshot.mass)
@@ -170,8 +198,12 @@ impl HyperliquidHttpClient {
         &self,
         ws: &HyperliquidWebSocketClient,
         required: &[String],
+        directory: Option<Vec<Option<super::PerpDex>>>,
     ) -> anyhow::Result<(BTreeSet<String>, BTreeSet<String>)> {
-        let entries = self.inner.load_perp_dexs().await?;
+        let entries = match directory {
+            Some(entries) => entries,
+            None => self.inner.load_perp_dexs().await?,
+        };
         ensure!(
             matches!(entries.first(), Some(None)),
             "Missing default DEX in perpDexs"
@@ -196,8 +228,22 @@ impl HyperliquidHttpClient {
         required: &[String],
         touched: &[String],
     ) -> anyhow::Result<(DexRows, DexRows)> {
+        self.read_mirror_rows(user, ws, required, touched, None)
+            .await
+    }
+
+    async fn read_mirror_rows(
+        &self,
+        user: &str,
+        ws: &HyperliquidWebSocketClient,
+        required: &[String],
+        touched: &[String],
+        startup_directory: Option<Vec<Option<super::PerpDex>>>,
+    ) -> anyhow::Result<(DexRows, DexRows)> {
         use crate::common::consts::MIRROR_MAX_REST_BACKFILL_DEXES;
-        let (directory, mut targets) = self.mirror_directory(ws, required).await?;
+        let (directory, mut targets) = self
+            .mirror_directory(ws, required, startup_directory)
+            .await?;
         for name in touched {
             ws.record_touched_dex(Some(name));
             targets.insert(name.clone());
@@ -500,10 +546,11 @@ impl HyperliquidHttpClient {
         user: &str,
         ws: &HyperliquidWebSocketClient,
         client_id: ClientId,
-        required: &[String],
-        touched_dexes: &[String],
+        (required, touched_dexes): (&[String], &[String]),
         sweep: Option<(UnixNanos, DexRows, DexRows)>,
+        hints: Option<StartupSnapshotHints>,
     ) -> anyhow::Result<AccountSnapshot> {
+        let hints = hints.unwrap_or_default();
         let account = self.account_id.context("Account ID not set")?;
         let ts = sweep
             .as_ref()
@@ -518,7 +565,8 @@ impl HyperliquidHttpClient {
                 );
                 Ok((orders, states))
             } else {
-                self.mirror_rows(user, ws, required, touched_dexes).await
+                self.read_mirror_rows(user, ws, required, touched_dexes, hints.perp_dexs)
+                    .await
             }
         };
         let ((orders, states), spot) = tokio::try_join!(collect, async {
@@ -537,21 +585,23 @@ impl HyperliquidHttpClient {
         } = self.parse_dex_clearinghouse_positions(ts, states)?;
         let has_positions = !marks.is_empty();
         let mut default_state = default_state.context("Missing default clearinghouse")?;
-        // Account mode is sampled after orders and positions. A funded
-        // spot account can start its bracket read alongside that request:
-        // both follow the first perp image and precede the confirming one.
+        // Only startup can use the mode from the same private subscription.
+        // Keep both sides of the funded spot/perp bracket even on a hit.
+        let mode = async {
+            match hints.abstraction {
+                Some(mode) => Ok(mode),
+                None => self.info_user_abstraction(user).await,
+            }
+        };
         let (mode, mut first_spot) = if has_positions
             && spot["balances"]
                 .as_array()
                 .is_some_and(|rows| !rows.is_empty())
         {
-            let (mode, fresh) = tokio::try_join!(
-                self.info_user_abstraction(user),
-                self.info_spot_clearinghouse_state(user),
-            )?;
+            let (mode, fresh) = tokio::try_join!(mode, self.info_spot_clearinghouse_state(user),)?;
             (mode, Some(fresh))
         } else {
-            (self.info_user_abstraction(user).await?, None)
+            (mode.await?, None)
         };
         // The sweep may span several mark ticks. Never combine its initial
         // spot balance with a later perp valuation on a funded account.
