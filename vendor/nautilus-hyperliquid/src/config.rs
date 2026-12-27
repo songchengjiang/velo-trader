@@ -75,6 +75,9 @@ pub enum HyperliquidBookFeed {
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.hyperliquid")
 )]
 pub struct HyperliquidDataClientConfig {
+    /// Products loaded during bootstrap and periodic refresh. Defaults to all products.
+    #[builder(default = HyperliquidProductType::iter().collect())]
+    pub product_types: Vec<HyperliquidProductType>,
     /// Optional private key for authenticated endpoints.
     pub private_key: Option<SecretString>,
     /// The target environment (mainnet or testnet).
@@ -140,6 +143,7 @@ pub struct HyperliquidDataClientConfig {
 
 #[cfg(feature = "python")]
 nautilus_core::impl_pyo3_config_getters!(HyperliquidDataClientConfig {
+    product_types: Vec<HyperliquidProductType>,
     environment: HyperliquidEnvironment,
     base_url_http: Option<String>,
     base_url_ws: Option<String>,

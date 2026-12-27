@@ -245,6 +245,16 @@ impl HyperliquidExecutionClient {
 
     fn validate_order_submission(&self, order: &OrderAny) -> anyhow::Result<()> {
         validate_order_for_hyperliquid(order)?;
+        let symbol = order.instrument_id().symbol.inner();
+        if let Some((dex, _)) = symbol.split_once(':')
+            && dex != "vntls"
+        {
+            anyhow::ensure!(
+                order.is_reduce_only() || self.ws_client.mirror_scope().allows_dex(Some(dex)),
+                "dex_out_of_scope: {dex}"
+            );
+            self.ws_client.record_touched_dex(Some(dex));
+        }
         anyhow::ensure!(
             self.http_client.allows_instrument(order.instrument_id()),
             "Order outside execution product scope"
@@ -600,7 +610,9 @@ impl HyperliquidExecutionClient {
         ws_client.set_post_timeout(Duration::from_secs(config.ws_post_timeout_secs));
 
         let resolved_address = http_client.get_account_address()?;
+        ws_client.bind_account_mirror(velo_config.perp_dex_scope.clone(), velo_gates.clone());
         velo_config.handle_slot.set(HyperliquidExecutionHandle {
+            perp_dex_scope: velo_config.perp_dex_scope.clone(),
             ws_client: ws_client.clone(),
             http_client: http_client.clone(),
             gates: velo_gates.clone(),
@@ -3403,21 +3415,34 @@ impl ExecutionClient for HyperliquidExecutionClient {
             }
             self.http_client.deliver_twap_openings(prefix)?;
             let revision = self.velo_gates.private_revision();
+            let progress = &self.velo_gates.startup_progress;
+            let max_age = Duration::from_secs(30);
+            let hints = crate::http::client::StartupSnapshotHints {
+                perp_dexs: progress.take_startup_perp_dexs(max_age),
+                abstraction: progress.take_startup_abstraction(connection.generation, max_age),
+            };
             let snapshot = self
                 .http_client
-                .current_execution_snapshot(&account_address, &self.ws_client, self.core.client_id)
-                .await?;
-            let openings = if snapshot.mass.position_reports().is_empty() {
-                Vec::new()
-            } else {
-                Box::pin(
-                    self.http_client
-                        .startup_twap_openings(&account_address, &snapshot),
+                .startup_execution_snapshot(
+                    &account_address,
+                    &self.ws_client,
+                    self.core.client_id,
+                    hints,
                 )
+                .await?;
+            let (openings, evidence) = if snapshot.mass.position_reports().is_empty() {
+                (Vec::new(), None)
+            } else {
+                Box::pin(self.http_client.startup_twap_openings(
+                    &account_address,
+                    &snapshot,
+                    connection.generation,
+                    revision,
+                ))
                 .await
                 .unwrap_or_else(|error| {
                     log::warn!("Cannot establish native TWAP opening history: {error:#}");
-                    Vec::new()
+                    (Vec::new(), None)
                 })
             };
             let current = self.velo_gates.connection.state();
@@ -3479,8 +3504,12 @@ impl ExecutionClient for HyperliquidExecutionClient {
                 }
             }
             let mass = snapshot.mass.clone();
-            self.velo_gates
-                .record_startup_snapshot(connection.generation, revision, snapshot);
+            self.velo_gates.record_startup_snapshot(
+                connection.generation,
+                revision,
+                snapshot,
+                evidence,
+            );
             return Ok(Some(mass));
         }
 
@@ -4279,7 +4308,15 @@ impl HyperliquidExecutionClient {
             return Err(e);
         }
 
+        let connection = self.velo_gates.connection.state();
         let (perp_state, spot_state, abstraction) = self.refresh_account_state().await?;
+        if connection.ready
+            && self.velo_gates.connection.state().generation == connection.generation
+        {
+            self.velo_gates
+                .startup_progress
+                .store_startup_abstraction(connection.generation, abstraction);
+        }
         ws_client
             .subscribe_account_state(
                 &subscription_address,
@@ -4641,6 +4678,7 @@ impl HyperliquidExecutionClient {
                                 &ws_client,
                                 &http_client,
                                 &dispatch_state,
+                                staged_brackets.clone(),
                                 &subscription_address,
                                 window,
                                 connection.generation,
@@ -5036,6 +5074,7 @@ fn spawn_reconnect_recovery(
     ws_client: &HyperliquidWebSocketClient,
     http_client: &HyperliquidHttpClient,
     dispatch_state: &Arc<WsDispatchState>,
+    staged_brackets: Arc<Mutex<StagedBracketState>>,
     account_address: &str,
     window: RecoveryWindow,
     connection_generation: u64,
@@ -5079,7 +5118,9 @@ fn spawn_reconnect_recovery(
                 }
             }
 
+            let need_history = needs_order_history(&velo_gates,&dispatch_state,&staged_brackets.lock());
             match fetch_reconnect_reports_after_confirm(
+                need_history,
                 &ws_client,
                 &http_client,
                 &dispatch_state,
@@ -5129,14 +5170,29 @@ fn spawn_reconnect_recovery(
     }
 }
 
+fn needs_order_history(
+    gates: &HyperliquidExecutionGates,
+    dispatch: &WsDispatchState,
+    brackets: &StagedBracketState,
+) -> bool {
+    !gates.opening.requires_account_snapshot() || dispatch.needs_history() || !brackets.is_empty()
+}
+
 async fn fetch_reconnect_reports_after_confirm(
+    need_history: bool,
     ws_client: &HyperliquidWebSocketClient,
     http_client: &HyperliquidHttpClient,
     dispatch_state: &WsDispatchState,
     account_address: &str,
     ts_start: UnixNanos,
 ) -> anyhow::Result<Vec<ExecutionReport>> {
-    let (orders, fills) = read_history(http_client, account_address, ts_start.as_millis()).await?;
+    let (orders, fills) = read_history(
+        http_client,
+        account_address,
+        ts_start.as_millis(),
+        need_history,
+    )
+    .await?;
 
     reconnect_reports_from_history(
         fills,
@@ -5192,7 +5248,12 @@ fn spawn_follow_up_history_read(
         let Some(result) = while_recovery_open(
             &gates,
             window.generation,
-            read_history(&http_client, &account_address, window.ts_start.as_millis()),
+            read_history(
+                &http_client,
+                &account_address,
+                window.ts_start.as_millis(),
+                true,
+            ),
         )
         .await
         else {
@@ -5215,11 +5276,16 @@ async fn read_history(
     http_client: &HyperliquidHttpClient,
     account_address: &str,
     start_ms: u64,
+    need_history: bool,
 ) -> anyhow::Result<(Vec<HyperliquidOrderStatusEntry>, HyperliquidFills)> {
-    let orders = http_client
-        .info_historical_orders(account_address)
-        .await
-        .context("failed to fetch historical orders")?;
+    let orders = if need_history {
+        http_client
+            .info_historical_orders(account_address)
+            .await
+            .context("failed to fetch historical orders")?
+    } else {
+        Vec::new()
+    };
     let fills = http_client
         .info_user_fills_by_time(account_address, start_ms)
         .await
@@ -5401,6 +5467,12 @@ struct StagedBracketState {
 }
 
 impl StagedBracketState {
+    fn is_empty(&self) -> bool {
+        self.children_by_parent.is_empty()
+            && self.active_children.is_empty()
+            && self.active_siblings.is_empty()
+    }
+
     fn stage(&mut self, parent_id: ClientOrderId, children: Vec<StagedBracketChild>) {
         self.children_by_parent.insert(parent_id, children);
     }
@@ -7528,6 +7600,55 @@ mod tests {
             TransportBackend::default(),
             None,
         )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_skips_historical_orders_when_no_local_orders_and_keeps_fills_by_time() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new().route(
+            "/info",
+            post(move |Json(req): Json<Value>| async move {
+                tx.send(req).unwrap();
+                Json(json!([]))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut http = make_http_client();
+        http.set_base_info_url(format!("http://{}/info", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let gates = crate::velo::HyperliquidExecutionGates::new();
+        let dispatch = WsDispatchState::new();
+        let mut brackets = super::StagedBracketState::default();
+        assert!(super::needs_order_history(&gates, &dispatch, &brackets));
+        gates.opening.bind_account_connection(&gates.connection);
+        let id = ClientOrderId::from("TEST-ORDER");
+        for case in 0..3 {
+            if case == 1 {
+                brackets.stage(id, Vec::new());
+            }
+            if case == 2 {
+                brackets = super::StagedBracketState::default();
+                dispatch.mark_submission_pending(id);
+            }
+            let need = super::needs_order_history(&gates, &dispatch, &brackets);
+            assert_eq!(need, case != 0);
+            super::read_history(
+                &http,
+                "0x0000000000000000000000000000000000000001",
+                12345,
+                need,
+            )
+            .await
+            .unwrap();
+            if need {
+                assert_eq!(rx.try_recv().unwrap()["type"], "historicalOrders");
+            }
+            let fills = rx.try_recv().unwrap();
+            assert_eq!(fills["type"], "userFillsByTime");
+            assert_eq!(fills["startTime"], 12345);
+            assert!(rx.try_recv().is_err());
+        }
+        server.abort();
     }
 
     fn make_http_client() -> HyperliquidHttpClient {

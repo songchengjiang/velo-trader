@@ -213,9 +213,7 @@ pub struct ColdFill {
 }
 
 const FILL_PAGE_SIZE: usize = 2_000;
-const MAX_FILL_PAGES: usize = 10;
-// The account-wide retention cap applies before market filtering.
-const FILL_HISTORY_LIMIT: usize = 10_000;
+use nautilus_hyperliquid::http::client::FILL_HISTORY_LIMIT;
 
 fn checked_cold_fill(row: Value, inst: &InstrumentAny) -> Result<ColdFill, String> {
     let fill: HyperliquidFill =
@@ -330,100 +328,91 @@ impl HyperliquidAdapter {
         Ok(fills)
     }
 
-    /// Read an inclusive account window, through the venue's latest fill when
-    /// no end is specified. Defer the entire last millisecond
-    /// of a full page, requiring its multiset to reappear in the next response.
-    /// No partial result or trade-ID registry mutation on a failed read.
+    /// Read and validate one complete inclusive account window.
     pub async fn query_cold_fills(
         &self,
         markets: &HashMap<String, (InstrumentAny, u64)>,
         end: Option<u64>,
     ) -> VenueResult<HashMap<String, Vec<ColdFill>>> {
-        let Some(min_start) = markets.values().map(|(_, start)| *start).min() else {
+        let Some(min_start) = self.cold_fill_start(markets, end)? else {
             return Ok(HashMap::new());
         };
-        let gap = |from, reason: &str| {
-            let end = end.map_or_else(|| "latest".to_owned(), |ms| ms.to_string());
-            invalid_snapshot(format!(
-                "TWAP fill gap in userFillsByTime [{from}, {end}] ms: {reason}"
-            ))
-        };
-        if min_start == 0
+        let handle = self.require_exec_handle()?;
+        let rows = handle
+            .http_client
+            .cold_fill_rows(&handle.account_address, min_start, end)
+            .await
+            .map_err(|e| match e {
+                super::HyperliquidError::Decode(message) => invalid_snapshot(message),
+                other => map_transport_error(other),
+            })?;
+        self.parse_cold_fills_rows(markets, min_start, end, rows)
+    }
+
+    fn cold_fill_start(
+        &self,
+        markets: &HashMap<String, (InstrumentAny, u64)>,
+        end: Option<u64>,
+    ) -> VenueResult<Option<u64>> {
+        let start = markets.values().map(|(_, start)| *start).min();
+        if start == Some(0)
             || markets.iter().any(|(coin, (inst, start))| {
                 inst.id().venue != self.venue()
                     || inst.raw_symbol().as_str() != coin
                     || end.is_some_and(|ms| *start > ms)
             })
         {
-            return Err(gap(min_start, "invalid market or time range"));
+            return Err(invalid_snapshot(
+                "TWAP fill gap: invalid market or time range",
+            ));
         }
-        let handle = self.require_exec_handle()?;
-        let mut cursor = min_start;
+        Ok(start)
+    }
+
+    /// Validate the entire account window before selecting each market's suffix.
+    pub fn parse_cold_fills_rows(
+        &self,
+        markets: &HashMap<String, (InstrumentAny, u64)>,
+        from: u64,
+        end: Option<u64>,
+        rows: Vec<Value>,
+    ) -> VenueResult<HashMap<String, Vec<ColdFill>>> {
+        let gap = |from, reason: &str| {
+            let end = end.map_or_else(|| "latest".to_owned(), |ms| ms.to_string());
+            invalid_snapshot(format!(
+                "TWAP fill gap in userFillsByTime [{from}, {end}] ms: {reason}"
+            ))
+        };
+        if from == 0
+            || self
+                .cold_fill_start(markets, end)?
+                .is_some_and(|start| start < from)
+        {
+            return Err(gap(from, "incomplete time range"));
+        }
+        if rows.len() >= FILL_HISTORY_LIMIT {
+            return Err(gap(from, "account history may be truncated at 10000 fills"));
+        }
         let mut fills = HashMap::<String, Vec<ColdFill>>::new();
-        let mut boundary = HashMap::<Value, usize>::new();
-        let mut total = 0;
-        for _ in 0..MAX_FILL_PAGES {
-            // The vendor constructor explicitly sets aggregateByTime=false.
-            let request = InfoRequest::user_fills_by_time(&handle.account_address, cursor, end);
-            let response = handle
-                .send_info_request_raw(&request)
-                .await
-                .map_err(map_transport_error)?;
-            let Value::Array(page) = response else {
-                return Err(gap(cursor, "malformed page"));
-            };
-            if page.len() > FILL_PAGE_SIZE {
-                return Err(gap(cursor, "oversized page"));
+        for row in rows {
+            let time = row["time"]
+                .as_u64()
+                .filter(|&t| t >= from && end.is_none_or(|ms| t <= ms))
+                .ok_or_else(|| gap(from, "invalid or out-of-range time"))?;
+            let coin = row["coin"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| gap(from, "missing market"))?;
+            if let Some((inst, start)) = markets.get(coin)
+                && time >= *start
+            {
+                fills
+                    .entry(coin.to_owned())
+                    .or_default()
+                    .push(checked_cold_fill(row, inst).map_err(|e| gap(from, &e))?);
             }
-            let full = page.len() == FILL_PAGE_SIZE;
-            let mut last = cursor;
-            for row in &page {
-                let time = row["time"]
-                    .as_u64()
-                    .filter(|&t| t >= cursor && end.is_none_or(|ms| t <= ms))
-                    .ok_or_else(|| gap(cursor, "invalid or out-of-range time"))?;
-                last = last.max(time);
-                if time == cursor
-                    && let Some(count) = boundary.get_mut(row)
-                {
-                    *count = count.saturating_sub(1);
-                }
-            }
-            if boundary.values().any(|&count| count != 0) || (full && last == cursor) {
-                return Err(gap(cursor, "truncated or inconsistent page boundary"));
-            }
-            boundary.clear();
-            for row in page {
-                let time = row["time"].as_u64().expect("checked timestamp");
-                if full && time == last {
-                    *boundary.entry(row).or_default() += 1;
-                    continue;
-                }
-                total += 1;
-                if total >= FILL_HISTORY_LIMIT {
-                    return Err(gap(
-                        min_start,
-                        "account history may be truncated at 10000 fills",
-                    ));
-                }
-                let coin = row["coin"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| gap(cursor, "missing market"))?;
-                let Some((inst, start)) = markets.get(coin) else {
-                    continue;
-                };
-                if time >= *start {
-                    let rows = fills.entry(coin.to_owned()).or_default();
-                    rows.push(checked_cold_fill(row, inst).map_err(|e| gap(cursor, &e))?);
-                }
-            }
-            if !full {
-                return Ok(fills);
-            }
-            cursor = last;
         }
-        Err(gap(cursor, "truncated at page limit"))
+        Ok(fills)
     }
 
     pub async fn submit_twap(
@@ -656,9 +645,31 @@ impl HyperliquidAdapter {
         if history.is_empty() && retained.is_empty() && evicted_through.is_none() {
             return Ok(None);
         }
+        let response = self.read_twap_slice_page().await?;
+        Self::apply_twap_slice_page(
+            history,
+            retained,
+            response,
+            evicted_through,
+            on_claim,
+            on_invalid,
+        )
+    }
+
+    /// Transport only. A page never proves anything before parent validation.
+    pub async fn read_twap_slice_page(&self) -> VenueResult<Value> {
         let handle = self.require_exec_handle()?;
-        let response =
-            query_account(&handle, HyperliquidInfoRequestType::UserTwapSliceFills).await?;
+        query_account(&handle, HyperliquidInfoRequestType::UserTwapSliceFills).await
+    }
+
+    pub fn apply_twap_slice_page(
+        history: &mut [VenueTwap],
+        retained: &mut [VenueTwap],
+        response: Value,
+        evicted_through: Option<u64>,
+        on_claim: impl FnMut(u64, &str, &VenueTwapSlice),
+        on_invalid: impl FnOnce(&HashMap<u64, VenueTwap>, BTreeSet<u64>),
+    ) -> VenueResult<Option<u64>> {
         update_progress_with_evidence(
             history,
             retained,

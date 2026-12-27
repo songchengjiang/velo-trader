@@ -510,6 +510,7 @@ async fn build_connected_harness(
     let gates = HyperliquidExecutionGates::new();
     let handle_slot = HyperliquidExecutionHandleSlot::new();
     let velo = HyperliquidExecutionVeloConfig {
+        perp_dex_scope: Default::default(),
         action_limit,
         gates: gates.clone(),
         handle_slot: handle_slot.clone(),

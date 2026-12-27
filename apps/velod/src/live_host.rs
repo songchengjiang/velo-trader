@@ -13,6 +13,7 @@ mod strategy;
 #[cfg(test)]
 mod tests;
 mod twap;
+pub(crate) use twap::TwapStream;
 
 use std::{cell::RefCell, future::Future, rc::Rc, sync::Arc, time::Duration};
 

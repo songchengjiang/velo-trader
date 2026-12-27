@@ -48,6 +48,12 @@ pub fn write_daemon_status(out: &mut impl Write, info: &DaemonInfo) -> io::Resul
     opt_ln!(out, "max_order_submit_rate", &info.max_order_submit_rate);
     opt_ln!(out, "max_order_modify_rate", &info.max_order_modify_rate);
     opt_ln!(out, "ws_action_inflight", info.ws_action_inflight);
+    if let Some(dexes) = &info.perp_dexes {
+        let scope = velo_command::dex_scope::PerpDexScope::Explicit {
+            dexes: dexes.clone(),
+        };
+        writeln!(out, "perp_dexes: {}", scope.dex_scope_summary())?;
+    }
     opt_ln!(out, "dms_timeout_secs", info.dms_timeout_secs);
     Ok(())
 }

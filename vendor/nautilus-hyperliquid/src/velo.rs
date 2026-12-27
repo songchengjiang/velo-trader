@@ -44,7 +44,10 @@ use serde_json::Value;
 
 use crate::{
     common::{
-        enums::{HyperliquidEnvironment, HyperliquidOrderStatus, HyperliquidProductType},
+        enums::{
+            HyperliquidAccountAbstraction, HyperliquidEnvironment, HyperliquidOrderStatus,
+            HyperliquidProductType,
+        },
         parse::normalize_or_validate_wire_price,
     },
     http::{
@@ -53,7 +56,8 @@ use crate::{
         models::{
             Cloid, HyperliquidExchangeAction, HyperliquidExchangeGrouping,
             HyperliquidExchangeModifyOrderRequest, HyperliquidExchangePlaceOrderRequest,
-            HyperliquidExchangeResponse, HyperliquidTrailingRetracement, RESPONSE_STATUS_OK,
+            HyperliquidExchangeResponse, HyperliquidTrailingRetracement, PerpDex,
+            RESPONSE_STATUS_OK,
         },
         parse::parse_order_status_report_from_basic,
         query::InfoRequest,
@@ -246,11 +250,25 @@ impl AccountSnapshot {
     }
 }
 
+/// Unfiltered venue evidence for the host's first reconciliation only.
+#[derive(Clone, Debug)]
+pub struct StartupTwapEvidence {
+    pub generation: u64,
+    pub private_revision: u64,
+    pub fetched_at_ms: u64,
+    pub slices_raw: Value,
+    pub fills_from_ms: Option<u64>,
+    pub fills_through_ms: Option<u64>,
+    pub fills_raw: Option<Vec<Value>>,
+}
+
+type StartupCandidate = (u64, AccountSnapshot, Option<StartupTwapEvidence>);
+
 #[derive(Debug)]
 struct StartupRead {
     generation: u64,
     recovery_generation: u64,
-    candidate: Option<(u64, AccountSnapshot)>,
+    candidate: Option<StartupCandidate>,
 }
 
 /// Matched private account data. A mark is derived from the same position
@@ -366,6 +384,44 @@ mod valuation_tests {
     use super::*;
     use crate::http::models::ClearinghouseState;
 
+    #[test]
+    fn startup_handoffs_expire_once_and_do_not_cross_disconnects() {
+        let gates = HyperliquidExecutionGates::new();
+        gates.mark_connected();
+        let progress = &gates.startup_progress;
+        let generation = gates.connection.state().generation;
+        let mode = HyperliquidAccountAbstraction::UnifiedAccount;
+        let age = std::time::Duration::from_secs(30);
+        let store = || {
+            progress.store_startup_perp_dexs(vec![None]);
+            progress.store_startup_abstraction(generation, mode);
+        };
+        store();
+        assert!(progress.take_startup_perp_dexs(age).is_some());
+        assert_eq!(
+            progress.take_startup_abstraction(generation, age),
+            Some(mode)
+        );
+        assert!(progress.take_startup_perp_dexs(age).is_none());
+        assert!(progress.take_startup_abstraction(generation, age).is_none());
+        store();
+        assert!(
+            progress
+                .take_startup_abstraction(generation + 1, age)
+                .is_none()
+        );
+        assert!(progress.take_startup_abstraction(generation, age).is_none());
+        store();
+        progress.perp_dexs.lock().as_mut().unwrap().0 -= age;
+        progress.startup_abstraction.lock().as_mut().unwrap().0 -= age;
+        assert!(progress.take_startup_perp_dexs(age).is_none());
+        assert!(progress.take_startup_abstraction(generation, age).is_none());
+        store();
+        gates.mark_disconnected();
+        assert!(progress.take_startup_perp_dexs(age).is_none());
+        assert!(progress.take_startup_abstraction(generation, age).is_none());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn cancel_watch_rejects_foreign_cross_generation_and_conflicting_events() {
         let gates = HyperliquidExecutionGates::new();
@@ -402,6 +458,19 @@ mod valuation_tests {
         assert!(watch.terminal(next).unwrap().is_none());
         let new = gates.watch_twap_cancel(42);
         assert!(new.terminal(next).unwrap().is_none());
+        gates.twap_activity.notified().await;
+        send("account", &row);
+        new.committed_terminal(next);
+        drop(new);
+        assert!(futures_util::poll!(Box::pin(gates.twap_activity.notified())).is_pending());
+        // Neither a conflicting nor an abandoned cancellation loses its hint.
+        watch.committed_terminal(generation);
+        drop(watch);
+        assert!(futures_util::poll!(Box::pin(gates.twap_activity.notified())).is_ready());
+        let abandoned = gates.watch_twap_cancel(42);
+        send("account", &row);
+        drop(abandoned);
+        assert!(futures_util::poll!(Box::pin(gates.twap_activity.notified())).is_ready());
     }
 
     #[test]
@@ -980,6 +1049,8 @@ pub enum StartupPhase {
     },
 }
 
+type StartupSlot<T> = Arc<parking_lot::Mutex<Option<(std::time::Instant, T)>>>;
+
 #[derive(Clone, Debug, Default)]
 pub struct StartupProgress {
     /// Edge notification after private startup executions are pinned for the node.
@@ -989,9 +1060,45 @@ pub struct StartupProgress {
     // One handoff within the paired data/execution clients. Asset indices
     // travel in InstrumentAny.info; merge_instruments restores those too.
     pub(crate) instruments: Arc<parking_lot::Mutex<Option<Vec<InstrumentAny>>>>,
+    perp_dexs: StartupSlot<Vec<Option<PerpDex>>>,
+    startup_abstraction: StartupSlot<(u64, HyperliquidAccountAbstraction)>,
 }
 
 impl StartupProgress {
+    pub(crate) fn store_startup_perp_dexs(&self, dexes: Vec<Option<PerpDex>>) {
+        *self.perp_dexs.lock() = Some((std::time::Instant::now(), dexes));
+    }
+
+    pub(crate) fn take_startup_perp_dexs(
+        &self,
+        max_age: std::time::Duration,
+    ) -> Option<Vec<Option<PerpDex>>> {
+        let (at, dexes) = self.perp_dexs.lock().take()?;
+        (at.elapsed() < max_age).then_some(dexes)
+    }
+
+    pub(crate) fn store_startup_abstraction(
+        &self,
+        generation: u64,
+        mode: HyperliquidAccountAbstraction,
+    ) {
+        *self.startup_abstraction.lock() = Some((std::time::Instant::now(), (generation, mode)));
+    }
+
+    pub(crate) fn take_startup_abstraction(
+        &self,
+        generation: u64,
+        max_age: std::time::Duration,
+    ) -> Option<HyperliquidAccountAbstraction> {
+        let (at, (source, mode)) = self.startup_abstraction.lock().take()?;
+        (source == generation && at.elapsed() < max_age).then_some(mode)
+    }
+
+    pub(crate) fn clear_startup_handoffs(&self) {
+        self.perp_dexs.lock().take();
+        self.startup_abstraction.lock().take();
+    }
+
     pub fn subscribe(&self) -> tokio::sync::watch::Receiver<StartupPhase> {
         self.phase.subscribe()
     }
@@ -1032,9 +1139,18 @@ pub struct TwapCancelWatch {
     generation: u64,
     terminal: RwLock<Option<Result<WsTwapHistoryData, &'static str>>>,
     activity: Arc<tokio::sync::Notify>,
+    committed: AtomicBool,
 }
 
 impl TwapCancelWatch {
+    /// Only retire the deferred monitor hint after the account commit
+    /// included this matching, non-conflicting private terminal.
+    pub fn committed_terminal(&self, generation: u64) {
+        if generation == self.generation && matches!(&*self.terminal.read(), Some(Ok(_))) {
+            self.committed.store(true, Ordering::Release);
+        }
+    }
+
     /// Read the private parent only on the connection that sent the cancel.
     /// The caller must still verify identity, history, children and net position.
     ///
@@ -1052,7 +1168,9 @@ impl Drop for TwapCancelWatch {
     fn drop(&mut self) {
         // Defer this parent's ordinary monitor hint until the cancel owner
         // commits or abandons the attempt (including a dropped future).
-        if self.terminal.get_mut().is_some() {
+        if self.terminal.get_mut().is_some()
+            && (!*self.committed.get_mut() || matches!(self.terminal.get_mut(), Some(Err(_))))
+        {
             self.activity.notify_one();
         }
     }
@@ -1061,6 +1179,7 @@ impl Drop for TwapCancelWatch {
 /// Shared safety gates governing order submission and cancellations on one execution client.
 #[derive(Clone, Debug)]
 pub struct HyperliquidExecutionGates {
+    pub(crate) mirror: Arc<parking_lot::RwLock<crate::websocket::client::MirrorHealth>>,
     pub startup_progress: StartupProgress,
     /// Open only while the execution WebSocket transport is active.
     pub connection: OrderGate,
@@ -1075,6 +1194,7 @@ pub struct HyperliquidExecutionGates {
     pub ledger_updated: Arc<tokio::sync::Notify>,
     /// Wake only the TWAP history reader. Coalesce bursts of private transitions.
     pub twap_activity: Arc<tokio::sync::Notify>,
+    twap_revision: Arc<AtomicU64>,
     pub twap_cancel_activity: Arc<tokio::sync::Notify>,
     twap_cancels: Arc<RwLock<Vec<std::sync::Weak<TwapCancelWatch>>>>,
     pub(crate) reconciled: Arc<tokio::sync::watch::Sender<Option<u64>>>,
@@ -1144,11 +1264,16 @@ impl HyperliquidExecutionGates {
             generation: self.connection.state().generation,
             terminal: RwLock::default(),
             activity: self.twap_activity.clone(),
+            committed: AtomicBool::new(false),
         });
         let mut watches = self.twap_cancels.write();
         watches.retain(|w| w.strong_count() != 0);
         watches.push(Arc::downgrade(&watch));
         watch
+    }
+
+    pub fn twap_revision(&self) -> u64 {
+        self.twap_revision.load(Ordering::Acquire)
     }
 
     pub(crate) fn private_twap_history(&self, user: &str, rows: &[WsTwapHistoryData]) {
@@ -1186,6 +1311,7 @@ impl HyperliquidExecutionGates {
             monitor |= !matched;
         }
         if received {
+            self.twap_revision.fetch_add(1, Ordering::AcqRel);
             log::info!("Private TWAP history update received");
             if monitor {
                 self.twap_activity.notify_one();
@@ -1209,6 +1335,7 @@ impl HyperliquidExecutionGates {
             account_activity: Arc::default(),
             ledger_updated: Arc::default(),
             twap_activity: Arc::default(),
+            twap_revision: Arc::default(),
             twap_cancel_activity: Arc::default(),
             twap_cancels: Arc::default(),
             reconciled: Arc::default(),
@@ -1226,6 +1353,7 @@ impl HyperliquidExecutionGates {
             startup: Arc::default(),
             private_revision: Arc::default(),
             position_check: Arc::default(),
+            mirror: Arc::default(),
         }
     }
 
@@ -1234,17 +1362,18 @@ impl HyperliquidExecutionGates {
         generation: u64,
         revision: u64,
         snapshot: AccountSnapshot,
+        twap_evidence: Option<StartupTwapEvidence>,
     ) {
         *self.startup.write() = Some(StartupRead {
             generation,
             recovery_generation: self.recovery.state().generation,
-            candidate: Some((revision, snapshot)),
+            candidate: Some((revision, snapshot, twap_evidence)),
         });
     }
 
     // Consume the image once. Publishing it may leave a newer dirty sequence
     // pending, so fresh reads still need the original closed recovery lease.
-    pub fn take_startup_snapshot(&self, generation: u64) -> (bool, Option<(u64, AccountSnapshot)>) {
+    pub fn take_startup_snapshot(&self, generation: u64) -> (bool, Option<StartupCandidate>) {
         let mut slot = self.startup.write();
         let Some(startup) = slot.as_mut().filter(|s| s.generation == generation) else {
             return (false, None);
@@ -1714,6 +1843,7 @@ impl HyperliquidExecutionGates {
         if !connection.ready
             || connection.generation != generation
             || revision == u64::MAX
+            || self.mirror_error().is_some()
             || (!state.overfills.is_empty() && state.overfills_checked != Some(revision))
         {
             return false;
@@ -1806,6 +1936,22 @@ impl HyperliquidExecutionGates {
         }
     }
 
+    pub fn out_of_scope_position(&self) -> Option<crate::websocket::client::OutOfScopeDexPosition> {
+        self.mirror.read().outside.first().cloned()
+    }
+
+    pub fn mirror_error(&self) -> Option<String> {
+        let health = self.mirror.read();
+        health
+            .scope_error
+            .clone()
+            .or_else(|| health.outside.first().map(ToString::to_string))
+    }
+
+    pub fn revoke_account_snapshot(&self) {
+        self.request_order_verification();
+    }
+
     fn request_order_verification(&self) {
         // Advance before revoking so a stale publication fails its private
         // revision check or its CAS. Never wait for position_check here:
@@ -1833,7 +1979,12 @@ impl HyperliquidExecutionGates {
             self.recovering_since_ms.load(Ordering::Acquire)
         };
         let dms = self.opening.dms_deadline();
+        let mirror = self.mirror.read();
         serde_json::json!({
+            "perp_dex_scope": mirror.scope,
+            "mirror_status": mirror.status,
+            "out_of_scope_position": mirror.outside.first(),
+            "scope_error": mirror.scope_error,
             "connected": connection.ready,
             "connection_generation": connection.generation,
             "opening_ready": connection.ready && recovery.ready && self.opening.state().ready
@@ -1883,6 +2034,7 @@ impl HyperliquidExecutionGates {
     /// Marks the connection and recovery gates closed immediately upon disconnect.
     pub fn mark_disconnected(&self) {
         self.connection.close();
+        self.startup_progress.clear_startup_handoffs();
         self.mark_recovering();
         if self.opening.dms_deadline().is_some() {
             // A previous connection's acknowledgement cannot authorize a new opening.
@@ -1986,6 +2138,7 @@ impl HyperliquidExecutionGates {
 /// HTTP signer, and `OrderGate`s as standard Nautilus `TradingCommand`s.
 #[derive(Clone, Debug)]
 pub struct HyperliquidExecutionHandle {
+    pub perp_dex_scope: PerpDexScope,
     pub ws_client: HyperliquidWebSocketClient,
     pub http_client: HyperliquidHttpClient,
     pub gates: HyperliquidExecutionGates,
@@ -2152,6 +2305,8 @@ impl HyperliquidExecutionHandle {
         action: &HyperliquidExchangeAction,
         pre_send_guard: Option<OrderGuard>,
     ) -> HyperliquidResult<HyperliquidExchangeResponse> {
+        self.ws_client
+            .check_action_scope(&self.http_client, action)?;
         let ws = match action {
             HyperliquidExchangeAction::Order { .. }
             | HyperliquidExchangeAction::Modify { .. }
@@ -2260,6 +2415,7 @@ impl HyperliquidExecutionHandleSlot {
 /// and [`crate::factories::HyperliquidExecutionClientFactory::with_velo_config`].
 #[derive(Clone, Debug)]
 pub struct HyperliquidExecutionVeloConfig {
+    pub perp_dex_scope: PerpDexScope,
     /// Shared WebSocket in-flight action concurrency limit (default: 24).
     pub action_limit: usize,
     /// Shared `connection` / `recovery` / `opening` gates.
@@ -2277,6 +2433,7 @@ pub struct HyperliquidExecutionVeloConfig {
 impl Default for HyperliquidExecutionVeloConfig {
     fn default() -> Self {
         Self {
+            perp_dex_scope: PerpDexScope::AutoAll,
             action_limit: DEFAULT_WS_ACTION_LIMIT,
             gates: HyperliquidExecutionGates::new(),
             handle_slot: HyperliquidExecutionHandleSlot::new(),
@@ -2777,3 +2934,7 @@ pub fn parse_trailing_stop_response(
         )),
     }
 }
+
+#[path = "dex_scope.rs"]
+mod dex_scope;
+pub use dex_scope::*;

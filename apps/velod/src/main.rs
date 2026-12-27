@@ -65,6 +65,9 @@ struct Args {
     /// In-flight WebSocket action POSTs for live or testnet execution (default 64, range 1..=96; env: VELO_WS_ACTION_INFLIGHT).
     #[arg(long, conflicts_with = "offline", value_parser = clap::value_parser!(u16).range(1..=MAX_WS_ACTION_LIMIT as i64))]
     ws_action_inflight: Option<u16>,
+    /// Comma-separated builder DEXes, or default for the default DEX only (VELO_PERP_DEXES).
+    #[arg(long, conflicts_with = "offline")]
+    pub perp_dexes: Option<String>,
     /// Maximum order submission rate counted per order leg as `<limit>/<HH:MM:SS>` (default 100/00:00:01; env: VELO_MAX_ORDER_SUBMIT_RATE).
     #[arg(long, value_parser = validate_order_rate_limit)]
     max_order_submit_rate: Option<String>,
@@ -489,6 +492,11 @@ fn prepare_live_startup(
 }
 
 fn run(args: Args) -> Result<(), RunError> {
+    let perp_dex_scope = velo_venues::hyperliquid::resolve_perp_dex_scope(
+        args.perp_dexes.as_deref(),
+        venue_env(args.environment).is_some() && !args.offline,
+    )
+    .map_err(RunError::InvalidConfig)?;
     if args.environment == Environment::Backtest {
         return backtest_service::run(args.idle_timeout_secs).map_err(RunError::IpcSetup);
     }
@@ -542,6 +550,7 @@ fn run(args: Args) -> Result<(), RunError> {
         max_spread_bps: args.max_spread_bps,
         max_order_submit_rate: uses_live_node.then(|| max_order_submit_rate.clone()),
         max_order_modify_rate: uses_live_node.then(|| max_order_modify_rate.clone()),
+        perp_dexes: perp_dex_scope.declared().map(<[_]>::to_vec),
         ws_action_inflight: (live_env.is_some() && !args.offline).then_some(ws_action_limit),
     };
 
@@ -661,6 +670,7 @@ fn run(args: Args) -> Result<(), RunError> {
                 credentials,
                 live_options: HyperliquidLiveOptions {
                     environment: env,
+                    perp_dex_scope,
                     account_id: Some(account_id),
                     connect_execution: args.live,
                     ws_action_limit,

@@ -25,9 +25,9 @@ use crate::{
 // DMS renewals even before the exchange's separate cancellation allowance.
 const RESERVE: u64 = 32;
 const LOW: u64 = 256;
-const NORMAL_POLL: Duration = Duration::from_secs(30);
+const NORMAL_POLL: Duration = Duration::from_secs(60);
 const LOW_POLL: Duration = Duration::from_secs(10);
-const STALE: Duration = Duration::from_secs(90);
+const STALE: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Cost {
@@ -325,6 +325,66 @@ impl AddressQuota {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn address_quota_normal_poll_is_60s_and_wakes_immediately_on_low() {
+        use axum::{Json, Router, routing::post};
+        let (tx, mut calls) = tokio::sync::mpsc::unbounded_channel();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = HyperliquidHttpClient::default();
+        client.set_base_info_url(format!("http://{}/info", listener.local_addr().unwrap()));
+        let router = Router::new().route(
+            "/info",
+            post(move |Json(req): Json<Value>| {
+                let tx = tx.clone();
+                async move {
+                    assert_eq!(req["type"], "userRateLimit");
+                    tx.send(Instant::now()).unwrap();
+                    Json(
+                        json!({"nRequestsUsed": 0, "nRequestsCap": LOW + 1, "nRequestsSurplus": 0}),
+                    )
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let quota = AddressQuota::default();
+        let cancel = CancellationToken::new();
+        let check = async {
+            // Keep the paused runtime runnable during loopback I/O so it cannot
+            // auto-advance through the HTTP timeout or the next poll.
+            let start = Instant::now();
+            for seconds in [0, 60] {
+                let expected = start + Duration::from_secs(seconds);
+                for _ in 0..100_000 {
+                    if quota.state.lock().refreshed == Some(expected) {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(quota.state.lock().refreshed, Some(expected));
+                assert_eq!(calls.try_recv().unwrap(), expected);
+                if seconds == 0 {
+                    tokio::time::advance(Duration::from_secs(59)).await;
+                    tokio::task::yield_now().await;
+                    assert!(calls.is_empty());
+                    tokio::time::advance(Duration::from_secs(1)).await;
+                }
+            }
+            let now = Instant::now();
+            drop(quota.reserve(Cost::new(1, false), false).unwrap());
+            assert_eq!(quota.health()["remaining"], LOW);
+            for _ in 0..100_000 {
+                if !calls.is_empty() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(calls.try_recv().unwrap(), now);
+            cancel.cancel();
+        };
+        tokio::join!(quota.poll(&client, "0xabc", cancel.clone()), check);
+        server.abort();
+    }
 
     fn limits(remaining: u64) -> Limits {
         Limits {

@@ -1564,12 +1564,32 @@ fn force_final_history(
                 p.coins.insert(42, coin);
                 p.rows = Some(vec![(42, "terminated")]);
                 p.history_offset_ms = Some(2000);
-                p.pause = Some((tx, wait));
+                if scoped {
+                    // Scoped reads have no account-mode request. Pause the
+                    // position image at the same preflight boundary.
+                    *state.dex.scoped_pause.lock().unwrap() = Some((tx, wait));
+                } else {
+                    p.pause = Some((tx, wait));
+                }
                 p.start.unwrap()
             };
             let manager = ctx.nuke_manager();
             let (report, ()) = tokio::join!(manager.execute_nuke(!scoped, true, scope), async {
                 timeout(Duration::from_secs(5), rx).await.unwrap().unwrap();
+                // With no tracked BTC plan, discovery already reads positions.
+                // The new ETH terminal invalidates that image. Inject the
+                // contradiction at the ensuing preflight, as for a local plan.
+                let resume = if scoped && coin != "BTC" {
+                    let (preflight, release) = nuke_dex::pause_scoped_position(&state);
+                    resume.send(()).unwrap();
+                    timeout(Duration::from_secs(5), preflight)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    release
+                } else {
+                    resume
+                };
                 {
                     let mut p = state.native_twap.lock().unwrap();
                     p.rows = Some(vec![(42, status)]);
@@ -3898,6 +3918,8 @@ fn check_evidence(scoped: bool, at: ReadAt, case: Evidence) {
                     set_evidence(&mut p, Zero);
                     if matches!(at, ReadAt::Preflight) {
                         p.slice_pause = Some((tx, wait));
+                    } else if scoped {
+                        *state.dex.scoped_pause.lock().unwrap() = Some((tx, wait));
                     } else {
                         p.pause = Some((tx, wait));
                     }
@@ -4284,20 +4306,25 @@ fn check_child_replay(child_ms: u64, steps: &'static [ActiveRead]) {
                 match step {
                     ActiveRead::Query(_) => query_account_twaps(&ctx).await,
                     ActiveRead::Monitor(_) => {
-                        timeout(Duration::from_secs(8), async {
-                            while state
-                                .twap_reads
-                                .lock()
-                                .unwrap()
-                                .as_ref()
-                                .unwrap()
-                                .is_empty()
-                            {
-                                tokio::time::sleep(Duration::from_millis(10)).await;
-                            }
-                        })
-                        .await
-                        .unwrap();
+                        let handle = ctx
+                            .venue
+                            .adapter
+                            .as_ref()
+                            .unwrap()
+                            .execution_handle()
+                            .unwrap();
+                        let rows = history(&state, &json!(handle.account_address));
+                        let entered = Arc::new(tokio::sync::Notify::new());
+                        let release = Arc::new(tokio::sync::Notify::new());
+                        state.native_twap.lock().unwrap().history_barrier =
+                            Some((entered.clone(), release.clone()));
+                        state.settlement.send_replace(json!([{
+                            "channel":"user","data":{"twapHistory":rows}
+                        }]));
+                        timeout(Duration::from_secs(8), entered.notified())
+                            .await
+                            .unwrap();
+                        release.notify_one();
                         // HTTP records the response before writing it. Check
                         // throughout delivery, before a retry can reopen the gate.
                         for _ in 0..6 {

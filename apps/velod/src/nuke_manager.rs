@@ -448,16 +448,26 @@ pub async fn execute_kill_switch(
     }
     let reset = EmergencyReadGuard(ctx);
     // Keep the joined venue and TWAP futures off the daemon command stack.
-    velo_venues::hyperliquid::critical(run_kill_switch_inner(ctx, scope, force_close, reset)).await
+    // Every manual command carries the largest dispatch branch, even
+    // when a caller is only placing or querying a plan. Keep the complete
+    // emergency state machine off those nested Windows thread stacks.
+    velo_venues::hyperliquid::critical(Box::pin(run_kill_switch_inner(
+        ctx,
+        scope,
+        force_close,
+        reset,
+    )))
+    .await
 }
 
-// An image belongs to exactly one global sweep. Capture before any await,
+// An image belongs to exactly one sweep. Capture before any await,
 // including participant freezes and the concurrent TWAP discovery.
 #[derive(Clone, Copy, PartialEq)]
 struct SweepStamp {
     generation: AccountGeneration,
     private_revision: u64,
     twap_observation: u64,
+    stream: Option<crate::live_host::TwapStream>,
 }
 
 impl SweepStamp {
@@ -467,6 +477,7 @@ impl SweepStamp {
             generation: AccountGeneration::capture(ctx),
             private_revision: handle.gates.private_revision(),
             twap_observation: ctx.twap_observation(),
+            stream: ctx.twap_stream(),
         })
     }
 
@@ -478,14 +489,17 @@ impl SweepStamp {
 #[derive(Default)]
 struct CancelSweep {
     stamp: Option<SweepStamp>,
-    image: Option<Box<AccountSnapshot>>,
+    image: Option<Box<nautilus_model::reports::ExecutionMassStatus>>,
     builders: Vec<String>,
     seen_venue_ids: HashSet<(InstrumentId, VenueOrderId)>,
     sent_without_venue_id: HashSet<ClientOrderId>,
     orders: Vec<NukeOrderSummary>,
 }
 impl CancelSweep {
-    fn reusable(&self, ctx: &LiveNodeContext) -> Option<(SweepStamp, &AccountSnapshot)> {
+    fn reusable(
+        &self,
+        ctx: &LiveNodeContext,
+    ) -> Option<(SweepStamp, &nautilus_model::reports::ExecutionMassStatus)> {
         let stamp = self.stamp?;
         let image = self.image.as_deref()?;
         (self.orders.is_empty() && stamp.current(ctx)).then_some((stamp, image))
@@ -720,7 +734,19 @@ async fn cancel_twaps(
             .map_err(|e| format!("TWAP history unavailable: {e}"))
             .inspect(|rows| ctx.record_twap_evidence(rows))
     };
-    let mut initial = history().await?;
+    // Poll the child transport alongside a scoped discovery, never
+    // delaying a visible cancel for its completion. On a changed parent
+    // we still need a new child window after observing that change.
+    let before = (ctx.twap_observation(), ctx.twap_stream());
+    let overlap = scope.is_some() && ctx.can_overlap_children();
+    let page = adapter.read_twap_slice_page();
+    tokio::pin!(page);
+    let parents = history();
+    tokio::pin!(parents);
+    let (mut initial, early) = tokio::select! {
+        rows = &mut parents => (rows?, None),
+        data = &mut page, if overlap => (parents.await?, Some(data)),
+    };
     // A successful submission can precede its first history row. Preserve
     // locally known IDs from both sides of the read, even during recovery.
     let missing = missing_twap(
@@ -752,7 +778,21 @@ async fn cancel_twaps(
         // ordinary orders. Under shared venue throttling the empty scan can
         // still be awaiting its slice window at the confirmation deadline.
         // Continue the same read only if there is nothing to confirm.
-        let read = ctx.refresh_twap_slices(adapter, &mut initial);
+        let read = async {
+            if overlap {
+                let raw = match early {
+                    Some(data) => data,
+                    None => page.await,
+                };
+                let window = ctx
+                    .consume_twap_page(adapter, &mut initial, Some(raw))
+                    .await?;
+                if before == (ctx.twap_observation(), ctx.twap_stream()) {
+                    return Ok(window);
+                }
+            }
+            ctx.refresh_twap_slices(adapter, &mut initial).await
+        };
         tokio::pin!(read);
         let result = match timeout_at(deadline, &mut read).await {
             Ok(result) => result,
@@ -776,6 +816,15 @@ async fn cancel_twaps(
         };
         result.map_err(|e| format!("TWAP slices unavailable: {e}"))?;
     } else {
+        // The ordinary monitor must still see other plans, conflicting
+        // terminals and every abandoned or unverified cancellation.
+        let watches = adapter.execution_handle().map(|handle| {
+            let watches: Vec<_> = targets
+                .iter()
+                .map(|(plan, _)| handle.gates.watch_twap_cancel(plan.twap_id))
+                .collect();
+            (handle, watches)
+        });
         let requests = targets.iter().map(|(t, inst)| async move {
             ctx.record_twap_sweep_attempt(t, inst.id());
             timeout_at(deadline, adapter.cancel_twap(inst, t.twap_id)).await
@@ -798,6 +847,17 @@ async fn cancel_twaps(
                 message,
             });
         }
+        // Even a speculative page that arrived before discovery can
+        // expose conflicting children. Process it after dispatch without
+        // allowing it to replace the independent post-cancel window.
+        let early_error = if let Some(raw) = early {
+            ctx.consume_twap_page(adapter, &mut initial.clone(), Some(raw))
+                .await
+                .err()
+                .map(|e| format!("TWAP slices unavailable: {e}"))
+        } else {
+            None
+        };
         let mut first_poll = true;
         let confirmation = loop {
             let mut latest = match history().await {
@@ -844,6 +904,26 @@ async fn cancel_twaps(
                         row.twap_id
                     ));
                 }
+                if let Some((handle, watches)) = &watches {
+                    for watch in watches {
+                        match VenueTwap::cancel_terminal(handle, watch) {
+                            Ok(Some(row))
+                                if confirmed_twap(&row, &latest).is_some_and(|r| {
+                                    r.status == row.status
+                                        && r.executed_notional >= row.executed_notional
+                                        && !r.slices_truncated
+                                        && !ctx.twap_cancel_conflicted(row.twap_id)
+                                }) =>
+                            {
+                                watch.committed_terminal(handle.gates.connection.state().generation)
+                            }
+                            Ok(None) => {}
+                            _ => {
+                                return Err("Conflicting private TWAP cancellation evidence".into());
+                            }
+                        }
+                    }
+                }
                 break Ok(());
             };
             let Some(handle) = adapter.execution_handle() else {
@@ -859,7 +939,7 @@ async fn cancel_twaps(
         };
         // Even a rejected history or slice read can prove a contradiction,
         // including for an item that a previous poll appeared to confirm.
-        let mut failures: Vec<_> = confirmation.err().into_iter().collect();
+        let mut failures: Vec<_> = confirmation.err().into_iter().chain(early_error).collect();
         for ((plan, _), summary) in targets.iter().zip(orders.iter_mut()) {
             if ctx.twap_cancel_conflicted(plan.twap_id) {
                 let reason = format!(
@@ -927,7 +1007,10 @@ async fn run_kill_switch_inner(
     };
 
     let mut sweep = CancelSweep::default();
-    if force_close && scope.is_none() && ctx.venue.live_execution_enabled {
+    let quiet = (scope.is_none() && force_close && failure_reasons.is_empty())
+        .then(|| ctx.quiet_twap_stream())
+        .flatten();
+    if force_close && ctx.venue.live_execution_enabled {
         sweep.stamp = SweepStamp::capture(ctx);
     }
 
@@ -978,27 +1061,40 @@ async fn run_kill_switch_inner(
             }
         };
         let mut twap_orders = Vec::new();
-        // Start both sweeps immediately. A slow history read must not delay
-        // cancellation of the other orders, or vice versa.
-        let ((), twap_result) = tokio::join!(
-            sweep.dispatch_venue(
-                ctx,
-                adapter,
-                &instruments,
-                scope,
-                cancel_deadline,
-                &mut failure_reasons
-            ),
-            cancel_twaps(
+        // An uninterrupted terminal-only stream can cover discovery
+        // through the *new* order barrier. Any change, gap, or uncertainty
+        // requires the full independent TWAP sweep. In particular, nothing
+        // in this branch can authorize a close or certify a write.
+        let venue = sweep.dispatch_venue(
+            ctx,
+            adapter,
+            &instruments,
+            scope,
+            cancel_deadline,
+            &mut failure_reasons,
+        );
+        let twap_result = {
+            let twaps = Box::pin(cancel_twaps(
                 ctx,
                 adapter,
                 &instruments,
                 scope,
                 tracked_twaps,
                 cancel_deadline,
-                &mut twap_orders
-            )
-        );
+                &mut twap_orders,
+            ));
+            if quiet.is_some() && !participant_canceled && !twap_pending {
+                venue.await;
+                if quiet == ctx.quiet_twap_stream() && failure_reasons.is_empty() {
+                    Ok(())
+                } else {
+                    twaps.await
+                }
+            } else {
+                // Start both sweeps immediately for live or unproven plans.
+                tokio::join!(venue, twaps).1
+            }
+        };
         sweep.orders.extend(twap_orders);
         if let Err(reason) = twap_result {
             failure_reasons.push(reason);
@@ -1258,6 +1354,38 @@ async fn run_kill_switch_inner(
         if !failure_reasons.contains(&reason.to_string()) {
             failure_reasons.push(reason.to_string());
         }
+        // An outside position itself invalidates the opening snapshot.
+        // Preserve that veto and the latch. A fresh, read-only proof may
+        // report exposure, but must never produce an executable target.
+        if scope.is_none()
+            && force_close
+            && matches!(reason, StaleAccountReason::ReconciliationPending { .. })
+            && let Some(handle) = ctx
+                .venue
+                .adapter
+                .as_ref()
+                .and_then(|a| a.execution_handle())
+            && let Some(outside) = handle.gates.out_of_scope_position()
+        {
+            let only_snapshot_veto = failure_reasons.len() == 1;
+            failure_reasons.push(outside.to_string());
+            match Box::pin(verify_quarantined_residuals(
+                ctx,
+                generation,
+                &sweep.builders,
+            ))
+            .await
+            {
+                Ok(rows) => {
+                    residual_positions = rows;
+                    verified_positions = only_snapshot_veto
+                        && !ctx.twap_in_flight()
+                        && ctx.invalid_twap_window().is_none()
+                        && ctx.uncovered_twaps(None).is_empty();
+                }
+                Err(detail) => failure_reasons.push(detail),
+            }
+        }
     }
     if ctx.twap_in_flight() && !failure_reasons.iter().any(|r| r == UNCONFIRMED_TWAP) {
         failure_reasons.push(UNCONFIRMED_TWAP.into());
@@ -1363,6 +1491,68 @@ async fn run_kill_switch_inner(
     Ok(report)
 }
 
+/// Report only a positive, independently confirmed exposure. A stale
+/// account cannot certify flatness, trade, or reuse its discovery image.
+async fn verify_quarantined_residuals(
+    ctx: &LiveNodeContext,
+    generation: AccountGeneration,
+    builders: &[String],
+) -> Result<Vec<NukeResidualPosition>, String> {
+    let handle = ctx
+        .venue
+        .adapter
+        .as_ref()
+        .and_then(|a| a.execution_handle())
+        .ok_or("missing execution client")?;
+    let revision = handle.gates.private_revision();
+    let touched: Vec<_> = handle.ws_client.touched_dexes().into_iter().collect();
+    let snapshot = HyperliquidWebSocketClient::snapshot_until(
+        Instant::now() + VENUE_QUERY_TIMEOUT,
+        Box::pin(handle.verify_execution_snapshot(
+            ClientId::from(ctx.primary_venue.as_str()),
+            builders,
+            &touched,
+        )),
+    )
+    .await
+    .map_err(|e| format!("venue_positions_timeout: {e}"))?
+    .map_err(|e| format!("venue_positions_incomplete: {e}"))?;
+    let proof = validate_close_snapshot(ctx, None, &snapshot, true)?;
+    if !matches!(
+        generation.current(ctx),
+        Err(StaleAccountReason::ReconciliationPending { .. })
+    ) || handle.gates.private_revision() != revision
+        || handle.gates.out_of_scope_position().is_none()
+    {
+        return Err("account_generation: changed during out-of-scope verification".into());
+    }
+    let mut outside = false;
+    let mut residuals = Vec::new();
+    for (id, qty) in proof.net {
+        if qty.is_zero() {
+            continue;
+        }
+        let dex = velo_venues::hyperliquid::perp_dex_from_coin(id.symbol.as_str());
+        outside |= !handle.perp_dex_scope.allows_dex(dex.as_deref());
+        residuals.push(NukeResidualPosition {
+            instrument: id.to_string(),
+            side: if qty.is_sign_positive() {
+                "buy"
+            } else {
+                "sell"
+            }
+            .into(),
+            quantity: qty.abs(),
+            unattributed: true,
+        });
+    }
+    if !outside {
+        return Err("venue_positions_incomplete: unconfirmed out-of-scope exposure".into());
+    }
+    residuals.sort_by(|a, b| a.instrument.cmp(&b.instrument));
+    Ok(residuals)
+}
+
 pub(crate) struct CloseTarget {
     pub(crate) inst: InstrumentAny,
     pub(crate) side: OrderSide,
@@ -1419,18 +1609,39 @@ async fn read_close_snapshot_including(
         .and_then(|a| a.execution_handle())
         .ok_or("missing execution client")?;
     let revision = handle.gates.private_revision();
-    let snapshot = HyperliquidWebSocketClient::snapshot_until(
-        deadline,
-        handle.verify_execution_snapshot(ClientId::from(ctx.primary_venue.as_str()), builders),
-    )
-    .await
-    .map_err(|detail| format!("venue_positions_timeout: {detail}"))?
-    .map_err(|e| format!("venue_positions_incomplete: {e}"))?;
+    let client_id = ClientId::from(ctx.primary_venue.as_str());
+    let read = async {
+        if let Some(id) = scope {
+            let (dex, spot) = {
+                let cache = ctx.node.cache.borrow();
+                let inst = cache
+                    .instrument(&id)
+                    .ok_or_else(|| format!("missing instrument {id}"))?;
+                velo_venues::hyperliquid::scoped_market(inst)
+            };
+            let scoped =
+                Box::pin(handle.verify_scoped_execution_snapshot(client_id, dex.as_deref(), spot))
+                    .await
+                    .map_err(|e| e.to_string())?;
+            validate_close_mass(ctx, scope, &scoped.mass, require_cancelled)
+        } else {
+            let touched: Vec<_> = handle.ws_client.touched_dexes().into_iter().collect();
+            let snapshot =
+                Box::pin(handle.verify_execution_snapshot(client_id, builders, &touched))
+                    .await
+                    .map_err(|e| e.to_string())?;
+            validate_close_snapshot(ctx, scope, &snapshot, require_cancelled)
+        }
+    };
+    let snapshot = HyperliquidWebSocketClient::snapshot_until(deadline, Box::pin(read))
+        .await
+        .map_err(|detail| format!("venue_positions_timeout: {detail}"))?
+        .map_err(|e| format!("venue_positions_incomplete: {e}"))?;
     generation.current(ctx).map_err(|e| e.to_string())?;
     if revision != handle.gates.private_revision() {
         return Err("account_generation: private stream changed during verification".into());
     }
-    validate_close_snapshot(ctx, scope, &snapshot, require_cancelled).map(Some)
+    Ok(Some(snapshot))
 }
 
 fn validate_close_snapshot(
@@ -1439,10 +1650,20 @@ fn validate_close_snapshot(
     snapshot: &AccountSnapshot,
     require_cancelled: bool,
 ) -> Result<CloseSnapshot, String> {
-    let mass = &snapshot.mass;
+    if snapshot.account.account_id != ctx.account_id {
+        return Err("venue_positions_incomplete: invalid account snapshot".into());
+    }
+    validate_close_mass(ctx, scope, &snapshot.mass, require_cancelled)
+}
+
+fn validate_close_mass(
+    ctx: &LiveNodeContext,
+    scope: Option<InstrumentId>,
+    mass: &nautilus_model::reports::ExecutionMassStatus,
+    require_cancelled: bool,
+) -> Result<CloseSnapshot, String> {
     if mass.venue != ctx.primary_venue
         || mass.account_id != ctx.account_id
-        || snapshot.account.account_id != ctx.account_id
         || !mass.reports_complete()
         || mass.lookback_start() != Some(mass.ts_init)
     {
@@ -1539,13 +1760,57 @@ async fn collect_close_targets(
     // independently after the write, but never retry a failed TWAP window
     // as part of the same sweep. Submitted closes always need new progress.
     let aborted_before_close = matches!(&check, CloseCheck::Final([], _)) && !failures.is_empty();
-    if !aborted_before_close
+    let covered = match &check {
+        CloseCheck::Initial(sweep)
+            if sweep.orders.is_empty()
+                && sweep.stamp.is_some_and(|stamp| stamp.current(ctx))
+                && ctx.settled_twaps() =>
+        {
+            // Scoped discovery just completed a full history + child
+            // scan. Global reuse is restricted to a proved flat image.
+            scope.is_some()
+                || sweep.reusable(ctx).is_some_and(|(_, image)| {
+                    image.position_reports().is_empty() && ctx.quiet_twap_stream().is_some()
+                })
+        }
+        _ => false,
+    };
+    let mut concurrent_image = None;
+    if covered {
+        ctx.guard_unclaimed_twaps();
+    } else if !aborted_before_close
         && ctx.venue.live_execution_enabled
         && let Some(adapter) = &ctx.venue.adapter
     {
-        let progress = timeout_at(deadline, ctx.read_twap_progress(adapter, false)).await;
+        let progress = timeout_at(deadline, Box::pin(ctx.read_twap_progress(adapter, false)));
+        let progress = if let CloseCheck::Final(_, builders) = &check
+            && scope.is_some()
+            && ctx.settled_twaps()
+        {
+            // Both requests start after the write. A new TWAP boundary
+            // requires a position read strictly after that boundary.
+            let before = SweepStamp::capture(ctx);
+            let (progress, image) = tokio::join!(
+                progress,
+                Box::pin(read_close_snapshot_including(
+                    ctx, scope, generation, deadline, true, builders
+                ))
+            );
+            if matches!(&progress, Ok(Ok(rows)) if !rows.iter().any(VenueTwap::is_active))
+                && before.is_some_and(|stamp| stamp.current(ctx))
+                && ctx.settled_twaps()
+            {
+                concurrent_image = Some(image);
+            }
+            progress
+        } else {
+            progress.await
+        };
+        let progress = progress
+            .map_err(|_| "TWAP progress timed out".to_owned())
+            .and_then(|result| result.map_err(|e| format!("TWAP progress unavailable: {e}")));
         match progress {
-            Ok(Ok(rows)) => {
+            Ok(rows) => {
                 // An older activation can replay after a confirmed terminal.
                 // Force a fresh image, then let the TWAP ledger distinguish
                 // replay from an active plan or contradictory evidence.
@@ -1555,12 +1820,19 @@ async fn collect_close_targets(
                     sweep.stamp = None;
                 }
             }
-            Ok(Err(e)) => {
-                failures.push(format!("TWAP progress unavailable: {e}"));
-                return (Vec::new(), false);
-            }
-            Err(_) => {
-                failures.push("TWAP progress timed out".into());
+            Err(error) => {
+                failures.push(error);
+                // Still check the post-write account within the original
+                // deadline. It cannot certify a failed TWAP read.
+                if let CloseCheck::Final(_, builders) = &check
+                    && scope.is_some()
+                    && let Err(reason) = Box::pin(read_close_snapshot_including(
+                        ctx, scope, generation, deadline, true, builders,
+                    ))
+                    .await
+                {
+                    failures.push(reason);
+                }
                 return (Vec::new(), false);
             }
         }
@@ -1570,11 +1842,10 @@ async fn collect_close_targets(
         CloseCheck::Initial(sweep) => (sweep.reusable(ctx), sweep.builders.as_slice()),
         CloseCheck::Final(_, builders) => (None, *builders),
     };
-    let read = match image {
-        Some((_, image)) => validate_close_snapshot(ctx, scope, image, true).map(Some),
-        None => {
-            read_close_snapshot_including(ctx, scope, generation, deadline, true, builders).await
-        }
+    let read = match (image, concurrent_image) {
+        (Some((_, image)), _) => validate_close_mass(ctx, scope, image, true).map(Some),
+        (_, Some(read)) => read,
+        _ => read_close_snapshot_including(ctx, scope, generation, deadline, true, builders).await,
     };
     let venue = match read {
         Ok(snapshot) => snapshot,

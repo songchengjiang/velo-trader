@@ -224,6 +224,9 @@ pub struct StartArgs {
     /// In-flight WebSocket action POSTs for live or testnet execution (1..=96).
     #[arg(long, conflicts_with = "offline", value_parser = clap::value_parser!(u16).range(1..=96))]
     pub ws_action_inflight: Option<u16>,
+    /// Comma-separated builder DEXes, or default for the default DEX only (VELO_PERP_DEXES).
+    #[arg(long, conflicts_with = "offline")]
+    pub perp_dexes: Option<String>,
 
     /// Maximum order submission rate as `<limit>/<HH:MM:SS>`.
     #[arg(long)]
@@ -465,6 +468,16 @@ fn handle_clap_err<T>(err: clap::Error) -> Result<T, ControlParseOutcome> {
     }
 }
 
+fn requested_dexes(spec: &StartArgs) -> io::Result<Option<Vec<String>>> {
+    let enabled = matches!(
+        spec.environment,
+        Environment::Testnet | Environment::Mainnet
+    ) && !spec.offline;
+    velo_command::dex_scope::resolve_perp_dex_scope(spec.perp_dexes.as_deref(), enabled)
+        .map(|scope| scope.declared().map(<[_]>::to_vec))
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+}
+
 fn validate_start_args(args: &StartArgs) -> io::Result<()> {
     let is_live_env = matches!(
         args.environment,
@@ -476,6 +489,7 @@ fn validate_start_args(args: &StartArgs) -> io::Result<()> {
             "--live requires --environment testnet or mainnet",
         ));
     }
+    requested_dexes(args)?;
     if args.ws_action_inflight.is_some() && !is_live_env {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -542,6 +556,9 @@ pub fn build_velod_args(spec: &StartArgs) -> Vec<String> {
     if let Some(feed) = spec.book_feed {
         args.push("--book-feed".to_owned());
         args.push(feed.as_str().to_owned());
+    }
+    if let Some(list) = &spec.perp_dexes {
+        args.extend(["--perp-dexes".to_owned(), list.clone()]);
     }
     if let Some(inflight) = spec.ws_action_inflight {
         args.push("--ws-action-inflight".to_owned());
@@ -616,6 +633,7 @@ pub fn auto_start_spec(environment: Environment) -> StartArgs {
         instrument: None,
         workdir: None,
         offline: false,
+        perp_dexes: None,
         ws_action_inflight: None,
         max_order_submit_rate: None,
         max_order_modify_rate: None,
@@ -970,6 +988,14 @@ fn check_daemon_compatibility(spec: &StartArgs, info: &DaemonInfo) -> io::Result
             return Ok(());
         }
         return Err(io::Error::other("Incompatible backtest daemon"));
+    }
+    if let Some(names) = requested_dexes(spec)?
+        && info.perp_dexes.as_ref() != Some(&names)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "Different --perp-dexes scope. Restart velod with the requested scope.",
+        ));
     }
     if spec.live && !info.execute_enabled {
         return Err(io::Error::new(
@@ -1821,6 +1847,44 @@ mod tests {
         finished.unwrap();
     }
 
+    #[test]
+    fn explicit_perp_scope_is_canonical_in_status_and_checked_on_attach() {
+        let mut spec = auto_start_spec(Environment::Testnet);
+        let mut info = paper_info(1);
+        info.environment = Environment::Testnet;
+        spec.perp_dexes = Some("default,xyz,abc,abc".into());
+        validate_start_args(&spec).unwrap();
+        assert!(
+            build_velod_args(&spec)
+                .windows(2)
+                .any(|w| w == ["--perp-dexes", "default,xyz,abc,abc"])
+        );
+        assert_eq!(
+            check_daemon_compatibility(&spec, &info).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        info.perp_dexes = Some(vec!["abc".into(), "xyz".into()]);
+        check_daemon_compatibility(&spec, &info).unwrap();
+        for (names, expected) in [
+            (vec!["abc".to_owned(), "xyz".to_owned()], "default,abc,xyz"),
+            (vec![], "default"),
+        ] {
+            info.perp_dexes = Some(names);
+            let mut out = Vec::new();
+            crate::output::write_daemon_status(&mut out, &info).unwrap();
+            assert!(
+                String::from_utf8(out)
+                    .unwrap()
+                    .lines()
+                    .any(|s| s == format!("perp_dexes: {expected}"))
+            );
+        }
+        spec.environment = Environment::Paper;
+        assert!(validate_start_args(&spec).is_err());
+        spec.environment = Environment::Backtest;
+        assert!(validate_start_args(&spec).is_err());
+    }
+
     fn paper_info(pid: u32) -> DaemonInfo {
         serde_json::from_value(serde_json::json!({
             "pid": pid, "environment": "paper", "execute_enabled": false,
@@ -2242,6 +2306,7 @@ mod tests {
                             max_spread_bps: None,
                             max_order_submit_rate: None,
                             max_order_modify_rate: None,
+                            perp_dexes: None,
                             ws_action_inflight: None,
                             dms_timeout_secs: None,
                         },

@@ -163,6 +163,12 @@ velo bt run --data-dir ./history --symbols BTC --data bar:1m --bar-source extern
 
 更多操作示例见[实盘风控、运行指标与离线回放](doc/implementation/live-risk-replay.md)，包括跨重启水位、策略级熔断、强平缓冲、地址额度和排队模型。
 
+### 限定永续合约 DEX 范围
+
+测试网和主网默认覆盖全部永续 DEX。交易所列出超过 800 个 builder DEX 时，服务拒绝自动选择，并提示 `perp_dex_scope_required`。可用 `velo start --environment testnet --live --perp-dexes default` 仅启用默认 DEX，或传入 `--perp-dexes default,xyz` 同时启用已上市的 `xyz`。默认 DEX 始终包含在内。命令行优先于 `VELO_PERP_DEXES`，纸面交易、离线和回测环境不接受此配置。
+
+用 `velo status --environment testnet` 核对 `perp_dexes`。修改名单需要重启守护进程。名单外的开仓请求会返回 `dex_out_of_scope`。服务仍监视全网仓位，并把有保证金的 DEX 纳入挂单检查。出现 `out_of_scope_dex_position` 时，账户暂停开仓。请核对该仓位的来源，外部清仓并通过完整对账后才可恢复。重启不会使已有仓位获得本会话的平仓授权。
+
 ### 止盈止损、杠杆与风控
 
 - `limit` 和 `market` 可带 `--sl` 或 `--tp`。独立的 `stop` 和 `take` 都需要先用 `use BTC` 选择品种，或在命令中指定 `-s BTC`。

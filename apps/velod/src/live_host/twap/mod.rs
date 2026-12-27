@@ -112,6 +112,11 @@ pub(super) struct TwapBook {
     pub(super) non_query_readers_idle: Rc<tokio::sync::Notify>,
     state_changed: Rc<tokio::sync::Notify>,
     query_flight: std::rc::Weak<QueryFlight>,
+    snapshot_in_flight: bool,
+    recovery_query: Option<(RecoveryRead, HashMap<u64, VenueTwap>)>,
+    recovery_progress: Rc<tokio::sync::Notify>,
+    quiet_history: Option<(TwapStream, u64)>,
+    active_read: Option<ActiveRead>,
     overlapping_reads: u64,
     slice_read: Option<SliceRead>,
     // A failed or cancelled read invalidates even a successful response
@@ -120,6 +125,53 @@ pub(super) struct TwapBook {
     invalid_window: Option<u64>,
     conflicts: HashSet<u64>,
     projections: HashMap<UUID4, RestingProjection>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TwapStream {
+    connection: u64,
+    private: u64,
+    mirror: (u64, u64),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct RecoveryRead {
+    generation: crate::nuke_manager::AccountGeneration,
+    private: u64,
+    activity: u64,
+    execution: u64,
+    failures: u64,
+    epoch: u64,
+    recovery: u64,
+    observation: u64,
+}
+
+// Bound the published observation to its owner even when a recovery
+// future is dropped before it can report success or failure.
+pub(super) struct RecoveryQueries<'a>(pub(super) &'a LiveNodeContext);
+
+impl Drop for RecoveryQueries<'_> {
+    fn drop(&mut self) {
+        let mut book = self.0.execution.twaps.borrow_mut();
+        // A reconnect can enter recovery before the private stream has
+        // replayed fills. That early gate check did not attempt a snapshot.
+        if book.snapshot_in_flight || book.recovery_query.is_some() {
+            book.snapshot_in_flight = false;
+            book.recovery_query = None;
+            book.recovery_progress.notify_waiters();
+        }
+    }
+}
+
+// One observation of a committed partial plan may be joined by an
+// immediate ID query. Never publish it to admission, cancel or close.
+struct ActiveRead {
+    ids: HashSet<u64>,
+    stream: TwapStream,
+    observation: u64,
+    execution: u64,
+    epoch: u64,
+    at: tokio::time::Instant,
 }
 
 struct SliceRead {
@@ -853,7 +905,6 @@ pub(super) struct TwapSnapshot {
     cold_fills: HashMap<String, Rc<ColdWindow>>,
     raced: bool,
     unsafe_to_reuse: bool,
-    needs_flat_start: bool,
     last_terminal_ms: Option<u64>,
     history: Vec<VenueTwap>,
     restored: HashMap<u64, ProposedRiskOrder>,
@@ -865,6 +916,7 @@ pub(super) struct TwapSnapshot {
     pub(super) clearinghouse_times_ns: HashMap<InstrumentId, u64>,
     verified_revision: Option<u64>,
     window: Option<SliceWindow>,
+    read_stream: Option<TwapStream>,
 }
 
 impl TwapSnapshot {
@@ -872,13 +924,24 @@ impl TwapSnapshot {
         self.verified_revision == Some(ctx.execution.execution_revision.get())
     }
 
-    pub(super) fn needs_fresh_positions(&self, clearinghouse_ns: u64, flat: bool) -> bool {
+    pub(super) fn needs_fresh_positions(
+        &self,
+        min_snapshot_ms: Option<u64>,
+        flat: bool,
+        has_open_orders: bool,
+    ) -> bool {
+        let Some(bound) = min_snapshot_ms else {
+            return true;
+        };
         self.raced
             || self.unsafe_to_reuse
-            || (self.needs_flat_start && !flat)
+            || (!flat && has_open_orders)
+            || self.last_terminal_ms.is_some_and(|last| last >= bound)
             || self
-                .last_terminal_ms
-                .is_some_and(|last| last >= clearinghouse_ns / 1_000_000)
+                .cold_fills
+                .values()
+                .filter_map(|window| window.max_fill_ms())
+                .any(|ms| ms >= bound)
     }
 }
 

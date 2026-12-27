@@ -152,7 +152,7 @@ function scenario(problem, race = false) {
         if (cmd.endsWith(" ETH")) throw fault("instrument_mismatch");
         const row = current();
         if (row.twapId === 2 && problem === "lost-cancel") throw fault("twap_cancel_outcome_unknown");
-        if (row.twapId === 3 && ++attempt === 1) {
+        if (row.twapId === 3 && ++attempt === 1 && problem !== "info-only") {
           if (problem === "terminal") row.status.status = "terminated";
           throw limited("twap_cancel_rejected", "exchange");
         }
@@ -175,8 +175,131 @@ function scenario(problem, race = false) {
   if (!race) session.wait = undefined;
   const run = () => runTwapTestnet({ session, venue, guard() {},
     emit: (stage, fields) => events.push({ stage, ...fields }) });
-  return { run, events, calls, waits, state: () => ({ net, attempt, closes }) };
+  return { run, session, venue, events, calls, waits, state: () => ({ net, attempt, closes }) };
 }
+
+test("reduce-only close confirms orderStatus after OrderFilled precedes cursor with no further account_activity", async () => {
+  const s = scenario("info-only");
+  const { session, venue } = s;
+  session.wait = Session.prototype.wait;
+  const query = session.query;
+  const order = venue.order;
+  let checks = 0, sent = 0;
+  session.query = async function(cmd) {
+    const result = await query.call(this, cmd);
+    if (cmd.startsWith("limit sell ") && this.budget.cleanup) {
+      assert.deepEqual(s.waits, [1000]); // Prior injected 429 debt.
+      sent++;
+      this.captureStdout("OrderFilled(venue_order_id=" + result.venue_order_id + ")");
+    }
+    return result;
+  };
+  venue.order = async id => {
+    if (sent && ++checks === 1) return null;
+    return order(id);
+  };
+  await assert.rejects(s.run(), { code: "venue_transport_error" });
+  assert.equal(sent, 1);
+  assert.equal(checks, 2);
+  assert.deepEqual(s.waits.slice(1), [250]);
+  assert.equal(session.waiters.size, 0);
+  assert.deepEqual(s.events.slice(-2).map(e => e.stage), ["twap_close", "twap_flat"]);
+  assert.equal(s.state().net, 0);
+});
+
+test("replica waits wake immediately on activity and stop at the deadline without replay", async () => {
+  const s = scenario();
+  s.session.wait = Session.prototype.wait;
+  let checks = 0;
+  s.venue.order = async () => {
+    if (!checks++) s.session.captureStdout("OrderFilled(early)");
+    return null;
+  };
+  await assert.rejects(s.run(), /Missing venue confirmation for reduce-only close/);
+  assert.deepEqual(s.waits.slice(0, 3), [500, 1000, 2000]);
+  assert.equal(s.waits.reduce((sum, ms) => sum + ms, 0), 45_000);
+  assert(s.waits.every(ms => ms <= 2_000));
+  assert.equal(s.state().closes, 1);
+  assert.equal(s.session.waiters.size, 0);
+  assert.equal(s.events.at(-1).closeUnconfirmed, true);
+  assert(!s.events.some(e => e.stage === "twap_close"));
+});
+
+test("lagging public terminal and slice reads recover without another activity event", async () => {
+  const s = scenario();
+  s.session.wait = Session.prototype.wait;
+  const get = s.venue.get;
+  let staleTerminal = true, staleSlice = true;
+  s.venue.get = async type => {
+    const rows = await get(type);
+    if (type === "twapHistory" && rows.at(-1)?.twapId === 2 &&
+        rows.at(-1).status.status === "terminated" && staleTerminal) {
+      staleTerminal = false;
+      return [rows[0]];
+    }
+    if (type === "userTwapSliceFills" && !staleTerminal && staleSlice) {
+      staleSlice = false;
+      return [];
+    }
+    return rows;
+  };
+  await s.run();
+  assert.deepEqual(s.waits, [250, 250]);
+  assert.equal(s.session.waiters.size, 0);
+  assert.equal(s.state().closes, 1);
+  assert.equal(s.events.at(-1).stage, "twap_flat");
+});
+
+test("account activity cancels a pending replica timer without leaking a waiter", async () => {
+  const session = new Session(".", ".", {}, networks.testnet);
+  let timer;
+  session.budget = new TwapBudget({
+    delay: (ms, _, { signal }) => new Promise((resolve, reject) => {
+      timer = signal;
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    }),
+  });
+  const waiting = session.wait(0, r => r.event === "account_activity", 250, "orderStatus", true);
+  assert.equal(session.waiters.size, 1);
+  session.captureStdout("OrderFilled(confirmed)");
+  await waiting;
+  assert(timer.aborted);
+  assert.equal(session.waiters.size, 0);
+});
+
+test("TwapBudget bills spotClearinghouseState at weight 2 and normal settle respects normal reserve", async () => {
+  const s = scenario();
+  const { budget } = s.session;
+  await budget.read("spotClearinghouseState", async () => ({}));
+  assert.deepEqual(budget.rows, [[0, 2]]);
+  const query = s.session.query;
+  let checkReserve = false;
+  s.session.query = async function(cmd) {
+    assert.equal(budget.cleanup, false);
+    if (cmd === "twap cancel 2 -s BTC") {
+      budget.debit(728);
+      checkReserve = true;
+    }
+    if (checkReserve && cmd === "query positions") {
+      // 730 + 160 would pass. 730 + 180 must wait at the normal limit.
+      assert.deepEqual(s.waits, [60_000]);
+      checkReserve = false;
+    }
+    return query.call(this, cmd);
+  };
+  await s.run();
+  assert.equal(checkReserve, false);
+  assert.deepEqual(s.waits, [60_000]);
+  budget.cleanup = true;
+  budget.debit(920);
+  await budget.admitRead(180);
+  budget.debit(55);
+  await budget.admitRead(180);
+  assert.deepEqual(s.waits, [60_000, 60_000]);
+  budget.debit(1100);
+  await budget.read("orderStatus", async () => null);
+  assert.deepEqual(s.waits, [60_000, 60_000, 60_000]);
+});
 
 test("a wakeup during an outdated read triggers a fresh check before any action", async () => {
   const s = scenario(undefined, true);
@@ -191,6 +314,21 @@ test("all four TWAP phases including a halted partial IOC and halted reduction",
   await s.run();
   assert.deepEqual(s.events.filter(e => e.stage === "twap").map(e => e.mode),
     ["immediate", "partial", "full", "reduce"]);
+  assert.equal(s.events.at(-1).stage, "twap_flat");
+});
+
+test("a cleanup ACK goes directly to independent net checks before and after the IOC", async () => {
+  const s = scenario("info-only");
+  await assert.rejects(s.run(), { code: "venue_transport_error" });
+  const calls = s.calls.slice(s.calls.indexOf("twap cancel 3 -s BTC") + 1);
+  const close = calls.findIndex(command => command.startsWith("limit sell "));
+  assert(close > 0);
+  for (const endpoint of ["twapHistory", "clearinghouseState", "openOrders", "frontendOpenOrders",
+    "userTwapSliceFills", "userFillsByTime"]) {
+    assert.equal(calls.slice(0, close).filter(x => x === endpoint).length, 2, endpoint);
+    assert.equal(calls.slice(close).filter(x => x === endpoint).length, 1, endpoint);
+  }
+  assert.deepEqual(s.state(), { net: 0, attempt: 1, closes: 2 });
   assert.equal(s.events.at(-1).stage, "twap_flat");
 });
 

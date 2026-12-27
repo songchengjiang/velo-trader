@@ -11,3 +11,7 @@ pub mod protocol;
 pub mod strategy;
 pub mod strategy_step;
 pub mod strategy_workspace;
+
+// The CLI does not link the execution adapter. Compile the same wire grammar.
+#[path = "../../../vendor/nautilus-hyperliquid/src/dex_scope.rs"]
+pub mod dex_scope;

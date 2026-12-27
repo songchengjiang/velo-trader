@@ -36,6 +36,18 @@ pub(crate) fn compute_effective_reconcile_grace(
     configured_grace.min(remaining.saturating_sub(READY_SIGNAL_HEADROOM.min(remaining / 4)))
 }
 
+// Each DEX stamps its own clearinghouse image. The later unified-account
+// bracket cannot advance the time of an earlier position observation.
+fn snapshot_bound_ms(image: &velo_venues::hyperliquid::AccountSnapshot) -> Option<u64> {
+    let mut oldest = image.clearinghouse_ns;
+    for position in image.mass.position_reports().values().flatten() {
+        if !position.quantity.is_zero() {
+            oldest = oldest.min(*image.liquidation_times_ns.get(&position.instrument_id)?);
+        }
+    }
+    (oldest != 0).then_some(oldest / 1_000_000)
+}
+
 impl LiveNodeContext {
     /// Carry the admission quote through Nautilus's command queue. This local
     /// guard is independent of the venue's expiresAfter and order time in force.
@@ -66,6 +78,31 @@ impl LiveNodeContext {
         Ok(())
     }
 
+    pub(super) fn check_dex_scope(
+        &self,
+        inst: &InstrumentAny,
+        opens: bool,
+    ) -> Result<(), CommandError> {
+        if let InstrumentAny::CryptoPerpetual(_) = inst
+            && let Some(handle) = self
+                .venue
+                .adapter
+                .as_ref()
+                .and_then(|a| a.execution_handle())
+            && let Some(dex) =
+                velo_venues::hyperliquid::perp_dex_from_coin(inst.raw_symbol().as_str())
+        {
+            if opens && !handle.perp_dex_scope.allows_dex(Some(&dex)) {
+                return Err(CommandError::new(
+                    "dex_out_of_scope",
+                    format!("Perp DEX '{dex}' is outside configured --perp-dexes scope"),
+                ));
+            }
+            handle.ws_client.record_touched_dex(Some(&dex));
+        }
+        Ok(())
+    }
+
     pub(super) fn admit_with_price_guard(
         &self,
         inst: &InstrumentAny,
@@ -75,6 +112,7 @@ impl LiveNodeContext {
         risk: &[ProposedRiskOrder],
         leg_count: usize,
     ) -> Result<(), CommandError> {
+        self.check_dex_scope(inst, orders.iter().any(|o| !o.is_reduce_only()))?;
         let price_checks = extract_opening_price_checks(orders, params.as_ref(), inst, quote);
         if self.venue.disconnected() {
             return Err(CommandError::new(
@@ -158,6 +196,7 @@ impl LiveNodeContext {
         let mut observation = self.twap_observation();
         let target_seq = risk.reconcile_dirty_seq();
         let generation = crate::nuke_manager::AccountGeneration::capture(self);
+        let _queries = super::twap::RecoveryQueries(self);
         let result =
             velo_venues::hyperliquid::critical(self.sync_reconciled_account(&mut observation))
                 .await;
@@ -334,7 +373,17 @@ impl LiveNodeContext {
         }
         let generation = connection.generation;
         let recovery = gates.recovery.state();
-        let (starting, initial) = gates.take_startup_snapshot(generation);
+        // A healthy stream signals when the exposure disappears. If the
+        // stream failed, let this recovery rebuild it before checking again.
+        if let Some(position) = gates.out_of_scope_position()
+            && matches!(
+                handle.ws_client.mirror_status(),
+                velo_venues::hyperliquid::MirrorStatus::Ready { .. }
+            )
+        {
+            return Err(position.to_string());
+        }
+        let (starting, mut initial) = gates.take_startup_snapshot(generation);
         // The first private stream is opened by the host after this function.
         if !starting && !recovery.ready {
             return Err("Waiting for private stream recovery".into());
@@ -345,18 +394,27 @@ impl LiveNodeContext {
         let revision = self.execution.execution_revision.get();
         let private = gates.private_revision();
         // A plan's terminal event must precede the position snapshot that releases its hold.
-        let mut twaps = Box::pin(self.twap_snapshot(observation))
+        let evidence = initial
+            .as_mut()
+            .and_then(|(_, _, evidence)| evidence.take())
+            .filter(|e| e.generation == generation && e.private_revision == private);
+        let mut twaps = Box::pin(self.twap_snapshot(observation, evidence))
             .await
             .map_err(|e| e.message)?;
-        let initial = initial.filter(|(_, image)| {
+        let initial = initial.filter(|(_, image, _)| {
             !twaps.needs_fresh_positions(
-                image.clearinghouse_ns,
+                snapshot_bound_ms(image),
                 image
                     .mass
                     .position_reports()
                     .values()
                     .flatten()
                     .all(|p| p.quantity.is_zero()),
+                image
+                    .mass
+                    .order_reports()
+                    .values()
+                    .any(|order| !order.order_status.is_closed()),
             )
         });
         let current = || {
@@ -369,7 +427,13 @@ impl LiveNodeContext {
                 && gates.private_revision() == private
         };
         let (mut snapshot, startup) = match initial {
-            Some((source, snapshot)) if source == private => (snapshot, true),
+            Some((source, snapshot, _))
+                if source == private
+                    && current()
+                    && self.execution.execution_revision.get() == revision =>
+            {
+                (snapshot, true)
+            }
             _ => {
                 let collect = async {
                     let mut snapshot = handle

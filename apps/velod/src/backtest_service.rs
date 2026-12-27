@@ -169,6 +169,7 @@ fn service_state(workers: Arc<velo_backtest::WorkerBudget>, drain_timeout: Durat
             max_spread_bps: None,
             max_order_submit_rate: None,
             max_order_modify_rate: None,
+            perp_dexes: None,
             ws_action_inflight: None,
             dms_timeout_secs: None,
         },

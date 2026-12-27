@@ -900,6 +900,7 @@ mod param_tests {
             max_spread_bps: None,
             max_order_submit_rate: Some("100/00:00:01".into()),
             max_order_modify_rate: Some("100/00:00:01".into()),
+            perp_dexes: None,
             ws_action_inflight: None,
             dms_timeout_secs: None,
         }

@@ -1252,7 +1252,26 @@ impl LiveNodeContext {
                 };
                 let mut remaining = net;
                 // Reject the entire market before sending even its first leg.
-                let targets = if net != local {
+                let outside = cache
+                    .instrument(&id)
+                    .and_then(|inst| {
+                        if !matches!(inst, InstrumentAny::CryptoPerpetual(_)) {
+                            return None;
+                        }
+                        velo_venues::hyperliquid::perp_dex_from_coin(inst.raw_symbol().as_str())
+                    })
+                    .is_some_and(|dex| {
+                        self.venue
+                            .adapter
+                            .as_ref()
+                            .and_then(|a| a.execution_handle())
+                            .is_some_and(|h| !h.perp_dex_scope.allows_dex(Some(&dex)))
+                    });
+                let targets = if outside && !net.is_zero() {
+                    Err(reject(
+                        "out_of_scope_dex_position: unverified position owner or quantity",
+                    ))
+                } else if net != local {
                     Err(reject("venue and local positions disagree"))
                 } else if let Some((repair, _)) = self.verified_twap_offset(id) {
                     // Only the proven reduce-only debit may cancel an owner
