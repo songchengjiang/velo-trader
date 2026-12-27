@@ -9,14 +9,22 @@ name = "velo"
 path = "src/main.rs"
 
 [dependencies]
-sha2="0.10"
+bytes.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 clap.workspace = true
+flate2 = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "tls12", "webpki-roots"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 nautilus-model.workspace = true
 rust_decimal.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
 tempfile.workspace = true
-tokio = { workspace = true, features = ["rt", "macros", "signal", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "rt", "macros", "signal", "sync", "time"] }
 unicode-width = "0.2"
 velo-command.workspace = true
 
@@ -25,3 +33,8 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+[dev-dependencies]
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["server-auto", "tokio"] }
+tokio = { workspace = true, features = ["net"] }

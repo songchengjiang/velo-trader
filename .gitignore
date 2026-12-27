@@ -1,5 +1,6 @@
 /target/
 /vendor/nautilus-hyperliquid/target/
+/tools/velo-collector/target/
 /.velo/indicators/
 /.env
 /.env.mainnet
