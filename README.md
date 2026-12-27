@@ -4,6 +4,7 @@ Velo 是面向 Hyperliquid 的低延迟量化交易终端。你可以在命令�
 
 - [`velo`](apps/cli) 提供命令行和交互终端。
 - [`velod`](apps/velod) 在后台接收行情、运行策略并执行订单。
+- [`velo-collector`](tools/velo-collector) 采集 Hyperliquid 实时行情，通过只读 HTTP 接口分发历史数据。
 - [`velo-backtest`](crates/velo-backtest) 负责历史回放、模拟撮合和参数寻优。
 
 ## 快速上手
@@ -43,7 +44,9 @@ strat status
 
 ## 历史回测
 
-用仓库自带的盘口数据回测同一策略。本例关闭资金费结算，回测摘要应显示 `Frames 30`。
+### 离线验证
+
+用仓库自带的盘口数据离线回测同一策略，摘要应显示 `Frames 30`。本节示例均用 `--funding disabled` 关闭资金费结算。
 
 ```sh
 ./target/debug/velo bt run \
@@ -53,6 +56,28 @@ strat status
 ```
 
 在 PowerShell 中运行时，去掉行末的 `\` 并将命令合为一行。参数寻优选项见 `./target/debug/velo bt opt --help`。
+
+### 拉取主网行情（`velo data`）
+
+公开只读行情源 `https://data.velod.ai/v1` 无需 Token。服务端滚动保留 30 天的 Hyperliquid 主网永续行情，覆盖 `BTC`、`ETH`、`SOL`、`HYPE`。
+
+先查看 BTC 的连续区间（`segment`）和缺口（`gap`），再拉取行情，把下载目录传给 `bt run`。
+
+```sh
+./target/debug/velo data ls --source https://data.velod.ai/v1 --symbol BTC
+./target/debug/velo data pull --source https://data.velod.ai/v1 --symbols BTC --last 45m --out ./market-data
+./target/debug/velo bt run --data-dir ./market-data --symbols BTC --strategy examples/strategies/observe_btc.ts --funding disabled
+```
+
+- `--last` 从服务端最新数据往前取，支持正整数加 `m`、`h` 或 `d`。客户端不设天数上限，超出已有历史时自动从最早的分片开始。
+- 也可改用 `--from` 和 `--to`（UTC 毫秒或 RFC3339）。省略所有时间参数时，拉取所选品种的全部可用历史。
+- 用 `--streams` 选择数据流，默认拉取盘口、成交和资金费率（`l2,trades,funding`）。
+
+`pull` 用 SHA-256 校验分片，生成或合并本地 `catalog.json`。向同一目录增量拉取时会跳过校验通过的分片。
+
+若遇缺口或没有盘口，去掉 `--last 45m`，在 `data pull` 和 `bt run` 中都加上 `--from` 和 `--to`，填入同一段 `segment` 的起止毫秒值。
+
+使用自建 `velo-collector` 时，用 `--source` 指定地址，或设置 `VELO_DATA_URL` 后省略 `--source`。开启鉴权时再设置 `VELO_DATA_TOKEN`。
 
 ## Hyperliquid 测试网与主网
 
@@ -70,4 +95,4 @@ strat status
 
 ## 详细文档
 
-[架构概览](doc/design/README.md) · [策略回调](doc/implementation/09-strategies-algos.md#回调与事件) · [行情聚合与模拟撮合](doc/design/market-data-and-execution.md) · [测试网验收](doc/implementation/07-hyperliquid-testnet.md#当前版本在线验收) · [实盘风控与恢复](doc/implementation/live-risk-replay.md)
+[架构概览](doc/design/README.md) · [策略回调](doc/implementation/09-strategies-algos.md#回调与事件) · [行情采集与分发](doc/design/realtime-market-data-collector.md) · [行情聚合与模拟撮合](doc/design/market-data-and-execution.md) · [测试网验收](doc/implementation/07-hyperliquid-testnet.md#当前版本在线验收) · [实盘风控与恢复](doc/implementation/live-risk-replay.md)
