@@ -457,26 +457,10 @@ impl ReplayReader {
                     )?;
                     let levels = sides.values().as_ref();
                     (
-                        decode_side(
-                            levels,
-                            bids,
-                            px,
-                            sz,
-                            n,
-                            &self.control,
-                            &mut self.levels[0],
-                        )
-                        .map_err(err)?,
-                        decode_side(
-                            levels,
-                            asks,
-                            px,
-                            sz,
-                            n,
-                            &self.control,
-                            &mut self.levels[1],
-                        )
-                        .map_err(err)?,
+                        decode_side(levels, bids, px, sz, n, &self.control, &mut self.levels[0])
+                            .map_err(err)?,
+                        decode_side(levels, asks, px, sz, n, &self.control, &mut self.levels[1])
+                            .map_err(err)?,
                     )
                 }
                 BookCols::NautilusDepth {

@@ -37,7 +37,7 @@
 ```mermaid
 flowchart LR
     subgraph HL["Hyperliquid 主网公开接口（免私钥）"]
-        WS_UP["wss://api.hyperliquid.xyz/ws\nl2Book / trades"]
+        WS_UP["wss://api.hyperliquid.xyz/ws\nl2 (2Hz) / trades"]
         INFO_UP["https://api.hyperliquid.xyz/info\nmeta / fundingHistory"]
     end
 
@@ -92,6 +92,7 @@ velo-collector check <DIR> [--verify-hash] [--json]
 核心参数（支持 TOML 配置文件，`CLI` 覆盖配置）：
 - `--out <DIR>`：数据根目录（支持重启同目录续采）；
 - `--coins <LIST|all>`：主网永续币名（如 `BTC,ETH,SOL,HYPE`，或 `all` 订阅全部活跃主网永续）；
+- `--book-feed <l2|l2Book>`：盘口订阅源（默认 `l2` 紧凑盘口 ~2 Hz/500ms，对齐 `velod` 默认口径；可选 `l2Book` 全量快照）；
 - `--listen <ADDR>`：可选开启只读 HTTP v1 与 `/healthz`（默认关闭，仅本地落盘；生产建议 `127.0.0.1:8080` + Nginx/Caddy）；
 - `--rotate-secs <N>`：UTC 滚动周期（默认 `3600`，须整除 `3600`，如 `300/900/1800/3600`）；
 - `--no-funding`：关闭整点官方 `fundingHistory` REST 拉取（默认开启）；
@@ -275,7 +276,7 @@ velo data pull [--source <URL>] --symbols <BTC,ETH> [--from <MS|ISO8601>] [--to 
 
 ### 4.2 连接、流水线与反伪连续机制
 
-1. **按品种稳定分片与 ACK 门控**：启动调用 `meta` 过滤下线与 HIP-3 合约（拒绝 `szDecimals > 6`），同品种 `l2Book`（全精度 20 档，不传 `nSigFigs`/`mantissa`）与 `trades` 固定在同一 WS 连接；**全部 `subscriptionResponse` 收齐前不落盘**，进入 `Active` 后以首条合法 `l2Book` 的 `time` 作为会话起点（丢弃早于该时刻的旧 `trades`）。
+1. **按品种稳定分片与 ACK 门控**：启动调用 `meta` 过滤下线与 HIP-3 合约（拒绝 `szDecimals > 6`），同品种盘口（默认紧凑 `l2` ~2 Hz/500ms，支持首帧 `s` 快照与 base64+deflate 增量 `c` 无损重建完整 20 档，可选 `--book-feed l2Book`）与 `trades` 固定在同一 WS 连接；**全部 `subscriptionResponse` 收齐前不落盘**（紧凑 `l2` 允许在 ACK 期间同步基线快照，但仅在 `Active` 后落盘；基线错序/索引越界即触发 `ws_l2_resync` 缺口封口并重连重建），进入 `Active` 后以首条合法盘口帧的 `time` 作为会话起点（丢弃早于该时刻的旧 `trades`）。
 2. **三段有界流水线**：`WS Reader (try_send) -> 有界 mpsc (4,096 帧/币) -> Validator & Rollover (2,000ms 跨边界宽限) -> spawn_blocking Parquet Writer`。
 3. **满载/故障一律封口记缺口（反静默丢帧）**：
    - 触发 `ws_disconnect`、`ws_pong_timeout`、`ws_subscribe_failed`、`backpressure_overflow`、`validation_fault`、`empty_l2_window`、`spec_changed`、`process_crash_recovery` 或 `graceful_restart` 时，立刻按 `sealed_to = last_ts_ms + 1` 封口活跃分片（无 L2 帧则丢弃临时文件不发布）；

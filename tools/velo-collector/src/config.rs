@@ -65,9 +65,32 @@ impl Default for FileConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
+pub enum BookFeed {
+    /// Hyperliquid compact `l2` feed (~2 Hz / 500 ms updates, default; matches `velod --book-feed l2`).
+    #[default]
+    #[value(name = "l2")]
+    #[serde(rename = "l2")]
+    Compact,
+    /// Hyperliquid legacy full-snapshot `l2Book` feed (~0.05-0.11 Hz throttled on mainnet).
+    #[value(name = "l2Book")]
+    #[serde(rename = "l2Book")]
+    Snapshot,
+}
+
+impl BookFeed {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Compact => "l2",
+            Self::Snapshot => "l2Book",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WsConfig {
+    pub book_feed: BookFeed,
     pub max_connections: usize,
     pub max_subs_per_conn: usize,
     pub max_total_subs: usize,
@@ -84,6 +107,7 @@ pub struct WsConfig {
 impl Default for WsConfig {
     fn default() -> Self {
         Self {
+            book_feed: BookFeed::Compact,
             max_connections: DEFAULT_WS_MAX_CONNECTIONS,
             max_subs_per_conn: DEFAULT_WS_MAX_SUBS_PER_CONN,
             max_total_subs: 600,
@@ -157,6 +181,7 @@ impl FileConfig {
 pub struct CliOverrides {
     pub out: Option<PathBuf>,
     pub coins: Option<String>,
+    pub book_feed: Option<BookFeed>,
     pub listen: Option<SocketAddr>,
     pub rotate_secs: Option<u64>,
     pub no_funding: bool,
@@ -217,6 +242,10 @@ impl CollectorConfig {
         if cli.expose_metrics {
             http.expose_metrics = true;
         }
+        let mut ws = file.ws;
+        if let Some(feed) = cli.book_feed {
+            ws.book_feed = feed;
+        }
         let cfg = Self {
             out,
             coins,
@@ -228,7 +257,7 @@ impl CollectorConfig {
             ws_url: cli.ws_url.unwrap_or(file.ws_url),
             info_url: cli.info_url.unwrap_or(file.info_url),
             bearer_token,
-            ws: file.ws,
+            ws,
             http,
         };
         cfg.validate()?;

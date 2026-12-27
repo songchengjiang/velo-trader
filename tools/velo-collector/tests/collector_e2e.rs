@@ -28,7 +28,7 @@ use tokio::{net::TcpListener, sync::watch};
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 use velo_collector::{
     check::check_dataset,
-    config::{HttpConfig, WsConfig},
+    config::{BookFeed, HttpConfig, WsConfig},
     index::{DailyIndex, Manifest, ShardSource, build_catalog_v1, sha256_bytes_hex},
     ingest::{funding::FundingPoller, http_client::InfoHttpClient, ws::spawn_ws_pool},
     metrics::Metrics,
@@ -317,6 +317,7 @@ async fn mock_ws_ack_gating_rollover_and_disconnect_gap() {
     let ws_tasks = spawn_ws_pool(
         format!("ws://{addr}"),
         WsConfig {
+            book_feed: BookFeed::Snapshot,
             max_connections: 1,
             rollover_grace_ms: 50,
             ..Default::default()
@@ -441,6 +442,7 @@ async fn ws_pong_timeout_and_validation_fault_seal_cleanly() {
     let ws_tasks = spawn_ws_pool(
         format!("ws://{addr}"),
         WsConfig {
+            book_feed: BookFeed::Snapshot,
             max_connections: 1,
             ping_interval_secs: 1,
             pong_timeout_secs: 1,
@@ -907,4 +909,172 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn mock_ws_compact_l2_default_reconstructs_and_resyncs_on_corrupt_update() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use flate2::{Compression, write::DeflateEncoder};
+    use std::io::Write;
+
+    let encode_c = |json_str: &str| -> String {
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(json_str.as_bytes()).unwrap();
+        let b64 = STANDARD.encode(enc.finish().unwrap());
+        serde_json::json!({"channel": "l2", "data": {"c": b64}}).to_string()
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        // Conn 1: send snapshot `s` between l2 ACK and trades ACK, then compressed update `c`,
+        // then corrupt out-of-bounds removal index to force `ws_l2_resync`.
+        let (s1, _) = listener.accept().await.unwrap();
+        let mut ws1 = accept_async(s1).await.unwrap();
+        let mut subs = Vec::new();
+        for _ in 0..2 {
+            let msg = ws1.next().await.unwrap().unwrap();
+            let v: serde_json::Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+            subs.push(v["subscription"].clone());
+        }
+        assert_eq!(subs[0]["type"], "l2");
+        assert_eq!(subs[0]["c"], "BTC");
+        // ACK l2 first, then immediately send snapshot `s` BEFORE trades ACK!
+        ws1.send(Message::Text(
+            serde_json::json!({
+                "channel": "subscriptionResponse",
+                "data": { "method": "subscribe", "subscription": subs[0] }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let snap1 = serde_json::json!({
+            "channel": "l2",
+            "data": {
+                "s": {
+                    "coin": "BTC",
+                    "time": 1_704_083_260_000_i64,
+                    "levels": [
+                        [{"px": "50000", "sz": "1.00000", "n": 2}, {"px": "49999", "sz": "2.00000", "n": 1}],
+                        [{"px": "50001", "sz": "1.50000", "n": 2}, {"px": "50002", "sz": "2.50000", "n": 1}]
+                    ]
+                }
+            }
+        });
+        ws1.send(Message::Text(snap1.to_string().into()))
+            .await
+            .unwrap();
+        // Now ACK trades so stream becomes active.
+        ws1.send(Message::Text(
+            serde_json::json!({
+                "channel": "subscriptionResponse",
+                "data": { "method": "subscribe", "subscription": subs[1] }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        // Compressed update `c` at +500ms updates best bid size & price using pre-ACK baseline!
+        let upd1 = encode_c(
+            r#"{"c":"BTC","t":1704083260500,"r":[[0],[]],"l":[[{"p":"50000","s":"3.00000"}],[]]}"#,
+        );
+        ws1.send(Message::Text(upd1.into())).await.unwrap();
+        // Corrupt update with out-of-bounds removal index -> forces ws_l2_resync gap + reconnect!
+        let bad_upd = encode_c(r#"{"c":"BTC","t":1704083261000,"r":[[99],[]],"l":[[],[]]}"#);
+        ws1.send(Message::Text(bad_upd.into())).await.unwrap();
+
+        // Conn 2: fresh snapshot after resync at 1704083265000.
+        let (s2, _) = listener.accept().await.unwrap();
+        drop(ws1);
+        let mut ws2 = accept_async(s2).await.unwrap();
+        for _ in 0..2 {
+            let msg = ws2.next().await.unwrap().unwrap();
+            let v: serde_json::Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+            ws2.send(Message::Text(
+                serde_json::json!({
+                    "channel": "subscriptionResponse",
+                    "data": { "method": "subscribe", "subscription": v["subscription"] }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        }
+        let snap2 = serde_json::json!({
+            "channel": "l2",
+            "data": {
+                "s": {
+                    "coin": "BTC",
+                    "time": 1_704_083_265_000_i64,
+                    "levels": [
+                        [{"px": "50010", "sz": "1.00000", "n": 1}],
+                        [{"px": "50011", "sz": "1.00000", "n": 1}]
+                    ]
+                }
+            }
+        });
+        ws2.send(Message::Text(snap2.to_string().into()))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    });
+
+    let dir = tempdir().unwrap();
+    let recovery = open_and_recover(dir.path()).unwrap();
+    let metrics = Arc::new(Metrics::new());
+    let publisher = Arc::new(Publisher::from_recovery(
+        dir.path().to_path_buf(),
+        &recovery,
+        Arc::clone(&metrics),
+    ));
+    let (handle, writer_task) = spawn_coin_pipeline(
+        CoinPipelineConfig {
+            coin: "BTC".into(),
+            sz_decimals: 5,
+            rotate_ms: 3_600_000,
+            rollover_grace_ms: 50,
+            channel_capacity: 64,
+            prior_last_to_ms: None,
+            prior_gap_reason: None,
+            include_empty_trades: false,
+        },
+        Arc::clone(&publisher),
+        Arc::clone(&metrics),
+    )
+    .unwrap();
+
+    let (sd_tx, sd_rx) = watch::channel(false);
+    let mut handles = BTreeMap::new();
+    handles.insert("BTC".into(), handle.clone());
+    // Default `WsConfig::default()` uses `BookFeed::Compact` (`l2`).
+    let ws_tasks = spawn_ws_pool(
+        format!("ws://{addr}"),
+        WsConfig {
+            max_connections: 1,
+            ..Default::default()
+        },
+        handles,
+        Arc::clone(&metrics),
+        sd_rx,
+    );
+
+    server.await.unwrap();
+    let _ = sd_tx.send(true);
+    for t in ws_tasks {
+        let _ = t.await;
+    }
+    let _ = handle.ctrl_tx.send(ControlCmd::Shutdown).await;
+    let _ = writer_task.await;
+
+    let report = check_dataset(dir.path(), true).unwrap();
+    let btc = &report.instruments[0];
+    // Pre-ACK snapshot at 1704083260000 was synced in memory only; persisted data starts at +500ms!
+    assert_eq!(btc.from, 1_704_083_260_500);
+    assert_eq!(btc.continuous_segments.len(), 2);
+    assert_eq!(btc.gaps.len(), 1);
+    assert_eq!(btc.gaps[0].reason, "ws_l2_resync");
 }

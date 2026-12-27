@@ -1714,6 +1714,7 @@ dependencies = [
  "arrow-array",
  "arrow-buffer",
  "arrow-schema",
+ "base64",
  "bytes",
  "chrono",
  "clap",

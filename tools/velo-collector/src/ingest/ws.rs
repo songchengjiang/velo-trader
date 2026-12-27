@@ -20,8 +20,11 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tracing::{info, warn};
 
 use crate::{
-    config::WsConfig,
-    ingest::http_client::ensure_rustls_provider,
+    config::{BookFeed, WsConfig},
+    ingest::{
+        http_client::ensure_rustls_provider,
+        l2::{CompactBook, CompactBookFrame, decode_compact_frame},
+    },
     metrics::Metrics,
     storage::writer::{CoinEvent, CoinPipelineHandle, ControlCmd},
     validate::{RawBook, RawTrade, now_utc_ms},
@@ -272,18 +275,40 @@ async fn run_single_session(
     let (mut sink, mut stream) = ws_stream.split();
     let mut pending: HashSet<(String, String)> = HashSet::with_capacity(coins.len() * 2);
     for coin in coins {
-        for ch in ["l2Book", "trades"] {
-            budget.messages.acquire(1).await;
-            let payload = serde_json::json!({
-                "method": "subscribe",
-                "subscription": { "type": ch, "coin": coin }
-            })
-            .to_string();
-            sink.send(Message::Text(payload.into()))
-                .await
-                .context("failed to send subscribe frame")?;
-            pending.insert((ch.to_owned(), coin.clone()));
-        }
+        budget.messages.acquire(1).await;
+        let (book_ch, book_payload) = match cfg.book_feed {
+            BookFeed::Compact => (
+                "l2",
+                serde_json::json!({
+                    "method": "subscribe",
+                    "subscription": { "type": "l2", "c": coin }
+                })
+                .to_string(),
+            ),
+            BookFeed::Snapshot => (
+                "l2Book",
+                serde_json::json!({
+                    "method": "subscribe",
+                    "subscription": { "type": "l2Book", "coin": coin }
+                })
+                .to_string(),
+            ),
+        };
+        sink.send(Message::Text(book_payload.into()))
+            .await
+            .context("failed to send book subscribe frame")?;
+        pending.insert((book_ch.to_owned(), coin.clone()));
+
+        budget.messages.acquire(1).await;
+        let trades_payload = serde_json::json!({
+            "method": "subscribe",
+            "subscription": { "type": "trades", "coin": coin }
+        })
+        .to_string();
+        sink.send(Message::Text(trades_payload.into()))
+            .await
+            .context("failed to send trades subscribe frame")?;
+        pending.insert(("trades".to_owned(), coin.clone()));
     }
 
     let ack_deadline = Instant::now() + Duration::from_secs(cfg.subscribe_ack_timeout_secs);
@@ -293,6 +318,7 @@ async fn run_single_session(
     let mut pong_due: Option<(Instant, Instant)> = None; // (sent_at, due_at)
     let mut active = false;
     let mut draining_coins: HashSet<String> = HashSet::new();
+    let mut compact_books: HashMap<String, CompactBook> = HashMap::new();
 
     struct ActiveGuard<'a> {
         metrics: &'a Metrics,
@@ -411,7 +437,9 @@ async fn run_single_session(
                                 let method = env.data.get("method").and_then(|v| v.as_str());
                                 let sub = env.data.get("subscription");
                                 let sub_type = sub.and_then(|s| s.get("type")).and_then(|v| v.as_str());
-                                let sub_coin = sub.and_then(|s| s.get("coin")).and_then(|v| v.as_str());
+                                let sub_coin = sub
+                                    .and_then(|s| s.get("coin").or_else(|| s.get("c")))
+                                    .and_then(|v| v.as_str());
                                 if method == Some("subscribe")
                                     && let (Some(t), Some(c)) = (sub_type, sub_coin)
                                 {
@@ -420,7 +448,12 @@ async fn run_single_session(
                                         active = true;
                                         active_guard.active = true;
                                         metrics.ws_active_conns.fetch_add(1, Ordering::AcqRel);
-                                        info!(conn_id, coins = coins.len(), "WS subscriptions confirmed; stream active");
+                                        info!(
+                                            conn_id,
+                                            coins = coins.len(),
+                                            book_feed = cfg.book_feed.as_str(),
+                                            "WS subscriptions confirmed; stream active"
+                                        );
                                     }
                                 }
                             }
@@ -431,6 +464,75 @@ async fn run_single_session(
                                     reason: reason.into(),
                                     was_active: active,
                                 });
+                            }
+                            "l2" => {
+                                // Always maintain the compact book baseline (initial snapshot `s` may
+                                // arrive before other coins' ACKs), but only dispatch to storage once active.
+                                let frame = match decode_compact_frame(&env.data) {
+                                    Ok(f) => f,
+                                    Err(err) => {
+                                        warn!(conn_id, error = %err, "invalid compact l2 frame; resyncing");
+                                        metrics.frames_rejected.fetch_add(1, Ordering::Relaxed);
+                                        return Ok(SessionExit::Fault {
+                                            reason: "ws_l2_resync".into(),
+                                            was_active: active,
+                                        });
+                                    }
+                                };
+                                match frame {
+                                    CompactBookFrame::Snapshot(raw) => {
+                                        let coin = raw.coin.clone();
+                                        let book = match CompactBook::from_snapshot(raw) {
+                                            Ok(b) => b,
+                                            Err(err) => {
+                                                warn!(conn_id, coin = %coin, error = %err, "invalid compact l2 snapshot");
+                                                metrics.frames_rejected.fetch_add(1, Ordering::Relaxed);
+                                                return Ok(SessionExit::Fault {
+                                                    reason: "ws_l2_resync".into(),
+                                                    was_active: active,
+                                                });
+                                            }
+                                        };
+                                        let materialized = book.to_raw_book();
+                                        compact_books.insert(coin.clone(), book);
+                                        if active {
+                                            dispatch_event(
+                                                &coin,
+                                                CoinEvent::Book(materialized),
+                                                handles,
+                                                cfg.channel_capacity,
+                                                &mut draining_coins,
+                                                metrics,
+                                            );
+                                        }
+                                    }
+                                    CompactBookFrame::Update(upd) => {
+                                        let coin = upd.coin.clone();
+                                        let Some(book) = compact_books.get_mut(&coin) else {
+                                            // Wait for initial snapshot `s` before applying deltas.
+                                            continue;
+                                        };
+                                        if let Err(err) = book.apply(upd) {
+                                            warn!(conn_id, coin = %coin, error = %err, "compact l2 apply failed; resyncing");
+                                            metrics.frames_rejected.fetch_add(1, Ordering::Relaxed);
+                                            return Ok(SessionExit::Fault {
+                                                reason: "ws_l2_resync".into(),
+                                                was_active: active,
+                                            });
+                                        }
+                                        if active {
+                                            let materialized = book.to_raw_book();
+                                            dispatch_event(
+                                                &coin,
+                                                CoinEvent::Book(materialized),
+                                                handles,
+                                                cfg.channel_capacity,
+                                                &mut draining_coins,
+                                                metrics,
+                                            );
+                                        }
+                                    }
+                                }
                             }
                             "l2Book" => {
                                 if !active {

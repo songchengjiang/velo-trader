@@ -2,5 +2,6 @@
 
 pub mod funding;
 pub mod http_client;
+pub mod l2;
 pub mod meta;
 pub mod ws;

@@ -391,13 +391,30 @@ impl CoinRunner {
                 ctrl = ctrl_rx.recv() => {
                     match ctrl {
                         Some(ControlCmd::Shutdown) | None => {
+                            while let Ok(ev) = data_rx.try_recv() {
+                                if let Err(err) = self.handle_event(ev).await {
+                                    warn!(coin = %self.coin, error = %err, "validation fault during shutdown drain");
+                                    self.metrics.frames_rejected.fetch_add(1, Ordering::Relaxed);
+                                    break;
+                                }
+                            }
                             self.seal_all_on_fault("graceful_shutdown", true).await;
                             break;
                         }
                         Some(ControlCmd::FaultSeal { reason }) => {
-                            // Drain any stale queued data from before the fault so the next
-                            // session starts purely from fresh frames after reconnection.
-                            while data_rx.try_recv().is_ok() {}
+                            if reason == "backpressure_overflow" {
+                                // Drop excess backlog immediately so memory/latency unwinds.
+                                while data_rx.try_recv().is_ok() {}
+                            } else {
+                                // Preserve valid pre-fault frames already queued before the fault.
+                                while let Ok(ev) = data_rx.try_recv() {
+                                    if let Err(err) = self.handle_event(ev).await {
+                                        warn!(coin = %self.coin, error = %err, "validation fault while draining pre-fault frames");
+                                        self.metrics.frames_rejected.fetch_add(1, Ordering::Relaxed);
+                                        break;
+                                    }
+                                }
+                            }
                             self.seal_all_on_fault(&reason, false).await;
                         }
                         Some(ControlCmd::UpdateSpec { sz_decimals }) => {

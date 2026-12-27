@@ -2,7 +2,7 @@
 
 独立于 Velo 交易/回测引擎的原生 Rust 单二进制采集与分发工具（零 V8、零 `nautilus-*`、零引擎依赖），面向 Linux 服务器长期部署：
 
-- 实时采集 Hyperliquid 主网永续公开行情（`l2Book` 20 档盘口 + `trades` + 可选整点官方 `fundingHistory`），**免私钥**；
+- 实时采集 Hyperliquid 主网永续公开行情（默认紧凑 `l2` 20 档盘口 ~2 Hz/500ms，可选 `--book-feed l2Book` + `trades` + 可选整点官方 `fundingHistory`），**免私钥**；
 - 直接按 **NautilusTrader `=0.69.0` 原生 Arrow/Parquet 协议与目录约定**落盘（`data/order_book_depths/<ID>/*.parquet`、`data/trades/<ID>/*.parquet`）；
 - 内置只读 HTTP v1 静态分发服务（`immutable`、`ETag`/`304`、`Range`/`206`、per-IP 限流、`/healthz`），支持 `velo data ls` / `velo data pull` 直接连接拉取，并可无缝前置 CDN 或同步至 S3/R2 支撑海量用户并发拉取。
 

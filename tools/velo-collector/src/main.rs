@@ -15,7 +15,7 @@ use tokio::sync::watch;
 use tracing::{error, info, warn};
 use velo_collector::{
     check::check_dataset,
-    config::{CliOverrides, CollectorConfig, FileConfig},
+    config::{BookFeed, CliOverrides, CollectorConfig, FileConfig},
     ingest::{
         funding::FundingPoller,
         http_client::InfoHttpClient,
@@ -51,6 +51,8 @@ struct RunArgs {
     out: Option<PathBuf>,
     #[arg(long, value_name = "COINS|all")]
     coins: Option<String>,
+    #[arg(long, value_enum, value_name = "l2|l2Book")]
+    book_feed: Option<BookFeed>,
     #[arg(long, value_name = "ADDR")]
     listen: Option<SocketAddr>,
     #[arg(long, value_name = "SECS")]
@@ -106,6 +108,7 @@ fn main() -> ExitCode {
                 config,
                 out,
                 coins,
+                book_feed,
                 listen,
                 rotate_secs,
                 no_funding,
@@ -133,6 +136,7 @@ fn main() -> ExitCode {
                 CliOverrides {
                     out,
                     coins,
+                    book_feed,
                     listen,
                     rotate_secs,
                     no_funding,
@@ -230,6 +234,7 @@ async fn run_collector(cfg: CollectorConfig) -> Result<()> {
     let selected = resolve_selected_coins(&cfg.coins, &universe, cfg.ws.max_total_subs)?;
     info!(
         coins = selected.len(),
+        book_feed = cfg.ws.book_feed.as_str(),
         out = %cfg.out.display(),
         rotate_secs = cfg.rotate_secs,
         funding_history = cfg.funding_history,

@@ -10,6 +10,8 @@ status_interval_secs = 30
 # token_env = "VELO_COLLECTOR_TOKEN"
 
 [ws]
+# Default `l2` uses Hyperliquid compact book (~2 Hz / 500ms); set `l2Book` for legacy full snapshots.
+book_feed = "l2"
 max_connections = 2
 max_subs_per_conn = 150
 max_total_subs = 600
