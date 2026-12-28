@@ -106,7 +106,7 @@ module.exports = (v) => x + v;"#,
     // their checkout paths and line endings differ.
     assert_eq!(
         digest,
-        "eb7cd220b1ce8b9ef669e741a2d7d0dfab6a7dbbb594d5452cc3ddcde1230fa0"
+        "af94e083c97928f4afb79c88a35103eb02f42e7568f33d11e48fbbe71f04fbce"
     );
     verify_bundle(a.code.as_bytes(), Some(digest), "0.1.99").unwrap();
     assert!(verify_bundle(a.code.as_bytes(), None, "0.2.0").is_err());
@@ -116,6 +116,27 @@ module.exports = (v) => x + v;"#,
         verify_bundle(&bytes, Some(digest), "0.1.0")
             .unwrap_err()
             .contains("bundle_hash_mismatch")
+    );
+}
+
+#[test]
+fn sparse_map_preserves_unmapped_registry_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = project(dir.path());
+    put(p.root, p.entry, "export default {};");
+    let artifact = build(&p).unwrap();
+    let map: Value = serde_json::from_str(artifact.map.as_ref().unwrap()).unwrap();
+    assert_eq!(map["file"], "test.velo.mjs");
+    assert_eq!(map["sources"][0], p.entry);
+    assert!(map.get("sourcesContent").is_none());
+    let line = artifact
+        .code
+        .lines()
+        .position(|s| s.contains("const __velo_default"))
+        .unwrap();
+    assert_eq!(
+        map["mappings"].as_str().unwrap().find(|c| c != ';'),
+        Some(line)
     );
 }
 

@@ -272,11 +272,19 @@ pub fn build(project: &Project) -> Result<Artifact, String> {
     }
     let map = project.sourcemap.then(|| {
         let mut map = maps.into_sourcemap();
-        map.set_file(&bundle_file);
         map.set_source_contents(Vec::new());
-        let mut data: serde_json::Value = serde_json::from_str(&map.to_json_string()).unwrap();
-        data.as_object_mut().unwrap().remove("sourcesContent");
-        data.to_string()
+        // The registry and wrappers add unmapped lines. OXC 6.1.1's
+        // to_json_string underestimates sparse concatenated maps. Use its
+        // structured VLQ output and serialize just the public v3 fields.
+        let data = map.to_json();
+        json!({
+            "version": data.version,
+            "file": bundle_file,
+            "sources": data.sources,
+            "names": data.names,
+            "mappings": data.mappings,
+        })
+        .to_string()
     });
     if map.as_ref().is_some_and(|m| m.len() > MAX_MAP_BYTES) {
         return Err("SourceMap exceeds 8 MiB".into());

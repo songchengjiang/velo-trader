@@ -2,6 +2,8 @@ use super::*;
 use std::fs;
 use velo_strategy_bundler::{Project, build};
 
+mod esm;
+
 fn put(root: &Path, file: &str, code: &str) {
     let path = root.join(file);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -75,7 +77,7 @@ async fn star_cycles_link_before_evaluation_and_keep_binding_identity() {
         root,
         "src/other.ts",
         r#"
-        import * as group from './b'; export {group};
+        export {group} from './bridge';
         import {value as v} from './b';
         export {v as value};
         export {inc} from './b';

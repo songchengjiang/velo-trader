@@ -125,6 +125,24 @@ fn default_value<'a>(
     name: &str,
     expr: Expression<'a>,
 ) -> Statement<'a> {
+    // Let V8 perform NamedEvaluation via {default: expr}. In particular a
+    // class's static initializers must already see "default" as this.name.
+    let expr = if expr.is_anonymous_function_definition() {
+        let property = ast.object_property_kind_object_property(
+            span,
+            PropertyKind::Init,
+            ast.property_key_static_identifier(span, "default"),
+            expr,
+            false,
+            false,
+            false,
+        );
+        let object = ast.expression_object(span, ast.vec1(property));
+        ast.member_expression_static(span, object, ast.identifier_name(span, "default"), false)
+            .into()
+    } else {
+        expr
+    };
     let kind = VariableDeclarationKind::Const;
     let pattern = ast.binding_pattern(
         ast.binding_pattern_kind_binding_identifier(span, ast.atom(name)),
@@ -196,8 +214,33 @@ pub fn compile(
             ));
         }
     }
-    let result = Transformer::new(&alloc, Path::new(id), &TransformOptions::default())
-        .build_with_scoping(analysis.semantic.into_scoping(), &mut program);
+    // Preserve unused value imports: they still link and run dependencies.
+    // Keep eliding type-only references, including implicit TS imports.
+    let scoping = analysis.semantic.into_scoping();
+    let mut options = TransformOptions::default();
+    if ty.is_typescript() {
+        options.typescript.only_remove_type_imports = true;
+        for stmt in &mut program.body {
+            if let Statement::ImportDeclaration(d) = stmt
+                && let Some(specs) = &mut d.specifiers
+                && !specs.is_empty()
+            {
+                specs.retain(|spec| {
+                    if matches!(spec, ImportDeclarationSpecifier::ImportSpecifier(s) if s.import_kind.is_type()) {
+                        return false;
+                    }
+                    let id = spec.local().symbol_id();
+                    scoping.get_resolved_reference_ids(id).is_empty()
+                        || scoping.get_resolved_references(id).any(|r| !r.is_type())
+                });
+                if specs.is_empty() {
+                    d.import_kind = ImportOrExportKind::Type;
+                }
+            }
+        }
+    }
+    let result =
+        Transformer::new(&alloc, Path::new(id), &options).build_with_scoping(scoping, &mut program);
     if let Some(err) = result.errors.first() {
         return Err(format!("{id}: transform error: {err}"));
     }
@@ -259,13 +302,17 @@ pub fn compile(
                     ImportDeclarationSpecifier::ImportNamespaceSpecifier(_) => None,
                 };
                 let local = spec.local();
-                if let Some(name) = &key {
+                let binding = if let Some(name) = &key {
                     prefix.push_str(&format!("{p}api.check({ns}, {});\n", json!(name)));
-                }
-                names.insert(local.name.to_string(), (ns.clone(), key.clone()));
+                    ns.clone()
+                } else {
+                    prefix.push_str(&format!("const {ns}View = {p}api.namespace({ns});\n"));
+                    format!("{ns}View")
+                };
+                names.insert(local.name.to_string(), (binding.clone(), key.clone()));
                 rewrite.bindings.insert(
                     local.symbol_id.get().ok_or("missing import binding")?,
-                    (ns.clone(), key),
+                    (binding, key),
                 );
             }
         }
@@ -299,9 +346,7 @@ pub fn compile(
             ));
         }
     };
-    let mut stars = String::new();
-    let namespace =
-        |key: &str, ns: &str| format!("{p}api.namespace({p}exports, {}, {ns});\n", json!(key));
+    let mut instantiate = String::new();
     let mut body = ast.vec();
     for (index, stmt) in program.body.drain(..).enumerate() {
         match stmt {
@@ -309,9 +354,12 @@ pub fn compile(
             Statement::ExportAllDeclaration(d) => {
                 let ns = &imports[&index];
                 if let Some(key) = &d.exported {
-                    stars.push_str(&namespace(&key.name(), ns))
+                    // Each namespace declaration has its own binding, even
+                    // when another declaration points at the same object.
+                    instantiate.push_str(&format!("const {ns}View = {p}api.namespace({ns});\n"));
+                    export(&key.name(), &format!("{ns}View"), None);
                 } else {
-                    stars.push_str(&format!("{p}api.star({p}exports, {ns});\n"))
+                    instantiate.push_str(&format!("{p}api.star({p}exports, {ns});\n"))
                 }
             }
             Statement::ExportNamedDeclaration(d) => {
@@ -324,7 +372,11 @@ pub fn compile(
                         if let Some(name) = imported {
                             export(&key, name, Some(ns));
                         } else {
-                            stars.push_str(&namespace(&key, ns));
+                            instantiate.push_str(&format!(
+                                "{p}api.local({p}exports, {}, {}, () => {ns});\n",
+                                json!(key.as_str()),
+                                json!(local.as_str())
+                            ));
                         }
                     } else {
                         export(&key, &local, None);
@@ -348,8 +400,9 @@ pub fn compile(
                 use ExportDefaultDeclarationKind as DefaultKind;
                 let value = match d.unbox().declaration {
                     DefaultKind::FunctionDeclaration(mut f) => {
-                        // Anonymous default functions are hoisted too.
+                        // Rename the hoisted function before any module runs.
                         let name = f.id.get_or_insert_with(|| {
+                            instantiate.push_str(&format!("{p}api.defaultName({default});\n"));
                             ast.binding_identifier(span, ast.atom(&default))
                         });
                         export("default", &name.name, None);
@@ -375,7 +428,7 @@ pub fn compile(
     program.hashbang = None;
     rewrite.visit_program(&mut program);
     if !cjs {
-        prefix.push_str(&stars);
+        prefix.push_str(&instantiate);
         prefix.push_str("yield;\n");
         prefix.push_str(&evaluate);
     }
