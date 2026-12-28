@@ -1,0 +1,441 @@
+//! End-to-end local commands. No daemon, network, Node, or package installation.
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+    time::SystemTime,
+};
+use tempfile::tempdir;
+use velo_command::{
+    sdk_assets::{SDK_PACKAGE, SDK_SHA256, SDK_SOURCE, SDK_TESTING, SDK_VERSION},
+    strategy_project::{MANIFEST, ProjectContext, discover_project_root},
+};
+
+fn cli(cwd: &Path, args: &[&str]) -> Output {
+    let data = cwd.join("must-not-create-daemon-state");
+    let output = Command::new(env!("CARGO_BIN_EXE_velo"))
+        .current_dir(cwd)
+        .env("VELO_DAEMON_BIN", data.join("no-velod"))
+        .env("VELO_ALIASES_FILE", data.join("aliases.json"))
+        .env("VELO_DATA_DIR", &data)
+        .env("VELO_IPC_NAMESPACE", "invalid/namespace")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(!data.exists(), "{args:?} touched daemon state");
+    output
+}
+
+fn ok(cwd: &Path, args: &[&str]) {
+    let output = cli(cwd, args);
+    assert!(output.status.success(), "{args:?}: {output:?}");
+}
+
+fn reject(cwd: &Path, args: &[&str], reason: &str) {
+    let output = cli(cwd, args);
+    assert!(!output.status.success(), "{args:?}: {output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains(reason),
+        "{args:?}: {output:?}"
+    );
+}
+
+fn read_json(dir: &Path, file: &str) -> Value {
+    serde_json::from_slice(&fs::read(dir.join(file)).unwrap()).unwrap()
+}
+
+fn check_sdk(root: &Path) {
+    let sdk = root.join(".velo/sdk");
+    let source = fs::read(sdk.join("index.ts")).unwrap();
+    assert_eq!(source, SDK_SOURCE.as_bytes());
+    assert_eq!(format!("{:x}", Sha256::digest(source)), *SDK_SHA256);
+    assert_eq!(
+        fs::read_to_string(sdk.join("testing.ts")).unwrap(),
+        SDK_TESTING
+    );
+    assert_eq!(
+        fs::read_to_string(sdk.join("package.json")).unwrap(),
+        SDK_PACKAGE
+    );
+    assert_eq!(
+        read_json(&sdk, ".sdk-meta.json"),
+        json!({
+            "sdk_version": SDK_VERSION, "sdk_sha256": *SDK_SHA256, "velo_version": env!("CARGO_PKG_VERSION")
+        })
+    );
+}
+
+#[test]
+fn offline_templates_are_single_entry_projects_with_complete_type_paths() {
+    let tmp = tempdir().unwrap();
+    let base = tmp.path();
+    ok(base, &["strat", "init", "demo-strat"]);
+    let multi = base.join("multi role");
+    fs::create_dir(&multi).unwrap();
+    ok(
+        &multi,
+        &[
+            "strat",
+            "init",
+            ".",
+            "--template",
+            "multi-role",
+            "--name",
+            "mm",
+        ],
+    );
+    for (root, name, roles) in [
+        (base.join("demo-strat"), "demo-strat", false),
+        (multi, "mm", true),
+    ] {
+        assert_eq!(
+            read_json(&root, MANIFEST),
+            json!({
+                "schema_version":1, "name":name, "version":"0.1.0", "entry":"src/index.ts",
+                "indicators_dir":"indicators", "bundle":{"out_dir":"dist","tier":"standard","sourcemap":true},
+                "sandbox":{"deterministic_clock":"deny"}
+            })
+        );
+        let entry = fs::read_to_string(root.join("src/index.ts")).unwrap();
+        assert_eq!(entry.matches("export default defineStrategy(").count(), 1);
+        assert_eq!(entry.contains("roles:"), roles);
+        assert!(root.join("src/signals/momentum.ts").is_file());
+        assert!(root.join("src/risk/sizing.ts").is_file());
+        assert!(root.join("indicators/spread-zscore.ts").is_file());
+        assert!(root.join("tests/strategy.test.ts").is_file());
+        assert!(!root.join("node_modules").exists());
+        let package = read_json(&root, "package.json");
+        assert_eq!(package["name"], name);
+        assert_eq!(
+            package["devDependencies"]["@velo/strategy-sdk"],
+            "file:./.velo/sdk"
+        );
+        assert_eq!(package["scripts"]["typecheck"], "tsc --noEmit");
+        let ts = read_json(&root, "tsconfig.json");
+        assert_eq!(
+            ts["compilerOptions"]["paths"],
+            json!({
+                "@velo/strategy-sdk": ["./.velo/sdk/index.ts"],
+                "@velo/strategy-sdk/testing": ["./.velo/sdk/testing.ts"],
+                "@velo/indicators/*": ["./indicators/*"]
+            })
+        );
+        check_sdk(&root);
+        ok(&root, &["strat", "sdk", "sync"]);
+    }
+    reject(base, &["init", "other"], "init");
+    reject(base, &["strat", "init"], "<DIR>");
+    reject(
+        base,
+        &["strat", "init", "other", "--name", "bad.name"],
+        "--name",
+    );
+    assert!(!base.join("other").exists());
+}
+
+fn snapshot(root: &Path) -> BTreeMap<PathBuf, (SystemTime, Option<[u8; 32]>)> {
+    let mut files = BTreeMap::new();
+    let mut dirs = vec![root.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let meta = fs::symlink_metadata(&path).unwrap();
+            let hash = if meta.is_dir() {
+                dirs.push(path.clone());
+                None
+            } else {
+                Some(Sha256::digest(fs::read(&path).unwrap()).into())
+            };
+            files.insert(path, (meta.modified().unwrap(), hash));
+        }
+    }
+    files
+}
+
+#[test]
+fn init_refuses_both_creation_orders_without_touching_the_first_project() {
+    for (parent, child) in [
+        ("collection", "collection/subproject"),
+        ("other", "other/.velo/sdk"),
+        ("deep", "deep/src/a/b/c/strategy"),
+    ] {
+        for (first, second) in [(child, parent), (parent, child)] {
+            let tmp = tempdir().unwrap();
+            let base = tmp.path();
+            ok(base, &["strat", "init", first]);
+            let before = snapshot(base);
+            for flags in [&["--force"][..], &[]] {
+                let mut args = vec!["strat", "init", second];
+                args.extend_from_slice(flags);
+                reject(base, &args, "ERR_ALREADY_IN_PROJECT");
+                assert_eq!(snapshot(base), before, "{first} then {args:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn init_stops_at_directory_loops_outside_template_paths() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("parent/cache");
+    fs::create_dir_all(&dir).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("..", dir.join("loop")).unwrap();
+    #[cfg(windows)]
+    assert!(
+        Command::new("cmd.exe")
+            .current_dir(&dir)
+            .args(["/d", "/c", "mklink", "/J", "loop", ".."])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    reject(
+        tmp.path(),
+        &["strat", "init", "parent", "--force"],
+        "symlink or junction",
+    );
+    assert!(!tmp.path().join("parent/.velo").exists());
+}
+
+#[test]
+fn init_fails_closed_on_unreadable_subtrees() {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    #[cfg(windows)]
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("parent/locked");
+    fs::create_dir_all(&dir).unwrap();
+    #[cfg(windows)]
+    let _lock = fs::File::options()
+        .read(true)
+        .share_mode(0)
+        .custom_flags(0x02000000) // FILE_FLAG_BACKUP_SEMANTICS opens a directory.
+        .open(&dir)
+        .unwrap();
+    #[cfg(unix)]
+    {
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o100)).unwrap();
+        if fs::read_dir(&dir).is_ok() {
+            // A privileged test process can bypass directory permissions.
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            return;
+        }
+    }
+    reject(
+        tmp.path(),
+        &["strat", "init", "parent", "--force"],
+        "cannot inspect",
+    );
+    assert!(!tmp.path().join("parent/.velo").exists());
+    #[cfg(unix)]
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn init_does_not_create_missing_components_to_resolve_parent_traversal() {
+    let tmp = tempdir().unwrap();
+    ok(tmp.path(), &["strat", "init", "group/project"]);
+    let before = snapshot(tmp.path());
+    reject(
+        tmp.path(),
+        &["strat", "init", "missing/../group", "--force"],
+        "cannot resolve ..",
+    );
+    assert_eq!(snapshot(tmp.path()), before);
+}
+
+#[test]
+fn init_refuses_enclosing_projects_even_beyond_discovery_limit() {
+    let tmp = tempdir().unwrap();
+    let base = tmp.path();
+    ok(base, &["strat", "init", "project"]);
+    let root = base.join("project");
+    for cwd in [&root, &root.join("src")] {
+        reject(cwd, &["strat", "init"], "ERR_ALREADY_IN_PROJECT");
+        reject(
+            cwd,
+            &["strat", "init", "nested", "--force"],
+            "ERR_ALREADY_IN_PROJECT",
+        );
+        reject(
+            cwd,
+            &["strat", "init", "../../outside"],
+            "ERR_ALREADY_IN_PROJECT",
+        );
+    }
+    reject(
+        base,
+        &["strat", "init", "project/new/nested", "--force"],
+        "ERR_ALREADY_IN_PROJECT",
+    );
+    assert!(!root.join("new").exists());
+    let mut deep = root.clone();
+    for _ in 0..31 {
+        deep.push("d");
+    }
+    fs::create_dir_all(&deep).unwrap();
+    assert_eq!(
+        discover_project_root(&deep).unwrap(),
+        Some(root.canonicalize().unwrap())
+    );
+    deep.push("d");
+    fs::create_dir(&deep).unwrap();
+    assert_eq!(discover_project_root(&deep).unwrap(), None);
+    reject(&deep, &["strat", "init", "other"], "ERR_ALREADY_IN_PROJECT");
+}
+
+#[test]
+fn force_only_regenerates_template_paths_and_protects_nonempty_src() {
+    let tmp = tempdir().unwrap();
+    let base = tmp.path();
+    let root = base.join("partial");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/index.ts"), "mine").unwrap();
+    fs::write(root.join("package.json"), "unchanged").unwrap();
+    reject(
+        base,
+        &["strat", "init", "partial", "--force"],
+        "non-empty src",
+    );
+    assert_eq!(fs::read(root.join("src/index.ts")).unwrap(), b"mine");
+    assert_eq!(fs::read(root.join("package.json")).unwrap(), b"unchanged");
+    assert!(!root.join(MANIFEST).exists());
+
+    let other = base.join("other");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("keep"), "keep").unwrap();
+    fs::write(other.join("tsconfig.json"), "{}").unwrap();
+    reject(base, &["strat", "init", "other"], "not empty");
+    ok(base, &["strat", "init", "other", "--force"]);
+    assert_eq!(fs::read(other.join("keep")).unwrap(), b"keep");
+    assert_eq!(
+        read_json(&other, "tsconfig.json")["compilerOptions"]["strict"],
+        true
+    );
+}
+
+#[test]
+fn sync_requires_a_root_and_repairs_drift_without_touching_the_wrong_project() {
+    let tmp = tempdir().unwrap();
+    let base = tmp.path();
+    reject(
+        base,
+        &["strat", "sdk", "sync"],
+        "ERR_NOT_IN_STRATEGY_PROJECT",
+    );
+    for name in ["one", "two"] {
+        ok(base, &["strat", "init", name]);
+        fs::write(base.join(name).join(".velo/sdk/index.ts"), "drift").unwrap();
+    }
+    let one = base.join("one");
+    let src = one.join("src/signals");
+    let two = base.join("two");
+    ok(&src, &["strat", "sdk", "sync", "../../../two"]);
+    check_sdk(&two);
+    let index = one.join(".velo/sdk/index.ts");
+    assert_eq!(fs::read(&index).unwrap(), b"drift");
+    ok(&src, &["strat", "sdk", "sync"]);
+    check_sdk(&one);
+    let modified = fs::metadata(&index).unwrap().modified().unwrap();
+    ok(base, &["strat", "sdk", "sync", "one"]);
+    assert_eq!(fs::metadata(&index).unwrap().modified().unwrap(), modified);
+    for name in ["package.json", "testing.ts", ".sdk-meta.json"] {
+        fs::write(one.join(".velo/sdk").join(name), "drift").unwrap();
+    }
+    ok(&one.join("tests"), &["strat", "sdk", "sync"]);
+    check_sdk(&one);
+    for bad in ["src", "src/index.ts", "unknown"] {
+        reject(
+            &one,
+            &["strat", "sdk", "sync", bad],
+            "ERR_EXPECTED_PROJECT_ROOT",
+        );
+    }
+    reject(
+        &one,
+        &["strat", "sdk", "sync", "demo.velo.mjs"],
+        "ERR_BUNDLE_FILE_NOT_ACCEPTED",
+    );
+}
+
+#[test]
+fn malformed_or_escaping_manifest_cannot_authorize_sync() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("demo");
+    ok(tmp.path(), &["strat", "init", "demo"]);
+    let manifest = read_json(&root, MANIFEST);
+    let index = root.join(".velo/sdk/index.ts");
+    fs::write(&index, "unchanged").unwrap();
+    for (key, value) in [
+        ("entry", json!("../demo/src/index.ts")),
+        ("entry", json!("src")),
+        ("entry", json!("missing.ts")),
+        ("indicators_dir", json!("C:/tmp")),
+        ("bundle", json!({"out_dir":"../dist"})),
+        ("entry", json!(["a.ts", "b.ts"])),
+    ] {
+        let mut bad = manifest.clone();
+        bad[key] = value;
+        fs::write(root.join(MANIFEST), bad.to_string()).unwrap();
+        reject(&root, &["strat", "sdk", "sync"], MANIFEST);
+        assert_eq!(fs::read(&index).unwrap(), b"unchanged");
+    }
+    reject(&root, &["strat", "init"], "ERR_ALREADY_IN_PROJECT");
+}
+
+#[test]
+fn refuses_symlinked_manifest_entry_sdk_and_output_parents() {
+    #[cfg(unix)]
+    use std::os::unix::fs::{symlink as link_dir, symlink as link_file};
+    #[cfg(windows)]
+    use std::os::windows::fs::{symlink_dir as link_dir, symlink_file as link_file};
+
+    let tmp = tempdir().unwrap();
+    let base = tmp.path();
+    let root = base.join("demo");
+    ok(base, &["strat", "init", "demo"]);
+    let fake = base.join("fake");
+    fs::create_dir(&fake).unwrap();
+    let result = link_file(root.join(MANIFEST), fake.join(MANIFEST));
+    #[cfg(windows)]
+    if result
+        .as_ref()
+        .is_err_and(|e| e.raw_os_error() == Some(1314))
+    {
+        // Windows without Developer Mode or SeCreateSymbolicLinkPrivilege.
+        return;
+    }
+    result.unwrap();
+    reject(&fake, &["strat", "sdk", "sync"], "symlink");
+    let outside = base.join("outside");
+    fs::create_dir(&outside).unwrap();
+    let partial = base.join("partial");
+    fs::create_dir(&partial).unwrap();
+    link_dir(&outside, partial.join(".velo")).unwrap();
+    reject(base, &["strat", "init", "partial", "--force"], "symlink");
+    assert!(!outside.join("sdk").exists());
+    let sdk = root.join(".velo/sdk");
+    fs::rename(&sdk, outside.join("sdk")).unwrap();
+    link_dir(outside.join("sdk"), &sdk).unwrap();
+    let external = outside.join("sdk/index.ts");
+    fs::write(&external, "untouched").unwrap();
+    reject(&root, &["strat", "sdk", "sync"], "symlink");
+    assert_eq!(fs::read(&external).unwrap(), b"untouched");
+    let entry = root.join("src/index.ts");
+    fs::rename(&entry, outside.join("entry.ts")).unwrap();
+    link_file(outside.join("entry.ts"), &entry).unwrap();
+    assert!(
+        ProjectContext::resolve(&root, None)
+            .unwrap_err()
+            .to_string()
+            .contains("symlink")
+    );
+}
