@@ -52,6 +52,27 @@
   const ErrorType = TypeError;
   const StrategyError = Error;
 
+  if (globalThis.__veloHistorical) {
+    delete globalThis.__veloHistorical;
+    const NativeDate = Date;
+    class DeterminismError extends StrategyError {
+      constructor() {
+        super("Wall clock unavailable in backtests. Use event.ts_event or now_ms");
+        this.name = "DeterminismError";
+      }
+    }
+    function HistoricalDate(...args) {
+      if (!new.target || args.length === 0) throw new DeterminismError();
+      return construct(NativeDate, args, new.target);
+    }
+    HistoricalDate.prototype = NativeDate.prototype;
+    NativeDate.prototype.constructor = HistoricalDate;
+    HistoricalDate.now = () => { throw new DeterminismError(); };
+    HistoricalDate.UTC = NativeDate.UTC;
+    HistoricalDate.parse = NativeDate.parse;
+    globalThis.Date = HistoricalDate;
+  }
+
   // Allocate once, before the strategy. Capture intrinsics so writing the
   // checked frame cannot call strategy code or expose the shared scratch buffer.
   const frameCapacity = 64 * 1024;

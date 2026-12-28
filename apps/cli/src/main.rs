@@ -521,7 +521,7 @@ fn handle_local_command(line: &str, workdir: Option<&Path>, json: bool) -> io::R
         if topic.is_none() || topic.as_deref() == Some("strat") {
             writeln!(
                 out,
-                "Local strategy commands:\n  strat init <dir>                Create a strategy project\n  strat sdk sync [dir]            Refresh the offline SDK"
+                "Local strategy commands:\n  strat init <dir>                Create a strategy project\n  strat sdk sync [dir]            Refresh the offline SDK\n  strat build [dir]               Build the strategy locally"
             )?;
         }
         if topic.is_none() {

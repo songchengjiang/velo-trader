@@ -18,6 +18,7 @@ pub(super) struct GuardedJsRuntime {
     runtime: JsRuntime,
     guard: Option<RuntimeGuard>,
     budget: Arc<BufferBudget>,
+    pub(super) sourcemap: Option<Arc<super::sourcemap::LazyMap>>,
 }
 
 struct EnterGuard<'a>(&'a v8::Isolate);
@@ -81,6 +82,7 @@ impl GuardedJsRuntime {
             runtime,
             guard,
             budget,
+            sourcemap: None,
         })
     }
 
@@ -166,7 +168,7 @@ impl GuardedJsRuntime {
             self.drop_handles(result);
             return Err(fault.message().to_owned());
         }
-        result
+        result.map_err(|err| super::format_v8_exception(err, self.sourcemap.as_deref()))
     }
 }
 

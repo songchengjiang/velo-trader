@@ -15,7 +15,7 @@ use oxc::{
     span::GetSpan,
 };
 
-pub(super) fn validate<'a>(program: &Program<'a>, semantic: &Semantic<'a>) -> Result<(), String> {
+pub fn validate<'a>(program: &Program<'a>, semantic: &Semantic<'a>) -> Result<(), String> {
     let resolver = Resolver(semantic);
     let export = program.body.iter().find_map(|statement| match statement {
         Statement::ExportDefaultDeclaration(export) => export.declaration.as_expression(),

@@ -77,6 +77,22 @@ impl Default for RuntimeGuardConfig {
 
 impl RuntimeGuardConfig {
     #[must_use]
+    pub fn with_bundle_tier(mut self, tier: velo_strategy_bundler::Tier) -> Self {
+        let extended = tier == velo_strategy_bundler::Tier::Extended;
+        let factor = if extended { 2 } else { 1 };
+        self.heap_limit_bytes = DEFAULT_HEAP_LIMIT_BYTES * factor;
+        self.buffer_limit_bytes = DEFAULT_BUFFER_LIMIT_BYTES * factor;
+        self.start_timeout =
+            Duration::from_secs(match (extended, self.historical_seed.is_some()) {
+                (false, false) => 4,
+                (false, true) => 5,
+                (true, false) => 6,
+                (true, true) => 8,
+            });
+        self
+    }
+
+    #[must_use]
     pub fn with_stop_flag(mut self, stop_flag: Arc<AtomicBool>) -> Self {
         self.stop_flag = Some(stop_flag);
         self

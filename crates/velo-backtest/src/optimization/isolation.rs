@@ -13,9 +13,11 @@ fn trials_start_clean_and_match_serial_replay() {
     std::fs::write(root.join("fresh.ts"), r#"
 import { VeloStrategy } from "@velo/strategy-sdk";
 const global = globalThis as any;
-if (global.seen || Date.now() === -1) throw Error("prior global or clock");
+if (global.seen || Date.UTC(1970, 0, 1) !== 0) throw Error("prior global or clock");
+try { Date.now(); throw Error("unexpected wall clock"); }
+catch (e) { if (e.name !== "DeterminismError") throw e; }
 global.seen = true;
-Date.now = () => -1;
+Date.UTC = () => -1;
 class State { static times = new Set<number>(); }
 let entered = false;
 export default VeloStrategy({

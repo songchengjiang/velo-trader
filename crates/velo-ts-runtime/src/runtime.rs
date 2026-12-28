@@ -1,5 +1,8 @@
+#[cfg(test)]
+mod bundle_tests;
 mod entered;
 mod market;
+mod sourcemap;
 use crate::{
     allocator::BufferBudget,
     channel::SharedChannel,
@@ -28,6 +31,7 @@ use oxc::{
     transformer::{TransformOptions, Transformer},
 };
 use serde_json::Value;
+use sourcemap::LazyMap;
 use std::{
     collections::{BTreeMap, HashMap},
     fs::File,
@@ -49,6 +53,7 @@ use velo_command::{
         decode_trade_action_binary,
     },
 };
+use velo_strategy_bundler::{HEADER, MAX_BUNDLE_BYTES, Tier, verify_bundle};
 
 const STRATEGY_MODULE: &str = "velo:strategy.ts";
 const SDK_IMPORT: &str = "@velo/strategy-sdk";
@@ -72,13 +77,42 @@ fn transpiled_sdk() -> Result<String, String> {
 #[derive(Clone)]
 pub struct PreparedStrategy {
     source: Arc<str>,
+    tier: Option<Tier>,
+    sourcemap: Option<Arc<LazyMap>>,
     on_isolate: Option<Arc<dyn Fn(std::time::Duration) + Send + Sync>>,
 }
 
 impl PreparedStrategy {
     pub fn compile(path: &Path, source: &str) -> Result<Self, String> {
+        if source.starts_with(HEADER) || path.extension().is_some_and(|ext| ext == "mjs") {
+            return Self::from_bundle(source.as_bytes(), None, None);
+        }
         Ok(Self {
             source: transpile(path, source, true)?.into(),
+            tier: None,
+            sourcemap: None,
+            on_isolate: None,
+        })
+    }
+
+    /// Verify the actual bytes before creating an isolate. Do not reprint
+    /// JavaScript here: that would invalidate source map line offsets.
+    pub fn from_bundle(
+        bytes: &[u8],
+        expected_sha256: Option<&str>,
+        map: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        let header = verify_bundle(
+            bytes,
+            expected_sha256,
+            velo_command::sdk_assets::SDK_VERSION,
+        )?;
+        Ok(Self {
+            source: std::str::from_utf8(bytes)
+                .map_err(|e| e.to_string())?
+                .into(),
+            tier: Some(header.tier),
+            sourcemap: map.map(LazyMap::new).transpose()?.map(Arc::new),
             on_isolate: None,
         })
     }
@@ -587,6 +621,14 @@ impl TsStrategyCore {
         ),
         String,
     > {
+        let (guard_config, indicators) = if let Some(tier) = prepared.tier {
+            (
+                Some(guard_config.unwrap_or_default().with_bundle_tier(tier)),
+                None,
+            )
+        } else {
+            (guard_config, indicators)
+        };
         let source = prepared.source.clone();
         let sdk = transpiled_sdk()?;
         let heap_limit_bytes = guard_config
@@ -618,6 +660,7 @@ impl TsStrategyCore {
         }
         let mut runtime =
             GuardedJsRuntime::new(raw_runtime, guard_config.as_ref(), budget.clone())?;
+        runtime.sourcemap = prepared.sourcemap.clone();
         let (
             invoke,
             callbacks,
@@ -660,7 +703,7 @@ impl TsStrategyCore {
                     js.execute_script(
                         "velo:historical-rng",
                         format!(
-                            "(() => {{ let n = Number(BigInt.asUintN(32, {seed}n ^ ({seed}n >> 32n))); \
+                            "(() => {{ globalThis.__veloHistorical = true; let n = Number(BigInt.asUintN(32, {seed}n ^ ({seed}n >> 32n))); \
                              Math.random = () => {{ n = (n + 0x6D2B79F5) | 0; \
                              let t = Math.imul(n ^ (n >>> 15), n | 1); \
                              t ^= t + Math.imul(t ^ (t >>> 7), t | 61); \
@@ -1256,7 +1299,10 @@ impl TsStrategyCore {
                         Some(val) => extract_logs_fast(tc_scope, val),
                         None => Err(tc_scope.exception().map_or_else(
                             || "Strategy execution terminated".to_owned(),
-                            |exc| format_v8_exception(tc_scope, exc),
+                            |exc| {
+                                deno_core::error::JsError::from_v8_exception(tc_scope, exc)
+                                    .to_string()
+                            },
                         )),
                     }
                 })()?;
@@ -1469,11 +1515,13 @@ fn extract_logs_fast<'s>(
     serde_v8::from_v8(scope, value).map_err(|e| e.to_string())
 }
 
-fn format_v8_exception<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    exception: v8::Local<'s, v8::Value>,
-) -> String {
-    deno_core::error::JsError::from_v8_exception(scope, exception).to_string()
+/// Format both deno_core errors and direct callback exceptions after leaving
+/// the isolate so debug information stays entirely on the Rust side.
+fn format_v8_exception(error: String, sourcemap: Option<&LazyMap>) -> String {
+    match sourcemap {
+        Some(map) => map.format(error),
+        None => error,
+    }
 }
 
 fn as_function(
@@ -1486,7 +1534,7 @@ fn as_function(
     Ok(v8::Global::new(scope, func))
 }
 
-mod aliases;
+use velo_strategy_bundler::aliases;
 
 fn transpile(path: &Path, source: &str, strategy: bool) -> Result<String, String> {
     let allocator = Allocator::default();
@@ -1515,11 +1563,16 @@ fn transpile(path: &Path, source: &str, strategy: bool) -> Result<String, String
 pub fn read_source(path: &Path) -> Result<String, String> {
     let file = File::open(path).map_err(|e| format!("Could not open strategy source: {e}"))?;
     let mut source = String::new();
-    file.take(MAX_SOURCE_BYTES as u64 + 1)
+    let limit = if path.extension().is_some_and(|ext| ext == "mjs") {
+        MAX_BUNDLE_BYTES
+    } else {
+        MAX_SOURCE_BYTES
+    };
+    file.take(limit as u64 + 1)
         .read_to_string(&mut source)
         .map_err(|e| format!("Could not read UTF-8 strategy source: {e}"))?;
-    if source.len() > MAX_SOURCE_BYTES {
-        return Err(format!("Strategy source exceeds {MAX_SOURCE_BYTES} bytes"));
+    if source.len() > limit {
+        return Err(format!("Strategy source exceeds {limit} bytes"));
     }
     Ok(source)
 }

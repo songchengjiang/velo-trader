@@ -6,6 +6,7 @@ members = [
     "crates/velo-command",
     "crates/velo-engine-core",
     "crates/velo-storage",
+    "crates/velo-strategy-bundler",
     "crates/velo-ts-runtime",
     "crates/velo-venues",
     "crates/velo-venues-core",
@@ -50,6 +51,7 @@ ustr = "1"
 velo-backtest = { path = "crates/velo-backtest" }
 velo-command = { path = "crates/velo-command" }
 velo-engine-core = { path = "crates/velo-engine-core" }
+velo-strategy-bundler = { path = "crates/velo-strategy-bundler" }
 velo-storage = { path = "crates/velo-storage" }
 velo-ts-runtime = { path = "crates/velo-ts-runtime" }
 velo-venues = { path = "crates/velo-venues" }

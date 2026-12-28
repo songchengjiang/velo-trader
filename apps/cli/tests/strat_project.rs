@@ -439,3 +439,68 @@ fn refuses_symlinked_manifest_entry_sdk_and_output_parents() {
             .contains("symlink")
     );
 }
+
+#[test]
+fn local_build_discovers_overrides_and_checks_artifacts() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    ok(root, &["strat", "init", "first"]);
+    ok(
+        root,
+        &["strat", "init", "second", "--template", "multi-role"],
+    );
+    let first = root.join("first");
+    let second = root.join("second");
+    let nested = first.join("src/signals");
+    reject(root, &["strat", "build"], "ERR_NOT_IN_STRATEGY_PROJECT");
+    for path in ["src", "src/index.ts", "other.ts"] {
+        reject(
+            &first,
+            &["strat", "build", path],
+            "ERR_EXPECTED_PROJECT_ROOT",
+        );
+    }
+    for path in ["test.velo.mjs", "test.velo.meta.json", "test.velo.mjs.map"] {
+        reject(
+            &first,
+            &["strat", "build", path],
+            "ERR_BUNDLE_FILE_NOT_ACCEPTED",
+        );
+    }
+    ok(&nested, &["strat", "build"]);
+    let meta = read_json(&first, "dist/first.velo.meta.json");
+    let bytes = fs::read(first.join("dist/first.velo.mjs")).unwrap();
+    let map = fs::read(first.join("dist/first.velo.mjs.map")).unwrap();
+    assert_eq!(
+        meta["bundle_sha256"],
+        format!("{:x}", Sha256::digest(&bytes))
+    );
+    assert_eq!(
+        meta["sourcemap_sha256"],
+        format!("{:x}", Sha256::digest(&map))
+    );
+    assert_eq!(meta["bundle_bytes"], bytes.len());
+    assert_eq!(meta["module_count"], 2);
+    let mut manifest = read_json(&second, MANIFEST);
+    manifest["bundle"] = json!({"tier":"extended","out_dir":"artifacts","sourcemap":false});
+    fs::write(second.join(MANIFEST), manifest.to_string()).unwrap();
+    fs::write(second.join(".velo/sdk/.sdk-meta.json"), "{}").unwrap();
+    let result = cli(&nested, &["strat", "build", second.to_str().unwrap()]);
+    assert!(result.status.success(), "{result:?}");
+    assert!(String::from_utf8_lossy(&result.stderr).contains("velo strat sdk sync"));
+    assert!(String::from_utf8_lossy(&result.stdout).contains("extended"));
+    assert!(second.join("artifacts/second.velo.mjs").is_file());
+    assert!(!second.join("artifacts/second.velo.mjs.map").exists());
+    let output = cli(root, &["--json", "strat", "build", "first"]);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        meta
+    );
+    fs::write(first.join("src/index.ts"), "export default Date.now();").unwrap();
+    reject(
+        &nested,
+        &["strat", "build"],
+        "ERR_SANDBOX_NONDETERMINISTIC_CLOCK",
+    );
+    assert_eq!(fs::read(first.join("dist/first.velo.mjs")).unwrap(), bytes);
+}
