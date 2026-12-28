@@ -3,7 +3,7 @@
 //! non-blocking backpressure sealing.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, hash_map::DefaultHasher},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
     sync::{Arc, atomic::Ordering},
     time::Duration,
@@ -35,6 +35,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const RECONNECT_BASE_BACKOFF: Duration = Duration::from_millis(250);
 const RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(30);
 
+/// Weighted REST requests use a refill rate, unlike the hard WS limits.
 pub struct TokenBucket {
     capacity: f64,
     refill_per_sec: f64,
@@ -88,16 +89,61 @@ impl TokenBucket {
     }
 }
 
+/// Each reservation occupies one slot for a full minute. All groups and
+/// both legs contend for the same slots, including after a reconnect.
+pub struct RollingMinute {
+    limit: usize,
+    used: std::sync::Mutex<VecDeque<Instant>>,
+}
+
+impl RollingMinute {
+    fn new(limit: u32) -> Self {
+        Self {
+            limit: limit.max(1) as usize,
+            used: Default::default(),
+        }
+    }
+
+    fn reserve(&self, clock: impl FnOnce() -> Instant) -> Result<(), Instant> {
+        const MINUTE: Duration = Duration::from_secs(60);
+        let mut used = self.used.lock().expect("WS quota mutex poisoned");
+        // Sample under the lock so reservations are always time ordered.
+        let now = clock();
+        while used.front().is_some_and(|t| *t + MINUTE <= now) {
+            used.pop_front();
+        }
+        if used.len() == self.limit {
+            return Err(used[0] + MINUTE);
+        }
+        used.push_back(now);
+        Ok(())
+    }
+
+    pub async fn acquire_or_shutdown(&self, shutdown: &mut watch::Receiver<bool>) -> bool {
+        while !*shutdown.borrow() {
+            let Err(deadline) = self.reserve(Instant::now) else {
+                return true;
+            };
+            tokio::select! {
+                biased;
+                _ = shutdown.changed() => return false,
+                _ = tokio::time::sleep_until(deadline) => {}
+            }
+        }
+        false
+    }
+}
+
 pub struct WsRateBudget {
-    pub connections: TokenBucket,
-    pub messages: TokenBucket,
+    pub connections: RollingMinute,
+    pub messages: RollingMinute,
 }
 
 impl WsRateBudget {
     pub fn new(cfg: &WsConfig) -> Self {
         Self {
-            connections: TokenBucket::per_minute(cfg.conn_per_min),
-            messages: TokenBucket::per_minute(cfg.msg_per_min),
+            connections: RollingMinute::new(cfg.conn_per_min),
+            messages: RollingMinute::new(cfg.msg_per_min),
         }
     }
 }
@@ -205,11 +251,7 @@ async fn run_ws_connection(
         if leg == 1 {
             tokio::select! {_=shutdown.changed()=>break,_=tokio::time::sleep(Duration::from_millis(cfg.standby_stagger_ms))=>{}}
         }
-        if !budget
-            .connections
-            .acquire_or_shutdown(1, &mut shutdown)
-            .await
-        {
+        if !budget.connections.acquire_or_shutdown(&mut shutdown).await {
             break;
         }
         epoch += 1;
@@ -319,9 +361,6 @@ async fn run_single_session(
     let (mut sink, mut stream) = ws_stream.split();
     let mut pending: HashSet<(String, String)> = HashSet::with_capacity(coins.len() * 2);
     for coin in coins {
-        if !budget.messages.acquire_or_shutdown(1, shutdown).await {
-            return Ok(SessionExit::Shutdown);
-        }
         let (book_ch, book_payload) = match cfg.book_feed {
             BookFeed::Compact => (
                 "l2",
@@ -340,19 +379,22 @@ async fn run_single_session(
                 .to_string(),
             ),
         };
+        if !budget.messages.acquire_or_shutdown(shutdown).await {
+            return Ok(SessionExit::Shutdown);
+        }
         sink.send(Message::Text(book_payload.into()))
             .await
             .context("failed to send book subscribe frame")?;
         pending.insert((book_ch.to_owned(), coin.clone()));
 
-        if !budget.messages.acquire_or_shutdown(1, shutdown).await {
-            return Ok(SessionExit::Shutdown);
-        }
         let trades_payload = serde_json::json!({
             "method": "subscribe",
             "subscription": { "type": "trades", "coin": coin }
         })
         .to_string();
+        if !budget.messages.acquire_or_shutdown(shutdown).await {
+            return Ok(SessionExit::Shutdown);
+        }
         sink.send(Message::Text(trades_payload.into()))
             .await
             .context("failed to send trades subscribe frame")?;
@@ -441,7 +483,11 @@ async fn run_single_session(
                     });
                 }
                 if now >= next_ping && pong_due.is_none() {
-                    if !budget.messages.acquire_or_shutdown(1,shutdown).await{return Ok(SessionExit::Shutdown)}
+                    // Keep reading market data while waiting for ping quota.
+                    if let Err(deadline) = budget.messages.reserve(Instant::now) {
+                        next_ping = deadline;
+                        continue;
+                    }
                     if let Err(err) = sink.send(Message::Text(r#"{"method":"ping"}"#.into())).await {
                         warn!(conn_id, error = %err, "failed to send WS ping");
                         return Ok(SessionExit::Fault {
@@ -636,9 +682,8 @@ async fn run_single_session(
                             _ => {}
                         }
                     }
-                    Message::Ping(payload) => {
-                        let _ = sink.send(Message::Pong(payload)).await;
-                    }
+                    // Tungstenite handles protocol ping/pong automatically.
+                    Message::Ping(_) => {}
                     Message::Pong(_) => {}
                     Message::Close(_) => {
                         return Ok(SessionExit::Fault {
@@ -698,6 +743,63 @@ fn full_jitter_backoff(attempt: u32, base: Duration, cap: Duration) -> Duration 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r06_rolling_minute_expires_each_reservation_individually() {
+        let budget = WsRateBudget::new(&WsConfig {
+            conn_per_min: 10,
+            msg_per_min: 20,
+            ..Default::default()
+        });
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        for (quota, limit) in [(&budget.connections, 10), (&budget.messages, 20)] {
+            let reserve = |ms| quota.reserve(|| at(ms));
+            for i in 0..limit {
+                assert_eq!(reserve(100 * i), Ok(()));
+            }
+            for ms in [6000, 59999] {
+                assert_eq!(reserve(ms), Err(at(60000)));
+            }
+            assert_eq!(reserve(60000), Ok(()));
+            assert_eq!(reserve(60099), Err(at(60100)));
+            assert_eq!(reserve(60100), Ok(()));
+        }
+    }
+
+    #[tokio::test]
+    async fn r06_shared_minute_waits_are_interruptible() {
+        let budget = WsRateBudget::new(&WsConfig {
+            conn_per_min: 1,
+            msg_per_min: 2,
+            ..Default::default()
+        });
+        let (tx, mut rx) = watch::channel(false);
+        assert!(budget.connections.acquire_or_shutdown(&mut rx).await);
+        for _ in 0..2 {
+            assert!(budget.messages.acquire_or_shutdown(&mut rx).await);
+        }
+        let mut peer = rx.clone();
+        let wait = async {
+            tokio::join!(
+                budget.connections.acquire_or_shutdown(&mut rx),
+                budget.messages.acquire_or_shutdown(&mut peer)
+            )
+        };
+        tokio::pin!(wait);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut wait)
+                .await
+                .is_err()
+        );
+        tx.send(true).unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(300), wait)
+                .await
+                .unwrap(),
+            (false, false)
+        );
+    }
 
     #[test]
     fn coin_sharding_is_deterministic_and_bounded() {

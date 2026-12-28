@@ -40,11 +40,11 @@ impl RecentTradeWindow {
     pub fn saturated_at(&self, ms: u64) -> bool {
         self.0.len() == 512 && self.0.front().is_some_and(|t| t.time_ms == ms)
     }
-    pub fn push(&mut self, t: &ValidatedTrade) {
+    pub fn push(&mut self, t: ValidatedTrade) {
         if self.0.len() == 512 {
             self.0.pop_front();
         }
-        self.0.push_back(t.clone());
+        self.0.push_back(t);
     }
 }
 
@@ -85,9 +85,9 @@ pub(super) struct StandbyBuffer {
     frames: VecDeque<Frame>,
     books: usize,
     trades: usize,
-    // Highest lost timestamp permits resetting each eviction gate only after catch-up.
+    // A book is a complete snapshot. A later trade proves nothing about an earlier tid.
     book_evicted: Option<u64>,
-    trade_evicted: Option<u64>,
+    unconfirmed: Vec<ValidatedTrade>,
     missed: bool,
 }
 impl StandbyBuffer {
@@ -118,7 +118,42 @@ impl StandbyBuffer {
         }
         f
     }
-    pub fn push(&mut self, f: Frame, window: u64, book: u64, trade: u64, seen: &RecentTradeWindow) {
+    fn evict_trade(&mut self, t: ValidatedTrade, seen: &RecentTradeWindow) {
+        if self.missed || seen.matches(&t) == Ok(true) {
+            return;
+        }
+        // Bound the evidence separately from replay. Losing proof closes the
+        // failover gate for this session, even across a standby reconnect.
+        if self.unconfirmed.len() == 512 {
+            self.missed = true;
+            self.unconfirmed.clear();
+        } else {
+            self.unconfirmed.push(t);
+        }
+    }
+
+    pub fn confirm_trade(&mut self, active: &ValidatedTrade) {
+        self.unconfirmed.retain(|t| {
+            if t.time_ms < active.time_ms {
+                self.missed = true;
+                return false;
+            }
+            t != active
+        });
+    }
+
+    pub fn discard_epoch(&mut self, seen: &RecentTradeWindow) {
+        while let Some(f) = self.frames.pop_front() {
+            if let Frame::Trade(t) = f {
+                self.evict_trade(t, seen);
+            }
+        }
+        self.books = 0;
+        self.trades = 0;
+        self.book_evicted = None;
+    }
+
+    pub fn push(&mut self, f: Frame, window: u64, book: u64, seen: &RecentTradeWindow) {
         let now = f.time();
         let is_book = matches!(f, Frame::Book(_));
         if is_book {
@@ -144,8 +179,7 @@ impl StandbyBuffer {
             };
             match self.remove(i) {
                 Frame::Book(b) if b.time_ms > book => self.book_evicted = Some(b.time_ms),
-                Frame::Trade(t) if t.time_ms >= trade => self.trade_evicted = Some(t.time_ms),
-                Frame::Trade(t) if seen.matches(&t) != Ok(true) => self.missed = true,
+                Frame::Trade(t) => self.evict_trade(t, seen),
                 _ => {}
             }
         }
@@ -154,9 +188,6 @@ impl StandbyBuffer {
     pub fn prune(&mut self, book: u64, trade: u64, seen: &RecentTradeWindow) {
         if self.book_evicted.is_some_and(|x| x <= book) {
             self.book_evicted = None;
-        }
-        if self.trade_evicted.is_some_and(|x| x < trade) {
-            self.trade_evicted = None;
         }
         self.frames.retain(|x| match x {
             Frame::Book(b) if b.time_ms < book => {
@@ -183,10 +214,10 @@ impl StandbyBuffer {
         trade: u64,
         seen: &RecentTradeWindow,
     ) -> Result<Vec<Frame>, &'static str> {
-        if self.missed {
+        if self.missed || !self.unconfirmed.is_empty() {
             return Err("ws_failover_missed_trade");
         }
-        if self.book_evicted.is_some() || self.trade_evicted.is_some() {
+        if self.book_evicted.is_some() {
             return Err("ws_failover_buffer_evicted");
         }
         let mut out = Vec::new();
@@ -224,7 +255,7 @@ impl DualLegArbitrator {
             last_switch: None,
         }
     }
-    pub fn start(&mut self, leg: usize, epoch: u64, force: Arc<Notify>) {
+    pub fn start(&mut self, leg: usize, epoch: u64, force: Arc<Notify>, seen: &RecentTradeWindow) {
         if epoch <= self.legs[leg].epoch {
             return;
         }
@@ -234,7 +265,7 @@ impl DualLegArbitrator {
             ..Default::default()
         };
         if self.active != Some(leg) {
-            self.standby = Default::default();
+            self.standby.discard_epoch(seen);
         }
     }
     pub fn stalled(&self, leg: usize, book: u64) -> bool {

@@ -124,10 +124,13 @@ async fn activate(h: &CoinPipelineHandle, leg: usize, epoch: u64) -> Arc<Notify>
     force
 }
 async fn send(h: &CoinPipelineHandle, leg: usize, event: CoinEvent) {
+    send_epoch(h, leg, 1, event).await;
+}
+async fn send_epoch(h: &CoinPipelineHandle, leg: usize, epoch: u64, event: CoinEvent) {
     h.leg_data_tx[leg]
         .send(LegEvent {
             leg,
-            epoch: 1,
+            epoch,
             event,
             received: Instant::now(),
         })
@@ -213,6 +216,42 @@ async fn r01_r02_market_waterline_restart_precision_and_dirty_marker() {
     assert_eq!(
         p.snapshot_daily_indexes()[0].gaps[1].reason,
         "process_crash_recovery"
+    );
+}
+
+#[tokio::test]
+async fn r01_first_eligible_leg_anchors_after_restart() {
+    let d = tempdir().unwrap();
+    {
+        let (_r, _, p) = dataset(d.path());
+        p.commit_market_backfill_shard(archive(T, T + 10)).unwrap();
+        fs::write(d.path().join(".clean_shutdown"), b"ok").unwrap();
+    }
+    let (r, m, p) = dataset(d.path());
+    let (h, j) = pipeline(&p, &m, &r, &WsConfig::default());
+    activate(&h, 0, 1).await;
+    anchor(&h, 0, T + 9).await;
+    anchor(&h, 0, T + 10).await;
+    activate(&h, 1, 1).await;
+    tick(&h, 1, T + 11, 1).await;
+    wait_until(|| m.frames_dropped_pre_anchor.load(Ordering::Acquire) == 3).await;
+    for i in 1..=10 {
+        anchor(&h, 1, T + 10 + 500 * i).await;
+    }
+    wait_until(|| m.frames_written.load(Ordering::Acquire) == 10).await;
+    fault(&h, 0).await;
+    anchor(&h, 1, T + 5510).await;
+    end(h, j).await;
+    let report = check_dataset(d.path(), true).unwrap();
+    let inst = &report.instruments[0];
+    assert_eq!(m.frames_written.load(Ordering::Acquire), 11);
+    assert_eq!(m.frames_dropped_pre_anchor.load(Ordering::Acquire), 3);
+    assert_eq!(m.ws_failovers.load(Ordering::Acquire), 0);
+    assert_eq!(inst.gaps.len(), 1);
+    let gap = &inst.gaps[0];
+    assert_eq!(
+        (gap.from, gap.to, gap.reason.as_str()),
+        (T + 10, T + 510, "graceful_restart")
     );
 }
 
@@ -344,6 +383,71 @@ async fn r04_r05_stall_duplicate_tail_missed_trade_and_epoch() {
     }
 }
 
+#[tokio::test]
+async fn r05_evicted_trade_needs_exact_confirmation_before_failover() {
+    for mode in ["missing", "other_tid", "conflict", "reconnect", "confirmed"] {
+        let d = tempdir().unwrap();
+        let (r, m, p) = dataset(d.path());
+        let (h, j) = pipeline(&p, &m, &r, &WsConfig::default());
+        activate(&h, 0, 1).await;
+        anchor(&h, 0, T).await;
+        activate(&h, 1, 1).await;
+        anchor(&h, 1, T).await;
+        tick(&h, 1, T + 1, 1).await;
+        for i in 1..=31 {
+            for leg in 0..=1 {
+                anchor(&h, leg, T + i * 500).await;
+            }
+        }
+        let mut epoch = 1;
+        match mode {
+            "confirmed" => tick(&h, 0, T + 1, 1).await,
+            "other_tid" => tick(&h, 0, T + 1, 3).await,
+            "conflict" => {
+                let mut v = trade(T + 1, 1);
+                v["sz"] = json!("2");
+                send(&h, 0, CoinEvent::Trade(serde_json::from_value(v).unwrap())).await;
+            }
+            "reconnect" => {
+                fault(&h, 1).await;
+                epoch = 2;
+                activate(&h, 1, epoch).await;
+                send_epoch(&h, 1, epoch, CoinEvent::Book(raw(T + 15500))).await;
+            }
+            _ => {}
+        }
+        tick(&h, 0, T + 15501, 2).await;
+        send_epoch(
+            &h,
+            1,
+            epoch,
+            CoinEvent::Trade(serde_json::from_value(trade(T + 15501, 2)).unwrap()),
+        )
+        .await;
+        fault(&h, 0).await;
+        send_epoch(&h, 1, epoch, CoinEvent::Book(raw(T + 16000))).await;
+        end(h, j).await;
+        let report = check_dataset(d.path(), true).unwrap();
+        let inst = &report.instruments[0];
+        assert_eq!(inst.to, T + 16001, "{mode}");
+        if mode == "confirmed" {
+            assert_eq!(m.ws_failovers.load(Ordering::Acquire), 1);
+            assert!(inst.gaps.is_empty());
+            assert_eq!(m.frames_written.load(Ordering::Acquire), 35);
+        } else {
+            assert_eq!(m.ws_failovers.load(Ordering::Acquire), 0, "{mode}");
+            assert_eq!(m.ws_failover_gaps.load(Ordering::Acquire), 1, "{mode}");
+            assert_eq!(inst.continuous_segments.len(), 2, "{mode}");
+            let g = &inst.gaps[0];
+            assert_eq!(
+                (g.from, g.to, g.reason.as_str()),
+                (T + 15502, T + 16000, "ws_failover_missed_trade"),
+                "{mode}"
+            );
+        }
+    }
+}
+
 type Socket = WebSocketStream<TcpStream>;
 async fn connect(listener: &TcpListener) -> Socket {
     let (socket, _) = timeout(Duration::from_secs(4), listener.accept())
@@ -405,6 +509,48 @@ async fn get(url: &str, etag: Option<&str>) -> (u16, hyper::HeaderMap, Bytes) {
         resp.headers().clone(),
         resp.into_body().collect().await.unwrap().to_bytes(),
     )
+}
+
+#[tokio::test]
+async fn r06_reconnects_cannot_spend_a_fractionally_refilled_slot() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let d = tempdir().unwrap();
+    let (r, m, p) = dataset(d.path());
+    let ws = WsConfig {
+        conn_per_min: 10,
+        msg_per_min: 20,
+        ..Default::default()
+    };
+    let (h, j) = pipeline(&p, &m, &r, &ws);
+    let (stop, sd) = watch::channel(false);
+    let tasks = spawn_ws_pool(
+        format!("ws://{}", listener.local_addr().unwrap()),
+        ws,
+        BTreeMap::from([("BTC".into(), h.clone())]),
+        m,
+        sd,
+    );
+    // The old rate bucket allowed connection 11 at t=6s. A rolling window
+    // must keep both legs waiting until the first slot actually expires.
+    let start = Instant::now();
+    for _ in 0..10 {
+        let socket = connect(&listener).await;
+        sleep(Duration::from_millis(50)).await;
+        drop(socket);
+    }
+    assert!(
+        tokio::time::timeout_at(start + Duration::from_secs(8), listener.accept())
+            .await
+            .is_err()
+    );
+    stop.send(true).unwrap();
+    for task in tasks {
+        timeout(Duration::from_millis(500), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    end(h, j).await;
 }
 
 #[tokio::test]
@@ -744,6 +890,117 @@ async fn r09_http_versions_etag_cache_matrix() {
     ] {
         assert_eq!(get(&format!("{url}?{q}"), None).await.0, 400);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r11_midnight_repairs_are_day_local_in_either_order() {
+    let halves = [(T - 10, T), (T, T + 10)];
+    for order in [[0, 1], [1, 0]] {
+        let dir = tempdir().unwrap();
+        let (r, m, p) = dataset(dir.path());
+        let (h, j) = pipeline(&p, &m, &r, &WsConfig::default());
+        activate(&h, 0, 1).await;
+        anchor(&h, 0, T - 11).await;
+        fault(&h, 0).await;
+        p.seal_completed_days("2024-01-01", &BTreeSet::new())
+            .unwrap();
+        activate(&h, 1, 1).await;
+        anchor(&h, 1, T + 10).await;
+        end(h, j).await;
+        p.seal_completed_days("2024-01-02", &BTreeSet::new())
+            .unwrap();
+        assert_eq!(m.gaps_recorded.load(Ordering::Relaxed), 1);
+
+        let (_tx, sd) = watch::channel(false);
+        let url = format!("{}/v1", http(dir.path(), &m, sd).await);
+        let out = tempdir().unwrap();
+        let mut healed = [false; 2];
+        for step in 0..=2 {
+            if step > 0 {
+                let i = order[step - 1];
+                let (from, to) = halves[i];
+                p.commit_market_backfill_shard(archive(from, to)).unwrap();
+                healed[i] = true;
+            }
+            let days = p.snapshot_daily_indexes();
+            assert_eq!(days.len(), 2);
+            for (i, d) in days.iter().enumerate() {
+                assert!(d.sealed);
+                assert_eq!(d.revision, [3, 2][i] + u64::from(healed[i]));
+                assert_eq!(d.gaps.len(), 1);
+                let gap = &d.gaps[0];
+                assert_eq!((gap.from, gap.to), halves[i]);
+                assert_eq!(gap.reason, "ws_disconnect");
+                assert_eq!(gap.status == GapStatus::HealedByBackfill, healed[i]);
+                assert_eq!(gap.healed_revision, healed[i].then_some(d.revision));
+            }
+            let report = check_dataset(dir.path(), true).unwrap();
+            let inst = &report.instruments[0];
+            assert_eq!(inst.healed_gaps, step);
+            assert_eq!(
+                inst.continuous_segments.len(),
+                if step == 2 { 1 } else { 2 }
+            );
+            if let Some(velo) = std::env::var_os("VELO_TEST_CLI") {
+                let pulled = Command::new(velo)
+                    .env_remove("VELO_DATA_TOKEN")
+                    .args([
+                        "data",
+                        "pull",
+                        "--symbols",
+                        "BTC",
+                        "--source",
+                        &url,
+                        "--json",
+                        "--out",
+                    ])
+                    .arg(out.path())
+                    .output()
+                    .unwrap();
+                assert!(pulled.status.success(), "{pulled:?}");
+                let json: Value = serde_json::from_slice(&pulled.stdout).unwrap();
+                assert_eq!(json["revised_days"], usize::from(step > 0));
+                assert_eq!(json["downloaded_shards"], if step == 0 { 2 } else { 1 });
+                assert_eq!(json["cached_shards"], [0, 2, 3][step]);
+                assert_eq!(
+                    json["instruments"][0]["continuous_segments"],
+                    json!(inst.continuous_segments)
+                );
+                for (i, gap) in inst.gaps.iter().enumerate() {
+                    let pulled_gap = &json["instruments"][0]["gaps"][i];
+                    assert_eq!(pulled_gap["status"], json!(gap.status));
+                    assert_eq!(pulled_gap["healed_revision"], json!(gap.healed_revision));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn r11_repair_localizes_legacy_gap_from_recovery_day() {
+    let dir = tempdir().unwrap();
+    let (mut r, m, _) = dataset(dir.path());
+    let mut day = velo_collector::index::DailyIndex::new(ID.into(), "2024-01-01".into());
+    day.sealed = true;
+    day.gaps.push(GapEntry {
+        from: T - 10,
+        to: T + 10,
+        reason: "ws_disconnect".into(),
+        status: GapStatus::Open,
+        healed_revision: None,
+    });
+    r.daily_indexes.insert((ID.into(), day.day.clone()), day);
+    let p = Publisher::from_recovery(dir.path().into(), &r, m);
+    p.commit_market_backfill_shard(archive(T - 10, T)).unwrap();
+    let first = p.snapshot_daily_indexes();
+    assert_eq!(first[0].gaps[0].healed_revision, Some(1));
+    assert_eq!(first[1].revision, 2);
+    assert_eq!(first[1].gaps[0].from, T);
+    assert_eq!(first[1].gaps[0].status, GapStatus::Open);
+    p.commit_market_backfill_shard(archive(T, T + 10)).unwrap();
+    let report = check_dataset(dir.path(), true).unwrap();
+    assert_eq!(report.instruments[0].healed_gaps, 2);
+    assert_eq!(report.instruments[0].gaps[1].healed_revision, Some(3));
 }
 
 #[tokio::test]

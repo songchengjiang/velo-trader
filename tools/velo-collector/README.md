@@ -24,7 +24,9 @@ velo-collector run --config /etc/velo-collector/config.toml
 velo-collector check /var/lib/velo-collector/data --verify-hash
 ```
 
-默认每组两路 WS，共享连接和消息限额。每币占用四条订阅。单路部署可加 `--ws-redundancy single`。任一组全断时 `/healthz` 返回 503，单路降级时保持 200 并报告 `degraded_redundancy`。无法证明连续时会封口记缺口。停机请发送 SIGTERM，等待写盘完成后再重启。
+默认每组两路 WS，每币占用四条订阅。所有组和两路连接共享滚动 60 秒限额，`conn_per_min` 统计建连尝试，`msg_per_min` 统计订阅与应用层心跳。重连不重置额度。单路部署可加 `--ws-redundancy single`。任一组全断时 `/healthz` 返回 503，单路降级时保持 200 并报告 `degraded_redundancy`。停机请发送 SIGTERM，等待写盘完成后再重启。
+
+重启后，首条严格晚于已发布行情上界的合法盘口决定活跃路。备路成交被驱逐后，如无法逐笔确认主路已写入，切换时会封口并记录 `ws_failover_missed_trade`。同一币种写入任务内的盘口 `sequence` 从 1 递增，断路后继续计数。判断行情连续性请查看分片覆盖区间和缺口记录。跨日缺口按 UTC 日拆分，回填后每段保留原故障原因和所属日的修复版本号。
 
 启用资金费率时，启动、重连和每小时 UTC 整点后 30 秒自动检查遗漏，默认回看 720 小时且受保留期限制。手工补齐需要停止同目录采集，使用本地已有品种的精度。时间接受毫秒或 RFC3339，包含首尾所在整点，最晚截至已结算小时。
 

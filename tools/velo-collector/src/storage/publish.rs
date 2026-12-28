@@ -12,8 +12,8 @@ use anyhow::{Context, Result, ensure};
 
 use crate::{
     index::{
-        DailyIndex, GapEntry, Manifest, ManifestDay, ManifestInstrument, RevisionNote, ShardEntry,
-        ShardOrigin, ShardSource, rename_with_retry, sha256_bytes_hex, sha256_file_hex,
+        DailyIndex, GapEntry, GapStatus, Manifest, ManifestDay, ManifestInstrument, RevisionNote,
+        ShardEntry, ShardOrigin, ShardSource, rename_with_retry, sha256_bytes_hex, sha256_file_hex,
         validate_relative_posix_path, write_bytes_atomic,
     },
     metrics::Metrics,
@@ -61,6 +61,8 @@ pub struct MarketBackfillCommit {
     pub rows: MarketRows,
 }
 
+type DayUpdates = BTreeMap<(String, String), DailyIndex>;
+
 struct PublisherState {
     // A quiet instrument may still have a previous-day writer open at UTC midnight.
     open_days: BTreeMap<(String, String), usize>,
@@ -104,6 +106,70 @@ impl PublisherState {
         };
         d.revision = d.revision.checked_add(1).context("revision overflow")?;
         Ok(d)
+    }
+
+    // One candidate (and one revision increment) per touched day, even when
+    // the same publication also adds a shard or moves an old gap.
+    fn edit_day<'a>(
+        &self,
+        updates: &'a mut DayUpdates,
+        key: (String, String),
+    ) -> Result<&'a mut DailyIndex> {
+        use std::collections::btree_map::Entry;
+        Ok(match updates.entry(key) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => {
+                let day = self.next_day(e.key())?;
+                e.insert(day)
+            }
+        })
+    }
+
+    fn split_gap(&self, updates: &mut DayUpdates, id: &str, gap: &GapEntry) -> Result<()> {
+        ensure!(gap.from < gap.to, "empty or backwards gap");
+        let mut from = gap.from;
+        while from < gap.to {
+            let to = gap.to.min(from - from % DAY_MS + DAY_MS);
+            let key = (id.to_owned(), utc_day_string(from)?);
+            self.edit_day(updates, key)?.gaps.push(GapEntry {
+                from,
+                to,
+                ..gap.clone()
+            });
+            from = to;
+        }
+        Ok(())
+    }
+
+    // v3 stored the whole outage on the day of recovery. Localize affected
+    // open gaps on the first repair, without rewriting unrelated indexes.
+    fn localize_legacy_gaps(
+        &self,
+        updates: &mut DayUpdates,
+        id: &str,
+        from: u64,
+        to: u64,
+    ) -> Result<()> {
+        for (key, day) in self.daily_indexes.range((id.to_owned(), String::new())..) {
+            if key.0 != id {
+                break;
+            }
+            for gap in &day.gaps {
+                if gap.status != GapStatus::Open || gap.from >= to || gap.to <= from {
+                    continue;
+                }
+                if gap.from / DAY_MS == (gap.to - 1) / DAY_MS
+                    && utc_day_string(gap.from)? == day.day
+                {
+                    continue;
+                }
+                self.edit_day(updates, key.clone())?
+                    .gaps
+                    .retain(|g| g != gap);
+                self.split_gap(updates, id, gap)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -198,14 +264,18 @@ impl Publisher {
 
         let mut st = self.state.lock().expect("publisher mutex poisoned");
         let key = (commit.instrument_id.clone(), day);
-        let mut daily = st.next_day(&key)?;
+        let mut updates = DayUpdates::new();
+        if let Some(gap) = &commit.gap_before {
+            st.split_gap(&mut updates, &commit.instrument_id, gap)?;
+        }
+        let daily = st.edit_day(&mut updates, key)?;
         ensure!(
             !daily.sealed,
             "cannot append live market data to sealed day"
         );
-        require_empty(&daily, ShardSource::L2Book, commit.from_ms, commit.to_ms)?;
+        require_empty(daily, ShardSource::L2Book, commit.from_ms, commit.to_ms)?;
         if commit.trades.is_some() {
-            require_empty(&daily, ShardSource::Trades, commit.from_ms, commit.to_ms)?;
+            require_empty(daily, ShardSource::Trades, commit.from_ms, commit.to_ms)?;
         }
         let depth_entry = self.move_staged_parquet(
             &commit.instrument_id,
@@ -232,13 +302,10 @@ impl Publisher {
             daily.shards.push(t);
             published_count += 1;
         }
+        self.write_days_locked(&mut st, updates)?;
         if let Some(gap) = commit.gap_before {
             self.metrics.record_gap(&gap.reason);
-            daily.gaps.push(gap);
         }
-        daily.normalize();
-
-        self.write_daily_and_manifest_locked(&mut st, &key, &daily)?;
         self.metrics
             .shards_published
             .fetch_add(published_count, Ordering::Relaxed);
@@ -263,8 +330,10 @@ impl Publisher {
         };
         let key = (c.instrument_id.clone(), utc_day_string(c.from_ms)?);
         let mut st = self.state.lock().expect("publisher mutex poisoned");
-        let mut daily = st.next_day(&key)?;
-        require_empty(&daily, source, c.from_ms, c.to_ms)?;
+        let mut updates = DayUpdates::new();
+        st.localize_legacy_gaps(&mut updates, &c.instrument_id, c.from_ms, c.to_ms)?;
+        let daily = st.edit_day(&mut updates, key)?;
+        require_empty(daily, source, c.from_ms, c.to_ms)?;
         for s in &daily.shards {
             if s.source != ShardSource::Funding && s.from < c.to_ms && c.from_ms < s.to {
                 ensure!(
@@ -284,16 +353,14 @@ impl Publisher {
         daily.shards.push(entry);
         daily.upsert_spec(c.from_ms, c.to_ms, c.sz_decimals);
         daily.heal_gaps(c.from_ms, c.to_ms, daily.revision);
-        note(&mut daily, source, &c.provider);
-        daily.normalize();
+        note(daily, source, &c.provider);
+        let revision = daily.revision;
         st.latest_sz_decimals
             .entry(c.instrument_id)
             .or_insert(c.sz_decimals);
-        self.write_daily_and_manifest_locked(&mut st, &key, &daily)?;
+        self.write_days_locked(&mut st, updates)?;
         self.published();
-        Ok(BackfillCommitStatus::Committed {
-            revision: daily.revision,
-        })
+        Ok(BackfillCommitStatus::Committed { revision })
     }
 
     fn published(&self) {
@@ -387,28 +454,20 @@ impl Publisher {
         if let Some(provider) = provider {
             note(&mut d, ShardSource::Funding, provider);
         }
-        d.normalize();
+        let revision = d.revision;
         st.latest_sz_decimals.entry(id.to_owned()).or_insert(sz);
-        self.write_daily_and_manifest_locked(&mut st, &key, &d)?;
+        self.write_days_locked(&mut st, [(key, d)])?;
         self.published();
-        Ok(BackfillCommitStatus::Committed {
-            revision: d.revision,
-        })
+        Ok(BackfillCommitStatus::Committed { revision })
     }
 
     /// Records a standalone gap (for example an empty L2 window) in the corresponding day index.
     pub fn record_gap(&self, instrument_id: &str, gap: GapEntry) -> Result<()> {
-        let day = utc_day_string(gap.from)?;
         let mut st = self.state.lock().expect("publisher mutex poisoned");
-        let key = (instrument_id.to_owned(), day.clone());
-        if !st.daily_indexes.contains_key(&key) {
-            return Ok(());
-        }
-        let mut daily = st.next_day(&key)?;
+        let mut updates = DayUpdates::new();
+        st.split_gap(&mut updates, instrument_id, &gap)?;
+        self.write_days_locked(&mut st, updates)?;
         self.metrics.record_gap(&gap.reason);
-        daily.gaps.push(gap);
-        daily.normalize();
-        self.write_daily_and_manifest_locked(&mut st, &key, &daily)?;
         Ok(())
     }
 
@@ -434,7 +493,7 @@ impl Publisher {
         for key in &to_seal {
             let mut daily = st.next_day(key)?;
             daily.sealed = true;
-            self.write_daily_and_manifest_locked(&mut st, key, &daily)?;
+            self.write_days_locked(&mut st, [(key.clone(), daily)])?;
         }
         Ok(to_seal.len())
     }
@@ -568,19 +627,21 @@ impl Publisher {
         })
     }
 
-    fn write_daily_and_manifest_locked(
+    fn write_days_locked(
         &self,
         st: &mut PublisherState,
-        key: &(String, String),
-        daily: &DailyIndex,
+        updates: impl IntoIterator<Item = ((String, String), DailyIndex)>,
     ) -> Result<()> {
-        let idx_rel = format!("index/{}/{}.json", key.0, key.1);
-        validate_relative_posix_path(&idx_rel)?;
-        let idx_bytes = serde_json::to_vec_pretty(daily)?;
-        let idx_sha = write_bytes_atomic(&self.out_dir.join(&idx_rel), &idx_bytes)
-            .inspect_err(|_| self.metrics.disk_healthy.store(false, Ordering::Release))?;
-        st.daily_indexes.insert(key.clone(), daily.clone());
-        st.day_hashes.insert(key.clone(), idx_sha);
+        for (key, mut daily) in updates {
+            daily.normalize();
+            let idx_rel = format!("index/{}/{}.json", key.0, key.1);
+            validate_relative_posix_path(&idx_rel)?;
+            let idx_bytes = serde_json::to_vec_pretty(&daily)?;
+            let idx_sha = write_bytes_atomic(&self.out_dir.join(&idx_rel), &idx_bytes)
+                .inspect_err(|_| self.metrics.disk_healthy.store(false, Ordering::Release))?;
+            st.daily_indexes.insert(key.clone(), daily);
+            st.day_hashes.insert(key, idx_sha);
+        }
         self.rebuild_and_write_manifest_locked(st)
     }
 

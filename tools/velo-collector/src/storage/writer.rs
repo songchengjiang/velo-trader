@@ -424,7 +424,8 @@ struct CoinRunner {
     metrics: Arc<Metrics>,
     include_empty_trades: bool,
 
-    waiting_for_l2: bool,
+    // Sequence belongs to this coin writer's lifetime, including WS faults.
+    // Coverage is determined by sealed intervals and explicit gaps.
     session_seq: u64,
     last_book_ms: Option<u64>,
     last_trade_ms: Option<u64>,
@@ -459,7 +460,6 @@ impl CoinRunner {
             publisher,
             metrics,
             include_empty_trades: cfg.include_empty_trades,
-            waiting_for_l2: true,
             session_seq: 0,
             last_book_ms: None,
             last_trade_ms: None,
@@ -524,15 +524,13 @@ impl CoinRunner {
     ) -> bool {
         match cmd {
             Some(ControlCmd::LegActive { leg, epoch, force }) => {
-                self.arb.start(leg, epoch, force);
+                self.arb.start(leg, epoch, force, &self.seen_trades);
                 return false;
             }
             Some(ControlCmd::UpdateSpec { sz_decimals }) => {
                 if sz_decimals != self.sz_decimals && sz_decimals <= 6 {
                     self.seal_all_on_fault("spec_changed", false).await;
                     self.sz_decimals = sz_decimals;
-                    self.arb.standby = Default::default();
-                    self.arb.active = None;
                     for h in &mut self.arb.legs {
                         if let Some(force) = h.force.take() {
                             force.notify_one()
@@ -588,7 +586,7 @@ impl CoinRunner {
 
     async fn process(&mut self, ev: LegEvent) {
         let leg = ev.leg;
-        let h = &mut self.arb.legs[leg];
+        let h = &self.arb.legs[leg];
         if h.epoch != ev.epoch || h.force.is_none() {
             return;
         }
@@ -600,12 +598,18 @@ impl CoinRunner {
                 validate_trade(&raw, &self.coin, self.sz_decimals).map(Frame::Trade)
             }
         };
+        // A stale snapshot is neither a session anchor nor proof of standby
+        // overlap. Keep both legs eligible until an acceptable book arrives.
         let f = match frame
             .map_err(|err| {
                 warn!(coin=%self.coin,leg,error=%err,"invalid WS payload");
                 "validation_fault"
             })
             .and_then(|f| {
+                if self.arb.active.is_none() && !self.can_anchor(&f) {
+                    self.drop_pre_anchor();
+                    return Ok(None);
+                }
                 if let Frame::Trade(t) = &f {
                     let duplicate = if self.arb.active == Some(leg) {
                         self.seen_trades.matches(t)?
@@ -619,7 +623,7 @@ impl CoinRunner {
                         return Err("trade_window_exhausted");
                     }
                 }
-                h.observe(&f, ev.received)?;
+                self.arb.legs[leg].observe(&f, ev.received)?;
                 Ok(Some(f))
             }) {
             Ok(Some(f)) => f,
@@ -643,8 +647,8 @@ impl CoinRunner {
             }
         };
         if self.arb.active.is_none() {
-            if matches!(f, Frame::Trade(_)) {
-                self.drop_pre_anchor();
+            if let Err(err) = self.open_new_session(f.time()) {
+                self.write_error(err);
                 return;
             }
             self.arb.active = Some(leg);
@@ -668,13 +672,9 @@ impl CoinRunner {
                 return;
             }
             let stalled = matches!(f, Frame::Book(_)) && self.arb.stalled(leg, book);
-            self.arb.standby.push(
-                f,
-                self.arb.cfg.standby_buffer_ms,
-                book,
-                self.last_trade_ms.unwrap_or(0),
-                &self.seen_trades,
-            );
+            self.arb
+                .standby
+                .push(f, self.arb.cfg.standby_buffer_ms, book, &self.seen_trades);
             if stalled {
                 self.fault(active, "ws_stall", true).await;
             }
@@ -689,7 +689,7 @@ impl CoinRunner {
             force.notify_one()
         }
         if self.arb.active != Some(leg) {
-            self.arb.standby = Default::default();
+            self.arb.standby.discard_epoch(&self.seen_trades);
             return;
         }
         self.arb.active = None;
@@ -714,6 +714,12 @@ impl CoinRunner {
                         self.write_error(e);
                         return;
                     }
+                    if self.arb.active.is_none() {
+                        self.metrics
+                            .ws_failover_gaps
+                            .fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
                 }
                 if reason == "ws_stall" {
                     self.arb.last_switch = Some(Instant::now())
@@ -730,6 +736,24 @@ impl CoinRunner {
                 self.seal_all_on_fault(gap, false).await;
             }
         }
+    }
+
+    fn can_anchor(&mut self, frame: &Frame) -> bool {
+        let Frame::Book(book) = frame else {
+            return false;
+        };
+        let Some(prev) = self.last_sealed_to_ms else {
+            return true;
+        };
+        if book.time_ms > prev {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= *self.warn_at.get_or_insert(now + Duration::from_secs(15)) {
+            warn!(coin=%self.coin,book_time_ms=book.time_ms,last_sealed_to_ms=prev,"waiting for L2 anchor");
+            self.warn_at = Some(now + Duration::from_secs(30));
+        }
+        false
     }
 
     fn drop_pre_anchor(&self) {
@@ -750,22 +774,6 @@ impl CoinRunner {
                     return Ok(());
                 }
                 self.replay_floor = None;
-                if self.waiting_for_l2 {
-                    if let Some(prev) = self.last_sealed_to_ms
-                        && book.time_ms <= prev
-                    {
-                        self.drop_pre_anchor();
-                        let now = Instant::now();
-                        if now >= *self.warn_at.get_or_insert(now + Duration::from_secs(15)) {
-                            warn!(coin=%self.coin,book_time_ms=book.time_ms,last_sealed_to_ms=prev,"waiting for L2 anchor");
-                            self.warn_at = Some(now + Duration::from_secs(30));
-                        }
-                        return Ok(());
-                    }
-                    self.open_new_session(book.time_ms)?;
-                    self.warn_at = None;
-                    self.session_start = book.time_ms;
-                }
                 self.session_seq += 1;
                 book.sequence = self.session_seq;
                 self.last_book_ms = Some(book.time_ms);
@@ -774,7 +782,7 @@ impl CoinRunner {
                 self.route_book(book).await?;
             }
             Frame::Trade(t) => {
-                if self.waiting_for_l2 || t.time_ms < self.session_start {
+                if t.time_ms < self.session_start {
                     self.drop_pre_anchor();
                     return Ok(());
                 }
@@ -799,11 +807,12 @@ impl CoinRunner {
                         .await;
                     return Ok(());
                 }
-                self.seen_trades.push(&t);
-                self.last_trade_ms = Some(t.time_ms);
                 self.metrics
                     .observe_lag_ms(now_utc_ms().saturating_sub(t.time_ms));
-                self.route_trade(t).await?;
+                self.route_trade(t.clone()).await?;
+                self.arb.standby.confirm_trade(&t);
+                self.last_trade_ms = Some(t.time_ms);
+                self.seen_trades.push(t);
             }
         }
         self.metrics.frames_written.fetch_add(1, Ordering::Relaxed);
@@ -836,8 +845,8 @@ impl CoinRunner {
             gap_before,
         )?;
         self.current = Some(bucket);
-        self.waiting_for_l2 = false;
-        self.session_seq = 0;
+        self.warn_at = None;
+        self.session_start = first_l2_ms;
         self.last_book_ms = None;
         self.last_trade_ms = None;
         self.seen_trades.clear();
@@ -993,8 +1002,8 @@ impl CoinRunner {
             self.commit_bucket_off_thread(cur, None).await;
         }
         self.replay_floor = None;
-        self.waiting_for_l2 = true;
-        self.session_seq = 0;
+        self.arb.active = None;
+        self.arb.standby = Default::default();
         self.last_book_ms = None;
         self.last_trade_ms = None;
         self.seen_trades.clear();
