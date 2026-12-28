@@ -10,8 +10,8 @@ use tempfile::NamedTempFile;
 use velo_command::{
     sdk_assets::{SDK_PACKAGE, SDK_SHA256, SDK_SOURCE, SDK_TESTING, SDK_VERSION},
     strategy_project::{
-        MANIFEST, ProjectContext, ProjectManifest, ensure_outside_project, project_path,
-        unlinked_metadata,
+        MANIFEST, ProjectContext, ProjectManifest, ensure_no_subprojects, ensure_outside_project,
+        project_path, unlinked_metadata,
     },
 };
 
@@ -128,6 +128,13 @@ fn init(
     let mut parent = target;
     while !parent.try_exists()? {
         unlinked_metadata(parent)?; // reject dangling symlinks, too
+        // Creating a missing component before ".." could resolve back into an
+        // existing subtree that we have not checked.
+        if parent.ends_with("..") {
+            return Err(io::Error::other(
+                "cannot resolve .. below a missing directory",
+            ));
+        }
         parent = parent
             .parent()
             .ok_or_else(|| io::Error::other("missing parent directory"))?;
@@ -143,6 +150,9 @@ fn init(
         }
     }
     ensure_outside_project(parent)?;
+    if parent == target {
+        ensure_no_subprojects(target)?;
+    }
     let name = name
         .or_else(|| target.file_name()?.to_str().map(str::to_owned))
         .ok_or_else(|| io::Error::other("specify a strategy name with --name"))?;
@@ -230,4 +240,27 @@ fn write_files(root: &Path, files: Vec<(&str, String)>, replace: bool) -> io::Re
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn init_respects_even_an_invalid_manifest_in_either_direction_beyond_32_levels() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().join("parent");
+        let deep = parent.join("d/".repeat(40));
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join(MANIFEST), "incomplete").unwrap();
+        let child = deep.join("d/".repeat(40));
+        fs::create_dir_all(&child).unwrap();
+        for target in [&parent, &child] {
+            for force in [false, true] {
+                let err = init(target, Template::Basic, None, force).unwrap_err();
+                assert!(err.to_string().contains("ERR_ALREADY_IN_PROJECT"), "{err}");
+                assert!(!target.join(MANIFEST).exists());
+            }
+        }
+    }
 }

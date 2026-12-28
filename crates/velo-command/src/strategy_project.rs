@@ -137,6 +137,11 @@ pub fn unlinked_metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         result => result?,
     };
+    reject_link(path, &meta)?;
+    Ok(Some(meta))
+}
+
+fn reject_link(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
     #[cfg(windows)]
     let linked = {
         use std::os::windows::fs::MetadataExt;
@@ -151,7 +156,7 @@ pub fn unlinked_metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
             path.display()
         )));
     }
-    Ok(Some(meta))
+    Ok(())
 }
 
 /// Check every existing component, including parents of not-yet-created outputs.
@@ -188,14 +193,41 @@ pub fn discover_project_root(cwd: &Path) -> io::Result<Option<PathBuf>> {
     Ok(None)
 }
 
+fn ensure_not_project(dir: &Path) -> io::Result<()> {
+    if has_manifest(dir)? {
+        return Err(invalid(format!(
+            "ERR_ALREADY_IN_PROJECT: {}",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Creation must not nest a project even below the implicit discovery limit.
 pub fn ensure_outside_project(dir: &Path) -> io::Result<()> {
     for ancestor in dir.canonicalize()?.ancestors() {
-        if has_manifest(ancestor)? {
-            return Err(invalid(format!(
-                "ERR_ALREADY_IN_PROJECT: {}",
-                ancestor.display()
-            )));
+        ensure_not_project(ancestor)?;
+    }
+    Ok(())
+}
+
+/// Only scan the existing init target, never the caller's cwd or a missing
+/// target's parent. Keep one directory open at a time, with no discovery cutoff.
+pub fn ensure_no_subprojects(root: &Path) -> io::Result<()> {
+    let mut pending = vec![root.to_owned()];
+    while let Some(dir) = pending.pop() {
+        let entries = fs::read_dir(&dir).map_err(|e| {
+            io::Error::new(e.kind(), format!("cannot inspect {}: {e}", dir.display()))
+        })?;
+        for entry in entries {
+            let entry = entry?;
+            let meta = entry.metadata()?; // Does not follow symlinks.
+            let path = entry.path();
+            reject_link(&path, &meta)?;
+            if meta.is_dir() {
+                ensure_not_project(&path)?;
+                pending.push(path);
+            }
         }
     }
     Ok(())

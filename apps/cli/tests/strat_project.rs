@@ -2,9 +2,11 @@
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Output},
+    time::SystemTime,
 };
 use tempfile::tempdir;
 use velo_command::{
@@ -134,8 +136,124 @@ fn offline_templates_are_single_entry_projects_with_complete_type_paths() {
     assert!(!base.join("other").exists());
 }
 
+fn snapshot(root: &Path) -> BTreeMap<PathBuf, (SystemTime, Option<[u8; 32]>)> {
+    let mut files = BTreeMap::new();
+    let mut dirs = vec![root.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let meta = fs::symlink_metadata(&path).unwrap();
+            let hash = if meta.is_dir() {
+                dirs.push(path.clone());
+                None
+            } else {
+                Some(Sha256::digest(fs::read(&path).unwrap()).into())
+            };
+            files.insert(path, (meta.modified().unwrap(), hash));
+        }
+    }
+    files
+}
+
 #[test]
-fn init_refuses_nesting_in_both_directions_even_with_force() {
+fn init_refuses_both_creation_orders_without_touching_the_first_project() {
+    for (parent, child) in [
+        ("collection", "collection/subproject"),
+        ("other", "other/.velo/sdk"),
+        ("deep", "deep/src/a/b/c/strategy"),
+    ] {
+        for (first, second) in [(child, parent), (parent, child)] {
+            let tmp = tempdir().unwrap();
+            let base = tmp.path();
+            ok(base, &["strat", "init", first]);
+            let before = snapshot(base);
+            for flags in [&["--force"][..], &[]] {
+                let mut args = vec!["strat", "init", second];
+                args.extend_from_slice(flags);
+                reject(base, &args, "ERR_ALREADY_IN_PROJECT");
+                assert_eq!(snapshot(base), before, "{first} then {args:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn init_stops_at_directory_loops_outside_template_paths() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("parent/cache");
+    fs::create_dir_all(&dir).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("..", dir.join("loop")).unwrap();
+    #[cfg(windows)]
+    assert!(
+        Command::new("cmd.exe")
+            .current_dir(&dir)
+            .args(["/d", "/c", "mklink", "/J", "loop", ".."])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    reject(
+        tmp.path(),
+        &["strat", "init", "parent", "--force"],
+        "symlink or junction",
+    );
+    assert!(!tmp.path().join("parent/.velo").exists());
+}
+
+#[test]
+fn init_fails_closed_on_unreadable_subtrees() {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    #[cfg(windows)]
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("parent/locked");
+    fs::create_dir_all(&dir).unwrap();
+    #[cfg(windows)]
+    let _lock = fs::File::options()
+        .read(true)
+        .share_mode(0)
+        .custom_flags(0x02000000) // FILE_FLAG_BACKUP_SEMANTICS opens a directory.
+        .open(&dir)
+        .unwrap();
+    #[cfg(unix)]
+    {
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o100)).unwrap();
+        if fs::read_dir(&dir).is_ok() {
+            // A privileged test process can bypass directory permissions.
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            return;
+        }
+    }
+    reject(
+        tmp.path(),
+        &["strat", "init", "parent", "--force"],
+        "cannot inspect",
+    );
+    assert!(!tmp.path().join("parent/.velo").exists());
+    #[cfg(unix)]
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn init_does_not_create_missing_components_to_resolve_parent_traversal() {
+    let tmp = tempdir().unwrap();
+    ok(tmp.path(), &["strat", "init", "group/project"]);
+    let before = snapshot(tmp.path());
+    reject(
+        tmp.path(),
+        &["strat", "init", "missing/../group", "--force"],
+        "cannot resolve ..",
+    );
+    assert_eq!(snapshot(tmp.path()), before);
+}
+
+#[test]
+fn init_refuses_enclosing_projects_even_beyond_discovery_limit() {
     let tmp = tempdir().unwrap();
     let base = tmp.path();
     ok(base, &["strat", "init", "project"]);
