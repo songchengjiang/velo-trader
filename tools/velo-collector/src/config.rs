@@ -36,6 +36,7 @@ pub struct FileConfig {
     pub coins: Option<Vec<String>>,
     pub rotate_secs: u64,
     pub funding_history: bool,
+    pub funding_audit_max_lookback_hours: u64,
     pub retention_days: Option<u64>,
     pub min_free_disk_mb: u64,
     pub status_interval_secs: u64,
@@ -53,6 +54,7 @@ impl Default for FileConfig {
             coins: None,
             rotate_secs: DEFAULT_ROTATE_SECS,
             funding_history: true,
+            funding_audit_max_lookback_hours: 720,
             retention_days: None,
             min_free_disk_mb: DEFAULT_MIN_FREE_DISK_MB,
             status_interval_secs: DEFAULT_STATUS_INTERVAL_SECS,
@@ -90,6 +92,11 @@ impl BookFeed {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WsConfig {
+    pub redundancy: WsRedundancy,
+    pub stall_failover_ms: u64,
+    pub standby_buffer_ms: u64,
+    pub standby_stagger_ms: u64,
+    pub failover_cooldown_ms: u64,
     pub book_feed: BookFeed,
     pub max_connections: usize,
     pub max_subs_per_conn: usize,
@@ -104,10 +111,31 @@ pub struct WsConfig {
     pub rollover_grace_ms: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum WsRedundancy {
+    Single,
+    #[default]
+    Dual,
+}
+impl WsRedundancy {
+    pub fn legs(self) -> usize {
+        match self {
+            Self::Single => 1,
+            Self::Dual => 2,
+        }
+    }
+}
+
 impl Default for WsConfig {
     fn default() -> Self {
         Self {
             book_feed: BookFeed::Compact,
+            redundancy: WsRedundancy::Dual,
+            stall_failover_ms: 3000,
+            standby_buffer_ms: 15000,
+            standby_stagger_ms: 500,
+            failover_cooldown_ms: 5000,
             max_connections: DEFAULT_WS_MAX_CONNECTIONS,
             max_subs_per_conn: DEFAULT_WS_MAX_SUBS_PER_CONN,
             max_total_subs: 600,
@@ -159,6 +187,7 @@ pub struct CollectorConfig {
     pub coins: CoinSelection,
     pub rotate_secs: u64,
     pub funding_history: bool,
+    pub funding_audit_max_lookback_hours: u64,
     pub retention_days: Option<u64>,
     pub min_free_disk_mb: u64,
     pub status_interval_secs: u64,
@@ -179,6 +208,7 @@ impl FileConfig {
 
 #[derive(Clone, Debug, Default)]
 pub struct CliOverrides {
+    pub ws_redundancy: Option<WsRedundancy>,
     pub out: Option<PathBuf>,
     pub coins: Option<String>,
     pub book_feed: Option<BookFeed>,
@@ -243,6 +273,9 @@ impl CollectorConfig {
             http.expose_metrics = true;
         }
         let mut ws = file.ws;
+        if let Some(mode) = cli.ws_redundancy {
+            ws.redundancy = mode;
+        }
         if let Some(feed) = cli.book_feed {
             ws.book_feed = feed;
         }
@@ -251,6 +284,7 @@ impl CollectorConfig {
             coins,
             rotate_secs,
             funding_history,
+            funding_audit_max_lookback_hours: file.funding_audit_max_lookback_hours,
             retention_days: cli.retention_days.or(file.retention_days),
             min_free_disk_mb: cli.min_free_disk_mb.unwrap_or(file.min_free_disk_mb),
             status_interval_secs: file.status_interval_secs,
@@ -266,6 +300,14 @@ impl CollectorConfig {
 
     pub fn validate(&self) -> Result<()> {
         ensure!(
+            self.ws.max_connections >= self.ws.redundancy.legs(),
+            "dual requires max_connections >= 2 or --ws-redundancy single"
+        );
+        ensure!(
+            self.ws.stall_failover_ms > 0 && self.ws.standby_buffer_ms > 0,
+            "stall and buffer durations must be positive"
+        );
+        ensure!(
             self.rotate_secs > 0 && 3600 % self.rotate_secs == 0,
             "rotate_secs ({}) must be a positive divisor of 3600 (e.g. 60, 300, 900, 1800, 3600)",
             self.rotate_secs
@@ -275,8 +317,8 @@ impl CollectorConfig {
             "ws.max_connections must be within 1..={HARD_WS_MAX_CONNECTIONS}"
         );
         ensure!(
-            (1..=1000).contains(&self.ws.max_subs_per_conn),
-            "ws.max_subs_per_conn must be within 1..=1000"
+            (2..=1000).contains(&self.ws.max_subs_per_conn),
+            "ws.max_subs_per_conn must be within 2..=1000"
         );
         ensure!(
             (2..=HARD_WS_MAX_TOTAL_SUBS).contains(&self.ws.max_total_subs),

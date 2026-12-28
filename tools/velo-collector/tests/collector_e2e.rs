@@ -297,6 +297,10 @@ async fn mock_ws_ack_gating_rollover_and_disconnect_gap() {
     ));
     let (handle, writer_task) = spawn_coin_pipeline(
         CoinPipelineConfig {
+            ws: WsConfig {
+                redundancy: velo_collector::config::WsRedundancy::Single,
+                ..Default::default()
+            },
             coin: "BTC".into(),
             sz_decimals: 5,
             rotate_ms: 60_000,
@@ -317,6 +321,7 @@ async fn mock_ws_ack_gating_rollover_and_disconnect_gap() {
     let ws_tasks = spawn_ws_pool(
         format!("ws://{addr}"),
         WsConfig {
+            redundancy: velo_collector::config::WsRedundancy::Single,
             book_feed: BookFeed::Snapshot,
             max_connections: 1,
             rollover_grace_ms: 50,
@@ -422,6 +427,10 @@ async fn ws_pong_timeout_and_validation_fault_seal_cleanly() {
     ));
     let (handle, writer_task) = spawn_coin_pipeline(
         CoinPipelineConfig {
+            ws: WsConfig {
+                redundancy: velo_collector::config::WsRedundancy::Single,
+                ..Default::default()
+            },
             coin: "BTC".into(),
             sz_decimals: 5,
             rotate_ms: 3_600_000,
@@ -442,6 +451,7 @@ async fn ws_pong_timeout_and_validation_fault_seal_cleanly() {
     let ws_tasks = spawn_ws_pool(
         format!("ws://{addr}"),
         WsConfig {
+            redundancy: velo_collector::config::WsRedundancy::Single,
             book_feed: BookFeed::Snapshot,
             max_connections: 1,
             ping_interval_secs: 1,
@@ -483,6 +493,10 @@ async fn backpressure_overflow_seals_without_silent_drop() {
     ));
     let (handle, writer_task) = spawn_coin_pipeline(
         CoinPipelineConfig {
+            ws: WsConfig {
+                redundancy: velo_collector::config::WsRedundancy::Single,
+                ..Default::default()
+            },
             coin: "BTC".into(),
             sz_decimals: 5,
             rotate_ms: 3_600_000,
@@ -497,8 +511,20 @@ async fn backpressure_overflow_seals_without_silent_drop() {
     )
     .unwrap();
 
-    let mk_book = |t: i64| {
-        CoinEvent::Book(RawBook {
+    handle
+        .ctrl_tx
+        .send(ControlCmd::LegActive {
+            leg: 0,
+            epoch: 1,
+            force: Default::default(),
+        })
+        .await
+        .unwrap();
+    let mk_book = |t: i64| velo_collector::storage::writer::LegEvent {
+        leg: 0,
+        epoch: 1,
+        received: tokio::time::Instant::now(),
+        event: CoinEvent::Book(RawBook {
             coin: "BTC".into(),
             time: t,
             levels: vec![
@@ -513,16 +539,15 @@ async fn backpressure_overflow_seals_without_silent_drop() {
                     n: 1,
                 }],
             ],
-        })
+        }),
     };
 
-    handle
-        .data_tx
+    handle.leg_data_tx[0]
         .send(mk_book(1_704_083_260_000))
         .await
         .unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while handle.data_tx.capacity() < 16 && tokio::time::Instant::now() < deadline {
+    while handle.leg_data_tx[0].capacity() < 16 && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     tokio::time::sleep(Duration::from_millis(30)).await;
@@ -540,13 +565,12 @@ async fn backpressure_overflow_seals_without_silent_drop() {
     {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    handle
-        .data_tx
+    handle.leg_data_tx[0]
         .send(mk_book(1_704_083_265_000))
         .await
         .unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while handle.data_tx.capacity() < 16 && tokio::time::Instant::now() < deadline {
+    while handle.leg_data_tx[0].capacity() < 16 && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     tokio::time::sleep(Duration::from_millis(30)).await;
@@ -615,7 +639,7 @@ async fn funding_poller_and_http_v1_server_range_etag_auth_and_rate_limit() {
     drop(poller);
     info_srv.abort();
 
-    // Seal completed UTC day so `/v1/index/...` serves `immutable`.
+    // Close the real-time window.
     assert_eq!(
         publisher
             .seal_completed_days("2024-01-02", &BTreeSet::new())
@@ -699,7 +723,7 @@ async fn funding_poller_and_http_v1_server_range_etag_auth_and_rate_limit() {
         .unwrap();
     assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
 
-    // Sealed daily index carries `immutable`.
+    // Bare sealed index remains revalidatable.
     let idx_resp = client
         .request(
             Request::get(format!(
@@ -719,7 +743,7 @@ async fn funding_poller_and_http_v1_server_range_etag_auth_and_rate_limit() {
             .unwrap()
             .to_str()
             .unwrap()
-            .contains("immutable")
+            .contains("max-age=60")
     );
     let idx_bytes = idx_resp.into_body().collect().await.unwrap().to_bytes();
     let daily: DailyIndex = serde_json::from_slice(&idx_bytes).unwrap();
@@ -1033,6 +1057,10 @@ async fn mock_ws_compact_l2_default_reconstructs_and_resyncs_on_corrupt_update()
     ));
     let (handle, writer_task) = spawn_coin_pipeline(
         CoinPipelineConfig {
+            ws: WsConfig {
+                redundancy: velo_collector::config::WsRedundancy::Single,
+                ..Default::default()
+            },
             coin: "BTC".into(),
             sz_decimals: 5,
             rotate_ms: 3_600_000,
@@ -1054,6 +1082,7 @@ async fn mock_ws_compact_l2_default_reconstructs_and_resyncs_on_corrupt_update()
     let ws_tasks = spawn_ws_pool(
         format!("ws://{addr}"),
         WsConfig {
+            redundancy: velo_collector::config::WsRedundancy::Single,
             max_connections: 1,
             ..Default::default()
         },

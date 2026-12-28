@@ -1,7 +1,7 @@
 # Velo 独立实时行情采集与分发工具架构设计（`velo-collector` · v3）
 
 > [!NOTE]
-> **文档状态**：v3 架构修订稿（对齐 NautilusTrader `=0.69.0` 原生数据协议并极简化存储内容，待评审确认后进入研发编码）  
+> **文档状态**：v3 架构修订稿（对齐 NautilusTrader `=0.69.0` 原生数据协议并极简化存储内容，已完成首期落地；防断连双 WS、重启恢复加固、费率自动补齐与安全修订协议见 v4 增量设计 [collector-resilience-and-backfill.md](collector-resilience-and-backfill.md)）  
 > **核心定位**：完全独立于 Velo 交易/回测引擎的原生 Rust 单二进制 CLI 工具（`tools/velo-collector`，**零引擎 crate 依赖、零 V8、零 `nautilus-*` 依赖**），面向 Linux 服务器长期部署；命令极简，**直接按 Nautilus `=0.69.0` 原生 Arrow/Parquet 协议与目录约定落盘**，只存回测/研究所需的最精简内容，通过只读 HTTP v1 协议支持海量 `velo` CLI 并发拉取，且零摩擦对接 `velo-backtest` 与 Nautilus 原生 `ParquetDataCatalog` 生态。  
 > **首期采集范围**：Hyperliquid 主网永续公开行情（`wss://api.hyperliquid.xyz/ws` + `https://api.hyperliquid.xyz/info`，**免私钥、零交易权限**），暂不做历史归档拉取、现货与 HIP-3。
 

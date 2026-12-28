@@ -259,12 +259,23 @@ async fn handle_request(
     let path = req.uri().path();
 
     if path == "/healthz" {
-        let (status, body) = if state.metrics.is_healthy() {
-            (StatusCode::OK, r#"{"status":"ok"}"#)
-        } else {
-            (StatusCode::SERVICE_UNAVAILABLE, r#"{"status":"degraded"}"#)
-        };
-        return json_simple_response(status, body, is_head, "no-store");
+        let m = &state.metrics;
+        let ok = m.is_healthy();
+        let body = serde_json::json!({"status":if ok {"ok"}else{"degraded"},
+            "degraded_redundancy":m.degraded_groups()>0,
+            "ws_active":m.ws_active_conns.load(Ordering::Acquire),
+            "ws_expected":m.ws_expected_conns.load(Ordering::Acquire)})
+        .to_string();
+        return json_simple_response(
+            if ok {
+                StatusCode::OK
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            },
+            &body,
+            is_head,
+            "no-store",
+        );
     }
 
     if let Some(expected) = state.bearer_token.as_deref() {
@@ -366,6 +377,25 @@ async fn handle_request(
         if coin_from_instrument_id(inst_id).is_err() || !is_valid_utc_day(day) {
             return text_response(StatusCode::BAD_REQUEST, "invalid index path\n", None);
         }
+        let revision = match req.uri().query() {
+            None => None,
+            Some(q) => match q
+                .strip_prefix("rev=")
+                .filter(|v| v.bytes().all(|c| c.is_ascii_digit()))
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|n| *n > 0)
+            {
+                Some(n) => Some(n),
+                None => {
+                    return json_simple_response(
+                        StatusCode::BAD_REQUEST,
+                        "{}",
+                        is_head,
+                        "no-store",
+                    );
+                }
+            },
+        };
         let rel = format!("index/{inst_id}/{day}.json");
         if validate_relative_posix_path(&rel).is_err() {
             return text_response(StatusCode::BAD_REQUEST, "invalid index path\n", None);
@@ -375,19 +405,29 @@ async fn handle_request(
             Ok(b) => b,
             Err(_) => return text_response(StatusCode::NOT_FOUND, "not found\n", None),
         };
-        let sealed = serde_json::from_slice::<DailyIndex>(&bytes)
-            .map(|d| d.sealed)
-            .unwrap_or(false);
-        let cache = if sealed {
-            "public, max-age=31536000, immutable"
-        } else {
-            "public, max-age=15, stale-while-revalidate=60"
+        let Ok(d) = serde_json::from_slice::<DailyIndex>(&bytes) else {
+            return json_simple_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{}",
+                is_head,
+                "no-store",
+            );
+        };
+        let cache = match revision {
+            Some(n) if d.sealed && n == d.revision => "public, max-age=31536000, immutable",
+            Some(_) => "no-store",
+            None if d.sealed => "public, max-age=60, stale-while-revalidate=300",
+            None => "public, max-age=15, stale-while-revalidate=60",
         };
         return serve_json_bytes(
             bytes,
             is_head,
             wants_gzip,
-            if_none_match.as_deref(),
+            if cache == "no-store" {
+                None
+            } else {
+                if_none_match.as_deref()
+            },
             cache,
             &state.metrics,
         );
@@ -759,7 +799,7 @@ fn text_response(
 
 fn json_simple_response(
     status: StatusCode,
-    body: &'static str,
+    body: &str,
     is_head: bool,
     cache: &str,
 ) -> Response<RespBody> {
@@ -771,7 +811,7 @@ fn json_simple_response(
         .body(if is_head {
             empty_body()
         } else {
-            full_body(Bytes::from_static(body.as_bytes()))
+            full_body(Bytes::copy_from_slice(body.as_bytes()))
         })
         .unwrap()
 }

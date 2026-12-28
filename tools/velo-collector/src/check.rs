@@ -32,6 +32,10 @@ pub struct InstrumentCheckReport {
     pub to: u64,
     pub days: usize,
     pub shards: usize,
+    pub live_shards: usize,
+    pub backfill_shards: usize,
+    pub healed_gaps: usize,
+    pub missing_funding_hours: u64,
     pub continuous_segments: Vec<ContinuousSegment>,
     pub gaps: Vec<GapEntry>,
 }
@@ -70,7 +74,33 @@ pub fn check_dataset(dir: &Path, verify_hash: bool) -> Result<CheckReport> {
                 "index header mismatch in {idx_rel}"
             );
 
+            ensure!(
+                day.revision >= 1 && day.revision == daily.revision && day.sealed == daily.sealed,
+                "day revision or seal mismatch"
+            );
+            ensure!(
+                daily.specs.windows(2).all(|w| w[0].to <= w[1].from),
+                "overlapping specs"
+            );
             for shard in &daily.shards {
+                ensure!(
+                    shard.from < shard.to
+                        && shard.path.starts_with(&format!(
+                            "{}/{}/",
+                            shard.source.nautilus_dir_prefix(),
+                            inst.instrument_id
+                        )),
+                    "incorrect source or path"
+                );
+                if shard.origin == crate::index::ShardOrigin::Backfill {
+                    ensure!(
+                        shard
+                            .origin_provider
+                            .as_ref()
+                            .is_some_and(|s| !s.trim().is_empty()),
+                        "missing backfill provider"
+                    );
+                }
                 validate_relative_posix_path(&shard.path)?;
                 let shard_path = dir.join(&shard.path);
                 ensure!(
@@ -120,6 +150,11 @@ pub fn check_dataset(dir: &Path, verify_hash: bool) -> Result<CheckReport> {
                         }
                     }
                     ShardSource::Funding => {
+                        ensure!(
+                            shard.from.is_multiple_of(crate::validate::HOUR_MS)
+                                && shard.to - shard.from == crate::validate::HOUR_MS,
+                            "invalid funding interval"
+                        );
                         let raw = fs::read(&shard_path)?;
                         let coin = crate::validate::coin_from_instrument_id(&inst.instrument_id)?;
                         ensure!(
@@ -136,6 +171,31 @@ pub fn check_dataset(dir: &Path, verify_hash: bool) -> Result<CheckReport> {
             all_gaps.extend(daily.gaps);
         }
 
+        all_shards.sort_by_key(|s| (s.source, s.from));
+        ensure!(
+            all_shards
+                .windows(2)
+                .all(|w| w[0].source != w[1].source || w[0].to <= w[1].from),
+            "overlapping shards"
+        );
+        let backfill_shards = all_shards
+            .iter()
+            .filter(|s| s.origin == crate::index::ShardOrigin::Backfill)
+            .count();
+        let healed_gaps = all_gaps
+            .iter()
+            .filter(|g| g.status == crate::index::GapStatus::HealedByBackfill)
+            .count();
+        use crate::validate::HOUR_MS;
+        let first = inst.from / HOUR_MS;
+        let end = inst.to.div_ceil(HOUR_MS);
+        let present = all_shards
+            .iter()
+            .filter(|s| {
+                s.source == ShardSource::Funding && (first..end).contains(&(s.from / HOUR_MS))
+            })
+            .count();
+        let missing_funding_hours = end.saturating_sub(first).saturating_sub(present as u64);
         let segments = derive_continuous_segments(&all_shards);
         instruments.push(InstrumentCheckReport {
             instrument_id: inst.instrument_id.clone(),
@@ -144,6 +204,10 @@ pub fn check_dataset(dir: &Path, verify_hash: bool) -> Result<CheckReport> {
             to: inst.to,
             days: inst.days.len(),
             shards: all_shards.len(),
+            live_shards: all_shards.len() - backfill_shards,
+            backfill_shards,
+            healed_gaps,
+            missing_funding_hours,
             continuous_segments: segments,
             gaps: all_gaps,
         });

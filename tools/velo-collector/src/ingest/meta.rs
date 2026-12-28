@@ -72,16 +72,18 @@ pub fn parse_active_perps(bytes: &[u8]) -> Result<BTreeMap<String, u8>> {
 pub fn resolve_selected_coins(
     selection: &CoinSelection,
     universe: &BTreeMap<String, u8>,
-    max_total_subs: usize,
+    ws: &crate::config::WsConfig,
 ) -> Result<BTreeMap<String, u8>> {
-    let max_coins = max_total_subs / 2;
+    let max_total_subs = ws.max_total_subs;
+    let legs = ws.redundancy.legs();
+    let max_coins = max_total_subs / (2 * legs);
     ensure!(max_coins > 0, "max_total_subs must allow at least 1 coin");
 
     let selected: BTreeMap<String, u8> = match selection {
         CoinSelection::AllActive => {
             ensure!(
                 universe.len() <= max_coins,
-                "active perpetuals ({}) exceed max_total_subs/2 ({max_coins}); pass explicit --coins or raise ws.max_total_subs",
+                "active perpetuals ({}) exceed subscription capacity ({max_coins}); pass explicit --coins or raise ws.max_total_subs",
                 universe.len()
             );
             universe.clone()
@@ -91,7 +93,7 @@ pub fn resolve_selected_coins(
                 coins.len() <= max_coins,
                 "requested {} coins ({} subs) exceeds max_total_subs ({max_total_subs})",
                 coins.len(),
-                coins.len() * 2
+                coins.len() * 2 * legs
             );
             let mut map = BTreeMap::new();
             for coin in coins {
@@ -104,6 +106,10 @@ pub fn resolve_selected_coins(
         }
     };
     ensure!(!selected.is_empty(), "resolved coin list is empty");
+    ensure!(
+        selected.len().div_ceil((ws.max_subs_per_conn / 2).max(1)) <= ws.max_connections / legs,
+        "not enough WS connections for max_subs_per_conn"
+    );
     Ok(selected)
 }
 
