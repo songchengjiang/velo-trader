@@ -15,26 +15,42 @@ pub struct RecoveryState {
     pub _lock_file: File,
     pub manifest: Manifest,
     pub daily_indexes: BTreeMap<(String, String), DailyIndex>,
-    /// Last published `to` millisecond per `instrument_id` across all streams.
-    pub last_to_by_instrument: BTreeMap<String, u64>,
-    /// True if leftover `.staging/` files were discovered, indicating an unclean prior exit.
-    pub had_orphan_staging: bool,
+    /// Last published `to` millisecond per `instrument_id` across market streams.
+    pub last_market_to_by_instrument: BTreeMap<String, u64>,
+    /// Orphan staging files or a previous dataset without a clean stop marker.
+    pub had_unclean_exit: bool,
 }
 
 /// Acquires `<out_dir>/.collector.lock`, validates existing `manifest.json` and daily indexes,
 /// cleans orphan temp/staging files, and returns the recovered state.
 pub fn open_and_recover(out_dir: &Path) -> Result<RecoveryState> {
-    fs::create_dir_all(out_dir)
-        .with_context(|| format!("failed to create output directory {}", out_dir.display()))?;
+    recover(out_dir, true, false)
+}
+
+/// Maintenance takes the writer lock but never consumes the runtime crash marker.
+/// On a virgin, read-only directory there is no lock file to acquire.
+pub fn open_maintenance(out_dir: &Path, dry_run: bool) -> Result<RecoveryState> {
+    recover(out_dir, false, dry_run)
+}
+
+fn recover(out_dir: &Path, runtime: bool, dry_run: bool) -> Result<RecoveryState> {
+    if !dry_run {
+        fs::create_dir_all(out_dir)
+            .with_context(|| format!("failed to create output directory {}", out_dir.display()))?;
+    }
 
     let lock_path = out_dir.join(".collector.lock");
-    let lock_file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&lock_path)
-        .with_context(|| format!("failed to open lock file {}", lock_path.display()))?;
+    let lock_file = if dry_run && !lock_path.exists() {
+        File::open(out_dir.join("manifest.json")).context("no collector directory to inspect")?
+    } else {
+        OpenOptions::new()
+            .create(!dry_run)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .with_context(|| format!("failed to open lock file {}", lock_path.display()))?
+    };
     match lock_file.try_lock() {
         Ok(()) => {}
         Err(fs::TryLockError::WouldBlock) => {
@@ -48,29 +64,37 @@ pub fn open_and_recover(out_dir: &Path) -> Result<RecoveryState> {
         }
     }
 
-    // Remove stray temp files from interrupted atomic publishes.
-    cleanup_tmp_files(out_dir)?;
-    let index_root = out_dir.join("index");
-    if index_root.is_dir() {
-        cleanup_tmp_files_recursive(&index_root)?;
+    let marker = out_dir.join(".clean_shutdown");
+    let clean = marker.try_exists()?;
+    let mut had_orphan_staging = false;
+    if runtime {
+        if clean {
+            fs::remove_file(marker)?;
+        }
+        // Remove stray temp files from interrupted atomic publishes.
+        cleanup_tmp_files(out_dir)?;
+        let index_root = out_dir.join("index");
+        if index_root.is_dir() {
+            cleanup_tmp_files_recursive(&index_root)?;
+        }
+
+        // Check and clean leftover `.staging/` files from a prior crash.
+        let staging_dir = out_dir.join(".staging");
+        had_orphan_staging = if staging_dir.exists() {
+            let non_empty = dir_has_any_file(&staging_dir)?;
+            fs::remove_dir_all(&staging_dir).with_context(|| {
+                format!("failed to clean orphan staging {}", staging_dir.display())
+            })?;
+            non_empty
+        } else {
+            false
+        };
     }
-
-    // Check and clean leftover `.staging/` files from a prior crash.
-    let staging_dir = out_dir.join(".staging");
-    let had_orphan_staging = if staging_dir.exists() {
-        let non_empty = dir_has_any_file(&staging_dir)?;
-        fs::remove_dir_all(&staging_dir)
-            .with_context(|| format!("failed to clean orphan staging {}", staging_dir.display()))?;
-        non_empty
-    } else {
-        false
-    };
-
     let manifest_path = out_dir.join("manifest.json");
-    let (manifest, daily_indexes, last_to_by_instrument) = if manifest_path.exists() {
+    let (manifest, daily_indexes, last_market_to_by_instrument) = if manifest_path.exists() {
         let bytes = fs::read(&manifest_path)
             .with_context(|| format!("failed to read {}", manifest_path.display()))?;
-        let manifest: Manifest = serde_json::from_slice(&bytes)
+        let mut manifest: Manifest = serde_json::from_slice(&bytes)
             .with_context(|| format!("corrupted {}", manifest_path.display()))?;
         ensure!(
             manifest.version == 1,
@@ -79,10 +103,11 @@ pub fn open_and_recover(out_dir: &Path) -> Result<RecoveryState> {
         );
 
         let mut daily_indexes = BTreeMap::new();
-        let mut last_to_by_instrument = BTreeMap::new();
-        for inst in &manifest.instruments {
-            let mut max_to = inst.to;
-            for day in &inst.days {
+        let mut last_market_to_by_instrument = BTreeMap::new();
+        let mut interrupted_publish = false;
+        for inst in &mut manifest.instruments {
+            let mut max_to = 0u64;
+            for day in &mut inst.days {
                 let idx_rel = format!("index/{}/{}.json", inst.instrument_id, day.day);
                 validate_relative_posix_path(&idx_rel)?;
                 let idx_path = out_dir.join(&idx_rel);
@@ -96,6 +121,23 @@ pub fn open_and_recover(out_dir: &Path) -> Result<RecoveryState> {
                     "daily index identity mismatch in {}",
                     idx_path.display()
                 );
+                ensure!(
+                    day.revision > 0 && daily.revision >= day.revision,
+                    "invalid or rolled-back index revision: {idx_rel}"
+                );
+                let hash = crate::index::sha256_bytes_hex(&idx_bytes);
+                if daily.revision > day.revision {
+                    // A crash can occur after atomic index replacement but before manifest replacement.
+                    day.revision = daily.revision;
+                    day.sha256 = hash;
+                    day.sealed = daily.sealed;
+                    interrupted_publish = true;
+                } else {
+                    ensure!(
+                        day.sha256.eq_ignore_ascii_case(&hash) && day.sealed == daily.sealed,
+                        "index integrity mismatch: {idx_rel}"
+                    );
+                }
                 for shard in &daily.shards {
                     validate_relative_posix_path(&shard.path)?;
                     let shard_path = out_dir.join(&shard.path);
@@ -105,17 +147,29 @@ pub fn open_and_recover(out_dir: &Path) -> Result<RecoveryState> {
                         idx_path.display(),
                         shard_path.display()
                     );
-                    if shard.source == crate::index::ShardSource::L2Book {
+                    if matches!(
+                        shard.source,
+                        crate::index::ShardSource::L2Book | crate::index::ShardSource::Trades
+                    ) {
                         max_to = max_to.max(shard.to);
                     }
                 }
                 daily_indexes.insert((inst.instrument_id.clone(), day.day.clone()), daily);
             }
+            if max_to > crate::validate::now_utc_ms() + 60_000 {
+                tracing::error!(instrument=%inst.instrument_id, prior_last_to_ms=max_to,"market waterline ahead of clock");
+            }
             if max_to > 0 {
-                last_to_by_instrument.insert(inst.instrument_id.clone(), max_to);
+                last_market_to_by_instrument.insert(inst.instrument_id.clone(), max_to);
             }
         }
-        (manifest, daily_indexes, last_to_by_instrument)
+        if interrupted_publish && !dry_run {
+            crate::index::write_bytes_atomic(
+                &manifest_path,
+                &serde_json::to_vec_pretty(&manifest)?,
+            )?;
+        }
+        (manifest, daily_indexes, last_market_to_by_instrument)
     } else {
         (Manifest::default(), BTreeMap::new(), BTreeMap::new())
     };
@@ -124,8 +178,8 @@ pub fn open_and_recover(out_dir: &Path) -> Result<RecoveryState> {
         _lock_file: lock_file,
         manifest,
         daily_indexes,
-        last_to_by_instrument,
-        had_orphan_staging,
+        last_market_to_by_instrument,
+        had_unclean_exit: had_orphan_staging || (manifest_path.exists() && !clean),
     })
 }
 
@@ -219,7 +273,7 @@ mod tests {
         fs::write(dir.path().join(".manifest.json.tmp.99.1"), b"junk").unwrap();
 
         let state = open_and_recover(dir.path()).unwrap();
-        assert!(state.had_orphan_staging);
+        assert!(state.had_unclean_exit);
         assert!(!dir.path().join(".staging").exists());
         assert!(!dir.path().join(".manifest.json.tmp.99.1").exists());
 

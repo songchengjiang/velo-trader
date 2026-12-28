@@ -12,8 +12,9 @@ use anyhow::{Context, Result, ensure};
 
 use crate::{
     index::{
-        DailyIndex, GapEntry, Manifest, ManifestDay, ManifestInstrument, ShardEntry, ShardSource,
-        rename_with_retry, sha256_bytes_hex, validate_relative_posix_path, write_bytes_atomic,
+        DailyIndex, GapEntry, Manifest, ManifestDay, ManifestInstrument, RevisionNote, ShardEntry,
+        ShardOrigin, ShardSource, rename_with_retry, sha256_bytes_hex, sha256_file_hex,
+        validate_relative_posix_path, write_bytes_atomic,
     },
     metrics::Metrics,
     storage::recovery::RecoveryState,
@@ -40,17 +41,91 @@ pub struct MarketBucketCommit {
     pub gap_before: Option<GapEntry>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum BackfillCommitStatus {
+    Committed { revision: u64 },
+    AlreadyExists,
+}
+
+pub enum MarketRows {
+    Books(Vec<crate::validate::RawBook>),
+    Trades(Vec<crate::validate::RawTrade>),
+}
+
+pub struct MarketBackfillCommit {
+    pub instrument_id: String,
+    pub sz_decimals: u8,
+    pub from_ms: u64,
+    pub to_ms: u64,
+    pub provider: String,
+    pub rows: MarketRows,
+}
+
 struct PublisherState {
+    // A quiet instrument may still have a previous-day writer open at UTC midnight.
+    open_days: BTreeMap<(String, String), usize>,
     manifest: Manifest,
     daily_indexes: BTreeMap<(String, String), DailyIndex>,
     day_hashes: BTreeMap<(String, String), String>,
     latest_sz_decimals: BTreeMap<String, u8>,
 }
 
+pub(super) struct LiveDay {
+    key: (String, String),
+    publisher: Arc<Publisher>,
+}
+impl Drop for LiveDay {
+    fn drop(&mut self) {
+        let mut st = self
+            .publisher
+            .state
+            .lock()
+            .expect("publisher mutex poisoned");
+        if let Some(n) = st.open_days.get_mut(&self.key) {
+            *n -= 1;
+            if *n == 0 {
+                st.open_days.remove(&self.key);
+            }
+        }
+    }
+}
+
 pub struct Publisher {
     out_dir: PathBuf,
     metrics: Arc<Metrics>,
     state: Mutex<PublisherState>,
+}
+
+impl PublisherState {
+    // Only install a candidate after its index has been atomically replaced.
+    fn next_day(&self, key: &(String, String)) -> Result<DailyIndex> {
+        let Some(mut d) = self.daily_indexes.get(key).cloned() else {
+            return Ok(DailyIndex::new(key.0.clone(), key.1.clone()));
+        };
+        d.revision = d.revision.checked_add(1).context("revision overflow")?;
+        Ok(d)
+    }
+}
+
+fn require_empty(d: &DailyIndex, source: ShardSource, from: u64, to: u64) -> Result<()> {
+    ensure!(
+        !d.shards
+            .iter()
+            .any(|s| s.source == source && s.from < to && from < s.to),
+        "overlapping {source:?} shard"
+    );
+    Ok(())
+}
+
+fn note(d: &mut DailyIndex, stream: ShardSource, provider: &str) {
+    d.revisions.push(RevisionNote {
+        revision: d.revision,
+        at_ms: now_utc_ms(),
+        kind: "backfill".into(),
+        stream,
+        provider: provider.into(),
+        shards_added: 1,
+    });
 }
 
 impl Publisher {
@@ -74,6 +149,7 @@ impl Publisher {
             out_dir,
             metrics,
             state: Mutex::new(PublisherState {
+                open_days: Default::default(),
                 manifest: recovery.manifest.clone(),
                 daily_indexes: recovery.daily_indexes.clone(),
                 day_hashes,
@@ -82,8 +158,27 @@ impl Publisher {
         }
     }
 
+    pub(super) fn pin_live_day(self: &Arc<Self>, id: &str, from: u64) -> Result<LiveDay> {
+        let key = (id.to_owned(), utc_day_string(from)?);
+        let mut st = self.state.lock().expect("publisher mutex poisoned");
+        *st.open_days.entry(key.clone()).or_default() += 1;
+        Ok(LiveDay {
+            key,
+            publisher: self.clone(),
+        })
+    }
+
     pub fn out_dir(&self) -> &Path {
         &self.out_dir
+    }
+
+    /// Recompute legacy manifests before serving HTTP, even when no new bucket is due.
+    pub fn refresh_manifest(&self) -> Result<()> {
+        let mut st = self.state.lock().expect("publisher mutex poisoned");
+        if st.daily_indexes.is_empty() {
+            return Ok(());
+        }
+        self.rebuild_and_write_manifest_locked(&mut st)
     }
 
     /// Commits a sealed market bucket (`OrderBookDepth` + optional `TradeTick`) atomically.
@@ -101,6 +196,17 @@ impl Publisher {
             "market bucket crosses UTC day boundary ({day} != {last_day})"
         );
 
+        let mut st = self.state.lock().expect("publisher mutex poisoned");
+        let key = (commit.instrument_id.clone(), day);
+        let mut daily = st.next_day(&key)?;
+        ensure!(
+            !daily.sealed,
+            "cannot append live market data to sealed day"
+        );
+        require_empty(&daily, ShardSource::L2Book, commit.from_ms, commit.to_ms)?;
+        if commit.trades.is_some() {
+            require_empty(&daily, ShardSource::Trades, commit.from_ms, commit.to_ms)?;
+        }
         let depth_entry = self.move_staged_parquet(
             &commit.instrument_id,
             commit.from_ms,
@@ -117,15 +223,8 @@ impl Publisher {
             None => None,
         };
 
-        let mut st = self.state.lock().expect("publisher mutex poisoned");
         st.latest_sz_decimals
             .insert(commit.instrument_id.clone(), commit.sz_decimals);
-        let key = (commit.instrument_id.clone(), day.clone());
-        let daily = st
-            .daily_indexes
-            .entry(key.clone())
-            .or_insert_with(|| DailyIndex::new(commit.instrument_id.clone(), day.clone()));
-
         daily.upsert_spec(commit.from_ms, commit.to_ms, commit.sz_decimals);
         daily.shards.push(depth_entry);
         let mut published_count = 1u64;
@@ -139,8 +238,7 @@ impl Publisher {
         }
         daily.normalize();
 
-        let daily_snapshot = daily.clone();
-        self.write_daily_and_manifest_locked(&mut st, &key, &daily_snapshot)?;
+        self.write_daily_and_manifest_locked(&mut st, &key, &daily)?;
         self.metrics
             .shards_published
             .fetch_add(published_count, Ordering::Relaxed);
@@ -150,53 +248,152 @@ impl Publisher {
         Ok(())
     }
 
-    /// Commits a validated raw `fundingHistory` JSON payload for one UTC hour.
-    pub fn commit_funding_shard(
+    pub fn commit_market_backfill_shard(
         &self,
-        instrument_id: &str,
-        sz_decimals: u8,
-        period_ms: u64,
-        raw_bytes: &[u8],
-    ) -> Result<()> {
-        let day = utc_day_string(period_ms)?;
-        let rel_path = format!(
-            "{}/{instrument_id}/{period_ms}.json",
-            ShardSource::Funding.nautilus_dir_prefix()
+        c: MarketBackfillCommit,
+    ) -> Result<BackfillCommitStatus> {
+        ensure!(
+            c.from_ms < c.to_ms && utc_day_string(c.from_ms)? == utc_day_string(c.to_ms - 1)?,
+            "invalid or cross-day backfill"
         );
-        validate_relative_posix_path(&rel_path)?;
-        let abs_path = self.out_dir.join(&rel_path);
-        let sha256 = write_bytes_atomic(&abs_path, raw_bytes)?;
-
+        ensure!(!c.provider.trim().is_empty(), "missing origin provider");
+        let source = match &c.rows {
+            MarketRows::Books(_) => ShardSource::L2Book,
+            MarketRows::Trades(_) => ShardSource::Trades,
+        };
+        let key = (c.instrument_id.clone(), utc_day_string(c.from_ms)?);
         let mut st = self.state.lock().expect("publisher mutex poisoned");
-        st.latest_sz_decimals
-            .entry(instrument_id.to_owned())
-            .or_insert(sz_decimals);
-        let key = (instrument_id.to_owned(), day.clone());
-        let daily = st
-            .daily_indexes
-            .entry(key.clone())
-            .or_insert_with(|| DailyIndex::new(instrument_id.to_owned(), day.clone()));
-
-        let to_ms = period_ms.checked_add(HOUR_MS).context("period overflow")?;
-        daily.upsert_spec(period_ms, to_ms, sz_decimals);
-        daily.shards.push(ShardEntry {
-            source: ShardSource::Funding,
-            from: period_ms,
-            to: to_ms,
-            path: rel_path,
-            sha256,
-        });
+        let mut daily = st.next_day(&key)?;
+        require_empty(&daily, source, c.from_ms, c.to_ms)?;
+        for s in &daily.shards {
+            if s.source != ShardSource::Funding && s.from < c.to_ms && c.from_ms < s.to {
+                ensure!(
+                    daily
+                        .specs
+                        .iter()
+                        .filter(|p| p.from < c.to_ms.min(s.to) && p.to > c.from_ms.max(s.from))
+                        .all(|p| p.sz_decimals == c.sz_decimals),
+                    "market precision conflict"
+                );
+            }
+        }
+        let staged = super::writer::stage_archive(&self.out_dir, &c)?;
+        let mut entry = self.move_staged_parquet(&c.instrument_id, c.from_ms, c.to_ms, staged)?;
+        entry.origin = ShardOrigin::Backfill;
+        entry.origin_provider = Some(c.provider.clone());
+        daily.shards.push(entry);
+        daily.upsert_spec(c.from_ms, c.to_ms, c.sz_decimals);
+        daily.heal_gaps(c.from_ms, c.to_ms, daily.revision);
+        note(&mut daily, source, &c.provider);
         daily.normalize();
+        st.latest_sz_decimals
+            .entry(c.instrument_id)
+            .or_insert(c.sz_decimals);
+        self.write_daily_and_manifest_locked(&mut st, &key, &daily)?;
+        self.published();
+        Ok(BackfillCommitStatus::Committed {
+            revision: daily.revision,
+        })
+    }
 
-        let daily_snapshot = daily.clone();
-        self.write_daily_and_manifest_locked(&mut st, &key, &daily_snapshot)?;
+    fn published(&self) {
         self.metrics
             .shards_published
             .fetch_add(1, Ordering::Relaxed);
         self.metrics
             .last_publish_ms
             .store(now_utc_ms(), Ordering::Relaxed);
-        Ok(())
+    }
+
+    pub fn commit_funding_shard(&self, id: &str, sz: u8, h: u64, raw: &[u8]) -> Result<()> {
+        self.commit_funding(id, sz, h, raw, None).map(|_| ())
+    }
+
+    pub fn commit_funding_backfill_shard(
+        &self,
+        id: &str,
+        sz: u8,
+        h: u64,
+        raw: &[u8],
+        provider: &str,
+    ) -> Result<BackfillCommitStatus> {
+        ensure!(!provider.trim().is_empty(), "missing origin provider");
+        self.commit_funding(id, sz, h, raw, Some(provider))
+    }
+
+    fn commit_funding(
+        &self,
+        id: &str,
+        sz: u8,
+        h: u64,
+        raw: &[u8],
+        provider: Option<&str>,
+    ) -> Result<BackfillCommitStatus> {
+        let coin = crate::validate::coin_from_instrument_id(id)?;
+        ensure!(
+            sz <= 6
+                && h.is_multiple_of(HOUR_MS)
+                && crate::validate::validate_funding_history_bytes(raw, coin, h)?,
+            "invalid funding shard"
+        );
+        let key = (id.to_owned(), utc_day_string(h)?);
+        let path = format!("data/funding/{id}/{h}.json");
+        validate_relative_posix_path(&path)?;
+        let file = self.out_dir.join(&path);
+        let mut st = self.state.lock().expect("publisher mutex poisoned");
+        let mut d = st.next_day(&key)?;
+        let to = h.checked_add(HOUR_MS).context("period overflow")?;
+        if let Some(existing) = d
+            .shards
+            .iter()
+            .find(|s| s.source == ShardSource::Funding && s.from == h && s.to == to)
+        {
+            ensure!(
+                sha256_file_hex(&self.out_dir.join(&existing.path))? == existing.sha256,
+                "existing funding shard hash mismatch"
+            );
+            return Ok(BackfillCommitStatus::AlreadyExists);
+        }
+        require_empty(&d, ShardSource::Funding, h, to)?;
+        ensure!(
+            !d.sealed || provider.is_some(),
+            "sealed day requires audited backfill"
+        );
+        let sha256 = if file.exists() {
+            let hash = sha256_file_hex(&file)?;
+            ensure!(
+                hash == sha256_bytes_hex(raw),
+                "conflicting orphan funding file"
+            );
+            hash
+        } else {
+            write_bytes_atomic(&file, raw)
+                .inspect_err(|_| self.metrics.disk_healthy.store(false, Ordering::Release))?
+        };
+        d.ensure_spec_covered(h, to, sz);
+        d.shards.push(ShardEntry {
+            source: ShardSource::Funding,
+            from: h,
+            to,
+            path,
+            sha256,
+            origin: if provider.is_some() {
+                ShardOrigin::Backfill
+            } else {
+                ShardOrigin::Live
+            },
+            origin_provider: provider.map(str::to_owned),
+        });
+        if let Some(provider) = provider {
+            note(&mut d, ShardSource::Funding, provider);
+        }
+        d.normalize();
+        st.latest_sz_decimals.entry(id.to_owned()).or_insert(sz);
+        self.write_daily_and_manifest_locked(&mut st, &key, &d)?;
+        self.published();
+        Ok(BackfillCommitStatus::Committed {
+            revision: d.revision,
+        })
     }
 
     /// Records a standalone gap (for example an empty L2 window) in the corresponding day index.
@@ -204,14 +401,14 @@ impl Publisher {
         let day = utc_day_string(gap.from)?;
         let mut st = self.state.lock().expect("publisher mutex poisoned");
         let key = (instrument_id.to_owned(), day.clone());
-        let Some(daily) = st.daily_indexes.get_mut(&key) else {
+        if !st.daily_indexes.contains_key(&key) {
             return Ok(());
-        };
+        }
+        let mut daily = st.next_day(&key)?;
         self.metrics.record_gap(&gap.reason);
         daily.gaps.push(gap);
         daily.normalize();
-        let daily_snapshot = daily.clone();
-        self.write_daily_and_manifest_locked(&mut st, &key, &daily_snapshot)?;
+        self.write_daily_and_manifest_locked(&mut st, &key, &daily)?;
         Ok(())
     }
 
@@ -226,17 +423,18 @@ impl Publisher {
             .daily_indexes
             .iter()
             .filter(|(k, d)| {
-                !d.sealed && k.1.as_str() < current_utc_day && !pending_days.contains(*k)
+                !d.sealed
+                    && k.1.as_str() < current_utc_day
+                    && !pending_days.contains(*k)
+                    && !st.open_days.contains_key(*k)
             })
             .map(|(k, _)| k.clone())
             .collect();
 
         for key in &to_seal {
-            if let Some(daily) = st.daily_indexes.get_mut(key) {
-                daily.sealed = true;
-                let snapshot = daily.clone();
-                self.write_daily_and_manifest_locked(&mut st, key, &snapshot)?;
-            }
+            let mut daily = st.next_day(key)?;
+            daily.sealed = true;
+            self.write_daily_and_manifest_locked(&mut st, key, &daily)?;
         }
         Ok(to_seal.len())
     }
@@ -259,7 +457,9 @@ impl Publisher {
             let expired_keys: Vec<(String, String)> = st
                 .daily_indexes
                 .keys()
-                .filter(|(_, day)| day.as_str() < cutoff_day.as_str())
+                .filter(|key| {
+                    key.1.as_str() < cutoff_day.as_str() && !st.open_days.contains_key(*key)
+                })
                 .cloned()
                 .collect();
             if expired_keys.is_empty() {
@@ -293,6 +493,36 @@ impl Publisher {
         Ok(doomed.len())
     }
 
+    /// Inspect only this instrument, without cloning Parquet descriptors on every poll.
+    pub fn funding_inventory(
+        &self,
+        id: &str,
+        verify: bool,
+    ) -> Result<(Option<u64>, BTreeSet<u64>)> {
+        let st = self.state.lock().expect("publisher mutex poisoned");
+        let mut first = None;
+        let mut existing = BTreeSet::new();
+        for ((instrument, _), day) in st.daily_indexes.range((id.to_string(), String::new())..) {
+            if instrument != id {
+                break;
+            }
+            for s in &day.shards {
+                first = Some(first.map_or(s.from, |v: u64| v.min(s.from)));
+                if s.source == ShardSource::Funding && s.to.checked_sub(s.from) == Some(HOUR_MS) {
+                    if verify {
+                        ensure!(
+                            sha256_file_hex(&self.out_dir.join(&s.path))? == s.sha256,
+                            "funding hash mismatch: {}",
+                            s.path
+                        );
+                    }
+                    existing.insert(s.from);
+                }
+            }
+        }
+        Ok((first, existing))
+    }
+
     /// Returns a snapshot of all current daily indexes (used by tests and `check`).
     pub fn snapshot_daily_indexes(&self) -> Vec<DailyIndex> {
         let st = self.state.lock().expect("publisher mutex poisoned");
@@ -316,6 +546,10 @@ impl Publisher {
         if let Some(parent) = abs_path.parent() {
             fs::create_dir_all(parent)?;
         }
+        ensure!(
+            !abs_path.exists(),
+            "refusing to overwrite immutable parquet"
+        );
         rename_with_retry(&staged.temp_path, &abs_path)?;
         #[cfg(unix)]
         if let Some(parent) = abs_path.parent()
@@ -325,6 +559,8 @@ impl Publisher {
         }
         Ok(ShardEntry {
             source: staged.source,
+            origin: Default::default(),
+            origin_provider: None,
             from: from_ms,
             to: to_ms,
             path: rel_path,
@@ -341,7 +577,9 @@ impl Publisher {
         let idx_rel = format!("index/{}/{}.json", key.0, key.1);
         validate_relative_posix_path(&idx_rel)?;
         let idx_bytes = serde_json::to_vec_pretty(daily)?;
-        let idx_sha = write_bytes_atomic(&self.out_dir.join(&idx_rel), &idx_bytes)?;
+        let idx_sha = write_bytes_atomic(&self.out_dir.join(&idx_rel), &idx_bytes)
+            .inspect_err(|_| self.metrics.disk_healthy.store(false, Ordering::Release))?;
+        st.daily_indexes.insert(key.clone(), daily.clone());
         st.day_hashes.insert(key.clone(), idx_sha);
         self.rebuild_and_write_manifest_locked(st)
     }
@@ -360,8 +598,13 @@ impl Publisher {
             let mut min_from = u64::MAX;
             let mut max_to = 0u64;
             let mut manifest_days = Vec::with_capacity(days.len());
+            let market = days.iter().any(|d| d.market_coverage_bounds().is_some());
             for d in days {
-                if let Some((f, t)) = d.coverage_bounds() {
+                if let Some((f, t)) = if market {
+                    d.market_coverage_bounds()
+                } else {
+                    d.coverage_bounds()
+                } {
                     min_from = min_from.min(f);
                     max_to = max_to.max(t);
                 }
@@ -376,6 +619,7 @@ impl Publisher {
                 manifest_days.push(ManifestDay {
                     day: d.day.clone(),
                     sealed: d.sealed,
+                    revision: d.revision,
                     sha256,
                 });
             }
@@ -400,7 +644,8 @@ impl Publisher {
             instruments,
         };
         let manifest_bytes = serde_json::to_vec_pretty(&st.manifest)?;
-        write_bytes_atomic(&self.out_dir.join("manifest.json"), &manifest_bytes)?;
+        write_bytes_atomic(&self.out_dir.join("manifest.json"), &manifest_bytes)
+            .inspect_err(|_| self.metrics.disk_healthy.store(false, Ordering::Release))?;
         Ok(())
     }
 }

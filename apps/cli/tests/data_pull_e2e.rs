@@ -59,6 +59,10 @@ async fn velo_data_ls_pull_incremental_resume_and_tamper_defense() {
     }))
     .unwrap();
 
+    let index_hits = Arc::new(AtomicUsize::new(0));
+    let refresh_hits = Arc::new(AtomicUsize::new(0));
+    let indexes = index_hits.clone();
+    let refreshes = refresh_hits.clone();
     let tamper_mode = Arc::new(AtomicUsize::new(0));
     let range_hits = Arc::new(AtomicUsize::new(0));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -76,6 +80,8 @@ async fn velo_data_ls_pull_incremental_resume_and_tamper_defense() {
             let Ok((stream, _)) = listener.accept().await else {
                 break;
             };
+            let indexes = indexes.clone();
+            let refreshes = refreshes.clone();
             let tamper = Arc::clone(&tamper_srv);
             let rhits = Arc::clone(&range_srv);
             let l2 = l2_srv.clone();
@@ -85,6 +91,8 @@ async fn velo_data_ls_pull_incremental_resume_and_tamper_defense() {
             tokio::spawn(async move {
                 let io = TokioIo::new(stream);
                 let svc = service_fn(move |req: Request<Incoming>| {
+                    let indexes = indexes.clone();
+                    let refreshes = refreshes.clone();
                     let tamper = Arc::clone(&tamper);
                     let rhits = Arc::clone(&rhits);
                     let l2 = l2.clone();
@@ -98,12 +106,25 @@ async fn velo_data_ls_pull_incremental_resume_and_tamper_defense() {
                             .get(header::RANGE)
                             .and_then(|v| v.to_str().ok())
                             .map(str::to_owned);
+                        let refresh = req
+                            .headers()
+                            .get(header::CACHE_CONTROL)
+                            .is_some_and(|v| v == "no-cache");
                         let resp = if path == "/v1/manifest.json" {
+                            if refresh {
+                                refreshes.fetch_add(1, Ordering::SeqCst);
+                            }
                             Response::builder()
                                 .status(StatusCode::OK)
                                 .body(Full::new(Bytes::from(man)))
                                 .unwrap()
                         } else if path == "/v1/index/BTC-USD-PERP.HYPERLIQUID/2024-01-01.json" {
+                            assert_eq!(req.uri().query(), Some("rev=1"));
+                            indexes.fetch_add(1, Ordering::SeqCst);
+                            let mut day = day;
+                            if tamper.load(Ordering::SeqCst) == 2 {
+                                day.push(b' ');
+                            }
                             Response::builder()
                                 .status(StatusCode::OK)
                                 .body(Full::new(Bytes::from(day)))
@@ -258,6 +279,59 @@ async fn velo_data_ls_pull_incremental_resume_and_tamper_defense() {
     let rep2: serde_json::Value = serde_json::from_slice(&pull2.stdout).unwrap();
     assert_eq!(rep2["downloaded_shards"], 0);
     assert_eq!(rep2["cached_shards"], 2);
+
+    assert_eq!(
+        index_hits.load(Ordering::SeqCst),
+        1,
+        "unchanged sealed day must not request index"
+    );
+    let pull = || {
+        let source = source.clone();
+        let out = out_dir.path().to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            Command::new(velo)
+                .args([
+                    "data",
+                    "pull",
+                    "--source",
+                    &source,
+                    "--symbols",
+                    "BTC",
+                    "--out",
+                ])
+                .arg(out)
+                .output()
+                .unwrap()
+        })
+    };
+    let state_path = out_dir.path().join(".velo-pull-state.json");
+    let cat_path = out_dir.path().join("catalog.json");
+    let original = fs::read(&cat_path).unwrap();
+    let state = fs::read(&state_path).unwrap();
+    let mut newer: serde_json::Value = serde_json::from_slice(&state).unwrap();
+    newer["sources"][&source]["BTC-USD-PERP.HYPERLIQUID/2024-01-01"]["revision"] = json!(2);
+    fs::write(&state_path, serde_json::to_vec(&newer).unwrap()).unwrap();
+    let rollback = pull().await.unwrap();
+    assert!(!rollback.status.success());
+    assert!(String::from_utf8_lossy(&rollback.stderr).contains("rollback"));
+    assert_eq!(refresh_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(original, fs::read(&cat_path).unwrap());
+    fs::write(&state_path, &state).unwrap();
+    fs::write(
+        out_dir
+            .path()
+            .join(".pull_cache/index/BTC-USD-PERP.HYPERLIQUID/2024-01-01.json"),
+        b"broken",
+    )
+    .unwrap();
+    tamper_mode.store(2, Ordering::SeqCst);
+    let corrupt = pull().await.unwrap();
+    assert!(!corrupt.status.success());
+    assert!(String::from_utf8_lossy(&corrupt.stderr).contains("SHA-256"));
+    assert_eq!(refresh_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(index_hits.load(Ordering::SeqCst), 3);
+    assert_eq!(original, fs::read(&cat_path).unwrap());
+    assert_eq!(state, fs::read(&state_path).unwrap());
 
     // 4) Tampered server bytes must fail SHA-256 verification and never write corrupt shard/catalog.
     tamper_mode.store(1, Ordering::SeqCst);

@@ -32,6 +32,16 @@ use crate::{
     },
 };
 
+use super::arbiter::{DualLegArbitrator, Frame, RecentTradeWindow};
+use crate::config::WsConfig;
+
+pub struct LegEvent {
+    pub leg: usize,
+    pub epoch: u64,
+    pub event: CoinEvent,
+    pub received: Instant,
+}
+
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug)]
@@ -42,15 +52,30 @@ pub enum CoinEvent {
 
 #[derive(Debug)]
 pub enum ControlCmd {
-    FaultSeal { reason: String },
-    UpdateSpec { sz_decimals: u8 },
+    LegActive {
+        leg: usize,
+        epoch: u64,
+        force: Arc<tokio::sync::Notify>,
+    },
+    LegFault {
+        leg: usize,
+        epoch: u64,
+        reason: String,
+        done: tokio::sync::oneshot::Sender<()>,
+    },
+    FaultSeal {
+        reason: String,
+    },
+    UpdateSpec {
+        sz_decimals: u8,
+    },
     Shutdown,
 }
 
 #[derive(Clone)]
 pub struct CoinPipelineHandle {
     pub coin: String,
-    pub data_tx: mpsc::Sender<CoinEvent>,
+    pub leg_data_tx: Vec<mpsc::Sender<LegEvent>>,
     pub ctrl_tx: mpsc::Sender<ControlCmd>,
 }
 
@@ -123,7 +148,64 @@ impl ParquetPartWriter {
     }
 }
 
+/// Archive inputs must pass the same row validators, schema and file writer as live WS.
+pub(super) fn stage_archive(
+    root: &Path,
+    c: &super::publish::MarketBackfillCommit,
+) -> Result<StagedShardFile> {
+    use super::publish::MarketRows;
+    let id = &c.instrument_id;
+    let coin = crate::validate::coin_from_instrument_id(id)?;
+    let sz = c.sz_decimals;
+    let px = 6u8.checked_sub(sz).context("invalid szDecimals")?;
+    let (source, batch, times) = match &c.rows {
+        MarketRows::Books(raw) => {
+            let rows = raw
+                .iter()
+                .enumerate()
+                .map(|(i, r)| validate_book(r, coin, sz, i as u64 + 1))
+                .collect::<Result<Vec<_>>>()?;
+            (
+                ShardSource::L2Book,
+                build_depth_batch(order_book_depth_schema(id, px, sz), id, &rows)?,
+                rows.iter().map(|r| r.time_ms).collect::<Vec<_>>(),
+            )
+        }
+        MarketRows::Trades(raw) => {
+            let rows = raw
+                .iter()
+                .map(|r| validate_trade(r, coin, sz))
+                .collect::<Result<Vec<_>>>()?;
+            let mut seen = std::collections::HashSet::new();
+            anyhow::ensure!(
+                rows.iter().all(|r| seen.insert((r.time_ms, &r.trade_id))),
+                "duplicate archived trade"
+            );
+            (
+                ShardSource::Trades,
+                build_trade_batch(trade_tick_schema(id, px, sz), id, &rows)?,
+                rows.iter().map(|r| r.time_ms).collect(),
+            )
+        }
+    };
+    anyhow::ensure!(
+        !times.is_empty()
+            && times.is_sorted()
+            && times[0] >= c.from_ms
+            && *times.last().unwrap() < c.to_ms,
+        "invalid archive timestamps"
+    );
+    let path = root.join(".staging").join(format!(
+        "archive_{}.part",
+        STAGING_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut w = ParquetPartWriter::create(path, batch.schema())?;
+    w.write_batch(&batch, times[0], *times.last().unwrap())?;
+    w.finish(source, c.from_ms)
+}
+
 struct ActiveBucket {
+    _live_day: super::publish::LiveDay,
     instrument_id: String,
     sz_decimals: u8,
     from_ms: u64,
@@ -144,6 +226,7 @@ struct ActiveBucket {
 
 impl ActiveBucket {
     fn open(
+        publisher: &Arc<Publisher>,
         staging_root: &Path,
         instrument_id: &str,
         sz_decimals: u8,
@@ -151,6 +234,7 @@ impl ActiveBucket {
         bucket_end_ms: u64,
         gap_before: Option<GapEntry>,
     ) -> Result<Self> {
+        let live_day = publisher.pin_live_day(instrument_id, from_ms)?;
         let price_precision = 6u8
             .checked_sub(sz_decimals)
             .context("sz_decimals must be <= 6")?;
@@ -163,6 +247,7 @@ impl ActiveBucket {
         let depth_writer = ParquetPartWriter::create(depth_path, Arc::clone(&depth_schema))?;
         let trades_writer = ParquetPartWriter::create(trades_path, Arc::clone(&trades_schema))?;
         Ok(Self {
+            _live_day: live_day,
             instrument_id: instrument_id.to_owned(),
             sz_decimals,
             from_ms,
@@ -289,6 +374,7 @@ impl ActiveBucket {
 }
 
 pub struct CoinPipelineConfig {
+    pub ws: WsConfig,
     pub coin: String,
     pub sz_decimals: u8,
     pub rotate_ms: u64,
@@ -306,11 +392,13 @@ pub fn spawn_coin_pipeline(
     metrics: Arc<Metrics>,
 ) -> Result<(CoinPipelineHandle, tokio::task::JoinHandle<()>)> {
     let instrument_id = canonical_instrument_id(&cfg.coin)?;
-    let (data_tx, data_rx) = mpsc::channel(cfg.channel_capacity);
-    let (ctrl_tx, ctrl_rx) = mpsc::channel(8);
+    let (leg_data_tx, mut rx): (Vec<_>, Vec<_>) = (0..cfg.ws.redundancy.legs())
+        .map(|_| mpsc::channel(cfg.channel_capacity))
+        .unzip();
+    let (ctrl_tx, ctrl_rx) = mpsc::channel(32);
     let handle = CoinPipelineHandle {
         coin: cfg.coin.clone(),
-        data_tx,
+        leg_data_tx,
         ctrl_tx,
     };
     let staging_root = publisher
@@ -320,7 +408,7 @@ pub fn spawn_coin_pipeline(
 
     let task = tokio::spawn(async move {
         let mut runner = CoinRunner::new(cfg, instrument_id, staging_root, publisher, metrics);
-        runner.run(data_rx, ctrl_rx).await;
+        runner.run(rx.remove(0), rx.pop(), ctrl_rx).await;
     });
     Ok((handle, task))
 }
@@ -340,7 +428,11 @@ struct CoinRunner {
     session_seq: u64,
     last_book_ms: Option<u64>,
     last_trade_ms: Option<u64>,
-    seen_trades: HashMap<String, (i128, i128, TradeSide)>,
+    seen_trades: RecentTradeWindow,
+    arb: DualLegArbitrator,
+    warn_at: Option<Instant>,
+    session_start: u64,
+    replay_floor: Option<u64>,
 
     last_sealed_to_ms: Option<u64>,
     pending_gap_reason: Option<String>,
@@ -371,7 +463,11 @@ impl CoinRunner {
             session_seq: 0,
             last_book_ms: None,
             last_trade_ms: None,
-            seen_trades: HashMap::new(),
+            seen_trades: Default::default(),
+            arb: DualLegArbitrator::new(cfg.ws),
+            warn_at: None,
+            session_start: 0,
+            replay_floor: None,
             last_sealed_to_ms: cfg.prior_last_to_ms,
             pending_gap_reason: cfg.prior_gap_reason,
             current: None,
@@ -381,144 +477,347 @@ impl CoinRunner {
 
     async fn run(
         &mut self,
-        mut data_rx: mpsc::Receiver<CoinEvent>,
-        mut ctrl_rx: mpsc::Receiver<ControlCmd>,
+        mut primary: mpsc::Receiver<LegEvent>,
+        mut secondary: Option<mpsc::Receiver<LegEvent>>,
+        mut ctrl: mpsc::Receiver<ControlCmd>,
     ) {
         loop {
-            let closing_deadline = self.closing.as_ref().map(|(_, dl)| *dl);
+            let deadline = self.closing.as_ref().map(|(_, dl)| *dl);
+            // Control has priority. Randomize data polling between legs to avoid starvation.
             tokio::select! {
                 biased;
-                ctrl = ctrl_rx.recv() => {
-                    match ctrl {
-                        Some(ControlCmd::Shutdown) | None => {
-                            while let Ok(ev) = data_rx.try_recv() {
-                                if let Err(err) = self.handle_event(ev).await {
-                                    warn!(coin = %self.coin, error = %err, "validation fault during shutdown drain");
-                                    self.metrics.frames_rejected.fetch_add(1, Ordering::Relaxed);
-                                    break;
-                                }
-                            }
-                            self.seal_all_on_fault("graceful_shutdown", true).await;
-                            break;
-                        }
-                        Some(ControlCmd::FaultSeal { reason }) => {
-                            if reason == "backpressure_overflow" {
-                                // Drop excess backlog immediately so memory/latency unwinds.
-                                while data_rx.try_recv().is_ok() {}
-                            } else {
-                                // Preserve valid pre-fault frames already queued before the fault.
-                                while let Ok(ev) = data_rx.try_recv() {
-                                    if let Err(err) = self.handle_event(ev).await {
-                                        warn!(coin = %self.coin, error = %err, "validation fault while draining pre-fault frames");
-                                        self.metrics.frames_rejected.fetch_add(1, Ordering::Relaxed);
-                                        break;
-                                    }
-                                }
-                            }
-                            self.seal_all_on_fault(&reason, false).await;
-                        }
-                        Some(ControlCmd::UpdateSpec { sz_decimals }) => {
-                            if sz_decimals != self.sz_decimals && sz_decimals <= 6 {
-                                info!(coin = %self.coin, old = self.sz_decimals, new = sz_decimals, "szDecimals changed; sealing session");
-                                self.seal_all_on_fault("spec_changed", false).await;
-                                self.sz_decimals = sz_decimals;
-                            }
-                        }
+                cmd = ctrl.recv() => {
+                    if self.control(cmd, &mut primary, &mut secondary).await {
+                        break;
                     }
                 }
                 _ = async {
-                    if let Some(dl) = closing_deadline {
-                        tokio::time::sleep_until(dl).await;
-                    } else {
-                        std::future::pending::<()>().await;
+                    match deadline {
+                        Some(d) => tokio::time::sleep_until(d).await,
+                        None => std::future::pending().await,
                     }
-                } => {
-                    self.finalize_closing_bucket().await;
-                }
-                ev = data_rx.recv() => {
-                    match ev {
-                        Some(event) => {
-                            if let Err(err) = self.handle_event(event).await {
-                                warn!(coin = %self.coin, error = %err, "validation fault; sealing session");
-                                self.metrics.frames_rejected.fetch_add(1, Ordering::Relaxed);
-                                self.seal_all_on_fault("validation_fault", false).await;
-                            }
-                        }
-                        None => {
-                            self.seal_all_on_fault("channel_closed", true).await;
-                            break;
-                        }
+                } => self.finalize_closing_bucket().await,
+                ev = async {
+                    let Some(other) = &mut secondary else {
+                        return primary.recv().await;
+                    };
+                    tokio::select! {
+                        a = primary.recv() => a,
+                        b = other.recv() => b,
+                    }
+                } => match ev {
+                    Some(event) => self.process(event).await,
+                    None => {
+                        self.seal_all_on_fault("channel_closed", true).await;
+                        break;
                     }
                 }
             }
         }
     }
 
-    async fn handle_event(&mut self, event: CoinEvent) -> Result<()> {
-        match event {
+    async fn control(
+        &mut self,
+        cmd: Option<ControlCmd>,
+        primary: &mut mpsc::Receiver<LegEvent>,
+        secondary: &mut Option<mpsc::Receiver<LegEvent>>,
+    ) -> bool {
+        match cmd {
+            Some(ControlCmd::LegActive { leg, epoch, force }) => {
+                self.arb.start(leg, epoch, force);
+                return false;
+            }
+            Some(ControlCmd::UpdateSpec { sz_decimals }) => {
+                if sz_decimals != self.sz_decimals && sz_decimals <= 6 {
+                    self.seal_all_on_fault("spec_changed", false).await;
+                    self.sz_decimals = sz_decimals;
+                    self.arb.standby = Default::default();
+                    self.arb.active = None;
+                    for h in &mut self.arb.legs {
+                        if let Some(force) = h.force.take() {
+                            force.notify_one()
+                        }
+                    }
+                }
+                return false;
+            }
+            _ => {}
+        }
+        // Snapshot both queue lengths: a healthy peer may keep producing indefinitely.
+        // Drain active data first, so buffered standby frames cannot spuriously trip a stall.
+        let n = primary.len();
+        let m = secondary.as_ref().map_or(0, |r| r.len());
+        if self.arb.active == Some(1)
+            && let Some(rx) = secondary
+        {
+            self.drain_queue(rx, m).await;
+            self.drain_queue(primary, n).await;
+        } else {
+            self.drain_queue(primary, n).await;
+            if let Some(rx) = secondary {
+                self.drain_queue(rx, m).await;
+            }
+        }
+        match cmd {
+            Some(ControlCmd::LegFault {
+                leg,
+                epoch,
+                reason,
+                done,
+            }) => {
+                if self.arb.legs[leg].epoch == epoch {
+                    self.fault(leg, &reason, false).await;
+                }
+                let _ = done.send(());
+            }
+            Some(ControlCmd::FaultSeal { reason }) => self.seal_all_on_fault(&reason, false).await,
+            _ => {
+                self.seal_all_on_fault("graceful_shutdown", true).await;
+                return true;
+            }
+        }
+        false
+    }
+
+    async fn drain_queue(&mut self, rx: &mut mpsc::Receiver<LegEvent>, count: usize) {
+        for _ in 0..count {
+            let Ok(ev) = rx.try_recv() else { break };
+            self.process(ev).await;
+        }
+    }
+
+    async fn process(&mut self, ev: LegEvent) {
+        let leg = ev.leg;
+        let h = &mut self.arb.legs[leg];
+        if h.epoch != ev.epoch || h.force.is_none() {
+            return;
+        }
+        let frame = match ev.event {
             CoinEvent::Book(raw) => {
-                let next_seq = self.session_seq + 1;
-                let book = validate_book(&raw, &self.coin, self.sz_decimals, next_seq)?;
+                validate_book(&raw, &self.coin, self.sz_decimals, 0).map(Frame::Book)
+            }
+            CoinEvent::Trade(raw) => {
+                validate_trade(&raw, &self.coin, self.sz_decimals).map(Frame::Trade)
+            }
+        };
+        let f = match frame
+            .map_err(|err| {
+                warn!(coin=%self.coin,leg,error=%err,"invalid WS payload");
+                "validation_fault"
+            })
+            .and_then(|f| {
+                if let Frame::Trade(t) = &f {
+                    let duplicate = if self.arb.active == Some(leg) {
+                        self.seen_trades.matches(t)?
+                    } else {
+                        self.arb.standby.matches(t)?
+                    };
+                    if duplicate {
+                        return Ok(None);
+                    }
+                    if self.arb.active == Some(leg) && self.seen_trades.saturated_at(t.time_ms) {
+                        return Err("trade_window_exhausted");
+                    }
+                }
+                h.observe(&f, ev.received)?;
+                Ok(Some(f))
+            }) {
+            Ok(Some(f)) => f,
+            Ok(None) => return,
+            Err(err) => {
+                warn!(coin=%self.coin,leg,error=%err,"invalid WS leg");
+                self.metrics.frames_rejected.fetch_add(1, Ordering::Relaxed);
+                if self.arb.cfg.redundancy.legs() == 1 {
+                    // Legacy single-socket mode can re-anchor on the next full snapshot.
+                    self.seal_all_on_fault("validation_fault", false).await;
+                } else {
+                    // Contradictory evidence from the active feed cannot be healed
+                    // by a peer repeating just one of the two conflicting values.
+                    let reason = match err {
+                        "conflicting_trade_id" | "trade_window_exhausted" => err,
+                        _ => "validation_fault",
+                    };
+                    self.fault(leg, reason, true).await;
+                }
+                return;
+            }
+        };
+        if self.arb.active.is_none() {
+            if matches!(f, Frame::Trade(_)) {
+                self.drop_pre_anchor();
+                return;
+            }
+            self.arb.active = Some(leg);
+        }
+        let active = self.arb.active.unwrap();
+        if leg == active {
+            if let Err(err) = self.append(f).await {
+                self.write_error(err);
+                return;
+            }
+            self.arb.standby.prune(
+                self.last_book_ms.unwrap_or(0),
+                self.last_trade_ms.unwrap_or(0),
+                &self.seen_trades,
+            );
+        } else {
+            let Some(book) = self.last_book_ms else {
+                return;
+            };
+            if f.time() < self.session_start {
+                return;
+            }
+            let stalled = matches!(f, Frame::Book(_)) && self.arb.stalled(leg, book);
+            self.arb.standby.push(
+                f,
+                self.arb.cfg.standby_buffer_ms,
+                book,
+                self.last_trade_ms.unwrap_or(0),
+                &self.seen_trades,
+            );
+            if stalled {
+                self.fault(active, "ws_stall", true).await;
+            }
+        }
+    }
+
+    async fn fault(&mut self, leg: usize, reason: &str, reset: bool) {
+        let Some(force) = self.arb.legs[leg].force.take() else {
+            return;
+        };
+        if reset {
+            force.notify_one()
+        }
+        if self.arb.active != Some(leg) {
+            self.arb.standby = Default::default();
+            return;
+        }
+        self.arb.active = None;
+        let other = 1 - leg;
+        let buf = std::mem::take(&mut self.arb.standby);
+        let Some(book) = self.last_book_ms else {
+            return;
+        };
+        let replay = if !matches!(reason, "conflicting_trade_id" | "trade_window_exhausted")
+            && self.arb.ready(other, book)
+        {
+            buf.replay(book, self.last_trade_ms.unwrap_or(0), &self.seen_trades)
+        } else {
+            Err(reason)
+        };
+        match replay {
+            Ok(frames) => {
+                self.arb.active = Some(other);
+                self.replay_floor = Some(book);
+                for f in frames {
+                    if let Err(e) = self.append(f).await {
+                        self.write_error(e);
+                        return;
+                    }
+                }
+                if reason == "ws_stall" {
+                    self.arb.last_switch = Some(Instant::now())
+                }
+                self.metrics.ws_failovers.fetch_add(1, Ordering::Relaxed);
+                info!(coin=%self.coin,leg=other,reason,"WS failover");
+            }
+            Err(gap) => {
+                if self.arb.cfg.redundancy.legs() == 2 {
+                    self.metrics
+                        .ws_failover_gaps
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                self.seal_all_on_fault(gap, false).await;
+            }
+        }
+    }
+
+    fn drop_pre_anchor(&self) {
+        self.metrics
+            .frames_dropped_pre_anchor
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    fn write_error(&self, err: anyhow::Error) {
+        error!(coin=%self.coin,error=%err,"writer failed");
+        self.metrics.disk_healthy.store(false, Ordering::Release);
+    }
+
+    async fn append(&mut self, f: Frame) -> Result<()> {
+        match f {
+            Frame::Book(mut book) => {
+                // A freshly promoted peer may still trail the committed watermark.
+                if self.replay_floor.is_some_and(|t| book.time_ms <= t) {
+                    return Ok(());
+                }
+                self.replay_floor = None;
                 if self.waiting_for_l2 {
-                    if let Some(prev_to) = self.last_sealed_to_ms
-                        && book.time_ms <= prev_to
+                    if let Some(prev) = self.last_sealed_to_ms
+                        && book.time_ms <= prev
                     {
-                        // Enforce strict separation `next.from >= prev.to + 1` so gaps never
-                        // collapse into pseudo-continuous intervals.
+                        self.drop_pre_anchor();
+                        let now = Instant::now();
+                        if now >= *self.warn_at.get_or_insert(now + Duration::from_secs(15)) {
+                            warn!(coin=%self.coin,book_time_ms=book.time_ms,last_sealed_to_ms=prev,"waiting for L2 anchor");
+                            self.warn_at = Some(now + Duration::from_secs(30));
+                        }
                         return Ok(());
                     }
                     self.open_new_session(book.time_ms)?;
+                    self.warn_at = None;
+                    self.session_start = book.time_ms;
                 }
-                if self.last_book_ms.is_some_and(|p| book.time_ms < p) {
-                    anyhow::bail!("decreasing L2 timestamp");
-                }
-                self.session_seq = next_seq;
+                self.session_seq += 1;
+                book.sequence = self.session_seq;
                 self.last_book_ms = Some(book.time_ms);
                 self.metrics
                     .observe_lag_ms(now_utc_ms().saturating_sub(book.time_ms));
                 self.route_book(book).await?;
             }
-            CoinEvent::Trade(raw) => {
-                if self.waiting_for_l2 {
+            Frame::Trade(t) => {
+                if self.waiting_for_l2 || t.time_ms < self.session_start {
+                    self.drop_pre_anchor();
                     return Ok(());
                 }
-                let trade = validate_trade(&raw, &self.coin, self.sz_decimals)?;
-                if let Some(cur_from) = self
-                    .closing
-                    .as_ref()
-                    .map(|(b, _)| b.from_ms)
-                    .or_else(|| self.current.as_ref().map(|b| b.from_ms))
-                    && trade.time_ms < cur_from
-                {
-                    // Drop trades older than the session's anchoring L2 snapshot.
-                    return Ok(());
-                }
-                if self.last_trade_ms.is_some_and(|p| trade.time_ms < p) {
-                    anyhow::bail!("decreasing trade timestamp");
-                }
-                if self.last_trade_ms != Some(trade.time_ms) {
-                    self.seen_trades.clear();
-                }
-                let sig = (trade.price_i128, trade.size_i128, trade.side);
-                if let Some(&prev) = self.seen_trades.get(&trade.trade_id) {
-                    if prev != sig {
-                        anyhow::bail!("conflicting duplicate trade id {}", trade.trade_id);
+                match self.seen_trades.matches(&t) {
+                    Ok(true) => return Ok(()),
+                    Err(_) => {
+                        self.seal_all_on_fault("ws_failover_missed_trade", false)
+                            .await;
+                        return Ok(());
                     }
+                    Ok(false) => {}
+                }
+                if self.last_trade_ms.is_some_and(|v| v > t.time_ms)
+                    || self
+                        .closing
+                        .as_ref()
+                        .map(|(b, _)| b.from_ms)
+                        .or_else(|| self.current.as_ref().map(|b| b.from_ms))
+                        .is_some_and(|v| v > t.time_ms)
+                {
+                    self.seal_all_on_fault("ws_failover_missed_trade", false)
+                        .await;
                     return Ok(());
                 }
-                self.seen_trades.insert(trade.trade_id.clone(), sig);
-                self.last_trade_ms = Some(trade.time_ms);
+                self.seen_trades.push(&t);
+                self.last_trade_ms = Some(t.time_ms);
                 self.metrics
-                    .observe_lag_ms(now_utc_ms().saturating_sub(trade.time_ms));
-                self.route_trade(trade).await?;
+                    .observe_lag_ms(now_utc_ms().saturating_sub(t.time_ms));
+                self.route_trade(t).await?;
             }
         }
+        self.metrics.frames_written.fetch_add(1, Ordering::Relaxed);
+        self.metrics
+            .last_written_ms
+            .store(now_utc_ms(), Ordering::Relaxed);
         Ok(())
     }
 
     fn open_new_session(&mut self, first_l2_ms: u64) -> Result<()> {
         let gap_before = match (self.last_sealed_to_ms, self.pending_gap_reason.take()) {
             (Some(prev_to), Some(reason)) if first_l2_ms > prev_to => Some(GapEntry {
+                status: Default::default(),
+                healed_revision: None,
                 from: prev_to,
                 to: first_l2_ms,
                 reason,
@@ -528,6 +827,7 @@ impl CoinRunner {
         let bucket_start = (first_l2_ms / self.rotate_ms) * self.rotate_ms;
         let bucket_end = bucket_start + self.rotate_ms;
         let bucket = ActiveBucket::open(
+            &self.publisher,
             &self.staging_root,
             &self.instrument_id,
             self.sz_decimals,
@@ -604,12 +904,15 @@ impl CoinRunner {
             self.commit_bucket_off_thread(prev, Some(prev_end)).await;
             let gap = self.last_sealed_to_ms.and_then(|from| {
                 (ts_ms > from).then(|| GapEntry {
+                    status: Default::default(),
+                    healed_revision: None,
                     from,
                     to: ts_ms,
                     reason: "empty_l2_window".to_owned(),
                 })
             });
             let next = ActiveBucket::open(
+                &self.publisher,
                 &self.staging_root,
                 &self.instrument_id,
                 self.sz_decimals,
@@ -630,6 +933,7 @@ impl CoinRunner {
         }
         self.closing = Some((prev, Instant::now() + self.rollover_grace));
         let next = ActiveBucket::open(
+            &self.publisher,
             &self.staging_root,
             &self.instrument_id,
             self.sz_decimals,
@@ -670,6 +974,8 @@ impl CoinRunner {
                     && cur.from_ms > from
                 {
                     cur.gap_before = Some(GapEntry {
+                        status: Default::default(),
+                        healed_revision: None,
                         from,
                         to: cur.from_ms,
                         reason: "empty_l2_window".to_owned(),
@@ -686,6 +992,7 @@ impl CoinRunner {
         if let Some(cur) = self.current.take() {
             self.commit_bucket_off_thread(cur, None).await;
         }
+        self.replay_floor = None;
         self.waiting_for_l2 = true;
         self.session_seq = 0;
         self.last_book_ms = None;
@@ -829,6 +1136,7 @@ pub fn ingest_offline_jsonl(
                     None => {
                         let start = (book.time_ms / 3_600_000) * 3_600_000;
                         bucket = Some(ActiveBucket::open(
+                            &publisher,
                             &staging,
                             &instrument_id,
                             sz_decimals,

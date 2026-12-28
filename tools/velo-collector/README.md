@@ -12,7 +12,7 @@
 cargo build --manifest-path tools/velo-collector/Cargo.toml --locked --release
 ```
 
-## 仅有的 2 条命令
+## 采集、校验与费率补齐
 
 ```bash
 # 1. 启动采集 + HTTP v1 分发
@@ -24,7 +24,20 @@ velo-collector run --config /etc/velo-collector/config.toml
 velo-collector check /var/lib/velo-collector/data --verify-hash
 ```
 
+默认每组两路 WS，共享连接和消息限额。每币占用四条订阅。单路部署可加 `--ws-redundancy single`。任一组全断时 `/healthz` 返回 503，单路降级时保持 200 并报告 `degraded_redundancy`。无法证明连续时会封口记缺口。停机请发送 SIGTERM，等待写盘完成后再重启。
+
+启用资金费率时，启动、重连和每小时 UTC 整点后 30 秒自动检查遗漏，默认回看 720 小时且受保留期限制。手工补齐需要停止同目录采集，使用本地已有品种的精度。时间接受毫秒或 RFC3339，包含首尾所在整点，最晚截至已结算小时。
+
+```bash
+velo-collector backfill --out ./data --coins BTC --stream funding --dry-run --json
+velo-collector backfill --out ./data --coins BTC --stream funding --from 2026-12-25T00:00:00Z
+```
+
+预览不请求网络，也不修改数据。已校验的小时会跳过。只保存官方费率原件，不生成结算凭证。历史盘口和成交仅预留归档写入接口，未接入外部归档。
+
 ## 客户端拉取与回测
+
+封口日允许事后修订。仅封口且版本匹配的 `?rev=N` 索引和分片可长期缓存。拉取会校验日索引版本与 SHA-256，通过 `.velo-pull-state.json` 和 `.pull_cache/` 复用未变日，保持 `catalog.json` 为 v1。加 `--live-only` 排除回填行情，保留官方费率。
 
 ```bash
 export VELO_DATA_URL="https://data.velo.example/v1"

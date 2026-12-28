@@ -3,6 +3,7 @@ out = "/var/lib/velo-collector/data"
 coins = ["BTC", "ETH", "SOL", "HYPE"]
 rotate_secs = 900
 funding_history = true
+funding_audit_max_lookback_hours = 720
 retention_days = 30
 min_free_disk_mb = 4096
 status_interval_secs = 30
@@ -10,6 +11,11 @@ status_interval_secs = 30
 # token_env = "VELO_COLLECTOR_TOKEN"
 
 [ws]
+redundancy = "dual"
+stall_failover_ms = 3000
+standby_buffer_ms = 15000
+standby_stagger_ms = 500
+failover_cooldown_ms = 5000
 # Default `l2` uses Hyperliquid compact book (~2 Hz / 500ms); set `l2Book` for legacy full snapshots.
 book_feed = "l2"
 max_connections = 2

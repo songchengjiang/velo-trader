@@ -89,6 +89,8 @@ enum DataCommand {
         out: PathBuf,
         #[arg(long, default_value = "l2,trades,funding", value_name = "STREAMS")]
         streams: String,
+        #[arg(long)]
+        live_only: bool,
         #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u8).range(1..=8))]
         concurrency: u8,
         #[arg(long)]
@@ -120,15 +122,21 @@ struct RemoteManifestInstrument {
 struct RemoteManifestDay {
     day: String,
     sealed: bool,
+    #[serde(default = "revision_one")]
+    revision: u64,
     sha256: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct RemoteDailyIndex {
+    #[serde(default)]
+    revisions: Vec<serde_json::Value>,
     instrument_id: String,
     day: String,
     sealed: bool,
+    #[serde(default = "revision_one")]
+    revision: u64,
     specs: Vec<RemoteSpecSpan>,
     shards: Vec<RemoteShard>,
     #[serde(default)]
@@ -155,6 +163,10 @@ enum RemoteSource {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct RemoteShard {
+    #[serde(default)]
+    origin: Origin,
+    #[serde(default)]
+    origin_provider: Option<String>,
     source: RemoteSource,
     from: u64,
     to: u64,
@@ -165,6 +177,10 @@ struct RemoteShard {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct RemoteGap {
+    #[serde(default = "open_gap")]
+    status: String,
+    #[serde(default)]
+    healed_revision: Option<u64>,
     from: u64,
     to: u64,
     reason: String,
@@ -211,6 +227,8 @@ struct SegmentOut {
 
 #[derive(Debug, Serialize)]
 struct PullReport {
+    revised_days: usize,
+    backfilled_shards: usize,
     source: String,
     out: String,
     from: u64,
@@ -227,6 +245,33 @@ struct PulledInstrumentReport {
     shards: usize,
     continuous_segments: Vec<SegmentOut>,
     gaps: Vec<RemoteGap>,
+}
+
+fn revision_one() -> u64 {
+    1
+}
+fn open_gap() -> String {
+    "open".to_owned()
+}
+
+#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Origin {
+    #[default]
+    Live,
+    Backfill,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct DayState {
+    revision: u64,
+    sha256: String,
+    sealed: bool,
+}
+#[derive(Serialize, Deserialize)]
+struct PullState {
+    version: u32,
+    sources: BTreeMap<String, BTreeMap<String, DayState>>,
 }
 
 type HttpClient = Client<hyper_rustls::HttpsConnector<HttpConnector>, Full<Bytes>>;
@@ -281,6 +326,7 @@ async fn execute(cmd: DataCommand) -> io::Result<()> {
                 &base,
                 token.as_deref(),
                 MAX_MANIFEST_BYTES,
+                false,
             )
             .await?;
             if manifest.version != 1 {
@@ -301,15 +347,29 @@ async fn execute(cmd: DataCommand) -> io::Result<()> {
                     })?;
                 let mut shards = Vec::new();
                 let mut gaps = Vec::new();
+                let mut revisions = Vec::new();
                 for d in &inst.days {
-                    let daily: RemoteDailyIndex = fetch_json(
+                    let (daily, _) = fetch_day(
                         &client,
-                        &format!("{base}/index/{}/{}.json", inst.instrument_id, d.day),
                         &base,
                         token.as_deref(),
-                        MAX_DAILY_INDEX_BYTES,
+                        &inst.instrument_id,
+                        d,
+                        false,
                     )
                     .await?;
+                    let count = daily
+                        .shards
+                        .iter()
+                        .filter(|s| s.origin == Origin::Backfill)
+                        .count();
+                    revisions.push(serde_json::json!({"day":d.day,"revision":daily.revision,"backfilled_shards":count}));
+                    if !json {
+                        println!(
+                            "  {} revision={} backfilled_shards={count}",
+                            d.day, daily.revision
+                        );
+                    }
                     shards.extend(daily.shards);
                     gaps.extend(daily.gaps);
                 }
@@ -322,7 +382,7 @@ async fn execute(cmd: DataCommand) -> io::Result<()> {
                             "sz_decimals": inst.sz_decimals,
                             "from": inst.from,
                             "to": inst.to,
-                            "days": inst.days.len(),
+                            "days": inst.days.len(), "day_revisions":revisions,
                             "shards": shards.len(),
                             "continuous_segments": segments,
                             "gaps": gaps,
@@ -343,7 +403,10 @@ async fn execute(cmd: DataCommand) -> io::Result<()> {
                         println!("  segment: [{}, {})", seg.from, seg.to);
                     }
                     for g in &gaps {
-                        println!("  gap:     [{}, {}) reason={}", g.from, g.to, g.reason);
+                        println!(
+                            "  gap:     [{}, {}) reason={} status={}",
+                            g.from, g.to, g.reason, g.status
+                        );
                     }
                 }
                 return Ok(());
@@ -378,6 +441,7 @@ async fn execute(cmd: DataCommand) -> io::Result<()> {
             last,
             out,
             streams,
+            live_only,
             concurrency,
             allow_insecure_http,
             json,
@@ -401,110 +465,202 @@ async fn execute(cmd: DataCommand) -> io::Result<()> {
             }
 
             let client = build_client()?;
-            let manifest: RemoteManifest = fetch_json(
-                &client,
-                &format!("{base}/manifest.json"),
-                &base,
-                token.as_deref(),
-                MAX_MANIFEST_BYTES,
-            )
-            .await?;
-            if manifest.version != 1 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("unsupported remote manifest version {}", manifest.version),
-                ));
-            }
-
-            let mut target_insts = Vec::with_capacity(requested_symbols.len());
-            let mut seen_ids = BTreeSet::new();
-            for sym in &requested_symbols {
-                let id = resolve_instrument_id(&manifest, sym)?;
-                if seen_ids.insert(id.clone()) {
-                    let inst = manifest
-                        .instruments
-                        .iter()
-                        .find(|i| i.instrument_id == id)
-                        .ok_or_else(|| {
-                            io::Error::new(io::ErrorKind::NotFound, format!("unknown symbol {sym}"))
-                        })?;
-                    target_insts.push(inst.clone());
-                }
-            }
-
-            let (window_from, window_to) = resolve_pull_window(
-                &target_insts,
-                from.as_deref(),
-                to.as_deref(),
-                last.as_deref(),
-            )?;
-            if window_from >= window_to {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("invalid window [{window_from}, {window_to})"),
-                ));
-            }
-
-            let funding_from = (window_from / HOUR_MS) * HOUR_MS;
-            let funding_to = window_to.div_ceil(HOUR_MS) * HOUR_MS;
-            let day_min = utc_day_string(funding_from)?;
-            let day_max = utc_day_string(funding_to.saturating_sub(1))?;
-
             fs::create_dir_all(&out)?;
-            let mut pulled_daily: PulledDailyMap = BTreeMap::new();
-            let mut download_queue: Vec<RemoteShard> = Vec::new();
-            let mut queued_paths = BTreeSet::new();
+            let state_path = out.join(".velo-pull-state.json");
+            let mut state: PullState = if state_path.try_exists()? {
+                serde_json::from_slice(&fs::read(&state_path)?).map_err(io::Error::other)?
+            } else {
+                PullState {
+                    version: 1,
+                    sources: BTreeMap::new(),
+                }
+            };
+            if state.version != 1 {
+                return Err(io::Error::other("unsupported pull state"));
+            }
+            let local = state.sources.entry(base.clone()).or_default();
+            let mut refresh = false;
+            let (
+                window_from,
+                window_to,
+                pulled_daily,
+                download_queue,
+                revised_days,
+                backfilled_shards,
+                excluded,
+                updates,
+            ) = 'snapshot: loop {
+                let manifest: RemoteManifest = fetch_json(
+                    &client,
+                    &format!("{base}/manifest.json"),
+                    &base,
+                    token.as_deref(),
+                    MAX_MANIFEST_BYTES,
+                    refresh,
+                )
+                .await?;
+                if manifest.version != 1 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("unsupported remote manifest version {}", manifest.version),
+                    ));
+                }
 
-            for inst in &target_insts {
-                let entry = pulled_daily.entry(inst.instrument_id.clone()).or_default();
-                for d in &inst.days {
-                    if d.day.as_str() < day_min.as_str() || d.day.as_str() > day_max.as_str() {
-                        continue;
+                let mut target_insts = Vec::with_capacity(requested_symbols.len());
+                let mut seen_ids = BTreeSet::new();
+                for sym in &requested_symbols {
+                    let id = resolve_instrument_id(&manifest, sym)?;
+                    if seen_ids.insert(id.clone()) {
+                        let inst = manifest
+                            .instruments
+                            .iter()
+                            .find(|i| i.instrument_id == id)
+                            .ok_or_else(|| {
+                                io::Error::new(
+                                    io::ErrorKind::NotFound,
+                                    format!("unknown symbol {sym}"),
+                                )
+                            })?;
+                        target_insts.push(inst.clone());
                     }
-                    let url = format!("{base}/index/{}/{}.json", inst.instrument_id, d.day);
-                    let daily: RemoteDailyIndex = fetch_json(
-                        &client,
-                        &url,
-                        &base,
-                        token.as_deref(),
-                        MAX_DAILY_INDEX_BYTES,
-                    )
-                    .await?;
-                    if daily.instrument_id != inst.instrument_id || daily.day != d.day {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("remote index identity mismatch for {url}"),
-                        ));
-                    }
-                    for shard in daily.shards {
-                        validate_remote_shard(&inst.instrument_id, &shard)?;
-                        if !selected_streams.contains(&shard.source) {
+                }
+
+                let (window_from, window_to) = resolve_pull_window(
+                    &target_insts,
+                    from.as_deref(),
+                    to.as_deref(),
+                    last.as_deref(),
+                )?;
+                if window_from >= window_to {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid window [{window_from}, {window_to})"),
+                    ));
+                }
+
+                let funding_from = (window_from / HOUR_MS) * HOUR_MS;
+                let funding_to = window_to.div_ceil(HOUR_MS) * HOUR_MS;
+                let day_min = utc_day_string(funding_from)?;
+                let day_max = utc_day_string(funding_to.saturating_sub(1))?;
+
+                let mut updates = BTreeMap::new();
+                let mut revised_days = 0;
+                let mut backfilled_shards = 0;
+                let mut excluded = BTreeSet::new();
+                let mut pulled_daily: PulledDailyMap = BTreeMap::new();
+                let mut download_queue: Vec<RemoteShard> = Vec::new();
+                let mut queued_paths = BTreeSet::new();
+
+                for inst in &target_insts {
+                    let entry = pulled_daily.entry(inst.instrument_id.clone()).or_default();
+                    for d in &inst.days {
+                        if d.day.as_str() < day_min.as_str() || d.day.as_str() > day_max.as_str() {
                             continue;
                         }
-                        let in_range = match shard.source {
-                            RemoteSource::Funding => {
-                                shard.from < funding_to && shard.to > funding_from
+                        let key = day_key(&inst.instrument_id, &d.day)?;
+                        let path = out.join(".pull_cache/index").join(format!("{key}.json"));
+                        let old = local.get(&key);
+                        if old.is_some_and(|v| v.revision > d.revision) {
+                            if !refresh {
+                                refresh = true;
+                                continue 'snapshot;
                             }
-                            RemoteSource::L2Book | RemoteSource::Trades => {
-                                shard.from < window_to && shard.to > window_from
+                            return Err(io::Error::other(format!(
+                                "index revision rollback for {key}"
+                            )));
+                        }
+                        if old.is_some_and(|v| v.revision < d.revision) {
+                            revised_days += 1;
+                        }
+                        let cached = old
+                            .filter(|v| {
+                                v.revision == d.revision
+                                    && v.sha256 == d.sha256
+                                    && v.sealed == d.sealed
+                            })
+                            .and_then(|_| fs::read(&path).ok())
+                            .and_then(|raw| verify_day(&raw, &inst.instrument_id, d).ok());
+                        let daily = if let Some(daily) = cached {
+                            daily
+                        } else {
+                            let (daily, raw) = match fetch_day(
+                                &client,
+                                &base,
+                                token.as_deref(),
+                                &inst.instrument_id,
+                                d,
+                                refresh,
+                            )
+                            .await
+                            {
+                                Ok(v) => v,
+                                Err(e) if !refresh && e.kind() == io::ErrorKind::InvalidData => {
+                                    refresh = true;
+                                    continue 'snapshot;
+                                }
+                                Err(e) => return Err(e),
+                            };
+                            let new = DayState {
+                                revision: d.revision,
+                                sha256: d.sha256.clone(),
+                                sealed: d.sealed,
+                            };
+                            if updates.insert(key, (path, new, raw)).is_some() {
+                                return Err(io::Error::other("duplicate manifest day"));
                             }
+                            daily
                         };
-                        if !in_range {
-                            continue;
+                        for shard in daily.shards {
+                            validate_remote_shard(&inst.instrument_id, &shard)?;
+                            if live_only
+                                && shard.source != RemoteSource::Funding
+                                && shard.origin == Origin::Backfill
+                            {
+                                excluded.insert(shard.path);
+                                continue;
+                            }
+                            if !selected_streams.contains(&shard.source) {
+                                continue;
+                            }
+                            let in_range = match shard.source {
+                                RemoteSource::Funding => {
+                                    shard.from < funding_to && shard.to > funding_from
+                                }
+                                RemoteSource::L2Book | RemoteSource::Trades => {
+                                    shard.from < window_to && shard.to > window_from
+                                }
+                            };
+                            if !in_range {
+                                continue;
+                            }
+                            if queued_paths.insert(shard.path.clone()) {
+                                if shard.origin == Origin::Backfill {
+                                    backfilled_shards += 1;
+                                }
+                                download_queue.push(shard.clone());
+                            }
+                            entry.1.push(shard);
                         }
-                        if queued_paths.insert(shard.path.clone()) {
-                            download_queue.push(shard.clone());
-                        }
-                        entry.1.push(shard);
-                    }
-                    entry.0.extend(daily.specs);
-                    for g in daily.gaps {
-                        if g.from < window_to && g.to > window_from {
-                            entry.2.push(g);
+                        entry.0.extend(daily.specs);
+                        for g in daily.gaps {
+                            if g.from < window_to && g.to > window_from {
+                                entry.2.push(g);
+                            }
                         }
                     }
                 }
-            }
+
+                break (
+                    window_from,
+                    window_to,
+                    pulled_daily,
+                    download_queue,
+                    revised_days,
+                    backfilled_shards,
+                    excluded,
+                    updates,
+                );
+            };
 
             if download_queue.is_empty() {
                 return Err(io::Error::new(
@@ -513,6 +669,8 @@ async fn execute(cmd: DataCommand) -> io::Result<()> {
                 ));
             }
 
+            // Reject conflicting intervals and immutable-path substitutions before any downloads.
+            let catalog = merge_catalog_v1(&out, &pulled_daily, &excluded)?;
             let sem = Arc::new(Semaphore::new(usize::from(concurrency).clamp(1, 8)));
             let downloaded_shards = Arc::new(AtomicU64::new(0));
             let cached_shards = Arc::new(AtomicU64::new(0));
@@ -564,7 +722,18 @@ async fn execute(cmd: DataCommand) -> io::Result<()> {
             }
 
             // Merge with any existing local catalog.json and write atomically.
-            let merged_catalog = merge_and_write_catalog_v1(&out, &pulled_daily)?;
+            for (key, (path, day, raw)) in updates {
+                write_atomic(&path, &raw)?;
+                local.insert(key, day);
+            }
+            write_atomic(
+                &out.join("catalog.json"),
+                &serde_json::to_vec_pretty(&catalog).map_err(io::Error::other)?,
+            )?;
+            write_atomic(
+                &state_path,
+                &serde_json::to_vec_pretty(&state).map_err(io::Error::other)?,
+            )?;
             let mut inst_reports = Vec::with_capacity(pulled_daily.len());
             for (inst_id, (_, shards, gaps)) in &pulled_daily {
                 let segments = derive_segments(shards);
@@ -575,9 +744,10 @@ async fn execute(cmd: DataCommand) -> io::Result<()> {
                     gaps: gaps.clone(),
                 });
             }
-            let _ = merged_catalog;
 
             let report = PullReport {
+                revised_days,
+                backfilled_shards,
                 source: base,
                 out: out.display().to_string(),
                 from: window_from,
@@ -595,7 +765,7 @@ async fn execute(cmd: DataCommand) -> io::Result<()> {
                 );
             } else {
                 println!(
-                    "Pulled {} shard(s) ({} cached, {} bytes) into {}",
+                    "Pulled {} shard(s) ({} cached, {} bytes) into {} revised_days={revised_days} backfilled_shards={backfilled_shards}",
                     report.downloaded_shards,
                     report.cached_shards,
                     report.downloaded_bytes,
@@ -610,7 +780,10 @@ async fn execute(cmd: DataCommand) -> io::Result<()> {
                         inst.gaps.len()
                     );
                     for g in &inst.gaps {
-                        println!("    gap: [{}, {}) reason={}", g.from, g.to, g.reason);
+                        println!(
+                            "    gap: [{}, {}) reason={} status={}",
+                            g.from, g.to, g.reason, g.status
+                        );
                     }
                 }
             }
@@ -743,14 +916,92 @@ async fn send_with_redirects(
     Err(io::Error::other("too many HTTP redirects"))
 }
 
+fn day_key(id: &str, day: &str) -> io::Result<String> {
+    if !is_canonical_instrument_id(id)
+        || day.len() != 10
+        || chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").is_err()
+    {
+        return Err(io::Error::other("invalid index identity"));
+    }
+    Ok(format!("{id}/{day}"))
+}
+
+fn verify_day(bytes: &[u8], id: &str, d: &RemoteManifestDay) -> io::Result<RemoteDailyIndex> {
+    let invalid = |msg: &str| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{msg} for {id}/{}", d.day),
+        )
+    };
+    if !format!("{:x}", Sha256::digest(bytes)).eq_ignore_ascii_case(&d.sha256) {
+        return Err(invalid("index SHA-256 mismatch"));
+    }
+    let daily: RemoteDailyIndex =
+        serde_json::from_slice(bytes).map_err(|_| invalid("invalid daily index"))?;
+    if daily.instrument_id != id
+        || daily.day != d.day
+        || daily.sealed != d.sealed
+        || d.revision == 0
+        || daily.revision != d.revision
+    {
+        return Err(invalid("index identity/revision mismatch"));
+    }
+    if daily.specs.windows(2).any(|w| w[0].to > w[1].from) {
+        return Err(invalid("overlapping specs"));
+    }
+    Ok(daily)
+}
+
+async fn fetch_day(
+    client: &HttpClient,
+    base: &str,
+    token: Option<&str>,
+    id: &str,
+    d: &RemoteManifestDay,
+    refresh: bool,
+) -> io::Result<(RemoteDailyIndex, Vec<u8>)> {
+    let key = day_key(id, &d.day)?;
+    let query = if d.sealed {
+        format!("?rev={}", d.revision)
+    } else {
+        String::new()
+    };
+    let bytes = fetch_bytes(
+        client,
+        &format!("{base}/index/{key}.json{query}"),
+        base,
+        token,
+        MAX_DAILY_INDEX_BYTES,
+        refresh,
+    )
+    .await?;
+    Ok((verify_day(&bytes, id, d)?, bytes))
+}
+
 async fn fetch_json<T: serde::de::DeserializeOwned>(
     client: &HttpClient,
     url: &str,
     origin: &str,
     token: Option<&str>,
-    max_bytes: usize,
+    limit: usize,
+    refresh: bool,
 ) -> io::Result<T> {
-    let headers = [("accept-encoding", "gzip".to_owned())];
+    let bytes = fetch_bytes(client, url, origin, token, limit, refresh).await?;
+    serde_json::from_slice(&bytes).map_err(io::Error::other)
+}
+
+async fn fetch_bytes(
+    client: &HttpClient,
+    url: &str,
+    origin: &str,
+    token: Option<&str>,
+    max_bytes: usize,
+    refresh: bool,
+) -> io::Result<Vec<u8>> {
+    let mut headers = vec![("accept-encoding", "gzip".to_owned())];
+    if refresh {
+        headers.push(("cache-control", "no-cache".to_owned()))
+    }
     for attempt in 0..=MAX_RETRIES {
         let resp = match send_with_redirects(client, url, origin, token, &headers).await {
             Ok(r) => r,
@@ -805,12 +1056,7 @@ async fn fetch_json<T: serde::de::DeserializeOwned>(
         } else {
             raw.to_vec()
         };
-        return serde_json::from_slice(&decoded).map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("invalid JSON from {url}: {e}"),
-            )
-        });
+        return Ok(decoded);
     }
     Err(io::Error::other(format!("exhausted retries for {url}")))
 }
@@ -926,6 +1172,14 @@ async fn download_verified_shard(
 }
 
 fn validate_remote_shard(expected_instrument: &str, shard: &RemoteShard) -> io::Result<()> {
+    if shard.origin == Origin::Backfill
+        && shard
+            .origin_provider
+            .as_ref()
+            .is_none_or(|p| p.trim().is_empty())
+    {
+        return Err(io::Error::other("missing backfill provider"));
+    }
     if shard.from >= shard.to {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1147,16 +1401,21 @@ fn coalesce_specs(raw: &[RemoteSpecSpan]) -> Vec<RemoteSpecSpan> {
     out
 }
 
-fn merge_and_write_catalog_v1(out_dir: &Path, pulled: &PulledDailyMap) -> io::Result<CatalogV1> {
+fn merge_catalog_v1(
+    out_dir: &Path,
+    pulled: &PulledDailyMap,
+    excluded: &BTreeSet<String>,
+) -> io::Result<CatalogV1> {
     let mut grouped: BTreeMap<String, (Vec<RemoteSpecSpan>, Vec<RemoteShard>)> = BTreeMap::new();
 
     // Merge with existing local catalog if present so repeated pulls accumulate cleanly.
     let catalog_path = out_dir.join("catalog.json");
-    if catalog_path.is_file()
-        && let Ok(bytes) = fs::read(&catalog_path)
-        && let Ok(existing) = serde_json::from_slice::<CatalogV1>(&bytes)
-        && existing.version == 1
-    {
+    if catalog_path.is_file() {
+        let existing: CatalogV1 =
+            serde_json::from_slice(&fs::read(&catalog_path)?).map_err(io::Error::other)?;
+        if existing.version != 1 {
+            return Err(io::Error::other("unsupported local catalog"));
+        }
         for entry in existing.instruments {
             let slot = grouped.entry(entry.instrument_id).or_default();
             for s in entry.specs {
@@ -1167,8 +1426,10 @@ fn merge_and_write_catalog_v1(out_dir: &Path, pulled: &PulledDailyMap) -> io::Re
                 });
             }
             for sh in entry.shards {
-                if out_dir.join(&sh.path).is_file() {
+                if !excluded.contains(&sh.path) && out_dir.join(&sh.path).is_file() {
                     slot.1.push(RemoteShard {
+                        origin: Origin::Live,
+                        origin_provider: None,
                         source: sh.source,
                         from: sh.from,
                         to: sh.to,
@@ -1182,7 +1443,27 @@ fn merge_and_write_catalog_v1(out_dir: &Path, pulled: &PulledDailyMap) -> io::Re
 
     for (inst_id, (specs, shards, _)) in pulled {
         let slot = grouped.entry(inst_id.clone()).or_default();
-        slot.0.extend(specs.iter().cloned());
+        // A revised day may replace funding's provisional precision with live spans.
+        for s in specs {
+            slot.0 = slot
+                .0
+                .drain(..)
+                .flat_map(|old| {
+                    [
+                        RemoteSpecSpan {
+                            to: old.to.min(s.from),
+                            ..old.clone()
+                        },
+                        RemoteSpecSpan {
+                            from: old.from.max(s.to),
+                            ..old
+                        },
+                    ]
+                })
+                .filter(|v| v.from < v.to)
+                .collect();
+            slot.0.push(s.clone());
+        }
         slot.1.extend(shards.iter().cloned());
     }
 
@@ -1220,7 +1501,23 @@ fn merge_and_write_catalog_v1(out_dir: &Path, pulled: &PulledDailyMap) -> io::Re
                 b.path.as_str(),
             ))
         });
-        shards.dedup_by(|a, b| a.path == b.path);
+        shards.dedup_by(|a, b| {
+            a.source == b.source
+                && a.from == b.from
+                && a.to == b.to
+                && a.path == b.path
+                && a.sha256 == b.sha256
+        });
+        let mut paths = BTreeSet::new();
+        if shards
+            .windows(2)
+            .any(|w| w[0].source == w[1].source && w[0].to > w[1].from)
+            || shards.iter().any(|s| !paths.insert(&s.path))
+        {
+            return Err(io::Error::other(format!(
+                "overlapping or conflicting shards for {inst_id}"
+            )));
+        }
         let v1_shards = shards
             .into_iter()
             .map(|s| CatalogV1Shard {
@@ -1244,8 +1541,7 @@ fn merge_and_write_catalog_v1(out_dir: &Path, pulled: &PulledDailyMap) -> io::Re
         version: 1,
         instruments,
     };
-    let bytes = serde_json::to_vec_pretty(&catalog).map_err(io::Error::other)?;
-    write_atomic(&catalog_path, &bytes)?;
+
     Ok(catalog)
 }
 
@@ -1366,7 +1662,7 @@ mod tests {
 
     #[test]
     fn rejects_path_traversal_and_wrong_prefix() {
-        let valid = RemoteShard {
+        let valid = RemoteShard {origin:Origin::Live,origin_provider:None,
             source: RemoteSource::L2Book,
             from: 100,
             to: 200,
@@ -1425,6 +1721,8 @@ mod tests {
                     },
                 ],
                 vec![RemoteShard {
+                    origin: Origin::Live,
+                    origin_provider: None,
                     source: RemoteSource::L2Book,
                     from: 0,
                     to: 300,
@@ -1434,7 +1732,7 @@ mod tests {
                 vec![],
             ),
         );
-        let cat = merge_and_write_catalog_v1(dir.path(), &pulled).unwrap();
+        let cat = merge_catalog_v1(dir.path(), &pulled, &BTreeSet::new()).unwrap();
         assert_eq!(cat.instruments[0].specs.len(), 2);
         assert_eq!(cat.instruments[0].specs[0].version, 1);
         assert_eq!(cat.instruments[0].specs[0].to, 200);

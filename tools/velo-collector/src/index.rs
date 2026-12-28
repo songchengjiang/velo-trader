@@ -67,6 +67,8 @@ pub struct ManifestInstrument {
 pub struct ManifestDay {
     pub day: String,
     pub sealed: bool,
+    #[serde(default = "default_revision_one")]
+    pub revision: u64,
     pub sha256: String,
 }
 
@@ -76,10 +78,14 @@ pub struct DailyIndex {
     pub instrument_id: String,
     pub day: String,
     pub sealed: bool,
+    #[serde(default = "default_revision_one")]
+    pub revision: u64,
     pub specs: Vec<SpecSpan>,
     pub shards: Vec<ShardEntry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gaps: Vec<GapEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revisions: Vec<RevisionNote>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,6 +100,10 @@ pub struct SpecSpan {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShardEntry {
+    #[serde(default, skip_serializing_if = "ShardOrigin::is_live")]
+    pub origin: ShardOrigin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_provider: Option<String>,
     pub source: ShardSource,
     pub from: u64,
     pub to: u64,
@@ -107,6 +117,50 @@ pub struct GapEntry {
     pub from: u64,
     pub to: u64,
     pub reason: String,
+    #[serde(default, skip_serializing_if = "GapStatus::is_open")]
+    pub status: GapStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub healed_revision: Option<u64>,
+}
+
+fn default_revision_one() -> u64 {
+    1
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShardOrigin {
+    #[default]
+    Live,
+    Backfill,
+}
+impl ShardOrigin {
+    fn is_live(&self) -> bool {
+        *self == Self::Live
+    }
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GapStatus {
+    #[default]
+    Open,
+    HealedByBackfill,
+}
+impl GapStatus {
+    fn is_open(&self) -> bool {
+        *self == Self::Open
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevisionNote {
+    pub revision: u64,
+    pub at_ms: u64,
+    pub kind: String,
+    pub stream: ShardSource,
+    pub provider: String,
+    pub shards_added: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -121,6 +175,8 @@ impl DailyIndex {
             instrument_id,
             day,
             sealed: false,
+            revision: 1,
+            revisions: Vec::new(),
             specs: Vec::new(),
             shards: Vec::new(),
             gaps: Vec::new(),
@@ -147,6 +203,23 @@ impl DailyIndex {
         if from >= to {
             return;
         }
+        // Actual market precision supersedes a funding-only fallback, even when
+        // the funding hour was published before the precision changed.
+        self.specs = self
+            .specs
+            .drain(..)
+            .flat_map(|s| {
+                let left = SpecSpan {
+                    to: s.to.min(from),
+                    ..s.clone()
+                };
+                let right = SpecSpan {
+                    from: s.from.max(to),
+                    ..s
+                };
+                [left, right]
+            })
+            .collect();
         self.specs.push(SpecSpan {
             from,
             to,
@@ -154,6 +227,68 @@ impl DailyIndex {
         });
         self.specs.sort_by_key(|s| s.from);
         self.specs = coalesce_specs(&self.specs);
+    }
+
+    pub fn ensure_spec_covered(&mut self, mut from: u64, to: u64, sz_decimals: u8) {
+        let mut fill = Vec::new();
+        self.specs.sort_by_key(|s| s.from);
+        for s in &self.specs {
+            if from >= to {
+                break;
+            }
+            if from < s.from {
+                fill.push(SpecSpan {
+                    from,
+                    to: to.min(s.from),
+                    sz_decimals,
+                });
+            }
+            from = from.max(s.to);
+        }
+        if from < to {
+            fill.push(SpecSpan {
+                from,
+                to,
+                sz_decimals,
+            });
+        }
+        self.specs.extend(fill);
+        self.specs = coalesce_specs(&self.specs);
+    }
+
+    pub fn heal_gaps(&mut self, from: u64, to: u64, revision: u64) {
+        let mut result = Vec::new();
+        for gap in self.gaps.drain(..) {
+            if !gap.status.is_open() || gap.to <= from || gap.from >= to {
+                result.push(gap);
+                continue;
+            }
+            if gap.from < from {
+                result.push(GapEntry {
+                    to: from,
+                    ..gap.clone()
+                });
+            }
+            result.push(GapEntry {
+                from: gap.from.max(from),
+                to: gap.to.min(to),
+                status: GapStatus::HealedByBackfill,
+                healed_revision: Some(revision),
+                ..gap.clone()
+            });
+            if to < gap.to {
+                result.push(GapEntry { from: to, ..gap });
+            }
+        }
+        self.gaps = result;
+    }
+
+    pub fn market_coverage_bounds(&self) -> Option<(u64, u64)> {
+        self.shards
+            .iter()
+            .filter(|s| matches!(s.source, ShardSource::L2Book | ShardSource::Trades))
+            .map(|s| (s.from, s.to))
+            .reduce(|(f, t), (a, b)| (f.min(a), t.max(b)))
     }
 
     pub fn coverage_bounds(&self) -> Option<(u64, u64)> {
@@ -443,6 +578,8 @@ mod tests {
     #[test]
     fn continuous_segments_detect_gaps() {
         let mk = |from, to| ShardEntry {
+            origin: Default::default(),
+            origin_provider: None,
             source: ShardSource::L2Book,
             from,
             to,

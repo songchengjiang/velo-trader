@@ -26,7 +26,7 @@ use crate::{
         l2::{CompactBook, CompactBookFrame, decode_compact_frame},
     },
     metrics::Metrics,
-    storage::writer::{CoinEvent, CoinPipelineHandle, ControlCmd},
+    storage::writer::{CoinEvent, CoinPipelineHandle, ControlCmd, LegEvent},
     validate::{RawBook, RawTrade, now_utc_ms},
 };
 
@@ -51,7 +51,21 @@ impl TokenBucket {
         }
     }
 
-    pub async fn acquire(&self, weight: u32) {
+    pub async fn acquire_or_shutdown(
+        &self,
+        mut weight: u32,
+        sd: &mut watch::Receiver<bool>,
+    ) -> bool {
+        while weight > 0 {
+            if *sd.borrow() {
+                return false;
+            }
+            let part = weight.min(self.capacity as u32);
+            tokio::select! {biased; _=sd.changed()=>return false,_=self.acquire(part)=>weight-=part}
+        }
+        true
+    }
+    async fn acquire(&self, weight: u32) {
         let need = f64::from(weight.max(1));
         loop {
             let sleep_dur = {
@@ -120,9 +134,17 @@ pub fn spawn_ws_pool(
 ) -> Vec<tokio::task::JoinHandle<()>> {
     ensure_rustls_provider();
     let coins: Vec<String> = handles.keys().cloned().collect();
-    let groups = shard_coins(&coins, ws_cfg.max_connections, ws_cfg.max_subs_per_conn);
+    let legs = ws_cfg.redundancy.legs();
+    let groups = shard_coins(
+        &coins,
+        ws_cfg.max_connections / legs,
+        ws_cfg.max_subs_per_conn,
+    );
     metrics
         .ws_expected_conns
+        .store((groups.len() * legs) as u64, Ordering::Release);
+    metrics
+        .ws_groups
         .store(groups.len() as u64, Ordering::Release);
 
     let budget = Arc::new(WsRateBudget::new(&ws_cfg));
@@ -135,24 +157,29 @@ pub fn spawn_ws_pool(
                 group_handles.insert(c.clone(), h.clone());
             }
         }
-        let url = ws_url.clone();
-        let cfg = ws_cfg.clone();
-        let budget = Arc::clone(&budget);
-        let metrics = Arc::clone(&metrics);
-        let shutdown = shutdown.clone();
-        tasks.push(tokio::spawn(async move {
-            run_ws_connection(
-                conn_id,
-                url,
-                cfg,
-                group_coins,
-                group_handles,
-                budget,
-                metrics,
-                shutdown,
-            )
-            .await;
-        }));
+        for leg in 0..legs {
+            let group_handles = group_handles.clone();
+            let group_coins = group_coins.clone();
+            let url = ws_url.clone();
+            let cfg = ws_cfg.clone();
+            let budget = Arc::clone(&budget);
+            let metrics = Arc::clone(&metrics);
+            let shutdown = shutdown.clone();
+            tasks.push(tokio::spawn(async move {
+                run_ws_connection(
+                    conn_id,
+                    leg,
+                    url,
+                    cfg,
+                    group_coins,
+                    group_handles,
+                    budget,
+                    metrics,
+                    shutdown,
+                )
+                .await;
+            }));
+        }
     }
     tasks
 }
@@ -160,6 +187,7 @@ pub fn spawn_ws_pool(
 #[allow(clippy::too_many_arguments)]
 async fn run_ws_connection(
     conn_id: usize,
+    leg: usize,
     ws_url: String,
     cfg: WsConfig,
     coins: Vec<String>,
@@ -169,32 +197,30 @@ async fn run_ws_connection(
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut attempt: u32 = 0;
+    let mut epoch = 0;
     loop {
         if *shutdown.borrow() {
             break;
         }
-        tokio::select! {
-            biased;
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() { break; }
-            }
-            _ = budget.connections.acquire(1) => {}
+        if leg == 1 {
+            tokio::select! {_=shutdown.changed()=>break,_=tokio::time::sleep(Duration::from_millis(cfg.standby_stagger_ms))=>{}}
         }
-        if *shutdown.borrow() {
+        if !budget
+            .connections
+            .acquire_or_shutdown(1, &mut shutdown)
+            .await
+        {
             break;
         }
-
-        let outcome = run_single_session(
-            conn_id,
-            &ws_url,
-            &cfg,
-            &coins,
-            &handles,
-            &budget,
-            &metrics,
-            &mut shutdown,
-        )
-        .await;
+        epoch += 1;
+        let force = Arc::new(tokio::sync::Notify::new());
+        let outcome = tokio::select! {
+            _ = force.notified() => Ok(SessionExit::Fault {
+                reason: "ws_leg_reset".into(),
+                was_active: true,
+            }),
+            res=run_single_session(conn_id,leg,epoch,force.clone(),&ws_url,&cfg,&coins,&handles,&budget,&metrics,&mut shutdown)=>res,
+        };
 
         if *shutdown.borrow() {
             break;
@@ -209,14 +235,20 @@ async fn run_ws_connection(
             }
         };
 
-        // Fault-seal every coin assigned to this connection so gaps are explicitly recorded.
+        // Wait for the pre-fault queue to drain before starting another epoch.
+        let mut barriers = Vec::new();
         for h in handles.values() {
-            let _ = h
-                .ctrl_tx
-                .send(ControlCmd::FaultSeal {
-                    reason: reason.clone(),
-                })
-                .await;
+            let (done, rx) = tokio::sync::oneshot::channel();
+            let cmd = ControlCmd::LegFault {
+                leg,
+                epoch,
+                reason: reason.clone(),
+                done,
+            };
+            tokio::select! {_=shutdown.changed()=>return,_=h.ctrl_tx.send(cmd)=>barriers.push(rx)}
+        }
+        for rx in barriers {
+            tokio::select! {_=shutdown.changed()=>return,_=rx=>{}}
         }
         metrics.ws_reconnects.fetch_add(1, Ordering::Relaxed);
 
@@ -242,6 +274,15 @@ enum SessionExit {
     Fault { reason: String, was_active: bool },
 }
 
+impl SessionExit {
+    fn overflow() -> Self {
+        Self::Fault {
+            reason: "backpressure_overflow".into(),
+            was_active: true,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct WireEnvelope {
     channel: String,
@@ -252,6 +293,9 @@ struct WireEnvelope {
 #[allow(clippy::too_many_arguments)]
 async fn run_single_session(
     conn_id: usize,
+    leg: usize,
+    epoch: u64,
+    force: Arc<tokio::sync::Notify>,
     ws_url: &str,
     cfg: &WsConfig,
     coins: &[String],
@@ -275,7 +319,9 @@ async fn run_single_session(
     let (mut sink, mut stream) = ws_stream.split();
     let mut pending: HashSet<(String, String)> = HashSet::with_capacity(coins.len() * 2);
     for coin in coins {
-        budget.messages.acquire(1).await;
+        if !budget.messages.acquire_or_shutdown(1, shutdown).await {
+            return Ok(SessionExit::Shutdown);
+        }
         let (book_ch, book_payload) = match cfg.book_feed {
             BookFeed::Compact => (
                 "l2",
@@ -299,7 +345,9 @@ async fn run_single_session(
             .context("failed to send book subscribe frame")?;
         pending.insert((book_ch.to_owned(), coin.clone()));
 
-        budget.messages.acquire(1).await;
+        if !budget.messages.acquire_or_shutdown(1, shutdown).await {
+            return Ok(SessionExit::Shutdown);
+        }
         let trades_payload = serde_json::json!({
             "method": "subscribe",
             "subscription": { "type": "trades", "coin": coin }
@@ -314,38 +362,54 @@ async fn run_single_session(
     let ack_deadline = Instant::now() + Duration::from_secs(cfg.subscribe_ack_timeout_secs);
     let ping_interval = Duration::from_secs(cfg.ping_interval_secs);
     let pong_timeout = Duration::from_secs(cfg.pong_timeout_secs);
-    let mut next_ping = Instant::now() + ping_interval;
+    let mut next_ping = Instant::now()
+        + if leg == 1 {
+            ping_interval / 2
+        } else {
+            ping_interval
+        };
     let mut pong_due: Option<(Instant, Instant)> = None; // (sent_at, due_at)
     let mut active = false;
-    let mut draining_coins: HashSet<String> = HashSet::new();
+    let dispatch = |coin: &str, event| {
+        dispatch_event(
+            coin,
+            LegEvent {
+                leg,
+                epoch,
+                event,
+                received: Instant::now(),
+            },
+            handles,
+            metrics,
+        )
+    };
+
     let mut compact_books: HashMap<String, CompactBook> = HashMap::new();
 
     struct ActiveGuard<'a> {
         metrics: &'a Metrics,
+        group: usize,
         active: bool,
     }
     impl Drop for ActiveGuard<'_> {
         fn drop(&mut self) {
             if self.active {
+                self.metrics.ws_group_active[self.group].fetch_sub(1, Ordering::AcqRel);
                 self.metrics.ws_active_conns.fetch_sub(1, Ordering::AcqRel);
             }
         }
     }
     let mut active_guard = ActiveGuard {
+        group: conn_id,
         metrics,
         active: false,
     };
 
     loop {
         let next_deadline = {
-            let mut d = next_ping;
+            let mut d = pong_due.map_or(next_ping, |(_, due)| due);
             if !active && ack_deadline < d {
                 d = ack_deadline;
-            }
-            if let Some((_, due)) = pong_due
-                && due < d
-            {
-                d = due;
             }
             d
         };
@@ -354,7 +418,7 @@ async fn run_single_session(
             biased;
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
-                    let _ = sink.send(Message::Close(None)).await;
+                    let _ = tokio::time::timeout(Duration::from_millis(200),sink.send(Message::Close(None))).await;
                     return Ok(SessionExit::Shutdown);
                 }
             }
@@ -376,8 +440,8 @@ async fn run_single_session(
                         was_active: active,
                     });
                 }
-                if now >= next_ping {
-                    budget.messages.acquire(1).await;
+                if now >= next_ping && pong_due.is_none() {
+                    if !budget.messages.acquire_or_shutdown(1,shutdown).await{return Ok(SessionExit::Shutdown)}
                     if let Err(err) = sink.send(Message::Text(r#"{"method":"ping"}"#.into())).await {
                         warn!(conn_id, error = %err, "failed to send WS ping");
                         return Ok(SessionExit::Fault {
@@ -445,6 +509,17 @@ async fn run_single_session(
                                 {
                                     pending.remove(&(t.to_owned(), c.to_owned()));
                                     if !active && pending.is_empty() {
+                                        for h in handles.values() {
+                                            let cmd = ControlCmd::LegActive { leg, epoch, force: force.clone() };
+                                            tokio::select! {
+                                                _ = shutdown.changed() => return Ok(SessionExit::Shutdown),
+                                                _ = h.ctrl_tx.send(cmd) => {}
+                                            }
+                                        }
+                                        if epoch > 1 {
+                                            metrics.funding_audit.notify_one();
+                                        }
+                                        metrics.ws_group_active[conn_id].fetch_add(1,Ordering::AcqRel);
                                         active = true;
                                         active_guard.active = true;
                                         metrics.ws_active_conns.fetch_add(1, Ordering::AcqRel);
@@ -495,15 +570,8 @@ async fn run_single_session(
                                         };
                                         let materialized = book.to_raw_book();
                                         compact_books.insert(coin.clone(), book);
-                                        if active {
-                                            dispatch_event(
-                                                &coin,
-                                                CoinEvent::Book(materialized),
-                                                handles,
-                                                cfg.channel_capacity,
-                                                &mut draining_coins,
-                                                metrics,
-                                            );
+                                        if active && !dispatch(&coin, CoinEvent::Book(materialized)) {
+                                            return Ok(SessionExit::overflow());
                                         }
                                     }
                                     CompactBookFrame::Update(upd) => {
@@ -522,14 +590,9 @@ async fn run_single_session(
                                         }
                                         if active {
                                             let materialized = book.to_raw_book();
-                                            dispatch_event(
-                                                &coin,
-                                                CoinEvent::Book(materialized),
-                                                handles,
-                                                cfg.channel_capacity,
-                                                &mut draining_coins,
-                                                metrics,
-                                            );
+                                            if !dispatch(&coin, CoinEvent::Book(materialized)) {
+                                                return Ok(SessionExit::overflow());
+                                            }
                                         }
                                     }
                                 }
@@ -543,18 +606,13 @@ async fn run_single_session(
                                     Err(err) => {
                                         warn!(conn_id, error = %err, "invalid l2Book frame");
                                         metrics.frames_rejected.fetch_add(1, Ordering::Relaxed);
-                                        continue;
+                                        return Ok(SessionExit::Fault{reason:"ws_protocol_error".into(),was_active:active});
                                     }
                                 };
                                 let coin = raw.coin.clone();
-                                dispatch_event(
-                                    &coin,
-                                    CoinEvent::Book(raw),
-                                    handles,
-                                    cfg.channel_capacity,
-                                    &mut draining_coins,
-                                    metrics,
-                                );
+                                if !dispatch(&coin, CoinEvent::Book(raw)) {
+                                    return Ok(SessionExit::overflow());
+                                }
                             }
                             "trades" => {
                                 if !active {
@@ -565,19 +623,14 @@ async fn run_single_session(
                                     Err(err) => {
                                         warn!(conn_id, error = %err, "invalid trades frame");
                                         metrics.frames_rejected.fetch_add(1, Ordering::Relaxed);
-                                        continue;
+                                        return Ok(SessionExit::Fault{reason:"ws_protocol_error".into(),was_active:active});
                                     }
                                 };
                                 for raw in rows {
                                     let coin = raw.coin.clone();
-                                    dispatch_event(
-                                        &coin,
-                                        CoinEvent::Trade(raw),
-                                        handles,
-                                        cfg.channel_capacity,
-                                        &mut draining_coins,
-                                        metrics,
-                                    );
+                                    if !dispatch(&coin, CoinEvent::Trade(raw)) {
+                                        return Ok(SessionExit::overflow());
+                                    }
                                 }
                             }
                             _ => {}
@@ -604,44 +657,27 @@ async fn run_single_session(
 
 fn dispatch_event(
     coin: &str,
-    event: CoinEvent,
+    event: LegEvent,
     handles: &HashMap<String, CoinPipelineHandle>,
-    capacity: usize,
-    draining_coins: &mut HashSet<String>,
     metrics: &Metrics,
-) {
-    let Some(handle) = handles.get(coin) else {
-        return;
+) -> bool {
+    let Some(h) = handles.get(coin) else {
+        return true;
     };
-    if draining_coins.contains(coin) {
-        // Resume only after downstream backlog drops below 25% of capacity.
-        let free = handle.data_tx.capacity();
-        if free * 4 >= capacity * 3 {
-            draining_coins.remove(coin);
-        } else {
-            return;
-        }
-    }
-    match handle.data_tx.try_send(event) {
+    let queue = &h.leg_data_tx[event.leg];
+    match queue.try_send(event) {
         Ok(()) => {
             metrics.frames_received.fetch_add(1, Ordering::Relaxed);
-            let depth = capacity.saturating_sub(handle.data_tx.capacity()) as u64;
-            metrics.observe_queue_depth(depth);
+            metrics.observe_queue_depth((queue.max_capacity() - queue.capacity()) as u64);
+            true
         }
         Err(TrySendError::Full(_)) => {
             metrics
                 .backpressure_overflows
                 .fetch_add(1, Ordering::Relaxed);
-            draining_coins.insert(coin.to_owned());
-            let _ = handle.ctrl_tx.try_send(ControlCmd::FaultSeal {
-                reason: "backpressure_overflow".to_owned(),
-            });
-            warn!(
-                coin,
-                "bounded queue overflow; sealed session with explicit gap"
-            );
+            false
         }
-        Err(TrySendError::Closed(_)) => {}
+        Err(TrySendError::Closed(_)) => false,
     }
 }
 

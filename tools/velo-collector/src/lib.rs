@@ -1,5 +1,6 @@
 //! Standalone Hyperliquid public market data collector and Nautilus-native Parquet distributor.
 
+pub mod backfill;
 pub mod check;
 pub mod config;
 pub mod index;

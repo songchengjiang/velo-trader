@@ -10,6 +10,14 @@ use std::{
 
 #[derive(Default)]
 pub struct Metrics {
+    pub ws_group_active: [AtomicU64; crate::config::HARD_WS_MAX_CONNECTIONS],
+    pub ws_groups: AtomicU64,
+    pub ws_failovers: AtomicU64,
+    pub ws_failover_gaps: AtomicU64,
+    pub frames_written: AtomicU64,
+    pub frames_dropped_pre_anchor: AtomicU64,
+    pub last_written_ms: AtomicU64,
+    pub funding_audit: tokio::sync::Notify,
     pub ws_active_conns: AtomicU64,
     pub ws_expected_conns: AtomicU64,
     pub ws_reconnects: AtomicU64,
@@ -62,9 +70,23 @@ impl Metrics {
     }
 
     pub fn is_healthy(&self) -> bool {
-        let expected = self.ws_expected_conns.load(Ordering::Acquire);
-        let active = self.ws_active_conns.load(Ordering::Acquire);
-        self.disk_healthy.load(Ordering::Acquire) && (expected == 0 || active == expected)
+        self.disk_healthy.load(Ordering::Acquire) && self.group_counts().all(|v| v > 0)
+    }
+
+    fn group_counts(&self) -> impl Iterator<Item = u64> + '_ {
+        self.ws_group_active
+            .iter()
+            .take(self.ws_groups.load(Ordering::Acquire) as usize)
+            .map(|a| a.load(Ordering::Acquire))
+    }
+
+    pub fn degraded_groups(&self) -> u64 {
+        let n = self.ws_groups.load(Ordering::Acquire);
+        if n == 0 {
+            return 0;
+        }
+        let legs = self.ws_expected_conns.load(Ordering::Acquire) / n;
+        self.group_counts().filter(|v| *v < legs).count() as u64
     }
 
     pub fn render_prometheus(&self) -> String {
@@ -81,6 +103,31 @@ impl Metrics {
             out.push('\n');
         }
 
+        for (key, m) in [
+            ("ws_failovers", &self.ws_failovers),
+            ("ws_failover_gaps", &self.ws_failover_gaps),
+            ("frames_written", &self.frames_written),
+            ("frames_dropped_pre_anchor", &self.frames_dropped_pre_anchor),
+        ] {
+            push_metric(
+                &mut out,
+                "counter",
+                &format!("velo_collector_{key}_total"),
+                m.load(Ordering::Relaxed),
+            );
+        }
+        push_metric(
+            &mut out,
+            "gauge",
+            "velo_collector_last_written_ms",
+            self.last_written_ms.load(Ordering::Relaxed),
+        );
+        push_metric(
+            &mut out,
+            "gauge",
+            "velo_collector_ws_degraded_groups",
+            self.degraded_groups(),
+        );
         push_metric(
             &mut out,
             "gauge",
