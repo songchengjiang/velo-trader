@@ -172,6 +172,7 @@ pub fn build(project: &Project) -> Result<Artifact, String> {
         packages: BTreeMap::new(),
     };
     let entry = graph.enqueue(&project.root.join(project.entry), "")?;
+    let mut globals = link::Names::default();
     let mut modules = BTreeMap::new();
     let mut edges = BTreeMap::new();
     let mut warnings = Vec::new();
@@ -181,7 +182,7 @@ pub fn build(project: &Project) -> Result<Artifact, String> {
         let source = read(&graph.root, &path).map_err(|e| format!("{chain}: {e}"))?;
         fingerprints.insert(id.clone(), sha256(source.as_bytes()));
         let mut deps = Vec::new();
-        let module = link::compile(&id, &source, project, |s| {
+        let module = link::compile(&id, &source, project, &mut globals, |s| {
             let target = graph.resolve(&path, &chain, s)?;
             if target != SDK_IMPORT && target != TESTING {
                 deps.push(target.clone());
@@ -203,14 +204,27 @@ pub fn build(project: &Project) -> Result<Artifact, String> {
         source_tree_sha256: sha256(&serde_json::to_vec(&fingerprints).unwrap()),
         sourcemap: project.sourcemap.then(|| format!("{bundle_file}.map")),
     };
+    let p = globals.prefix();
     let mut code = format!(
-        "{HEADER}{}\nimport * as __velo_sdk from \"{SDK_IMPORT}\";\n",
+        "{HEADER}{}\nimport * as {p}sdk from \"{SDK_IMPORT}\";\n",
         serde_json::to_string(&header).unwrap()
     );
     if project.test_mode {
-        code.push_str(&format!("import * as __velo_testing from \"{TESTING}\";\n"))
+        code.push_str(&format!("import * as {p}testing from \"{TESTING}\";\n"))
     }
-    code.push_str(&include_str!("registry.js").replace("\r\n", "\n"));
+    code.push_str(
+        &include_str!("registry.js")
+            .replace("\r\n", "\n")
+            .replace("__velo_registry", &format!("{p}registry")),
+    );
+    for (id, name) in [(SDK_IMPORT, "sdk"), (TESTING, "testing")] {
+        if id == SDK_IMPORT || project.test_mode {
+            code.push_str(&format!(
+                "{p}registry.register({}, false, null, {p}{name});\n",
+                json!(id)
+            ));
+        }
+    }
     code.push('\n');
     let mut maps = ConcatSourceMapBuilder::default();
     let mut line = code.lines().count() as u32;
@@ -228,14 +242,11 @@ pub fn build(project: &Project) -> Result<Artifact, String> {
         }
         let module = &modules[id];
         let wrapper = format!(
-            "__velo_register({}, {}, function({}) {{\n{}",
+            "{p}registry.register({}, {}, function{}({}) {{\n{}",
             json!(id),
             module.cjs,
-            if module.cjs {
-                "module, exports"
-            } else {
-                "__velo_module, __velo_exports"
-            },
+            if module.cjs { "" } else { "*" },
+            module.params,
             module.prefix
         );
         code.push_str(&wrapper);
@@ -249,7 +260,7 @@ pub fn build(project: &Project) -> Result<Artifact, String> {
         project.tier.check(code.len())?;
     }
     code.push_str(&format!(
-        "export default __velo_import({}).default;\n",
+        "export default {p}registry.start({}).default;\n",
         json!(entry)
     ));
     project.tier.check(code.len())?;

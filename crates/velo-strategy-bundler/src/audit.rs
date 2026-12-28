@@ -4,7 +4,7 @@ use super::{SDK_IMPORT, TESTING};
 use oxc::{
     allocator::{Allocator, TakeIn},
     ast::{AstBuilder, AstKind, ast::*},
-    ast_visit::{VisitMut, walk_mut},
+    ast_visit::{Visit, VisitMut, walk_mut},
     parser::Parser,
     semantic::{IsGlobalReference, Scoping, Semantic, SemanticBuilder},
     span::{GetSpan, SourceType, Span},
@@ -123,6 +123,39 @@ fn truth(e: &Expression) -> Option<bool> {
     }
 }
 
+// VarDeclaredNames of the discarded statement. Walking statements also
+// reaches loop headers and catch/finally blocks. Expressions cannot contain
+// escaping vars, and function bodies and class static blocks have own scopes.
+struct Hoisted<'a> {
+    ast: AstBuilder<'a>,
+    declarations: oxc::allocator::Vec<'a, VariableDeclarator<'a>>,
+}
+
+impl<'a> Visit<'a> for Hoisted<'a> {
+    fn visit_expression(&mut self, _: &Expression<'a>) {}
+    fn visit_function(&mut self, _: &Function<'a>, _: oxc::syntax::scope::ScopeFlags) {}
+    fn visit_class(&mut self, _: &Class<'a>) {}
+
+    fn visit_variable_declaration(&mut self, decl: &VariableDeclaration<'a>) {
+        if decl.kind == VariableDeclarationKind::Var {
+            for var in &decl.declarations {
+                for id in var.id.get_binding_identifiers() {
+                    let pattern = self.ast.binding_pattern(
+                        self.ast
+                            .binding_pattern_kind_binding_identifier(id.span, id.name),
+                        oxc::ast::NONE,
+                        false,
+                    );
+                    self.declarations.push(
+                        self.ast
+                            .variable_declarator(id.span, decl.kind, pattern, None, false),
+                    );
+                }
+            }
+        }
+    }
+}
+
 impl<'a> VisitMut<'a> for Fold<'_, 'a> {
     fn visit_expression(&mut self, e: &mut Expression<'a>) {
         walk_mut::walk_expression(self, e);
@@ -164,12 +197,32 @@ impl<'a> VisitMut<'a> for Fold<'_, 'a> {
         if let Statement::IfStatement(i) = s
             && let Some(v) = truth(&i.test)
         {
-            *s = if v {
-                i.consequent.take_in(self.ast)
+            let ast = self.ast;
+            let then = i.consequent.take_in(ast);
+            let otherwise = i
+                .alternate
+                .take()
+                .unwrap_or_else(|| ast.statement_empty(i.span));
+            let (live, dead) = if v {
+                (then, otherwise)
             } else {
-                i.alternate
-                    .take()
-                    .unwrap_or_else(|| self.ast.statement_empty(i.span))
+                (otherwise, then)
+            };
+            let mut vars = Hoisted {
+                ast,
+                declarations: ast.vec(),
+            };
+            vars.visit_statement(&dead);
+            *s = if vars.declarations.is_empty() {
+                live
+            } else {
+                let decl = ast.declaration_variable(
+                    dead.span(),
+                    VariableDeclarationKind::Var,
+                    vars.declarations,
+                    false,
+                );
+                ast.statement_block(i.span, ast.vec_from_array([decl.into(), live]))
             };
         }
     }

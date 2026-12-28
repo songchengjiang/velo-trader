@@ -4,7 +4,7 @@ mod entered;
 mod market;
 mod sourcemap;
 use crate::{
-    allocator::BufferBudget,
+    allocator::MemoryBudget,
     channel::SharedChannel,
     guard::{DEFAULT_BUFFER_LIMIT_BYTES, DEFAULT_HEAP_LIMIT_BYTES, GuardFault, RuntimeGuardConfig},
     indicators::{IndicatorRegistry, Input},
@@ -153,9 +153,15 @@ fn op_strategy_query(
         .map_err(|e| JsErrorBox::generic(e.to_string()))
 }
 
-#[op2(fast)]
-fn op_strategy_trade_bin(state: &OpState, #[buffer] buf: &[u8]) -> Result<(), JsErrorBox> {
-    if state.borrow::<Arc<BufferBudget>>().exceeded() {
+// Inspect the heap before a trade can escape the isolate. This needs the
+// normal op path because V8 fast callbacks cannot use the isolate API.
+#[op2(nofast)]
+fn op_strategy_trade_bin(
+    isolate: &mut v8::Isolate,
+    state: &OpState,
+    #[buffer] buf: &[u8],
+) -> Result<(), JsErrorBox> {
+    if state.borrow::<Arc<MemoryBudget>>().check_heap(isolate) {
         return Err(JsErrorBox::generic(GuardFault::OutOfMemory.message()));
     }
     let session = state
@@ -635,10 +641,11 @@ impl TsStrategyCore {
             .as_ref()
             .map_or(DEFAULT_HEAP_LIMIT_BYTES, |c| c.heap_limit_bytes);
         crate::init_platform();
-        let budget = BufferBudget::new(
+        let budget = MemoryBudget::new(
             guard_config
                 .as_ref()
                 .map_or(DEFAULT_BUFFER_LIMIT_BYTES, |c| c.buffer_limit_bytes),
+            heap_limit_bytes,
         );
         let start = prepared
             .on_isolate
@@ -723,10 +730,13 @@ impl TsStrategyCore {
                     .await
                     .map_err(|e| e.to_string())?;
                 let eval = js.mod_evaluate(entry);
+                if budget.check_heap(js.v8_isolate()) {
+                    return Err(GuardFault::OutOfMemory.message().to_owned());
+                }
                 js.with_event_loop_promise(eval, PollEventLoopOptions::default())
                     .await
                     .map_err(|e| e.to_string())?;
-                if budget.exceeded() {
+                if budget.check_heap(js.v8_isolate()) {
                     return Err(GuardFault::OutOfMemory.message().to_owned());
                 }
                 let namespace = js.get_module_namespace(entry).map_err(|e| e.to_string())?;
@@ -2427,6 +2437,26 @@ export default defineStrategy({
             matches!(&trades[2].trade, StrategyTrade::BatchCancel {order_ids, ..} if order_ids == &["head", "tail"])
         );
         assert!(matches!(trades[3].trade, StrategyTrade::CancelAll { .. }));
+    }
+
+    #[tokio::test]
+    async fn oversized_heap_blocks_submission_before_callback_returns() {
+        let chan = Rc::new(RefCell::new(TestChannel::default()));
+        let (mut rt, _, _) = TsStrategyCore::new_with_guard(
+            Path::new("heap.ts"),
+            "let a; export default { on_start(ctx) { a=new Array(10*1024*1024).fill(1); ctx.trade.cancelAll(); } };",
+            Some(chan.clone()), None, Some(RuntimeGuardConfig::default()),
+        ).await.unwrap();
+        let err = rt
+            .start(
+                InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+                None,
+                BTreeMap::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, GuardFault::OutOfMemory.message());
+        assert!(chan.borrow().trades.is_empty());
     }
 
     #[tokio::test]

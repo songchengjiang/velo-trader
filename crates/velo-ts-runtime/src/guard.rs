@@ -1,11 +1,13 @@
 //! In-process V8 execution safety guards: near-heap-limit OOM soft interrupt + generational watchdog.
 
+use crate::allocator::MemoryBudget;
 use deno_core::v8;
 use std::{
     ffi::c_void,
+    rc::Rc,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -20,7 +22,6 @@ pub const DEFAULT_START_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_CALLBACK_TIMEOUT: Duration = Duration::from_secs(1);
 pub const DEFAULT_WATCHDOG_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-const MAX_OOM_HEADROOM_GRANTS: usize = 2;
 const TERMINATED_TIMEOUT_BIT: u64 = 1 << 62;
 const TERMINATED_CANCELLED_BIT: u64 = 1 << 63;
 const TERMINATED_MASK: u64 = TERMINATED_TIMEOUT_BIT | TERMINATED_CANCELLED_BIT;
@@ -101,9 +102,25 @@ impl RuntimeGuardConfig {
 
 struct NearHeapLimitContext {
     isolate_handle: v8::IsolateHandle,
-    oom_triggered: Arc<AtomicBool>,
+    budget: Arc<MemoryBudget>,
     headroom_bytes: usize,
-    headroom_grants: AtomicUsize,
+    isolate: v8::UnsafeRawIsolatePtr,
+}
+
+// Observe short-lived overshoots before a collection can erase the evidence.
+unsafe extern "C" fn before_gc(
+    isolate: v8::UnsafeRawIsolatePtr,
+    _: v8::GCType,
+    _: v8::GCCallbackFlags,
+    data: *mut c_void,
+) {
+    // SAFETY: V8 invokes the prologue synchronously on the owning isolate.
+    // The registered context outlives both callbacks. No JS is run here.
+    let ctx = unsafe { &*data.cast::<NearHeapLimitContext>() };
+    let mut isolate = unsafe { v8::Isolate::from_raw_isolate_ptr(isolate) };
+    if ctx.budget.check_heap(&mut isolate) {
+        ctx.isolate_handle.terminate_execution();
+    }
 }
 
 unsafe extern "C" fn near_heap_limit_callback(
@@ -114,66 +131,44 @@ unsafe extern "C" fn near_heap_limit_callback(
     if data.is_null() {
         return current_heap_limit;
     }
-    // SAFETY: `data` comes from `Box::into_raw` in `OomGuard::install` and lives until unregistered.
-    let ctx = unsafe { &*(data.cast::<NearHeapLimitContext>()) };
-    ctx.oom_triggered.store(true, Ordering::SeqCst);
+    // SAFETY: The registered context stays at a stable address through isolate disposal.
+    let ctx = unsafe { &*data.cast::<NearHeapLimitContext>() };
+    ctx.budget.mark_oom();
     ctx.isolate_handle.terminate_execution();
-    if ctx.headroom_grants.fetch_add(1, Ordering::SeqCst) < MAX_OOM_HEADROOM_GRANTS {
-        current_heap_limit.saturating_add(ctx.headroom_bytes)
-    } else {
-        current_heap_limit
-    }
+    // V8 142 NewLargeObjectSpace accepts its first object regardless of size.
+    // After promotion CheckHeapLimitReached rechecks capacity immediately,
+    // before the termination interrupt can run. Cover the actual overshoot in
+    // one grant, even when unwinding requires another GC. This changes the V8
+    // emergency ceiling only, never the strategy quota or sticky fault.
+    // SAFETY: V8 calls us synchronously on this entered isolate. The raw view
+    // is non-owning and the callback context outlives the isolate.
+    let mut isolate = unsafe { v8::Isolate::from_raw_isolate_ptr(ctx.isolate) };
+    current_heap_limit
+        .max(isolate.get_heap_statistics().total_heap_size())
+        .saturating_add(ctx.headroom_bytes)
 }
 
-struct OomGuard {
-    ctx_ptr: *mut NearHeapLimitContext,
-    oom_triggered: Arc<AtomicBool>,
-    registered: bool,
+pub(crate) struct OomGuard {
+    _context: Rc<NearHeapLimitContext>,
 }
 
 impl OomGuard {
-    fn install(isolate: &mut v8::OwnedIsolate, headroom_bytes: usize) -> Self {
-        let oom_triggered = Arc::new(AtomicBool::new(false));
-        let ctx_ptr = Box::into_raw(Box::new(NearHeapLimitContext {
+    pub(crate) fn install(
+        isolate: &mut v8::OwnedIsolate,
+        budget: Arc<MemoryBudget>,
+        headroom_bytes: usize,
+    ) -> Self {
+        let context = Rc::new(NearHeapLimitContext {
             isolate_handle: isolate.thread_safe_handle(),
-            oom_triggered: Arc::clone(&oom_triggered),
-            headroom_bytes,
-            headroom_grants: AtomicUsize::new(0),
-        }));
-        isolate.add_near_heap_limit_callback(near_heap_limit_callback, ctx_ptr.cast::<c_void>());
-        Self {
-            ctx_ptr,
-            oom_triggered,
-            registered: true,
-        }
-    }
-    fn is_oom(&self) -> bool {
-        self.oom_triggered.load(Ordering::Acquire)
-    }
-    fn unregister(mut self, isolate: &mut v8::OwnedIsolate) {
-        if self.registered {
-            isolate.remove_near_heap_limit_callback(near_heap_limit_callback, 0);
-            self.registered = false;
-        }
-        if !self.ctx_ptr.is_null() {
-            // SAFETY: Callback removed from `isolate`; reclaiming the unique `Box::into_raw`.
-            let _ = unsafe { Box::from_raw(self.ctx_ptr) };
-            self.ctx_ptr = std::ptr::null_mut();
-        }
-    }
-}
-
-impl Drop for OomGuard {
-    fn drop(&mut self) {
-        debug_assert!(
-            !self.registered,
-            "OomGuard dropped while still registered on a V8 Isolate"
-        );
-        if !self.registered && !self.ctx_ptr.is_null() {
-            // SAFETY: Already unregistered; reclaiming `Box::into_raw`.
-            let _ = unsafe { Box::from_raw(self.ctx_ptr) };
-            self.ctx_ptr = std::ptr::null_mut();
-        }
+            // SAFETY: The view is used only by the registered callback above.
+            isolate: unsafe { isolate.as_raw_isolate_ptr() },
+            budget,
+            headroom_bytes: headroom_bytes.max(DEFAULT_OOM_HEADROOM_BYTES),
+        });
+        let data = Rc::as_ptr(&context).cast_mut().cast();
+        isolate.add_gc_prologue_callback(before_gc, data, v8::GCType::kGCTypeAll);
+        isolate.add_near_heap_limit_callback(near_heap_limit_callback, data);
+        Self { _context: context }
     }
 }
 
@@ -310,9 +305,8 @@ fn watchdog_loop(
     }
 }
 
-/// Combined per-runtime execution guard managing both OOM soft-interrupt and CPU watchdog.
+/// Optional execution deadlines and cancellation. Memory limits apply independently.
 pub(crate) struct RuntimeGuard {
-    oom: OomGuard,
     watchdog: ExecutionWatchdog,
     start_timeout: Duration,
     callback_timeout: Duration,
@@ -337,20 +331,9 @@ impl RuntimeGuard {
         config: &RuntimeGuardConfig,
     ) -> Result<Self, String> {
         let handle = isolate.thread_safe_handle();
-        let oom = OomGuard::install(isolate, config.oom_headroom_bytes);
-        let watchdog = match ExecutionWatchdog::spawn(
-            handle,
-            config.poll_interval,
-            config.stop_flag.clone(),
-        ) {
-            Ok(w) => w,
-            Err(err) => {
-                oom.unregister(isolate);
-                return Err(err);
-            }
-        };
+        let watchdog =
+            ExecutionWatchdog::spawn(handle, config.poll_interval, config.stop_flag.clone())?;
         Ok(Self {
-            oom,
             watchdog,
             start_timeout: config.start_timeout,
             callback_timeout: config.callback_timeout,
@@ -359,11 +342,7 @@ impl RuntimeGuard {
     }
     #[must_use]
     pub(crate) fn fault(&self) -> Option<GuardFault> {
-        if self.oom.is_oom() {
-            Some(GuardFault::OutOfMemory)
-        } else {
-            self.fault
-        }
+        self.fault
     }
     #[must_use]
     pub(crate) const fn start_timeout(&self) -> Duration {
@@ -375,9 +354,7 @@ impl RuntimeGuard {
     }
 
     pub(crate) fn check_preconditions(&mut self) -> Result<(), GuardFault> {
-        let fault = if self.oom.is_oom() {
-            Some(GuardFault::OutOfMemory)
-        } else if let Some(f) = self.fault {
+        let fault = if let Some(f) = self.fault {
             Some(f)
         } else if self.watchdog.is_stop_requested() {
             Some(GuardFault::Cancelled)
@@ -409,21 +386,13 @@ impl RuntimeGuard {
 
     #[inline]
     fn leave(&mut self, active_gen: u64) {
-        let watchdog_fault = self.watchdog.leave(active_gen);
-        let fault = if self.oom.is_oom() {
-            Some(GuardFault::OutOfMemory)
-        } else {
-            watchdog_fault
-        };
-        if let Some(f) = fault {
+        if let Some(f) = self.watchdog.leave(active_gen) {
             self.fault = Some(f);
         }
     }
 
-    /// Shuts down watchdog thread and unregisters V8 near-heap-limit callback before `JsRuntime` drops.
-    pub(crate) fn teardown(mut self, isolate: &mut v8::OwnedIsolate) {
+    pub(crate) fn teardown(mut self) {
         self.watchdog.shutdown_inner();
-        self.oom.unregister(isolate);
     }
 }
 

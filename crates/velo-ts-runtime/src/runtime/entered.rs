@@ -1,8 +1,11 @@
 //! JsRuntime creates an entered OwnedIsolate and needs it current at drop.
 //! Park it between calls, including when the local executor switches tasks.
 use crate::{
-    allocator::BufferBudget,
-    guard::{GuardFault, RuntimeGuard, RuntimeGuardConfig, WatchdogScope},
+    allocator::MemoryBudget,
+    guard::{
+        DEFAULT_OOM_HEADROOM_BYTES, GuardFault, OomGuard, RuntimeGuard, RuntimeGuardConfig,
+        WatchdogScope,
+    },
 };
 use deno_core::{JsRuntime, OpState, v8};
 use std::{
@@ -17,14 +20,17 @@ use std::{
 pub(super) struct GuardedJsRuntime {
     runtime: JsRuntime,
     guard: Option<RuntimeGuard>,
-    budget: Arc<BufferBudget>,
+    // Rust drops fields in declaration order. JsRuntime teardown can itself
+    // allocate and collect, so keep both callbacks alive until it is disposed.
+    _oom: OomGuard,
+    budget: Arc<MemoryBudget>,
     pub(super) sourcemap: Option<Arc<super::sourcemap::LazyMap>>,
 }
 
-struct EnterGuard<'a>(&'a v8::Isolate);
+struct EnterGuard<'a>(&'a mut v8::Isolate);
 
 impl<'a> EnterGuard<'a> {
-    fn new(isolate: &'a v8::Isolate) -> Self {
+    fn new(isolate: &'a mut v8::Isolate) -> Self {
         // SAFETY: All entries are local to this thread and nested strictly
         // within a synchronous call, poll or destructor. Never yield this guard.
         unsafe { isolate.enter() };
@@ -42,7 +48,7 @@ impl Drop for EnterGuard<'_> {
 // Local async state (including V8 Globals) must also be destroyed while
 // entered on cancellation. Pin::set drops in place, even for !Unpin futures.
 struct ScopedCall<'a, F> {
-    isolate: &'a v8::Isolate,
+    isolate: &'a mut v8::Isolate,
     inner: Pin<&'a mut Option<F>>,
     // Rust drops fields after ScopedCall::drop and its local EnterGuard,
     // even when dropping a cancelled future unwinds through Pin::set.
@@ -67,7 +73,7 @@ impl GuardedJsRuntime {
     pub(super) fn new(
         mut runtime: JsRuntime,
         config: Option<&RuntimeGuardConfig>,
-        budget: Arc<BufferBudget>,
+        budget: Arc<MemoryBudget>,
     ) -> Result<Self, String> {
         runtime
             .v8_isolate()
@@ -75,12 +81,19 @@ impl GuardedJsRuntime {
         let guard = config
             .map(|cfg| RuntimeGuard::install(runtime.v8_isolate(), cfg))
             .transpose()?;
+        // Install even when the caller opted out of the watchdog.
+        let oom = OomGuard::install(
+            runtime.v8_isolate(),
+            budget.clone(),
+            config.map_or(DEFAULT_OOM_HEADROOM_BYTES, |cfg| cfg.oom_headroom_bytes),
+        );
         // SAFETY: Balance rusty_v8's implicit initial entry only on success.
         // Earlier errors drop the still-current runtime normally.
         unsafe { runtime.v8_isolate().exit() };
         Ok(Self {
             runtime,
             guard,
+            _oom: oom,
             budget,
             sourcemap: None,
         })
@@ -124,13 +137,13 @@ impl GuardedJsRuntime {
         // SAFETY: This is a non-owning handle to the C++ isolate, not a
         // pointer into the mutably borrowed JsRuntime. The exclusive borrow
         // of self keeps its owner alive and on this thread until call drops.
-        let isolate = unsafe {
+        let mut isolate = unsafe {
             v8::Isolate::from_raw_isolate_ptr(self.runtime.v8_isolate().as_raw_isolate_ptr())
         };
         let result = {
             let inner = pin!(Some(action(&mut self.runtime)));
             let mut call = ScopedCall {
-                isolate: &isolate,
+                isolate: &mut isolate,
                 inner,
                 _watchdog: self.guard.as_mut().map(|g| {
                     let timeout = if start {
@@ -142,7 +155,7 @@ impl GuardedJsRuntime {
                 }),
             };
             poll_fn(|cx| {
-                let _entry = EnterGuard::new(&isolate);
+                let entry = EnterGuard::new(call.isolate);
                 let poll = call
                     .inner
                     .as_mut()
@@ -151,7 +164,7 @@ impl GuardedJsRuntime {
                     .poll(cx);
                 // Even a caught RangeError, or a promise that never settles after
                 // one, must not let an exhausted strategy finish successfully.
-                if self.budget.exceeded() {
+                if self.budget.check_heap(entry.0) {
                     call.inner.set(None);
                     return Poll::Ready(Err(GuardFault::OutOfMemory.message().to_owned()));
                 }
@@ -178,7 +191,7 @@ impl Drop for GuardedJsRuntime {
         // OwnedIsolate::drop, which checks GetCurrent, exits and disposes.
         unsafe { self.runtime.v8_isolate().enter() };
         if let Some(guard) = self.guard.take() {
-            guard.teardown(self.runtime.v8_isolate());
+            guard.teardown();
         }
     }
 }
@@ -195,7 +208,7 @@ mod tests {
 
     fn runtime() -> GuardedJsRuntime {
         crate::init_platform();
-        let budget = BufferBudget::new(4096);
+        let budget = MemoryBudget::new(4096, crate::guard::DEFAULT_HEAP_LIMIT_BYTES);
         let js = JsRuntime::new(RuntimeOptions {
             create_params: Some(
                 v8::CreateParams::default().array_buffer_allocator(budget.allocator()),

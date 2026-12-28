@@ -8,6 +8,266 @@ fn put(root: &Path, file: &str, code: &str) {
     fs::write(path, code).unwrap();
 }
 
+fn compile_bundle(root: &Path, tier: Tier) -> velo_strategy_bundler::Artifact {
+    build(&Project {
+        root,
+        entry: "src/index.ts",
+        name: "demo",
+        version: "1",
+        sdk_version: "0.1.0",
+        sourcemap: true,
+        indicators_dir: "indicators",
+        test_mode: false,
+        tier,
+    })
+    .unwrap()
+}
+
+fn prepare(root: &Path, source: &str, tier: Tier) -> PreparedStrategy {
+    put(root, "src/index.ts", source);
+    let artifact = compile_bundle(root, tier);
+    PreparedStrategy::from_bundle(artifact.code.as_bytes(), None, None).unwrap()
+}
+
+async fn run_bundle(root: &Path, source: &str, tier: Tier) -> Result<Vec<String>, String> {
+    let prepared = prepare(root, source, tier);
+    let (mut rt, _, _) = TsStrategyCore::from_prepared(&prepared, None, None, None).await?;
+    rt.start(
+        InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+        None,
+        BTreeMap::new(),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn star_cycles_link_before_evaluation_and_keep_binding_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    put(
+        root,
+        "src/a.ts",
+        "export * from './bridge'; export * from './other'; export const own=1;",
+    );
+    put(
+        root,
+        "src/bridge.ts",
+        "export * from './a'; export * from './b'; export * as group from './b';",
+    );
+    put(
+        root,
+        "src/b.ts",
+        r#"
+        import {early} from './c';
+        export function f(){return 40}
+        export let value=early;
+        export function inc(){value++}
+        export const ambiguous=1, own=2;
+        export default 99;
+    "#,
+    );
+    put(
+        root,
+        "src/c.ts",
+        "import {f} from './a'; export const early=f();",
+    );
+    put(
+        root,
+        "src/other.ts",
+        r#"
+        import * as group from './b'; export {group};
+        import {value as v} from './b';
+        export {v as value};
+        export {inc} from './b';
+        export const ambiguous=2, own=3;
+    "#,
+    );
+    let source = r#"
+        import * as ns from './a';
+        export default {on_start(ctx){
+            if('default' in ns || 'ambiguous' in ns) throw Error('star conflict');
+            ns.group.inc();
+            ctx.log(String(ns.value+ns.own))
+        }}
+    "#;
+    assert_eq!(
+        run_bundle(root, source, Tier::Standard).await.unwrap(),
+        ["42"]
+    );
+    put(
+        root,
+        "src/default.ts",
+        "import './first'; export default function(){return 42}",
+    );
+    put(
+        root,
+        "src/first.ts",
+        "import {fn} from './relay'; export const value=fn();",
+    );
+    put(
+        root,
+        "src/relay.ts",
+        "export {default as fn} from './default';",
+    );
+    let hoisted = "import './default'; import {value} from './first'; export default {on_start(ctx){ctx.log(String(value))}}";
+    assert_eq!(
+        run_bundle(root, hoisted, Tier::Standard).await.unwrap(),
+        ["42"]
+    );
+    let invalid = "import {ambiguous} from './a'; export default {on_start(){return ambiguous}}";
+    let err = run_bundle(root, invalid, Tier::Standard).await.unwrap_err();
+    assert!(err.contains("Ambiguous export"), "{err}");
+    put(
+        root,
+        "src/c.ts",
+        "import {value} from './a'; export const early=value;",
+    );
+    let err = run_bundle(root, source, Tier::Standard).await.unwrap_err();
+    assert!(err.contains("ReferenceError"), "{err}");
+}
+
+#[tokio::test]
+async fn dead_branches_preserve_only_escaping_var_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    put(
+        root,
+        "node_modules/calc/package.json",
+        r#"{"name":"calc","version":"1.0.1","main":"index.cjs"}"#,
+    );
+    put(
+        root,
+        "node_modules/calc/index.cjs",
+        r#"
+        if(typeof process !== 'undefined'){var n=require('fs');}
+        module.exports=n ?? 42;
+    "#,
+    );
+    let source = r#"
+        import answer from 'calc';
+        if(typeof process !== 'undefined'){var n=1}
+        export default {on_start(ctx){
+            let inner=1, arrow=2, stat=3;
+            if(typeof Buffer === 'undefined') {
+                if(false){var a=fetch()}
+            } else {
+                for(var {x:b} of process.env) {var [c]=Buffer.from('');}
+                while(true){var d=1}
+                switch(process){case 0: var e=1}
+                try {var f=1} catch(err){var g=1} finally {var h=1}
+                function nested(){var inner=1}
+                const ignored=()=>{var arrow=2};
+                class Hidden {static {var stat=3}}
+            }
+            if([n,a,b,c,d,e,f,g,h].some(v=>v!==undefined)) throw Error('initializer');
+            ctx.log(String(answer))
+        }}
+    "#;
+    assert_eq!(
+        run_bundle(root, source, Tier::Standard).await.unwrap(),
+        ["42"]
+    );
+}
+
+#[tokio::test]
+async fn injected_names_avoid_local_nested_and_free_identifiers() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    put(root, "src/a.ts", "export const n=40;");
+    put(root, "src/other.cjs", "const module=1; exports.x=module;");
+    put(
+        root,
+        "src/c.cjs",
+        r#"
+        const __velo_require=0, exports=1;
+        module.exports=require('./other.cjs').x+exports;
+    "#,
+    );
+    let source = r#"
+        import {n} from './a';
+        import c from './c.cjs';
+        import {defineStrategy} from '@velo/strategy-sdk';
+        const __velo_default=1, __velo_exports=2, __velo_module=3, __velo_ns0=4,
+          __velo_sdk=5, __velo_modules=6, __velo_import=7, __velo_star=8,
+          __velo_interop_cjs=9, __velo_export=10, __velo_register=11, __velo_api=12;
+        const \u005f_velo1_default=13;
+        export default defineStrategy({on_start(ctx){
+            const __velo_dep0={}, __velo2_dep0={}, __velo_require=3;
+            if(typeof __velo_registry !== 'undefined' || typeof __velo3_registry !== 'undefined')
+                throw Error("captured global");
+            ctx.log(String(n+c+__velo_default-1));
+        }});
+    "#;
+    assert_eq!(
+        run_bundle(root, source, Tier::Standard).await.unwrap(),
+        ["42"]
+    );
+}
+
+// A warm V8 platform can hide races between background compilation and
+// teardown. Also run the allocation test as the first isolate in a new host.
+#[test]
+fn cold_process_survives_heap_exhaustion() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("large_object_oom_during_evaluation_and_callbacks")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{}\n{}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[tokio::test]
+async fn large_object_oom_during_evaluation_and_callbacks() {
+    let dir = tempfile::tempdir().unwrap();
+    for tier in [Tier::Standard, Tier::Extended] {
+        let allocate = "new Array(19*1024*1024).fill(7)";
+        let load = format!(
+            "const arr={allocate}; export default {{on_start(ctx){{ctx.log(String(arr.length))}}}}"
+        );
+        let prepared = prepare(dir.path(), &load, tier);
+        let err = TsStrategyCore::from_prepared(&prepared, None, None, None)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err, GuardFault::OutOfMemory.message());
+
+        // Trigger a second allocation while the large object is live to
+        // exercise the promotion/near-limit path as well as no-GC returns.
+        for extra in [
+            "",
+            "for(let i=0;i<4;i++) sink.push(new Array(262144).fill(i));",
+        ] {
+            let source = format!(
+                "const sink=[]; export default {{timer_ms:250,on_timer(){{sink.push({allocate}); {extra}}}}}"
+            );
+            let prepared = prepare(dir.path(), &source, tier);
+            let (mut rt, _, _) = TsStrategyCore::from_prepared(&prepared, None, None, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                rt.invoke_timer(250).await.unwrap_err(),
+                GuardFault::OutOfMemory.message()
+            );
+            assert!(rt.is_oom());
+            assert_eq!(
+                rt.invoke_timer(500).await.unwrap_err(),
+                GuardFault::OutOfMemory.message()
+            );
+        }
+        let medium = "const arr=new Array(10*1024*1024).fill(7); export default {on_start(ctx){ctx.log(String(arr[0]))}}";
+        let result = run_bundle(dir.path(), medium, tier).await;
+        match tier {
+            Tier::Standard => assert_eq!(result.unwrap_err(), GuardFault::OutOfMemory.message()),
+            Tier::Extended => assert_eq!(result.unwrap(), ["7"]),
+        }
+    }
+}
+
 fn fixture(root: &Path, action: &str, tier: Tier) -> PreparedStrategy {
     put(
         root,
@@ -79,18 +339,7 @@ module.exports.fail = function fail() {
         "node_modules/math-kit/sum.js",
         "exports.sum = (a,b) => a+b;",
     );
-    let artifact = build(&Project {
-        root,
-        entry: "src/index.ts",
-        name: "demo",
-        version: "1",
-        sdk_version: "0.1.0",
-        sourcemap: true,
-        indicators_dir: "indicators",
-        test_mode: false,
-        tier,
-    })
-    .unwrap();
+    let artifact = compile_bundle(root, tier);
     fs::rename(root.join("node_modules"), root.join("detached")).unwrap();
     let map = root.join("demo.velo.mjs.map");
     fs::write(&map, artifact.map.unwrap()).unwrap();

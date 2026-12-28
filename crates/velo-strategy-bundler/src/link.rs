@@ -13,9 +13,10 @@ use oxc::{
     transformer::{TransformOptions, Transformer},
 };
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub struct Module {
+    pub params: String,
     pub prefix: String,
     pub code: String,
     pub map: Option<oxc_sourcemap::SourceMap>,
@@ -23,11 +24,36 @@ pub struct Module {
     pub warnings: Vec<String>,
 }
 
-fn virtual_name(id: &str) -> Option<&'static str> {
-    match id {
-        SDK_IMPORT => Some("__velo_sdk"),
-        TESTING => Some("__velo_testing"),
-        _ => None,
+// Reserve entire generated identifier families, including in nested scopes
+// where a rewritten import or require could otherwise be captured. Use OXC's
+// decoded names, so Unicode escapes and free references count too.
+#[derive(Default)]
+pub struct Names(HashSet<String>);
+
+impl Names {
+    fn reserve(&mut self, scope: &Scoping) {
+        for name in scope
+            .symbol_names()
+            .chain(scope.root_unresolved_references().keys().copied())
+        {
+            if let Some(rest) = name.strip_prefix("__velo")
+                && let Some((suffix, _)) = rest.split_once('_')
+                && suffix.bytes().all(|c| c.is_ascii_digit())
+            {
+                self.0.insert(suffix.to_owned());
+            }
+        }
+    }
+
+    pub fn prefix(&self) -> String {
+        if !self.0.contains("") {
+            return "__velo_".into();
+        }
+        let mut index = 1;
+        while self.0.contains(&index.to_string()) {
+            index += 1;
+        }
+        format!("__velo{index}_")
     }
 }
 
@@ -36,6 +62,7 @@ struct Rewrite<'s, 'a> {
     scope: &'s Scoping,
     bindings: HashMap<SymbolId, (String, Option<String>)>,
     requires: HashMap<Span, String>,
+    require: String,
 }
 
 impl<'a> VisitMut<'a> for Rewrite<'_, 'a> {
@@ -81,14 +108,10 @@ impl<'a> VisitMut<'a> for Rewrite<'_, 'a> {
         if let Expression::CallExpression(call) = e
             && let Some(id) = self.requires.get(&call.span)
         {
-            if let Some(ns) = virtual_name(id) {
-                *e = ast.expression_identifier(call.span, ns)
-            } else {
-                call.callee = ast.expression_identifier(call.span, "__velo_require");
-                if let Argument::StringLiteral(s) = &mut call.arguments[0] {
-                    s.value = ast.atom(id);
-                    s.raw = None;
-                }
+            call.callee = ast.expression_identifier(call.span, ast.atom(&self.require));
+            if let Argument::StringLiteral(s) = &mut call.arguments[0] {
+                s.value = ast.atom(id);
+                s.raw = None;
             }
             return;
         }
@@ -96,10 +119,15 @@ impl<'a> VisitMut<'a> for Rewrite<'_, 'a> {
     }
 }
 
-fn default_value<'a>(ast: AstBuilder<'a>, span: Span, expr: Expression<'a>) -> Statement<'a> {
+fn default_value<'a>(
+    ast: AstBuilder<'a>,
+    span: Span,
+    name: &str,
+    expr: Expression<'a>,
+) -> Statement<'a> {
     let kind = VariableDeclarationKind::Const;
     let pattern = ast.binding_pattern(
-        ast.binding_pattern_kind_binding_identifier(span, "__velo_default"),
+        ast.binding_pattern_kind_binding_identifier(span, ast.atom(name)),
         oxc::ast::NONE,
         false,
     );
@@ -112,6 +140,7 @@ pub fn compile(
     id: &str,
     source: &str,
     project: &Project,
+    globals: &mut Names,
     mut resolve: impl FnMut(&str) -> Result<String, String>,
 ) -> Result<Module, String> {
     if id.ends_with(".json") {
@@ -119,6 +148,7 @@ pub fn compile(
             serde_json::from_str(source).map_err(|e| format!("{id}: {e}"))?;
         return Ok(Module {
             code: format!("module.exports = JSON.parse({});", json!(v.to_string())),
+            params: "module, exports".into(),
             prefix: String::new(),
             cjs: true,
             map: None,
@@ -175,11 +205,17 @@ pub fn compile(
     let sem = SemanticBuilder::new().build(&program).semantic;
     let report = audit::inspect(&sem, source, id, false, project.test_mode)?;
     let scope = sem.into_scoping();
+    let mut reserved = Names::default();
+    reserved.reserve(&scope);
+    let p = reserved.prefix();
+    globals.0.extend(reserved.0);
+    let default = format!("{p}default");
     let mut rewrite = Rewrite {
         ast,
         scope: &scope,
         bindings: HashMap::new(),
         requires: HashMap::new(),
+        require: format!("{p}require"),
     };
     let mut resolve_at = |s: &str, span: Span| {
         resolve(s).map_err(|e| format!("{id}:{}: {s}: {e}", location(source, span)))
@@ -190,7 +226,6 @@ pub fn compile(
     let mut prefix = String::new();
     let mut imports = HashMap::new();
     let mut evaluate = String::new();
-    let mut stars = String::new();
     let mut names = HashMap::new();
     let mut esm = false;
     for (index, stmt) in program.body.iter().enumerate() {
@@ -204,17 +239,12 @@ pub fn compile(
         esm = true;
         let Some(s) = source else { continue };
         let dep = resolve_at(&s.value, s.span)?;
-        let ns = if let Some(ns) = virtual_name(&dep) {
-            ns.to_owned()
-        } else {
-            let ns = format!("__velo_dep{index}");
-            prefix.push_str(&format!(
-                "const {ns} = __velo_modules[{}].ns;\n",
-                json!(dep)
-            ));
-            evaluate.push_str(&format!("__velo_import({});\n", json!(dep)));
-            ns
-        };
+        let ns = format!("{p}dep{index}");
+        prefix.push_str(&format!(
+            "const {ns} = {p}api.modules[{}].ns;\n",
+            json!(dep)
+        ));
+        evaluate.push_str(&format!("{p}api.evaluate({});\n", json!(dep)));
         if let Statement::ImportDeclaration(d) = stmt
             && let Some(specs) = &d.specifiers
         {
@@ -229,10 +259,10 @@ pub fn compile(
                     ImportDeclarationSpecifier::ImportNamespaceSpecifier(_) => None,
                 };
                 let local = spec.local();
-                let value = key
-                    .as_ref()
-                    .map_or_else(|| ns.clone(), |k| format!("{ns}[{}]", json!(k)));
-                names.insert(local.name.to_string(), value);
+                if let Some(name) = &key {
+                    prefix.push_str(&format!("{p}api.check({ns}, {});\n", json!(name)));
+                }
+                names.insert(local.name.to_string(), (ns.clone(), key.clone()));
                 rewrite.bindings.insert(
                     local.symbol_id.get().ok_or("missing import binding")?,
                     (ns.clone(), key),
@@ -242,12 +272,36 @@ pub fn compile(
         imports.insert(index, ns);
     }
     let cjs = !esm && (report.cjs || id.ends_with(".cjs"));
-    let mut export = |key: &str, value: &str| {
-        prefix.push_str(&format!(
-            "__velo_export(__velo_exports, {}, () => {value});\n",
-            json!(key)
-        ))
+    let params = if cjs {
+        // Only bind the conventional CJS parameters that are actually free.
+        let param = |name: &str| {
+            if scope.get_root_binding(name).is_some() {
+                format!("{p}{name}")
+            } else {
+                name.to_owned()
+            }
+        };
+        format!("{}, {}, {p}require", param("module"), param("exports"))
+    } else {
+        format!("{p}api, {p}exports, {p}require")
     };
+    let mut export = |key: &str, value: &str, from: Option<&str>| {
+        let key = json!(key);
+        if let Some(ns) = from {
+            prefix.push_str(&format!(
+                "{p}api.forward({p}exports, {key}, {ns}, {});\n",
+                json!(value)
+            ));
+        } else {
+            prefix.push_str(&format!(
+                "{p}api.local({p}exports, {key}, {}, () => {value});\n",
+                json!(value)
+            ));
+        }
+    };
+    let mut stars = String::new();
+    let namespace =
+        |key: &str, ns: &str| format!("{p}api.namespace({p}exports, {}, {ns});\n", json!(key));
     let mut body = ast.vec();
     for (index, stmt) in program.body.drain(..).enumerate() {
         match stmt {
@@ -255,33 +309,36 @@ pub fn compile(
             Statement::ExportAllDeclaration(d) => {
                 let ns = &imports[&index];
                 if let Some(key) = &d.exported {
-                    export(&key.name(), ns)
+                    stars.push_str(&namespace(&key.name(), ns))
                 } else {
-                    stars.push_str(&format!("__velo_star(__velo_exports, {ns});\n"))
+                    stars.push_str(&format!("{p}api.star({p}exports, {ns});\n"))
                 }
             }
             Statement::ExportNamedDeclaration(d) => {
                 for spec in &d.specifiers {
                     let local = spec.local.name();
-                    let value = if let Some(ns) = imports.get(&index) {
-                        format!("{ns}[{}]", json!(local.as_str()))
+                    let key = spec.exported.name();
+                    if let Some(ns) = imports.get(&index) {
+                        export(&key, &local, Some(ns));
+                    } else if let Some((ns, imported)) = names.get(local.as_str()) {
+                        if let Some(name) = imported {
+                            export(&key, name, Some(ns));
+                        } else {
+                            stars.push_str(&namespace(&key, ns));
+                        }
                     } else {
-                        names
-                            .get(local.as_str())
-                            .cloned()
-                            .unwrap_or_else(|| local.to_string())
-                    };
-                    export(&spec.exported.name(), &value)
+                        export(&key, &local, None);
+                    }
                 }
                 if let Some(decl) = d.unbox().declaration {
                     if let Declaration::VariableDeclaration(v) = &decl {
                         for var in &v.declarations {
                             for binding in var.id.get_binding_identifiers() {
-                                export(&binding.name, &binding.name)
+                                export(&binding.name, &binding.name, None)
                             }
                         }
                     } else if let Some(i) = decl.id() {
-                        export(&i.name, &i.name)
+                        export(&i.name, &i.name, None)
                     }
                     body.push(decl.into());
                 }
@@ -290,23 +347,26 @@ pub fn compile(
                 let span = d.span;
                 use ExportDefaultDeclarationKind as DefaultKind;
                 let value = match d.unbox().declaration {
-                    DefaultKind::FunctionDeclaration(f) if f.id.is_some() => {
-                        export("default", &f.id.as_ref().unwrap().name);
+                    DefaultKind::FunctionDeclaration(mut f) => {
+                        // Anonymous default functions are hoisted too.
+                        let name = f.id.get_or_insert_with(|| {
+                            ast.binding_identifier(span, ast.atom(&default))
+                        });
+                        export("default", &name.name, None);
                         body.push(Statement::FunctionDeclaration(f));
                         continue;
                     }
                     DefaultKind::ClassDeclaration(c) if c.id.is_some() => {
-                        export("default", &c.id.as_ref().unwrap().name);
+                        export("default", &c.id.as_ref().unwrap().name, None);
                         body.push(Statement::ClassDeclaration(c));
                         continue;
                     }
-                    DefaultKind::FunctionDeclaration(f) => Expression::FunctionExpression(f),
                     DefaultKind::ClassDeclaration(c) => Expression::ClassExpression(c),
                     DefaultKind::TSInterfaceDeclaration(_) => continue,
                     other => other.into_expression(),
                 };
-                export("default", "__velo_default");
-                body.push(default_value(ast, span, value));
+                export("default", &default, None);
+                body.push(default_value(ast, span, &default, value));
             }
             other => body.push(other),
         }
@@ -314,8 +374,11 @@ pub fn compile(
     program.body = body;
     program.hashbang = None;
     rewrite.visit_program(&mut program);
-    prefix.push_str(&evaluate);
-    prefix.push_str(&stars);
+    if !cjs {
+        prefix.push_str(&stars);
+        prefix.push_str("yield;\n");
+        prefix.push_str(&evaluate);
+    }
     let result = Codegen::new()
         .with_options(CodegenOptions {
             source_map_path: project.sourcemap.then(|| id.into()),
@@ -328,6 +391,7 @@ pub fn compile(
         m.set_sources([id])
     }
     Ok(Module {
+        params,
         prefix,
         code: result.code,
         map,
