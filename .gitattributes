@@ -1,2 +1,5 @@
 /.github/scripts/*.sh text eol=lf
+/apps/cli/src/strat/* text eol=lf
+/packages/strategy-sdk/*.ts text eol=lf
+/packages/strategy-sdk/package.json text eol=lf
 /crates/velo-backtest/tests/fixtures/historical_decoder_baseline.txt text eol=lf

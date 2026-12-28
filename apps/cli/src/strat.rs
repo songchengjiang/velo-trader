@@ -1,0 +1,233 @@
+//! Local strategy project commands. Dispatched before Tokio, aliases and daemon setup.
+use clap::{Parser, Subcommand, ValueEnum};
+use serde_json::json;
+use std::{
+    env, fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
+use tempfile::NamedTempFile;
+use velo_command::{
+    sdk_assets::{SDK_PACKAGE, SDK_SHA256, SDK_SOURCE, SDK_TESTING, SDK_VERSION},
+    strategy_project::{
+        MANIFEST, ProjectContext, ProjectManifest, ensure_outside_project, project_path,
+        unlinked_metadata,
+    },
+};
+
+#[derive(Parser)]
+#[command(bin_name = "velo strat")]
+enum LocalCommand {
+    /// Create one strategy project in an empty directory.
+    Init {
+        dir: PathBuf,
+        #[arg(long, value_enum, default_value = "basic")]
+        template: Template,
+        /// Override the directory name as the strategy identifier.
+        #[arg(long)]
+        name: Option<String>,
+        /// Regenerate template files. Never replace a non-empty src directory.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Manage the local copy of the strategy SDK.
+    #[command(subcommand)]
+    Sdk(SdkCommand),
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Template {
+    Basic,
+    MultiRole,
+}
+
+#[derive(Subcommand)]
+enum SdkCommand {
+    /// Sync the embedded SDK to the given root or the enclosing project.
+    Sync { dir: Option<PathBuf> },
+}
+
+pub fn try_strat_passthrough(args: &[String], json_output: bool) -> Option<io::Result<()>> {
+    let (args, help) = match args {
+        [help, args @ ..] if help == "help" => (args, true),
+        _ => (args, false),
+    };
+    let [prefix, cmd, rest @ ..] = args else {
+        return None;
+    };
+    if prefix != "strat" || !matches!(cmd.as_str(), "init" | "sdk") {
+        return None;
+    }
+    Some(env::current_dir().and_then(|cwd| {
+        // Even a missing <dir> inside a project must report ERR_ALREADY_IN_PROJECT.
+        if cmd == "init" && !help && !rest.iter().any(|s| matches!(s.as_str(), "--help" | "-h")) {
+            ensure_outside_project(&cwd)?;
+        }
+        let args = args
+            .iter()
+            .map(String::as_str)
+            .chain(help.then_some("--help"));
+        run(&cwd, LocalCommand::parse_from(args), json_output)
+    }))
+}
+
+fn run(cwd: &Path, command: LocalCommand, json_output: bool) -> io::Result<()> {
+    let (action, root) = match command {
+        LocalCommand::Init {
+            dir,
+            template,
+            name,
+            force,
+        } => {
+            if dir.as_os_str().is_empty() {
+                return Err(io::Error::other(
+                    "expected a target directory: velo strat init <dir>",
+                ));
+            }
+            ("Initialized", init(&cwd.join(dir), template, name, force)?)
+        }
+        LocalCommand::Sdk(SdkCommand::Sync { dir }) => {
+            let project = ProjectContext::resolve(cwd, dir.as_deref())?;
+            write_files(&project.root, sdk_files(), true)?;
+            ("Synced SDK for", project.root)
+        }
+    };
+    if json_output {
+        println!(
+            "{}",
+            json!({"project_root": root, "sdk_version": SDK_VERSION})
+        );
+    } else {
+        println!("{action} {} (SDK {SDK_VERSION})", root.display());
+    }
+    Ok(())
+}
+
+fn sdk_files() -> Vec<(&'static str, String)> {
+    let meta = json!({
+        "sdk_version": SDK_VERSION,
+        "sdk_sha256": *SDK_SHA256,
+        "velo_version": env!("CARGO_PKG_VERSION"),
+    });
+    vec![
+        (".velo/sdk/index.ts", SDK_SOURCE.into()),
+        (".velo/sdk/testing.ts", SDK_TESTING.into()),
+        (".velo/sdk/package.json", SDK_PACKAGE.into()),
+        (".velo/sdk/.sdk-meta.json", format!("{meta:#}\n")),
+    ]
+}
+
+fn init(
+    target: &Path,
+    template: Template,
+    name: Option<String>,
+    force: bool,
+) -> io::Result<PathBuf> {
+    // A caller outside a project may still point into it. Check the nearest existing
+    // parent before creating even the first missing directory.
+    let mut parent = target;
+    while !parent.try_exists()? {
+        unlinked_metadata(parent)?; // reject dangling symlinks, too
+        parent = parent
+            .parent()
+            .ok_or_else(|| io::Error::other("missing parent directory"))?;
+    }
+    // Never follow a link as the target. For ancestors check both sides of a
+    // link (e.g. macOS /tmp -> /private/tmp) for enclosing projects.
+    unlinked_metadata(target)?;
+    for ancestor in parent.ancestors() {
+        if ancestor.is_symlink()
+            && let Some(dir) = ancestor.parent()
+        {
+            ensure_outside_project(dir)?;
+        }
+    }
+    ensure_outside_project(parent)?;
+    let name = name
+        .or_else(|| target.file_name()?.to_str().map(str::to_owned))
+        .ok_or_else(|| io::Error::other("specify a strategy name with --name"))?;
+    let manifest = ProjectManifest::new(name)?;
+    fs::create_dir_all(target)?;
+    let root = target.canonicalize()?;
+    ensure_outside_project(&root)?;
+    if !force && fs::read_dir(&root)?.next().is_some() {
+        return Err(io::Error::other(
+            "directory is not empty (use --force to regenerate templates)",
+        ));
+    }
+    let src = project_path(&root, "src")?;
+    if src.try_exists()? && fs::read_dir(src)?.next().is_some() {
+        return Err(io::Error::other("refusing to overwrite non-empty src/"));
+    }
+    let package = json!({
+        "name": manifest.name,
+        "private": true,
+        "type": "module",
+        "scripts": {
+            "build": "velo strat build",
+            "test": "velo strat test",
+            "typecheck": "tsc --noEmit"
+        },
+        "devDependencies": { "@velo/strategy-sdk": "file:./.velo/sdk" }
+    });
+    let entry = match template {
+        Template::Basic => include_str!("strat/basic.ts"),
+        Template::MultiRole => include_str!("strat/multi-role.ts"),
+    };
+    let mut files = sdk_files();
+    files.extend([
+        ("package.json", format!("{package:#}\n")),
+        ("tsconfig.json", include_str!("strat/tsconfig.json").into()),
+        (".gitignore", "node_modules/\ndist/\n.velo/cache/\n".into()),
+        (
+            "tests/strategy.test.ts",
+            include_str!("strat/strategy.test.ts").into(),
+        ),
+        (
+            "src/signals/momentum.ts",
+            include_str!("strat/momentum.ts").into(),
+        ),
+        ("src/risk/sizing.ts", include_str!("strat/sizing.ts").into()),
+        (
+            "indicators/spread-zscore.ts",
+            include_str!("strat/spread-zscore.ts").into(),
+        ),
+        (manifest.entry.as_str(), entry.into()),
+        (MANIFEST, serde_json::to_string_pretty(&manifest)? + "\n"),
+    ]);
+    write_files(&root, files, force)?;
+    Ok(root)
+}
+
+/// Preflight the complete write set before touching existing files. Persisting a
+/// sibling temporary file also avoids truncating the target of a hard link.
+fn write_files(root: &Path, files: Vec<(&str, String)>, replace: bool) -> io::Result<()> {
+    let mut pending = Vec::new();
+    for (relative, contents) in files {
+        let path = project_path(root, relative)?;
+        if let Some(meta) = unlinked_metadata(&path)? {
+            if !replace || !meta.is_file() {
+                return Err(io::Error::other(format!(
+                    "cannot replace {}",
+                    path.display()
+                )));
+            }
+            if meta.len() == contents.len() as u64 && fs::read(&path)? == contents.as_bytes() {
+                continue;
+            }
+        }
+        pending.push((path, contents));
+    }
+    for (path, contents) in pending {
+        let parent = path.parent().expect("project-relative file");
+        fs::create_dir_all(parent)?;
+        let mut temp = NamedTempFile::new_in(parent)?;
+        temp.write_all(contents.as_bytes())?;
+        if replace {
+            temp.persist(path)?;
+        } else {
+            temp.persist_noclobber(path)?;
+        }
+    }
+    Ok(())
+}

@@ -4,6 +4,7 @@ mod daemon;
 mod data;
 mod indicators;
 mod output;
+mod strat;
 mod strategy_watch;
 
 use std::{
@@ -113,6 +114,15 @@ fn main() -> ExitCode {
             err.exit();
         }
     };
+    if let Some(result) = strat::try_strat_passthrough(&options.command, options.json) {
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("velo: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -508,6 +518,12 @@ fn handle_local_command(line: &str, workdir: Option<&Path>, json: bool) -> io::R
         let text = Command::render_help(topic.as_deref())
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.message))?;
         writeln!(out, "{text}")?;
+        if topic.is_none() || topic.as_deref() == Some("strat") {
+            writeln!(
+                out,
+                "Local strategy commands:\n  strat init <dir>                Create a strategy project\n  strat sdk sync [dir]            Refresh the offline SDK"
+            )?;
+        }
         if topic.is_none() {
             writeln!(
                 out,

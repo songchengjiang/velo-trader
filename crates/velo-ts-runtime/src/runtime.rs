@@ -38,6 +38,7 @@ use std::{
 };
 use velo_command::{
     indicator_registry::{read_module, valid_name},
+    sdk_assets::SDK_SOURCE,
     strategy::{
         BookSnapshot, MarkFundingEvent, StrategyExecutionEvent, StrategyIndicatorSubscriptions,
         StrategyMarketCallbacks, StrategyParamSpec, StrategyQuery, StrategyQueryResult,
@@ -54,7 +55,6 @@ const SDK_IMPORT: &str = "@velo/strategy-sdk";
 const SDK_MODULE: &str = "velo:strategy-sdk";
 const INDICATOR_IMPORT: &str = "@velo/indicators/";
 const INDICATOR_MODULE: &str = "velo:indicator/";
-const SDK_SOURCE: &str = include_str!("../../../packages/strategy-sdk/index.ts");
 const BOOTSTRAP: &str = include_str!("bootstrap.js");
 const MAX_SOURCE_BYTES: usize = 1024 * 1024;
 static TRANSPILED_SDK: OnceLock<String> = OnceLock::new();
