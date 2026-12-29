@@ -24,7 +24,13 @@ velo-collector run --config /etc/velo-collector/config.toml
 velo-collector check /var/lib/velo-collector/data --verify-hash
 ```
 
+`check` 和 `velo data ls --symbol ETH` 会分别检查盘口与成交分片。两条命令只比较同一数据流首尾分片之间的覆盖范围，扣除已登记的开放缺口，按 `unreported_gap` 列出剩余的半开区间（毫秒）。JSON 中对应 `unreported_gaps`，每项包含 `source`、`from`、`to`。资金费率不参与行情覆盖计算。该检查不会修改索引，也无法判断单个分片内部是否漏帧。
+
+发现未登记区间时，`check` 会输出完整报告，设置 `valid=false` 并以非零状态退出。`data ls` 仍可正常列出数据。历史缺口已登记为 `open` 时，检查通过仅表示缺口有记录，回测仍需按连续区间分段。
+
 默认每组两路 WS，每币占用四条订阅。所有组和两路连接共享滚动 60 秒限额，`conn_per_min` 统计建连尝试，`msg_per_min` 统计订阅与应用层心跳。重连不重置额度。单路部署可加 `--ws-redundancy single`。任一组全断时 `/healthz` 返回 503，单路降级时保持 200 并报告 `degraded_redundancy`。停机请发送 SIGTERM，等待写盘完成后再重启。
+
+每个币种按毫秒时间和成交 ID 去重。同一毫秒的成交跨 WebSocket 消息、Parquet 行组和主备切换时保留完整的去重记录。若同一 ID 在同一毫秒出现不同价格、数量或方向，仍按冲突处理。
 
 重启后，首条严格晚于已发布行情上界的合法盘口决定活跃路。备路成交被驱逐后，如无法逐笔确认主路已写入，切换时会封口并记录 `ws_failover_missed_trade`。同一币种写入任务内的盘口 `sequence` 从 1 递增，断路后继续计数。判断行情连续性请查看分片覆盖区间和缺口记录。跨日缺口按 UTC 日拆分，回填后每段保留原故障原因和所属日的修复版本号。
 

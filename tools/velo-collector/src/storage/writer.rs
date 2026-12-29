@@ -619,9 +619,6 @@ impl CoinRunner {
                     if duplicate {
                         return Ok(None);
                     }
-                    if self.arb.active == Some(leg) && self.seen_trades.saturated_at(t.time_ms) {
-                        return Err("trade_window_exhausted");
-                    }
                 }
                 self.arb.legs[leg].observe(&f, ev.received)?;
                 Ok(Some(f))
@@ -638,7 +635,7 @@ impl CoinRunner {
                     // Contradictory evidence from the active feed cannot be healed
                     // by a peer repeating just one of the two conflicting values.
                     let reason = match err {
-                        "conflicting_trade_id" | "trade_window_exhausted" => err,
+                        "conflicting_trade_id" => err,
                         _ => "validation_fault",
                     };
                     self.fault(leg, reason, true).await;
@@ -655,8 +652,13 @@ impl CoinRunner {
         }
         let active = self.arb.active.unwrap();
         if leg == active {
+            let previous = (self.last_book_ms, self.last_trade_ms);
             if let Err(err) = self.append(f).await {
                 self.write_error(err);
+                return;
+            }
+            // No more frames can age out during a same-millisecond burst.
+            if previous == (self.last_book_ms, self.last_trade_ms) {
                 return;
             }
             self.arb.standby.prune(
@@ -698,9 +700,7 @@ impl CoinRunner {
         let Some(book) = self.last_book_ms else {
             return;
         };
-        let replay = if !matches!(reason, "conflicting_trade_id" | "trade_window_exhausted")
-            && self.arb.ready(other, book)
-        {
+        let replay = if reason != "conflicting_trade_id" && self.arb.ready(other, book) {
             buf.replay(book, self.last_trade_ms.unwrap_or(0), &self.seen_trades)
         } else {
             Err(reason)

@@ -1,4 +1,5 @@
 //! v4 offline fault-injection and revision compatibility tests.
+use arrow_array::StringArray;
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use http_body_util::{BodyExt, Full};
@@ -8,7 +9,7 @@ use hyper_util::{
     rt::{TokioExecutor, TokioIo},
     server::conn::auto,
 };
-use parquet::arrow::arrow_reader::ArrowReaderMetadata;
+use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReaderBuilder};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -169,6 +170,189 @@ async fn fault(h: &CoinPipelineHandle, leg: usize) {
         .unwrap();
     rx.await.unwrap();
 }
+fn read_trade_ids(dir: &Path, publisher: &Publisher) -> Vec<u64> {
+    let mut ids = Vec::new();
+    for day in publisher.snapshot_daily_indexes() {
+        for shard in day
+            .shards
+            .iter()
+            .filter(|s| s.source == ShardSource::Trades)
+        {
+            let file = fs::File::open(dir.join(&shard.path)).unwrap();
+            let reader = ParquetRecordBatchReaderBuilder::try_new(file)
+                .unwrap()
+                .build()
+                .unwrap();
+            for batch in reader {
+                let batch = batch.unwrap();
+                let column = batch
+                    .column_by_name("trade_id")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap();
+                ids.extend(column.iter().map(|id| id.unwrap().parse::<u64>().unwrap()));
+            }
+        }
+    }
+    ids
+}
+
+#[tokio::test]
+async fn burst_survives_duplicates_row_groups_and_mid_timestamp_failover() {
+    let d = tempdir().unwrap();
+    let (r, m, p) = dataset(d.path());
+    let (h, j) = pipeline(&p, &m, &r, &WsConfig::default());
+    activate(&h, 0, 1).await;
+    anchor(&h, 0, T).await;
+    wait_until(|| m.frames_written.load(Ordering::Acquire) == 1).await;
+    activate(&h, 1, 1).await;
+    anchor(&h, 1, T).await;
+    // Cross the former 512 limit, row groups (1024), and standby ring (4096).
+    for id in 1..=4608 {
+        tick(&h, 0, T + 1, id).await;
+        tick(&h, 1, T + 1, id).await;
+    }
+    tick(&h, 0, T + 1, 1).await;
+    tick(&h, 1, T + 1, 1).await;
+    // Only the standby received the tail before the active leg disconnected.
+    for id in 4609..=5120 {
+        tick(&h, 1, T + 1, id).await;
+    }
+    fault(&h, 0).await;
+    tick(&h, 1, T + 1, 1).await;
+    tick(&h, 1, T + 1, 5121).await;
+    tick(&h, 1, T + 2, 1).await;
+    anchor(&h, 1, T + 3).await;
+    end(h, j).await;
+    assert_eq!(m.frames_rejected.load(Ordering::Acquire), 0);
+    assert_eq!(m.ws_failovers.load(Ordering::Acquire), 1);
+    let report = check_dataset(d.path(), true).unwrap();
+    assert!(report.instruments[0].gaps.is_empty());
+    assert_eq!(
+        read_trade_ids(d.path(), &p),
+        (1..=5121).chain([1]).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn burst_still_rejects_conflicting_payload_for_early_id() {
+    let d = tempdir().unwrap();
+    let (r, m, p) = dataset(d.path());
+    let (h, j) = pipeline(&p, &m, &r, &WsConfig::default());
+    let reset = activate(&h, 0, 1).await;
+    anchor(&h, 0, T).await;
+    for id in 1..=1025 {
+        tick(&h, 0, T + 1, id).await;
+    }
+    let mut conflict = trade(T + 1, 1);
+    conflict["sz"] = json!("2");
+    send(
+        &h,
+        0,
+        CoinEvent::Trade(serde_json::from_value(conflict).unwrap()),
+    )
+    .await;
+    timeout(Duration::from_secs(3), reset.notified())
+        .await
+        .unwrap();
+    activate(&h, 1, 1).await;
+    anchor(&h, 1, T + 500).await;
+    end(h, j).await;
+    assert_eq!(read_trade_ids(d.path(), &p), (1..=1025).collect::<Vec<_>>());
+    let report = check_dataset(d.path(), true).unwrap();
+    let gaps = &report.instruments[0].gaps;
+    assert_eq!(gaps.len(), 1);
+    assert_eq!(gaps[0].reason, "conflicting_trade_id");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn audit_finds_only_the_unreported_part_of_a_restart_hole() {
+    let d = tempdir().unwrap();
+    let (_r, m, p) = dataset(d.path());
+    let from = 1_798_386_864_574;
+    let hour = 1_798_387_200_000;
+    p.commit_market_backfill_shard(archive(from - 1000, from))
+        .unwrap();
+    p.commit_market_backfill_shard(archive(hour + 476, hour + 1000))
+        .unwrap();
+    p.commit_funding_backfill_shard(
+        ID,
+        5,
+        hour - HOUR_MS,
+        format!("[{}]", rate(hour - HOUR_MS)).as_bytes(),
+        "fixture",
+    )
+    .unwrap();
+    p.record_gap(
+        ID,
+        GapEntry {
+            from: hour,
+            to: hour + 476,
+            reason: "graceful_restart".into(),
+            status: GapStatus::Open,
+            healed_revision: None,
+        },
+    )
+    .unwrap();
+    let before = fs::read(d.path().join("manifest.json")).unwrap();
+    let check = |json: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_velo-collector"));
+        cmd.arg("check").arg(d.path()).arg("--verify-hash");
+        if json {
+            cmd.arg("--json");
+        }
+        cmd.output().unwrap()
+    };
+    let output = check(true);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report["instruments"][0]["unreported_gaps"],
+        json!([{"source":"l2_book","from":from,"to":hour}])
+    );
+    assert_eq!(
+        report["instruments"][0]["gaps"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(report["valid"], false);
+    assert!(!output.status.success());
+    if let Some(velo) = std::env::var_os("VELO_TEST_CLI") {
+        let (_tx, sd) = watch::channel(false);
+        let url = format!("{}/v1", http(d.path(), &m, sd).await);
+        let ls = Command::new(velo)
+            .env_remove("VELO_DATA_TOKEN")
+            .args(["data", "ls", "--source", &url, "--symbol", "BTC", "--json"])
+            .output()
+            .unwrap();
+        assert!(ls.status.success(), "{ls:?}");
+        let listing: Value = serde_json::from_slice(&ls.stdout).unwrap();
+        assert_eq!(
+            listing["unreported_gaps"],
+            report["instruments"][0]["unreported_gaps"]
+        );
+    }
+    let text = check(false);
+    assert!(!text.status.success());
+    assert!(
+        String::from_utf8(text.stdout)
+            .unwrap()
+            .contains(&format!("unreported_gap: [{from}, {hour})"))
+    );
+    assert_eq!(before, fs::read(d.path().join("manifest.json")).unwrap());
+    p.record_gap(
+        ID,
+        GapEntry {
+            from,
+            to: hour,
+            reason: "historical_outage".into(),
+            status: GapStatus::Open,
+            healed_revision: None,
+        },
+    )
+    .unwrap();
+    assert!(check(true).status.success());
+}
+
 #[tokio::test]
 async fn r01_r02_market_waterline_restart_precision_and_dirty_marker() {
     let d = tempdir().unwrap();
@@ -936,6 +1120,7 @@ async fn r11_midnight_repairs_are_day_local_in_either_order() {
             }
             let report = check_dataset(dir.path(), true).unwrap();
             let inst = &report.instruments[0];
+            assert!(report.valid && inst.unreported_gaps.is_empty());
             assert_eq!(inst.healed_gaps, step);
             assert_eq!(
                 inst.continuous_segments.len(),
