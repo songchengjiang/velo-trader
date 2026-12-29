@@ -37,6 +37,7 @@ use crate::{
 
 fn start(dir: &tempfile::TempDir, name: &str) -> StratCmd {
     StratCmd::Start {
+        log_level: Default::default(),
         prebuilt: false,
         bundle: Some(Box::new(velo_command::test_project::bundle(
             dir.path().join("strategies").join(name),

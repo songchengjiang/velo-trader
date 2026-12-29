@@ -619,10 +619,15 @@ async fn dispatch_request(
 
     // 2. Strategy lifecycle & hot params
     if let Command::Strat { cmd } = &command {
-        let runs = supervisor
-            .handle(cmd, request.instrument.as_deref(), request.project_scoped)
-            .await?;
-        result.exchange = Some(ExchangeResult::StrategyRuns(runs));
+        result.exchange = Some(if matches!(cmd, StratCmd::Logs { .. }) {
+            ExchangeResult::StrategyLogs(supervisor.logs(cmd, request.project_scoped).await?)
+        } else {
+            ExchangeResult::StrategyRuns(
+                supervisor
+                    .handle(cmd, request.instrument.as_deref(), request.project_scoped)
+                    .await?,
+            )
+        });
         return Ok((environment == Environment::Paper, result));
     }
 

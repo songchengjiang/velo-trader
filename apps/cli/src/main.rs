@@ -4,6 +4,7 @@ mod daemon;
 mod data;
 mod output;
 mod strat;
+mod strategy_logs;
 mod strategy_watch;
 
 use std::{
@@ -123,7 +124,11 @@ fn main() -> ExitCode {
             }
         };
     }
-    if let Some(result) = strat::try_strat_passthrough(&options.command, options.json) {
+    if let Some(result) = strat::try_strat_passthrough(
+        &options.command,
+        options.json,
+        options.environment.unwrap_or_default(),
+    ) {
         return match result {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
@@ -227,12 +232,30 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
         join_argv_expression(&options.command)
     };
     let expanded_local = aliases::expand(&joined)?.unwrap_or_else(|| joined.clone());
-    if handle_local_command(&expanded_local, options.json)? {
+    if handle_local_command(&expanded_local, options.json, environment)? {
         return Ok(ExitCode::SUCCESS);
     }
     let mut cmd = parse_user_tokens(&options.command)?;
     let project_scoped =
         strat::resolve(&mut cmd).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    if matches!(
+        cmd,
+        Command::Strat {
+            cmd: StratCmd::Logs { .. }
+        }
+    ) {
+        let mut interrupt = strategy_watch::interrupt()?;
+        strategy_logs::run(
+            environment,
+            cmd,
+            project_scoped,
+            options.json,
+            &mut interrupt,
+            None,
+        )
+        .await?;
+        return Ok(ExitCode::SUCCESS);
+    }
     if !options.no_autostart {
         daemon::ensure_daemon_running(environment).await?;
     }
@@ -327,7 +350,7 @@ async fn run_session(
                 continue;
             }
         };
-        match handle_local_command(&expanded_local, json) {
+        match handle_local_command(&expanded_local, json, environment) {
             Ok(true) => continue,
             Ok(false) => (),
             Err(error) => {
@@ -354,6 +377,27 @@ async fn run_session(
                 continue;
             }
         };
+        if matches!(
+            parsed,
+            Command::Strat {
+                cmd: StratCmd::Logs { .. }
+            }
+        ) {
+            if let Err(e) = strategy_logs::run(
+                environment,
+                parsed,
+                project_scoped,
+                json,
+                &mut interrupt,
+                Some(&mut input),
+            )
+            .await
+            {
+                eprintln!("velo: {e}");
+                had_error = true;
+            }
+            continue;
+        }
         if let Some((poll_cmd, label)) = strategy_watch::extract_watch_command(&parsed) {
             if let Err(err) = strategy_watch::run(
                 &mut client,
@@ -494,14 +538,14 @@ async fn execute_one_command(
     }
 }
 
-fn handle_local_command(line: &str, json: bool) -> io::Result<bool> {
+fn handle_local_command(line: &str, json: bool, environment: Environment) -> io::Result<bool> {
     let mut out = io::stdout().lock();
     if aliases::execute_local(line, &mut out)? {
         return Ok(true);
     }
     let tokens = split_repl_args(line).unwrap_or_default();
     strat::reject_retired(&tokens)?;
-    if let Some(result) = strat::try_strat_passthrough(&tokens, json) {
+    if let Some(result) = strat::try_strat_passthrough(&tokens, json, environment) {
         result?;
         return Ok(true);
     }

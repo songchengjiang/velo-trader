@@ -27,6 +27,8 @@ pub enum JobControl {
 pub enum StreamKind {
     Report,
     Trades,
+    /// Optional JSONL stream, sent only for an explicit --export-logs.
+    Logs,
 }
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]

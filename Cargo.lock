@@ -7126,6 +7126,7 @@ dependencies = [
  "tokio",
  "unicode-width",
  "velo-command",
+ "velo-storage",
  "velo-strategy-bundler",
  "windows-sys 0.61.2",
 ]

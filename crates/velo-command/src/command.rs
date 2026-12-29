@@ -399,6 +399,9 @@ pub enum StratCmd {
     List,
     /// Start a strategy project (defaults to the enclosing project).
     Start {
+        #[arg(long, value_enum, default_value = "info")]
+        #[serde(default)]
+        log_level: crate::strategy_log::LogLevel,
         #[arg(value_name = "PROJECT", default_value = "")]
         name: String,
         #[arg(long)]
@@ -420,6 +423,34 @@ pub enum StratCmd {
         bar_source: Option<crate::manifest::BarSource>,
         #[arg(short = 'p', long = "param")]
         params: Vec<ParamAssignment>,
+    },
+    /// Show strategy and runtime logs for a run, name or '*'.
+    Logs {
+        #[arg(default_value = "")]
+        target: String,
+        #[arg(skip)]
+        after_seq: Option<u64>,
+        #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(0..=10000))]
+        tail: u32,
+        #[arg(skip = 256u32)]
+        limit: u32,
+        #[arg(long = "level", value_enum, default_value = "debug")]
+        min_level: crate::strategy_log::LogLevel,
+        #[arg(long, value_enum, default_value = "all")]
+        source: crate::strategy_log::LogSource,
+        #[arg(long = "since", value_name = "DURATION_OR_TS_MS", value_parser = crate::strategy_log::since)]
+        since_ms: Option<u64>,
+        #[arg(long)]
+        grep: Option<String>,
+        #[arg(short = 'f', long)]
+        #[serde(skip)]
+        follow: bool,
+        #[arg(long)]
+        #[serde(skip)]
+        offline: bool,
+        #[arg(long)]
+        #[serde(skip)]
+        json: bool,
     },
     /// Pause a running strategy (`*` for all).
     Pause {

@@ -55,6 +55,21 @@ strat status
 
 在工程根目录和子目录内可省略工程路径及回测的 `--strategy`。默认按源码构建并缓存，`--prebuilt` 只加载通过校验的 dist 产物。自定义指标放在工程内的 `indicators/`。用 `strat status --all` 查看全部实例，同一工程有多个活跃实例时请按运行 ID 操作。
 
+### 策略日志
+
+策略可调用 `ctx.log("signal", {price, side})`，或使用 `ctx.log.debug`、`info`、`warn`、`error`。默认记录 info 及以上级别。每次回调最多 16 条，每条最多 8 个简单字段。避免在日志中记录凭证或私密参数。
+
+```sh
+velo strat start -s BTC --log-level debug
+velo strat logs -f --level warn --since 5m
+velo strat logs '*' --tail 50 --source strategy --grep signal --json
+velo strat logs <run-id> --offline
+```
+
+在工程内可省略目标，目录外需指定运行 ID、策略名或 `*`。默认显示最近 100 条，单次查询可用 `--tail` 指定 0 到 10,000 条，`--json` 每行输出一个 JSON 对象。`--offline` 只读本地日志，可在守护进程退出后使用。日志按环境和 IPC 命名空间存放在数据目录的 `logs/strategies/`，每次运行保留两个各 10 MiB 的文件，最多保留 32 个已结束实例。
+
+回测 `velo strat bt run` 支持 `--log-level debug --export-logs run.jsonl`，可与 `--export-trades` 同用。传 `--log-level off` 关闭策略日志。参数寻优默认关闭日志。
+
 ## 历史回测
 
 ### 离线验证

@@ -204,6 +204,11 @@ impl SimArgs {
 
 #[derive(Parser, Debug)]
 pub struct RunArgs {
+    #[arg(long,default_value="info",value_parser=["debug","info","warn","error","off"])]
+    log_level: String,
+    /// Export the admitted strategy log to a local JSONL file.
+    #[arg(long, value_name = "PATH")]
+    export_logs: Option<PathBuf>,
     #[arg(long, conflicts_with = "manifest", default_value = "required")]
     funding: FundingMode,
     #[arg(long, value_name = "PATH")]
@@ -399,6 +404,8 @@ struct BacktestJsonOutput {
 
 #[derive(Default)]
 pub struct JobDiagnostics {
+    /// Anonymous spool. Only the IPC client opens the requested destination.
+    pub logs: Option<std::fs::File>,
     pub error: Option<String>,
     pub partial: Option<serde_json::Value>,
 }
@@ -477,6 +484,85 @@ pub fn execute_prepared(
         }
     }
 }
+struct LogExport {
+    tx: std::sync::mpsc::SyncSender<velo_command::strategy_log::StrategyLogEntry>,
+    failed: Arc<AtomicBool>,
+    worker: std::thread::JoinHandle<io::Result<std::fs::File>>,
+}
+impl LogExport {
+    fn start() -> io::Result<Self> {
+        let file = tempfile::tempfile()?;
+        let (tx, rx) =
+            std::sync::mpsc::sync_channel::<velo_command::strategy_log::StrategyLogEntry>(4096);
+        let worker = std::thread::Builder::new()
+            .name("bt-log-export".into())
+            .spawn(move || {
+                use std::io::Seek;
+                let mut writer = BufWriter::new(file);
+                for (i, mut row) in rx.into_iter().enumerate() {
+                    row.seq = i as u64 + 1;
+                    row.bound();
+                    serde_json::to_writer(&mut writer, &row)?;
+                    writer.write_all(b"\n")?;
+                }
+                writer.rewind()?;
+                Ok(writer.into_inner()?)
+            })?;
+        Ok(Self {
+            tx,
+            failed: Arc::default(),
+            worker,
+        })
+    }
+    fn sink(&self, run_id: String, strategy: String) -> velo_ts_runtime::LogSink {
+        use velo_command::strategy_log::{LogSource, StrategyLogEntry, now_ms};
+        let tx = self.tx.clone();
+        let failed = self.failed.clone();
+        let limiter = std::sync::Mutex::new(velo_ts_runtime::LogLimiter::default());
+        let emit = move |source, line| {
+            if tx
+                .try_send(StrategyLogEntry {
+                    v: 1,
+                    seq: 0,
+                    ts_ms: now_ms(),
+                    run_id: run_id.clone(),
+                    strategy: strategy.clone(),
+                    source,
+                    line,
+                })
+                .is_err()
+            {
+                failed.store(true, Ordering::Relaxed);
+            }
+        };
+        velo_ts_runtime::LogSink(Arc::new(move |line| {
+            let (admitted, summary) = limiter
+                .lock()
+                .unwrap()
+                .admit(line.level, std::time::Instant::now());
+            if let Some(summary) = summary {
+                emit(LogSource::Runtime, summary)
+            }
+            if admitted {
+                emit(LogSource::Strategy, line)
+            }
+            admitted
+        }))
+    }
+    fn finish(self) -> Result<std::fs::File, String> {
+        drop(self.tx);
+        let file = self
+            .worker
+            .join()
+            .map_err(|_| "log export worker failed")?
+            .map_err(|e| e.to_string())?;
+        if self.failed.load(Ordering::Relaxed) {
+            return Err("log export queue overflow; raise --log-level".into());
+        }
+        Ok(file)
+    }
+}
+
 fn execute_run(
     mut args: RunArgs,
     bundles: &[velo_command::strategy_bundle::BundleRef],
@@ -677,6 +763,22 @@ fn execute_run(
             Arc::new(move |s: &str| cat.lookup(s)) as _
         });
 
+    let level = if args.log_level == "off" {
+        None
+    } else {
+        Some(
+            <velo_command::strategy_log::LogLevel as clap::ValueEnum>::from_str(
+                &args.log_level,
+                false,
+            )?,
+        )
+    };
+    let export = args
+        .export_logs
+        .as_ref()
+        .map(|_| LogExport::start())
+        .transpose()
+        .map_err(|e| e.to_string())?;
     let (mut mounted, mut status_receivers) = (
         Vec::with_capacity(instances.len()),
         Vec::with_capacity(instances.len()),
@@ -720,6 +822,11 @@ fn execute_run(
         status_receivers.push(status_rx);
         let mut guard_config = RuntimeGuardConfig::default().with_stop_flag(Arc::clone(&stop_flag));
         guard_config.historical_seed = Some(args.seed);
+        guard_config.log_level = level;
+        if let Some(export) = &export {
+            guard_config.log_sink =
+                Some(export.sink(format!("bt-{ordinal}"), reference.name.clone()));
+        }
         let factory = match role_bindings {
             Some(roles) => SyncDirectDriverFactory::new_multi(
                 staged,
@@ -791,6 +898,9 @@ fn execute_run(
     .map_err(|e| format!("Failed to start backtest engine: {e}"))?;
 
     let (final_status, snapshot) = handle.finish();
+    if let Some(export) = export {
+        diagnostics.logs = Some(export.finish()?);
+    }
     history.check()?;
     drop(decoder_memory);
     // The engine has joined. Keep only the moved report vectors charged during export.

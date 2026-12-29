@@ -7,6 +7,7 @@ pub mod audit_log;
 mod config_file;
 pub mod risk_config;
 pub mod run_history;
+pub mod strategy_log;
 
 pub use audit_log::{AuditEvent, AuditLog, AuditLogHealth, AuditRecord};
 pub use risk_config::{PersistedRiskConfig, RiskConfigStore, StrategyRiskLimit};

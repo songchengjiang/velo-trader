@@ -39,6 +39,10 @@
   const isArray = Array.isArray;
   const arrayIncludes = Array.prototype.includes;
   const arrayPush = Array.prototype.push;
+  const { defineProperty } = Object;
+  const descriptor = Object.getOwnPropertyDescriptor;
+  const charCode = String.prototype.charCodeAt;
+  const emptyLogs = freeze(setPrototypeOf([], null));
   const stringTrim = String.prototype.trim;
   const stringSlice = String.prototype.slice;
   const stringify = JSON.stringify;
@@ -624,7 +628,7 @@
     return { subscriptions, native, reads, bind, update, invalidate, warmedCustom, hasCustom: custom.length > 0 };
   }
 
-  return function prepare(namespace, _maxPendingTrades) {
+  return function prepare(namespace, _maxPendingTrades, minLogLevel = 1, sendLogs = false) {
     const strategy = namespace.default;
     if (strategy === null || typeof strategy !== "object") {
       throw new ErrorType("Strategy must default-export an object");
@@ -676,12 +680,87 @@
     let pendingParamVersion;
     let logs;
 
-    const log = (message) => {
-      if (typeof message !== "string") throw new ErrorType("ctx.log requires a string");
-      if (logs !== undefined && logs.length < maxLogLines) {
-        apply(arrayPush, logs, [apply(stringSlice, message, [0, maxLogLength])]);
+    // Bound both scanning and UTF-8 JSON size. Never stringify user objects,
+    // invoke getters, or inherit a user-defined toJSON.
+    function clean(s, limit, budget) {
+      let out = "";
+      for (let i = 0; i < limit && i < s.length; i++) {
+        const c = apply(charCode, s, [i]);
+        if (c < 32 || (c >= 127 && c < 160)) continue;
+        if (c >= 0xd800 && c <= 0xdfff) {
+          const next = apply(charCode, s, [i+1]);
+          if (c >= 0xdc00 || !(next >= 0xdc00 && next <= 0xdfff) || i+1 >= limit) continue;
+          if ((budget -= 4) < 0) break;
+          out += s[i] + s[++i];
+        } else {
+          if ((budget -= c === 34 || c === 92 ? 2 : c < 128 ? 1 : c < 2048 ? 2 : 3) < 0) break;
+          out += s[i];
+        }
       }
+      return out;
+    }
+    function bytes(s) {
+      let size = 0;
+      for (let i = 0; i < s.length; i++) {
+        const c = apply(charCode, s, [i]);
+        if (c >= 0xd800 && c <= 0xdbff) { size += 4; i++; }
+        else size += c < 128 ? 1 : c < 2048 ? 2 : 3;
+      }
+      return size;
+    }
+    const levels = ["debug","info","warn","error"];
+    let writing = false;
+    let logCount = 0;
+    const writer = level => (message, fields) => {
+      if (level < minLogLevel) return;
+      emitLog(level, message, fields);
     };
+    function emitLog(level, message, fields) {
+      if (!active || writing || logCount >= maxLogLines) return;
+      if (typeof message !== "string") throw new ErrorType("ctx.log requires a string");
+      logCount++;
+      writing = true;
+      try {
+        const msg = clean(message, maxLogLength, 880);
+        if (sendLogs) {
+          const row = create(null);
+          row.level = levels[level];
+          row.hook = currentHookName === "__update_params" ? "on_param_change" : currentHookName;
+          row.msg = msg;
+          if (fields !== null && typeof fields === "object") {
+            const data = create(null);
+            let scanned = 0;
+            let remaining = 1024 - bytes(stringify(row)) - 12;
+            try {
+              if (!isArray(fields)) for (const key in fields) {
+                if (++scanned > 8) break;
+                if (key.length > 32 || clean(key,32,128) !== key) continue;
+                const d = descriptor(fields, key);
+                if (!d || !hasOwn(d, "value")) continue;
+                const v = d.value;
+                if (typeof v === "string") data[key] = clean(v,128,512);
+                else if (v === null || typeof v === "boolean" || isFiniteNumber(v)) data[key] = v;
+                else continue;
+                remaining -= bytes(stringify(key)) + bytes(stringify(data[key])) + 2;
+                if (remaining < 0) { delete data[key]; break; }
+                row.fields = data;
+              }
+            } catch { /* ignore inaccessible descriptors */ }
+          }
+          if (!ops.op_strategy_log(stringify(row))) return;
+        }
+        logs ??= setPrototypeOf([], null);
+        apply(arrayPush, logs, [msg]);
+      } finally {
+        writing = false;
+      }
+    }
+    const log = writer(1);
+    defineProperty(log,"debug",{value:freeze(writer(0))});
+    defineProperty(log,"info",{value:log});
+    defineProperty(log,"warn",{value:freeze(writer(2))});
+    defineProperty(log,"error",{value:freeze(writer(3))});
+    freeze(log);
 
     function nextCloid() {
       tradeSeq++;
@@ -1087,7 +1166,7 @@
     });
     const ctx = create(null);
     ctx.roles = emptyRoles;
-    ctx.log = log;
+    defineProperty(ctx, "log", {value: log, enumerable: true});
     ctx.book = readBook;
     ctx.indicators = indicators.reads;
     ctx.params = liveParams;
@@ -1101,12 +1180,12 @@
       }
       if (name === "__input_gap") {
         indicators.invalidate(event[0], event[1]);
-        return setPrototypeOf([], null);
+        return emptyLogs;
       }
       if (name === "__init_params") {
         liveParams = freezeNullRecord(event);
         liveParamVersion = details;
-        return setPrototypeOf([], null);
+        return emptyLogs;
       }
       if (name === "__commit_params") {
         if (pendingParams !== undefined) {
@@ -1115,12 +1194,12 @@
           pendingParams = undefined;
           pendingParamVersion = undefined;
         }
-        return setPrototypeOf([], null);
+        return emptyLogs;
       }
       if (name === "__rollback_params") {
         pendingParams = undefined;
         pendingParamVersion = undefined;
-        return setPrototypeOf([], null);
+        return emptyLogs;
       }
       if (name === "execution") {
         const { type, data } = event;
@@ -1142,14 +1221,13 @@
           liveParamVersion = details.param_version ?? 1;
         }
         indicators.bind(details);
-        if (name === "__prepare") return setPrototypeOf([], null);
+        if (name === "__prepare") return emptyLogs;
       }
       if (apply(stringSlice, name, [0, 9]) === "__warmup_") {
         indicators.update(apply(stringSlice, name, [9]), event);
-        return setPrototypeOf([], null);
+        return emptyLogs;
       }
 
-      logs = setPrototypeOf([], null);
       active = true;
       currentHookName = name;
       ctx.roles = routing ? routing.roles : emptyRoles;
@@ -1171,7 +1249,7 @@
             }
             active = false;
             runMicrotasks();
-            return logs;
+            return logs ?? emptyLogs;
           } catch (err) {
             pendingParams = undefined;
             pendingParamVersion = undefined;
@@ -1191,10 +1269,11 @@
         }
         active = false;
         runMicrotasks();
-        return logs;
+        return logs ?? emptyLogs;
       } finally {
         active = false;
         currentHookName = "";
+        logCount = 0;
         logs = undefined;
       }
     }

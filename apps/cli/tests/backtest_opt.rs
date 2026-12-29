@@ -789,6 +789,7 @@ export default VeloStrategy({
   on_quote(ctx, q) {
     if (placed) return;
     placed = true;
+    ctx.log.debug("placing",{qty:2});
     void ctx.trade.market({ side: "BUY", amount: "0.02000" });
     void ctx.trade.limit({ side: "SELL", amount: "0.02000", price: (q.ask_price + 1).toFixed(1) });
   },
@@ -830,6 +831,10 @@ export default VeloStrategy({
             "0.0005",
             "--default-leverage",
             "5",
+            "--log-level",
+            "debug",
+            "--export-logs",
+            dir.path().join("logs.jsonl").to_str().unwrap(),
             "--export-trades",
             csv_path.to_str().unwrap(),
             "--json",
@@ -851,6 +856,12 @@ export default VeloStrategy({
     assert!(s["order_to_trade_ratio"].as_str().is_some());
     assert!(s["maker_volume_ratio"].as_str().is_some());
 
+    let row: Value =
+        serde_json::from_slice(&fs::read(dir.path().join("logs.jsonl")).unwrap()).unwrap();
+    assert_eq!(row["v"], 1);
+    assert_eq!(row["level"], "debug");
+    assert_eq!(row["fields"]["qty"], 2);
+    assert_eq!(row["hook"], "on_quote");
     let csv = fs::read_to_string(&csv_path).unwrap();
     let mut lines = csv.lines();
     assert_eq!(

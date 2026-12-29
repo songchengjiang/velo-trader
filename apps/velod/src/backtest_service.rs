@@ -374,6 +374,12 @@ async fn session(mut stream: LocalConnection, state: Rc<State>) -> io::Result<()
                 &mut diagnostics,
             );
             if !job_stop.load(Ordering::Acquire) {
+                if let Some(mut logs) = diagnostics.logs.take() {
+                    let mut writer = ChunkWriter::new(&tx, job_id, StreamKind::Logs, &job_stop);
+                    io::copy(&mut logs, &mut writer)
+                        .and_then(|_| writer.finish())
+                        .map_err(|e| e.to_string())?;
+                }
                 csv.finish()
                     .and_then(|()| out.finish())
                     .map_err(|e| e.to_string())?;

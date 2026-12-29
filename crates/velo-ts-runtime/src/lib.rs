@@ -5,10 +5,12 @@ pub mod channel;
 pub mod driver;
 pub mod guard;
 pub mod indicators;
+mod log_limiter;
 pub mod runtime;
 
 pub use channel::{SharedChannel, StrategyHostChannel};
-pub use guard::{GuardFault, RuntimeGuardConfig};
+pub use guard::{GuardFault, LogSink, RuntimeGuardConfig};
+pub use log_limiter::LogLimiter;
 pub use runtime::{MarketEvent, TsStrategyCore, read_source};
 
 /// Initialize V8 before dispatching isolates on independent worker threads.

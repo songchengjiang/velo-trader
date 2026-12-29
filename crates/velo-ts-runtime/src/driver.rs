@@ -178,6 +178,25 @@ pub async fn spawn_strategy_for_run(
     run_id: &str,
     stop_flag: Arc<AtomicBool>,
 ) -> io::Result<ReadyStrategy> {
+    spawn_logged_strategy(
+        source,
+        sourcemap,
+        pending_limit,
+        run_id,
+        stop_flag,
+        RuntimeGuardConfig::default(),
+    )
+    .await
+}
+
+pub async fn spawn_logged_strategy(
+    source: &Path,
+    sourcemap: Option<&Path>,
+    pending_limit: usize,
+    run_id: &str,
+    stop_flag: Arc<AtomicBool>,
+    config: RuntimeGuardConfig,
+) -> io::Result<ReadyStrategy> {
     let permit = SLOTS
         .get_or_init(|| Arc::new(Semaphore::new(MAX_STRATEGIES)))
         .clone()
@@ -211,7 +230,7 @@ pub async fn spawn_strategy_for_run(
                 .build()
                 .map_err(|e| e.to_string())
                 .and_then(|rt| {
-                    rt.block_on(run_loop(channel, path, dir, stop_flag))
+                    rt.block_on(run_loop(channel, path, dir, stop_flag, config))
                         .map_err(|e| e.to_string())
                 });
             let _ = done.send(result);
@@ -328,6 +347,7 @@ async fn run_loop(
     path: PathBuf,
     sourcemap: Option<PathBuf>,
     stop_flag: Arc<AtomicBool>,
+    config: RuntimeGuardConfig,
 ) -> Result<(), Box<dyn Error>> {
     let channel: SharedChannel = connection.clone();
     let initialized = async {
@@ -337,7 +357,7 @@ async fn run_loop(
             &source,
             Some(channel),
             sourcemap,
-            Some(RuntimeGuardConfig::default().with_stop_flag(stop_flag.clone())),
+            Some(config.with_stop_flag(stop_flag.clone())),
         )
         .await
     };
