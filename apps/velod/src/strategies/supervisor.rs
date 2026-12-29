@@ -1,6 +1,6 @@
 use super::{
     CALLBACK_TIMEOUT, CONTROL_TIMEOUT,
-    driver::{ReadyStrategy, spawn_strategy_for_run},
+    driver::{ReadyStrategy, spawn_logged_strategy},
     history::HistoryWriter,
     live_loop::supervise_async,
     registry::{
@@ -84,7 +84,12 @@ impl VeloStrategySupervisor {
 
     pub async fn with_history(backend: SupervisorBackend) -> Self {
         let history = HistoryWriter::open(&backend).await;
+        let dir = velo_storage::strategy_log::directory(backend.environment());
         let supervisor = Self::new(backend);
+        match dir {
+            Ok(dir) => supervisor.runs.borrow_mut().log_dir = Some(dir),
+            Err(e) => eprintln!("velod [strategy_log_disabled]: {e}"),
+        }
         supervisor.runs.borrow_mut().history = history;
         supervisor
     }
@@ -118,6 +123,15 @@ impl VeloStrategySupervisor {
         )
         .await;
         drop(guard);
+        let writers = std::mem::take(&mut self.runs.borrow_mut().writers);
+        if !writers.is_empty() {
+            let _ = tokio::task::spawn_blocking(move || {
+                for writer in writers {
+                    let _ = writer.join();
+                }
+            })
+            .await;
+        }
         let history = self.runs.borrow_mut().history.take();
         if let Some(history) = history {
             history.close().await;
@@ -174,12 +188,17 @@ impl VeloStrategySupervisor {
             };
         }
         match command {
+            StratCmd::Logs { .. } => Err(error(
+                "invalid_strategy_target",
+                "use the log query handler",
+            )),
             StratCmd::List => self.status_list(None).await,
             StratCmd::Status { target, .. } => self.status_list(target.as_deref()).await,
             StratCmd::Start {
                 name,
                 bundle,
                 prebuilt: _,
+                log_level,
                 symbol,
                 bind,
                 candle,
@@ -198,6 +217,7 @@ impl VeloStrategySupervisor {
                     None
                 };
                 let bars = RunBars {
+                    log_level: *log_level,
                     candle: candle.clone(),
                     source: *bar_source,
                 };
@@ -433,6 +453,8 @@ impl VeloStrategySupervisor {
             ));
         }
         let run = self.runs.borrow_mut().register()?;
+        let logs = super::logs::RunLog::new(run.id.clone(), name.into(), bars.log_level);
+        let _ = run.logs.set(logs.clone());
         let (run_epoch, started) = (run.generation, run.started);
         let prepare = async {
             let reference = reference.clone();
@@ -442,12 +464,13 @@ impl VeloStrategySupervisor {
                 .map_err(|e| error("strategy_load_failed", e.to_string()))?
                 .map_err(|e| error("strategy_load_failed", e))?;
             let pre_handshake = if !params.is_empty() || !roles.is_empty() {
-                let mut probe = spawn_strategy_for_run(
+                let mut probe = spawn_logged_strategy(
                     staged.source.path(),
                     staged.sourcemap.as_ref().map(|d| d.path()),
                     self.backend.pending_trade_limit(),
                     &run.id,
                     run.stop.clone(),
+                    run.logs.get().map(|log| log.config()).unwrap_or_default(),
                 )
                 .await
                 .map_err(|e| error("strategy_load_failed", e.to_string()))?;
@@ -508,6 +531,17 @@ impl VeloStrategySupervisor {
                 let (telemetry, counters) =
                     (BridgeTelemetry::default(), Arc::new(RunCounters::default()));
                 let (sup_telemetry, sup_counters) = (telemetry.clone(), Arc::clone(&counters));
+                {
+                    let mut registry = self.runs.borrow_mut();
+                    if let Some(dir) = registry.log_dir.clone() {
+                        registry.writers.retain(|w| !w.is_finished());
+                        match logs.persist(dir) {
+                            Ok(handle) => registry.writers.push(handle),
+                            Err(e) => eprintln!("velod [strategy_log_disabled]: {e}"),
+                        }
+                    }
+                }
+                logs.event("starting", None);
                 run.record_start(&initial, &roles, bar_source);
                 let task = Rc::new(RunTask {
                     run,
@@ -541,6 +575,7 @@ impl VeloStrategySupervisor {
                 });
 
                 self.runs.borrow_mut().entries.push_front(ManagedRun {
+                    logs,
                     task: task_weak,
                     started,
                     status: status_rx,

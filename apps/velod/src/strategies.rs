@@ -11,6 +11,7 @@ use velo_ts_runtime::driver;
 mod execution;
 mod history;
 mod live_loop;
+mod logs;
 mod registry;
 mod supervisor;
 

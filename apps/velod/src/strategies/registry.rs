@@ -70,6 +70,8 @@ impl SupervisorBackend {
 
 #[derive(Default)]
 pub(super) struct RunRegistry {
+    pub(super) log_dir: Option<std::path::PathBuf>,
+    pub(super) writers: Vec<std::thread::JoinHandle<()>>,
     pub(super) history: Option<HistoryWriter>,
     pub(super) entries: VecDeque<ManagedRun>,
     pub(super) stopped: VecDeque<StoppedRun>,
@@ -83,6 +85,7 @@ pub(super) struct RunRegistry {
 }
 
 pub(super) struct RunInterrupt {
+    pub(super) logs: std::cell::OnceCell<Arc<super::logs::RunLog>>,
     history: Weak<watch::Sender<RunHistory>>,
     pub(super) started: u128,
     pub(super) id: String,
@@ -131,6 +134,11 @@ impl RunInterrupt {
     }
 
     pub(super) fn record_status(&self, status: &StrategyStatus) {
+        if !is_active(status.state)
+            && let Some(log) = self.logs.get()
+        {
+            log.event(status.state.as_str(), status.last_error.as_deref());
+        }
         if let Some(history) = self.history.upgrade() {
             history.send_modify(|h| h.update(status));
         }
@@ -152,6 +160,7 @@ impl RunRegistry {
         self.last_started = started;
         self.generation = self.generation.wrapping_add(1);
         let run = Rc::new(RunInterrupt {
+            logs: Default::default(),
             history: self
                 .history
                 .as_ref()
@@ -191,8 +200,9 @@ impl RunRegistry {
         let Some(idx) = self.entries.iter().position(|r| r.started == started) else {
             return;
         };
-        self.entries.remove(idx).expect("found stopped run");
+        let run = self.entries.remove(idx).expect("found stopped run");
         self.stopped.push_back(StoppedRun {
+            logs: run.logs,
             started,
             historical_status: keep_status.then(|| status.clone()),
         });
@@ -211,11 +221,13 @@ impl RunRegistry {
 
 #[derive(Clone, Default)]
 pub(super) struct RunBars {
+    pub(super) log_level: velo_command::strategy_log::LogLevel,
     pub(super) candle: Option<String>,
     pub(super) source: Option<BarSource>,
 }
 
 pub(super) struct StoppedRun {
+    pub(super) logs: Arc<super::logs::RunLog>,
     pub(super) started: u128,
     pub(super) historical_status: Option<StrategyStatus>,
 }
@@ -299,6 +311,7 @@ impl RunTask {
 }
 
 pub(super) struct ManagedRun {
+    pub(super) logs: Arc<super::logs::RunLog>,
     pub(super) task: Weak<RunTask>,
     pub(super) started: u128,
     pub(super) status: watch::Receiver<StrategyStatus>,

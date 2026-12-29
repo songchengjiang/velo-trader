@@ -6,7 +6,7 @@ rust-version.workspace = true
 
 [features]
 default = ["ts"]
-ts = ["dep:clap", "dep:sysinfo", "dep:velo-ts-runtime"]
+ts = ["dep:tempfile", "dep:clap", "dep:sysinfo", "dep:velo-ts-runtime"]
 
 [dependencies]
 anyhow.workspace = true
@@ -25,6 +25,7 @@ rust_decimal.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
+tempfile = { workspace = true, optional = true }
 sysinfo = { version = "0.40", default-features = false, features = ["system"], optional = true }
 tokio = { workspace = true, features = ["rt", "signal", "sync"] }
 ustr.workspace = true

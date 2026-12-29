@@ -35,6 +35,17 @@ pub struct Reports {
 
 impl Reports {
     pub fn send(&self, report: Report) {
+        // Log pages belong to the requesting client. Mirroring every poll into
+        // daemon stdout would duplicate private data outside log retention.
+        if let Report::Command(reply) = &report
+            && let Reply::CommandResult { result, .. } = reply.as_ref()
+            && matches!(
+                result.exchange,
+                Some(velo_command::protocol::ExchangeResult::StrategyLogs(_))
+            )
+        {
+            return;
+        }
         if let Err(TrySendError::Full(_)) = self.queue.try_send(report) {
             self.state.dropped.fetch_add(1, Ordering::Relaxed);
         }

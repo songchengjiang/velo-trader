@@ -1,7 +1,7 @@
 use super::{
     FIXTURE_INTERVAL,
     async_host::AsyncHost,
-    driver::{ReadyStrategy, spawn_strategy_for_run},
+    driver::{ReadyStrategy, spawn_logged_strategy},
     registry::{
         Control, ControlAction, ControlReply, ParamReply, RunCounters, RunInterrupt, RunTask,
         SupervisorBackend, apply_bridge_drops, apply_run_counters, check_run_epoch, error,
@@ -91,12 +91,13 @@ pub(super) async fn supervise_async(
             let handshake = match pre_handshake {
                 Some(h) => h,
                 None => {
-                    spawn_strategy_for_run(
+                    spawn_logged_strategy(
                         staged.source.path(),
                         staged.sourcemap.as_ref().map(|d| d.path()),
                         backend.pending_trade_limit(),
                         run_id,
                         run.stop.clone(),
+                        run.logs.get().map(|log| log.config()).unwrap_or_default(),
                     )
                     .await?
                 }
@@ -370,6 +371,9 @@ pub(super) async fn supervise_async(
     publish_strategy_status(lp.status, &mut lp.logs, startup_logs, |c| {
         c.state = StrategyState::Running
     });
+    if let Some(log) = run.logs.get() {
+        log.event("started", None);
+    }
     run.record_status(&lp.status.borrow());
     lp.dispatch_trades(&startup_trades);
     let mut timer = subscribed.timer_ms.map(|ms| {
@@ -629,6 +633,16 @@ impl LiveLoop<'_> {
                     apply_bridge_drops(c, &self.telemetry);
                     apply_run_counters(c, &self.counters);
                 });
+                if let Some(log) = run.logs.get() {
+                    log.event(
+                        if next == StrategyState::Paused {
+                            "paused"
+                        } else {
+                            "resumed"
+                        },
+                        None,
+                    );
+                }
                 run.record_status(&self.status.borrow());
                 let _ = reply.send(Ok(self.status.borrow().clone()));
             }
@@ -702,6 +716,9 @@ impl LiveLoop<'_> {
                     apply_bridge_drops(c, &self.telemetry);
                     apply_run_counters(c, &self.counters);
                 });
+                if let Some(log) = run.logs.get() {
+                    log.event("params_updated", None);
+                }
                 run.record_status(&self.status.borrow());
                 reply.send(Ok(self.status.borrow().clone()));
             }
@@ -1140,6 +1157,7 @@ mod market_tests {
                 state: new_shared_live_state(ctx, true, None),
             });
             let start = StratCmd::Start {
+                log_level: Default::default(),
                 prebuilt: false,
                 bundle: Some(Box::new(velo_command::test_project::bundle(
                     dir.path().join("strategies").join("barrier"),

@@ -1,8 +1,9 @@
 /** Synchronous tests shared between the Velo isolate and an editor's JS runner. */
-import type { StrategyModule } from "./index";
+import type { LogLevel, StrategyModule } from "./index";
 
 type Row = Record<string, any>;
 type Options<P> = ({ instrument: string } | { roles: Record<string, string> }) & {
+  logLevel?: LogLevel;
   barInterval?: string;
   params?: Partial<P>;
   fixtures?: Row;
@@ -138,6 +139,7 @@ export function createTestHarness<P extends Record<string, unknown>>(strategy: S
     return fixture && matches(fixture) ? fixture : undefined;
   }
   let invoke: (name:string, event?:any, details?:any)=>any;
+  const minLevel = ["debug","info","warn","error"].indexOf(options.logLevel ?? "info");
   let slot: number;
   if (host) {
     const prepare = host.dispatcher({
@@ -149,7 +151,7 @@ export function createTestHarness<P extends Record<string, unknown>>(strategy: S
       op_strategy_indicator_read:(alias:string) => host.read(slot,alias),
       op_strategy_trade_bin:(bytes:Uint8Array) => trades.push(host.trade(slot,bytes)),
     });
-    const [dispatch,,declaration,native,,schema] = prepare({default:strategy},128);
+    const [dispatch,,declaration,native,,schema] = prepare({default:strategy},128,minLevel);
     slot=host.init(JSON.stringify({...startup,declaration}),native,schema);
     invoke=(name,event,details)=>{
       const lines=dispatch(name,event,details);
@@ -174,8 +176,17 @@ export function createTestHarness<P extends Record<string, unknown>>(strategy: S
       });
     }
     invoke=(name,event,details)=>{
+      let count = 0;
+      const write = (level:number) => (s:string) => {
+        if (level < minLevel || count >= 16) return;
+        if (typeof s !== "string") throw new TypeError("ctx.log requires a string");
+        logs.push(s.slice(0,512).replace(/[\x00-\x1f\x7f-\x9f]/g,""));
+        count++;
+      };
+      const info = write(1);
+      const log = Object.freeze(Object.assign(info,{debug:write(0),info,warn:write(2),error:write(3)}));
       const ctx={roles:bindings,params:Object.freeze(params),paramVersion:version,indicators:reads,
-        log:(s:string)=>logs.push(s),book,
+        log,book,
         query:new Proxy({}, {get:(_,k:string)=>(id?:string | Row,depth?:number)=>
           query(k,typeof id==="object" ? id.instrument : id,depth)}),
         trade:new Proxy({}, {get:(_,kind:string)=>(o:Row={})=>{

@@ -194,7 +194,7 @@ pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
         }
         Err(e) => return Err(e),
     };
-    if meta.file_type().is_symlink() {
+    if is_link(&meta) {
         return Err(io_err(
             io::ErrorKind::PermissionDenied,
             format!(
@@ -232,8 +232,46 @@ fn ensure_parent_dir(path: &Path) -> io::Result<()> {
     }
     Ok(())
 }
+/// Offline diagnostics must never create a missing file or change permissions.
+pub fn read_private_file(path: &Path) -> io::Result<File> {
+    check_regular_file(path, &fs::symlink_metadata(path)?)?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    check_regular_file(path, &meta)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != current_uid() || meta.nlink() != 1 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+    }
+    Ok(file)
+}
+
+pub fn is_link(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return true;
+        }
+    }
+    meta.file_type().is_symlink()
+}
 fn check_regular_file(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
-    if meta.file_type().is_symlink() {
+    if is_link(meta) {
         return Err(io_err(
             io::ErrorKind::PermissionDenied,
             format!("refusing to use symlink {}", path.display()),
@@ -288,18 +326,18 @@ fn open_verified_private_file(path: &Path, append: bool) -> io::Result<File> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(0x00200000);
+    }
     let file = opts.open(path)?;
     let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(io_err(
-            io::ErrorKind::InvalidInput,
-            format!("refusing to use non-regular file {}", path.display()),
-        ));
-    }
+    check_regular_file(path, &meta)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if meta.uid() != current_uid() {
+        if meta.uid() != current_uid() || meta.nlink() != 1 {
             return Err(io_err(
                 io::ErrorKind::PermissionDenied,
                 format!(
@@ -326,7 +364,7 @@ pub fn rotate_log_if_needed(log_path: &Path, max_bytes: u64) -> io::Result<bool>
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e),
     };
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    if is_link(&meta) || !meta.is_file() {
         return Err(io_err(
             io::ErrorKind::PermissionDenied,
             format!("refusing to rotate non-regular log {}", log_path.display()),
@@ -337,7 +375,7 @@ pub fn rotate_log_if_needed(log_path: &Path, max_bytes: u64) -> io::Result<bool>
     }
     let backup = rotated_log_path(log_path);
     if let Ok(m) = fs::symlink_metadata(&backup)
-        && (m.file_type().is_symlink() || !m.is_file())
+        && (is_link(&m) || !m.is_file())
     {
         return Err(io_err(
             io::ErrorKind::PermissionDenied,

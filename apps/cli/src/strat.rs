@@ -66,7 +66,11 @@ enum SdkCommand {
     Sync { dir: Option<PathBuf> },
 }
 
-pub fn try_strat_passthrough(args: &[String], json_output: bool) -> Option<io::Result<()>> {
+pub fn try_strat_passthrough(
+    args: &[String],
+    json_output: bool,
+    env: velo_command::protocol::Environment,
+) -> Option<io::Result<()>> {
     let (args, help) = match args {
         [help, args @ ..] if help == "help" => (args, true),
         _ => (args, false),
@@ -74,6 +78,16 @@ pub fn try_strat_passthrough(args: &[String], json_output: bool) -> Option<io::R
     let [prefix, cmd, rest @ ..] = args else {
         return None;
     };
+    if prefix == "strat"
+        && cmd == "logs"
+        && !help
+        && rest.iter().any(|s| s == "--offline")
+        && !rest
+            .iter()
+            .any(|s| matches!(s.as_str(), "-h" | "--help" | "-f" | "--follow"))
+    {
+        return Some(crate::strategy_logs::offline(env, args, json_output));
+    }
     if prefix != "strat" || !matches!(cmd.as_str(), "init" | "sdk" | "build" | "list" | "test") {
         return None;
     }
@@ -353,7 +367,11 @@ pub fn resolve(command: &mut velo_command::command::Command) -> io::Result<bool>
             *name = prepared.name.clone();
             *bundle = Some(Box::new(prepared));
         }
-        Pause { target } | Resume { target } | Stop { target } | Set { target, .. }
+        Logs { target, .. }
+        | Pause { target }
+        | Resume { target }
+        | Stop { target }
+        | Set { target, .. }
             if target.is_empty() =>
         {
             *target = ProjectContext::resolve(&cwd, None)?.manifest.name;

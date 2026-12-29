@@ -291,6 +291,7 @@ pub enum ExchangeResult {
     RecoveryStatus(RecoveryStatus),
     RiskStatus(RiskStatus),
     StrategyRuns(Vec<StrategyStatus>),
+    StrategyLogs(crate::strategy_log::StrategyLogPage),
     Order(OrderStatusReport),
     OrderBatch(OrderBatchResult),
     Amend(AmendResult),

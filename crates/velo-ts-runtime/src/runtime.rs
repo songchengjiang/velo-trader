@@ -253,9 +253,20 @@ fn op_strategy_indicator_read(
     indicators.registry.get(*id).map_err(JsErrorBox::generic)
 }
 
+#[op2(fast)]
+fn op_strategy_log(state: &OpState, #[string] raw: &str) -> bool {
+    if let Some(sink) = state.try_borrow::<crate::LogSink>()
+        && let Ok(line) = serde_json::from_str(raw)
+    {
+        return (sink.0)(line);
+    }
+    false
+}
+
 deno_core::extension!(
     strategy_ops,
     ops = [
+        op_strategy_log,
         op_strategy_query,
         op_strategy_trade_bin,
         op_strategy_book,
@@ -749,6 +760,10 @@ impl TsStrategyCore {
                         ),
                     ).map_err(|e| e.to_string())?;
                 }
+                let level = guard_config.as_ref().map_or(1,|c|c.log_level.map_or(4,|l|l as u32));
+                let sink=guard_config.and_then(|c|c.log_sink);
+                let send_logs=sink.is_some();
+                if let Some(sink)=sink {js.op_state().borrow_mut().put(sink);}
                 let bootstrap = js
                     .execute_script("velo:bootstrap", BOOTSTRAP)
                     .map_err(|e| e.to_string())?;
@@ -779,10 +794,14 @@ impl TsStrategyCore {
                 let args = {
                     deno_core::scope!(scope, js);
                     let ns = v8::Local::new(scope, namespace);
+                    let level = v8::Integer::new_from_unsigned(scope,level);
+                    let send_logs = v8::Boolean::new(scope,send_logs);
                     let limit = v8::Integer::new_from_unsigned(scope, 128);
                     [
                         v8::Global::new(scope, v8_val(ns)),
                         v8::Global::new(scope, v8_val(limit)),
+                        v8::Global::new(scope,v8_val(level)),
+                        v8::Global::new(scope,v8_val(send_logs)),
                     ]
                 };
                 let prepared = js
@@ -1948,6 +1967,73 @@ export default {
         assert_eq!(ver, 2);
         assert_eq!(params["spread"], serde_json::json!(12.0));
         assert_eq!(logs, vec!["updated:12"]);
+    }
+
+    #[tokio::test]
+    async fn structured_logs_bound_fields_and_skip_disabled_debug() {
+        use velo_command::strategy_log::{LogLevel, LogLine};
+        let rows = Arc::new(std::sync::Mutex::new(Vec::<LogLine>::new()));
+        let capture = rows.clone();
+        let config = RuntimeGuardConfig {
+            log_sink: Some(crate::LogSink(Arc::new(move |row| {
+                capture.lock().unwrap().push(row);
+                true
+            }))),
+            ..Default::default()
+        };
+        let source = r#"
+        export default {timer_ms:100,on_timer(ctx){
+            const bad={get data(){throw Error("getter")}};
+            for(let i=0;i<1000000;i++) ctx.log.debug(null,bad);
+        },on_start(ctx){
+            if (!Object.isFrozen(ctx.log) || typeof globalThis.console !== "undefined") throw Error("logger");
+            ctx.log("plain");
+            const fields=Object.create({inherited:1});
+            Object.assign(fields,{n:1,missing:null,ok:true,nested:{a:1},array:[0],bad:Infinity,fn:()=>1});
+            Object.defineProperty(fields,"getter",{get(){throw Error("accessed")},enumerable:true});
+            ctx.log.info("a\u0000b\n",fields);
+            ctx.log.warn("width",{a:1,b:2,c:3,d:4,e:5,f:6,g:7,h:8,i:9});
+            ctx.log.error("x".repeat(600),{v:"s".repeat(200)});
+            ctx.log("界".repeat(512),{v:"你".repeat(128)});
+            for(let i=0;i<20;i++)ctx.log("last");
+        }}"#;
+        let (mut rt, _, _) =
+            TsStrategyCore::new_with_guard(Path::new("log.ts"), source, None, None, Some(config))
+                .await
+                .unwrap();
+        let text = rt
+            .start(
+                InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+                None,
+                BTreeMap::new(),
+            )
+            .await
+            .unwrap();
+        assert!(rt.invoke_timer(100).await.unwrap().is_empty());
+        let t = std::time::Instant::now();
+        for i in 2..=11 {
+            assert!(rt.invoke_timer(i * 100).await.unwrap().is_empty());
+        }
+        eprintln!(
+            "10M warmed, gated debug calls including ten dispatches: {:?}",
+            t.elapsed()
+        );
+        assert_eq!(text.len(), 16);
+        assert_eq!(&text[..2], ["plain", "ab"]);
+        let rows = rows.lock().unwrap();
+        assert_eq!(rows.len(), 16);
+        assert_eq!(rows[0].level, LogLevel::Info);
+        assert_eq!(rows[0].hook.as_deref(), Some("on_start"));
+        assert_eq!(rows[1].fields.len(), 3);
+        assert_eq!(rows[2].level, LogLevel::Warn);
+        assert_eq!(rows[2].fields.len(), 8);
+        assert_eq!(rows[3].level, LogLevel::Error);
+        assert_eq!(rows[3].msg.len(), 512);
+        assert_eq!(rows[3].fields["v"].as_str().unwrap().len(), 128);
+        assert!(
+            rows.iter()
+                .all(|r| serde_json::to_vec(r).unwrap().len() <= 1024)
+        );
     }
 
     #[tokio::test]

@@ -10,6 +10,7 @@ pub mod protocol;
 pub mod sdk_assets;
 pub mod strategy;
 pub mod strategy_bundle;
+pub mod strategy_log;
 pub mod strategy_project;
 pub mod strategy_step;
 #[cfg(feature = "test-support")]

@@ -100,7 +100,22 @@ async fn submit(
             a.strip_prefix("--export-trades=").map(PathBuf::from)
         }
     });
-    let output = JobOutput::new(args.first().map(String::as_str), export)?;
+    let log_path = args.iter().enumerate().find_map(|(i, a)| {
+        if a == "--export-logs" {
+            args.get(i + 1).map(PathBuf::from)
+        } else {
+            a.strip_prefix("--export-logs=").map(PathBuf::from)
+        }
+    });
+    if log_path.is_some() && log_path == export {
+        return Err(io::Error::other(
+            "use separate paths for --export-trades and --export-logs",
+        ));
+    }
+    let mut output = JobOutput::new(args.first().map(String::as_str), export)?;
+    if let Some(path) = log_path {
+        output.logs = Some((Sink::new(Some(&path))?, path));
+    }
     let session_id = format!(
         "{}-{}",
         std::process::id(),
@@ -136,6 +151,7 @@ async fn submit(
 }
 
 struct JobOutput {
+    logs: Option<(Sink, PathBuf)>,
     report: Sink,
     trades: Sink,
     export: Option<PathBuf>,
@@ -145,6 +161,7 @@ struct JobOutput {
 impl JobOutput {
     fn new(mode: Option<&str>, export: Option<PathBuf>) -> io::Result<Self> {
         Ok(Self {
+            logs: None,
             report: Sink::new(None)?,
             trades: Sink::new(export.as_deref())?,
             export,
@@ -163,6 +180,7 @@ async fn receive(
 ) -> io::Result<i32> {
     tokio::pin!(stop);
     let JobOutput {
+        mut logs,
         mut report,
         mut trades,
         export,
@@ -248,6 +266,7 @@ async fn receive(
                 let sink = match kind {
                     StreamKind::Report => &mut report,
                     StreamKind::Trades => &mut trades,
+                    StreamKind::Logs => &mut logs.as_mut().ok_or_else(invalid)?.0,
                 };
                 sink.append(seq, &data)?;
             }
@@ -261,6 +280,7 @@ async fn receive(
                 let sink = match kind {
                     StreamKind::Report => &mut report,
                     StreamKind::Trades => &mut trades,
+                    StreamKind::Logs => &mut logs.as_mut().ok_or_else(invalid)?.0,
                 };
                 sink.verify(seq, total_bytes, &sha256)?;
             }
@@ -271,6 +291,15 @@ async fn receive(
             } if id == job_id => {
                 if !report.complete || !trades.complete {
                     return Err(invalid());
+                }
+                if code == 0
+                    && let Some((log, path)) = logs
+                {
+                    if !log.complete {
+                        return Err(invalid());
+                    }
+                    log.file.as_file().sync_all()?;
+                    log.file.persist(path).map_err(|e| e.error)?;
                 }
                 if code == 0
                     && let Some(path) = export

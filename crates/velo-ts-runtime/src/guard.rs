@@ -47,9 +47,20 @@ impl GuardFault {
     }
 }
 
+#[derive(Clone)]
+pub struct LogSink(pub Arc<dyn Fn(velo_command::strategy_log::LogLine) -> bool + Send + Sync>);
+
+impl std::fmt::Debug for LogSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LogSink")
+    }
+}
+
 /// Configuration for the in-process V8 execution guard.
 #[derive(Clone, Debug)]
 pub struct RuntimeGuardConfig {
+    pub log_level: Option<velo_command::strategy_log::LogLevel>,
+    pub log_sink: Option<LogSink>,
     pub historical_seed: Option<u64>,
     /// Fixed ArrayBuffer backing stores, excluding preallocated host buffers.
     pub buffer_limit_bytes: usize,
@@ -64,6 +75,8 @@ pub struct RuntimeGuardConfig {
 impl Default for RuntimeGuardConfig {
     fn default() -> Self {
         Self {
+            log_level: Some(Default::default()),
+            log_sink: None,
             historical_seed: None,
             buffer_limit_bytes: DEFAULT_BUFFER_LIMIT_BYTES,
             heap_limit_bytes: DEFAULT_HEAP_LIMIT_BYTES,

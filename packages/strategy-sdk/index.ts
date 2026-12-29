@@ -475,13 +475,24 @@ export interface StrategyParamSpec {
   readonly description?: string;
 }
 
+export type LogLevel = "debug" | "info" | "warn" | "error";
+export type LogFieldValue = string | number | boolean | null;
+export type LogFields = Readonly<Record<string, LogFieldValue>>;
+export interface StrategyLogger {
+  (message: string, fields?: LogFields): void;
+  readonly debug: (message: string, fields?: LogFields) => void;
+  readonly info: (message: string, fields?: LogFields) => void;
+  readonly warn: (message: string, fields?: LogFields) => void;
+  readonly error: (message: string, fields?: LogFields) => void;
+}
+
 export interface StrategyContext<
   P extends Record<string, unknown> = Record<string, unknown>,
   I extends Record<string, IndicatorHandle<unknown>> = Record<string, IndicatorHandle<unknown>>,
 > {
   /** Immutable role-to-canonical-instrument mapping (empty for role-free strategies). */
   readonly roles: Readonly<Record<string, string>>;
-  readonly log: (message: string) => void;
+  readonly log: StrategyLogger;
   readonly book: (instrument?: string, depth?: number) => BookSnapshot | null;
   readonly query: StrategyQueryApi;
   readonly trade: StrategyTradeApi;

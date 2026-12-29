@@ -687,7 +687,12 @@ test("params",()=>{
   const h=createTestHarness({
     params:{n:{type:"integer",default:1}},
     on_param_change(ctx,p){if(p.n===2)ctx.trade.market({side:"BUY",amount:"1"});},
-    on_timer(ctx,ms){assert.equal(ctx.params.n,ms);ctx.log("timer");}
+    on_timer(ctx,ms){
+      assert.equal(ctx.params.n,ms);
+      assert.ok(Object.isFrozen(ctx.log));
+      ctx.log.debug("filtered");
+      ctx.log.info("timer",{ms});
+    }
   },{instrument:btc});
   h.start();assert.throws(()=>h.updateParams({n:2}),/read-only/);
   h.emitTimer(1);h.updateParams({n:3});h.emitTimer(3);

@@ -364,7 +364,16 @@ fn btc_eth_paper_two_runs_one_account() {
         assert!(Instant::now() < deadline, "{ev}");
         std::thread::sleep(Duration::from_millis(50));
     }
-    for op in ["pause", "resume", "stop", "set -p qty=0.01"] {
+    let combined = daemon.run_cli("strat logs * --source strategy --grep own: --json");
+    assert!(combined.status.success(), "{combined:?}");
+    let rows = String::from_utf8(combined.stdout)
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str::<Value>(s).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(rows.len(), 2);
+    assert!(rows[0]["seq"].as_u64() < rows[1]["seq"].as_u64());
+    for op in ["pause", "resume", "stop", "set -p qty=0.01", "logs"] {
         let output = daemon
             .cli_command(&[&format!("strat {op}")])
             .current_dir(dir.path().join("alpha/src"))
@@ -850,4 +859,94 @@ fn opt_resolves_the_project_from_its_root_and_src() {
         let report: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(report["completed_trials"], 2, "{report}");
     }
+}
+
+#[test]
+fn structured_follow_drains_on_stop_and_offline_reads_without_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("sample");
+    velo_command::test_project::write_test_strategy_project(&project,r#"
+        export default {
+            on_start(ctx){ctx.log.debug("start-debug");ctx.log("plain");ctx.log.warn("signal",{position:1});},
+            on_stop(ctx){ctx.log.error("close");}
+        }"#).unwrap();
+    let mut daemon = E2eDaemon::spawn(
+        Environment::Paper,
+        &["--offline"],
+        Some(dir.path()),
+        &[("VELO_PAPER_SIM", "1")],
+    );
+    let outside = daemon.run_cli("strat logs");
+    assert!(!outside.status.success());
+    let (_, ev) = daemon.cli("strat start sample -s BTC --log-level debug");
+    let id = ev["result"]["exchange"]["data"][0]["run_id"]
+        .as_str()
+        .unwrap();
+    daemon.strategy_until(id, |s| s["state"] == "running");
+    let read = |args: &str| {
+        let output = daemon
+            .cli_command(&[args])
+            .current_dir(project.join("src"))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let filtered =
+        read("strat logs --tail 1 --level warn --since 2m --source strategy --grep signal --json");
+    let row: Value = serde_json::from_str(&filtered).unwrap();
+    assert_eq!(row["fields"]["position"], 1);
+    assert_eq!(row["run_id"], id);
+    let mut follow = daemon
+        .cli_command(&["strat", "logs", id, "-f", "--source", "strategy", "--json"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lines = spawn_reader(follow.stdout.take().unwrap());
+    let first = lines.recv_timeout(WAIT).expect("no initial follow frame");
+    let (_, ev) = daemon.cli(&format!("strat stop {id}"));
+    assert!(ev["result"].is_object());
+    let until = Instant::now() + WAIT;
+    while follow.try_wait().unwrap().is_none() {
+        if Instant::now() > until {
+            let _ = follow.kill();
+            panic!("follow hung")
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let result = follow.wait_with_output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let text = std::iter::once(first)
+        .chain(lines)
+        .map(|s| s + "\n")
+        .collect::<String>();
+    let messages = text
+        .lines()
+        .map(|s| {
+            serde_json::from_str::<Value>(s).unwrap()["msg"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(messages, ["start-debug", "plain", "signal", "close"]);
+    drop(daemon.child.stdin.take());
+    daemon.event("process_stopped");
+    assert!(daemon.child.wait().unwrap().success());
+    let output = daemon
+        .cli_command(&[
+            "strat",
+            "logs",
+            "--offline",
+            "--source",
+            "strategy",
+            "--json",
+        ])
+        .current_dir(&project)
+        .env("VELO_DAEMON_BIN", "missing")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let offline_text = String::from_utf8(output.stdout).unwrap();
+    assert!(offline_text.lines().eq(text.lines()));
 }

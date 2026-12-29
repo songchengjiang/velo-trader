@@ -31,6 +31,7 @@ async fn shutdown_flushes_metadata_but_restart_has_no_run_or_resume_authority() 
             .unwrap();
             let supervisor = launch();
             let cmd = StratCmd::Start {
+                log_level: Default::default(),
                 prebuilt: false,
                 bundle: Some(Box::new(velo_command::test_project::bundle(
                     dir.path().join("strategies").join("sample"),

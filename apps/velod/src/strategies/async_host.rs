@@ -695,6 +695,7 @@ mod tests {
             supervisor
                 .handle(
                     &StratCmd::Start {
+                        log_level: Default::default(),
                         prebuilt: false,
                         bundle: Some(Box::new(velo_command::test_project::bundle(
                             dir.path().join("strategies").join("revoke"),
@@ -853,6 +854,7 @@ mod tests {
             supervisor
                 .handle(
                     &StratCmd::Start {
+                        log_level: Default::default(),
                         prebuilt: false,
                         bundle: Some(Box::new(velo_command::test_project::bundle(
                             dir.path().join("strategies").join("deferred"),

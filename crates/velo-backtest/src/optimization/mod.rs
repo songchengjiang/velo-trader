@@ -1203,6 +1203,7 @@ fn run_in_memory_window(
         let mut guard_config =
             RuntimeGuardConfig::default().with_stop_flag(Arc::clone(&ctx.stop_flag));
         guard_config.historical_seed = Some(ctx.seed);
+        guard_config.log_level = None;
         let factory = match role_bindings {
             Some(roles) => SyncDirectDriverFactory::new_multi(
                 Arc::clone(&ctx.staged),
