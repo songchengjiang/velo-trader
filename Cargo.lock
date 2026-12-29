@@ -7121,6 +7121,7 @@ dependencies = [
  "nautilus-model",
  "rust_decimal",
  "rustls",
+ "same-file",
  "serde",
  "serde_json",
  "sha2",

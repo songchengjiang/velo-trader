@@ -1,4 +1,7 @@
 //! Pure IPC client for the isolated historical service.
+mod exports;
+
+use exports::{ReportDir, Targets};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -131,7 +134,7 @@ async fn submit(
 
 struct JobOutput {
     streams: BTreeMap<StreamKind, (Sink, Option<PathBuf>)>,
-    directory: Option<(tempfile::TempDir, PathBuf)>,
+    directory: Option<ReportDir>,
     is_run: bool,
 }
 
@@ -163,27 +166,6 @@ impl JobOutput {
     }
     fn add(&mut self, kind: StreamKind, path: Option<PathBuf>) -> io::Result<()> {
         let path = path.as_deref().map(target).transpose()?;
-        if let Some(p) = &path {
-            if p.symlink_metadata().is_ok_and(|m| !m.is_file()) {
-                return Err(io::Error::other(
-                    "export destination must be a regular file",
-                ));
-            }
-            if self
-                .streams
-                .values()
-                .filter_map(|(_, p)| p.as_ref())
-                .any(|other| {
-                    other == p
-                        || (cfg!(any(windows, target_os = "macos"))
-                            && other
-                                .to_string_lossy()
-                                .eq_ignore_ascii_case(&p.to_string_lossy()))
-                })
-            {
-                return Err(io::Error::other("use separate paths for export files"));
-            }
-        }
         self.streams
             .insert(kind, (Sink::new(path.as_deref())?, path));
         Ok(())
@@ -234,43 +216,27 @@ impl JobOutput {
                 "upgrade velod: analytics exports require backtest_jobs_v2",
             ));
         }
-        if let Some(path) = &dir {
-            let dest = target(path)?;
-            if let Ok(m) = dest.symlink_metadata()
-                && (!m.is_dir() || dest.read_dir()?.next().is_some())
-            {
-                return Err(io::Error::other(
-                    "--report-dir requires a new or empty directory",
-                ));
-            }
-            let stage = tempfile::tempdir_in(dest.parent().ok_or_else(invalid)?)?;
-            out.directory = Some((stage, dest));
-        }
+        out.directory = dir.as_deref().map(ReportDir::new).transpose()?;
         for (kind, flag, name) in REPORT_FILES {
             let path = arg(flag)?;
-            if let Some((stage, _)) = &out.directory {
+            if let Some(dir) = &out.directory {
                 if path.is_some() {
                     return Err(io::Error::other(format!(
                         "{flag} conflicts with --report-dir"
                     )));
                 }
-                out.add(kind, Some(stage.path().join(name)))?
+                out.add(kind, Some(dir.stage.path().join(name)))?
             } else if path.is_some() {
                 out.add(kind, path)?
             }
         }
         if let Some(mut path) = arg("--export-logs")? {
-            if let Some((stage, dest)) = &out.directory {
-                if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
-                    && target(parent).ok().as_ref() == Some(dest)
-                {
-                    path = stage.path().join(path.file_name().ok_or_else(invalid)?)
-                } else if target(&path)? == *dest {
-                    return Err(io::Error::other("logs conflict with --report-dir"));
-                }
+            if let Some(dir) = &out.directory {
+                path = dir.log_path(&path)?;
             }
             out.add(StreamKind::Logs, Some(path))?
         }
+        Targets::check(&out)?;
         Ok(out)
     }
     fn sink(&mut self, kind: StreamKind) -> io::Result<&mut Sink> {
@@ -295,21 +261,7 @@ impl JobOutput {
                     sink.file.as_file().sync_all()?
                 }
             }
-            for (sink, path) in self.streams.into_values() {
-                if let Some(path) = path {
-                    sink.file.persist(path).map_err(|e| e.error)?;
-                }
-            }
-            if let Some((stage, dest)) = self.directory {
-                // Windows cannot rename over an empty directory. Only replace
-                // an existing empty target at commit, never while receiving.
-                #[cfg(windows)]
-                if dest.is_dir() {
-                    std::fs::remove_dir(&dest)?;
-                }
-                std::fs::rename(stage.path(), dest)?;
-                let _ = stage.keep();
-            }
+            Targets::check(&self)?.publish(self)?;
         }
         report.file.rewind()?;
         let mut out = io::stdout().lock();
