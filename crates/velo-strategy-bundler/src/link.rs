@@ -60,7 +60,7 @@ impl Names {
 struct Rewrite<'s, 'a> {
     ast: AstBuilder<'a>,
     scope: &'s Scoping,
-    bindings: HashMap<SymbolId, (String, Option<String>)>,
+    bindings: HashMap<SymbolId, (String, String)>,
     requires: HashMap<Span, String>,
     require: String,
 }
@@ -89,20 +89,16 @@ impl<'a> VisitMut<'a> for Rewrite<'_, 'a> {
         {
             let span = i.span;
             let object = ast.expression_identifier(span, ast.atom(ns));
-            *e = if let Some(key) = key {
-                // A bare imported function call has undefined 'this'.
-                let prop = ast.expression_string_literal(span, ast.atom(key), None);
-                let member = ast.member_expression_computed(span, object, prop, false);
-                let zero = ast.expression_numeric_literal(
-                    span,
-                    0.,
-                    None,
-                    oxc::syntax::number::NumberBase::Decimal,
-                );
-                ast.expression_sequence(span, ast.vec_from_array([zero, member.into()]))
-            } else {
-                object
-            };
+            // A bare imported function call has undefined 'this'.
+            let prop = ast.expression_string_literal(span, ast.atom(key), None);
+            let member = ast.member_expression_computed(span, object, prop, false);
+            let zero = ast.expression_numeric_literal(
+                span,
+                0.,
+                None,
+                oxc::syntax::number::NumberBase::Decimal,
+            );
+            *e = ast.expression_sequence(span, ast.vec_from_array([zero, member.into()]));
             return;
         }
         if let Expression::CallExpression(call) = e
@@ -272,21 +268,32 @@ pub fn compile(
     let mut names = HashMap::new();
     let mut esm = false;
     for (index, stmt) in program.body.iter().enumerate() {
-        let source = match stmt {
-            Statement::ImportDeclaration(d) => Some(&d.source),
-            Statement::ExportAllDeclaration(d) => Some(&d.source),
-            Statement::ExportNamedDeclaration(d) => d.source.as_ref(),
-            Statement::ExportDefaultDeclaration(_) => None,
+        let (source, attributes) = match stmt {
+            Statement::ImportDeclaration(d) => (Some(&d.source), &d.with_clause),
+            Statement::ExportAllDeclaration(d) => (Some(&d.source), &d.with_clause),
+            Statement::ExportNamedDeclaration(d) => (d.source.as_ref(), &d.with_clause),
+            Statement::ExportDefaultDeclaration(_) => {
+                esm = true;
+                continue;
+            }
             _ => continue,
         };
         esm = true;
         let Some(s) = source else { continue };
         let dep = resolve_at(&s.value, s.span)?;
         let ns = format!("{p}dep{index}");
-        prefix.push_str(&format!(
-            "const {ns} = {p}api.modules[{}].ns;\n",
-            json!(dep)
-        ));
+        let mut source = format!("{p}api.modules[{}].ns", json!(dep));
+        if dep.ends_with(".json")
+            && attributes.as_ref().is_some_and(|attrs| {
+                attrs
+                    .with_entries
+                    .iter()
+                    .any(|a| a.key.as_atom() == "type" && a.value.value == "json")
+            })
+        {
+            source = format!("{p}api.json({source})");
+        }
+        prefix.push_str(&format!("const {ns} = {source};\n"));
         evaluate.push_str(&format!("{p}api.evaluate({});\n", json!(dep)));
         if let Statement::ImportDeclaration(d) = stmt
             && let Some(specs) = &d.specifiers
@@ -302,17 +309,22 @@ pub fn compile(
                     ImportDeclarationSpecifier::ImportNamespaceSpecifier(_) => None,
                 };
                 let local = spec.local();
-                let binding = if let Some(name) = &key {
+                let (binding, value) = if let Some(name) = &key {
                     prefix.push_str(&format!("{p}api.check({ns}, {});\n", json!(name)));
-                    ns.clone()
+                    ((ns.clone(), name.clone()), ns.clone())
                 } else {
-                    prefix.push_str(&format!("const {ns}View = {p}api.namespace({ns});\n"));
-                    format!("{ns}View")
+                    // Keep the record across instantiation. Access its cached
+                    // namespace only when the import is actually read.
+                    prefix.push_str(&format!("const {ns}View = {p}api.record({ns});\n"));
+                    (
+                        (format!("{ns}View"), "view".into()),
+                        format!("{ns}View.view"),
+                    )
                 };
-                names.insert(local.name.to_string(), (binding.clone(), key.clone()));
+                names.insert(local.name.to_string(), (value, key));
                 rewrite.bindings.insert(
                     local.symbol_id.get().ok_or("missing import binding")?,
-                    (binding, key),
+                    binding,
                 );
             }
         }
@@ -356,8 +368,8 @@ pub fn compile(
                 if let Some(key) = &d.exported {
                     // Each namespace declaration has its own binding, even
                     // when another declaration points at the same object.
-                    instantiate.push_str(&format!("const {ns}View = {p}api.namespace({ns});\n"));
-                    export(&key.name(), &format!("{ns}View"), None);
+                    instantiate.push_str(&format!("const {ns}View = {p}api.record({ns});\n"));
+                    export(&key.name(), &format!("{ns}View.view"), None);
                 } else {
                     instantiate.push_str(&format!("{p}api.star({p}exports, {ns});\n"))
                 }

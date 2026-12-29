@@ -33,7 +33,8 @@ async fn check(files: &[(&str, &str)], imports: &str, expr: &str, want: Result<&
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     for (name, body) in files {
-        put(root, &format!("src/{name}.mjs"), body);
+        let ext = if name.ends_with(".json") { "" } else { ".mjs" };
+        put(root, &format!("src/{name}{ext}"), body);
     }
     let source = format!("{imports}; export default {{on_start(ctx){{ctx.log(String({expr}))}}}}");
     put(root, "src/runner.mjs", &source);
@@ -391,6 +392,196 @@ async fn namespace_key_order_and_prototype_names() {
         ANSWER,
     )
     .await;
+}
+
+#[tokio::test]
+async fn namespace_stars_drop_ambiguity_at_each_level_but_named_links_reject_it() {
+    const D: &str = "export * from './d.mjs';";
+    const CD: &str = "export * from './c.mjs'; export * from './d.mjs';";
+    const BD: &str = "export * from './b.mjs'; export * from './d.mjs';";
+    let c = ("c", "export const n=40");
+    let d = ("d", "export const n=2");
+    for (a, b, expected) in [
+        (BD, CD, "2"),
+        ("export * from './d.mjs'; export * from './b.mjs'", CD, "2"),
+        (BD, "export * from './d.mjs'; export * from './c.mjs'", "2"),
+        (BOTH, CD, "40"),
+        (STAR, CD, "42"),
+        (CD, D, "42"),
+        (BD, D, "2"),
+        (BD, "export * from './e.mjs'", "2"),
+        (BD, "export * from './a.mjs'; export * from './e.mjs'", "2"),
+        (BD, "export * from './a.mjs'; export * from './c.mjs'", "42"),
+        (
+            "export * from './b.mjs'; export {n} from './c.mjs'",
+            CD,
+            "40",
+        ),
+    ] {
+        let files = [("a", a), ("b", b), c, d, ("e", CD)];
+        check(
+            &files,
+            NS,
+            "Object.keys(ns).join(',')===('n' in ns?'n':'') ? ns.n ?? 42 : 0",
+            Ok(expected),
+        )
+        .await;
+    }
+    // c and d form a conflicting cycle. Traversing d first establishes
+    // c's binding from x, even if the first runtime read is of c.
+    check(
+        &[
+            ("a", "export * from './d.mjs'"),
+            ("d", "export * from './y.mjs'; export * from './c.mjs'"),
+            ("c", "export * from './d.mjs'; export * from './x.mjs'"),
+            ("x", "export const n=42"),
+            ("y", "export const n=2"),
+        ],
+        "import * as a from './a.mjs'; import * as c from './c.mjs'",
+        "c.n && !('n' in a) ? c.n : 0",
+        ANSWER,
+    )
+    .await;
+    for a in [BD, "export * from './d.mjs'; export * from './b.mjs'"] {
+        check(
+            &[("a", a), ("b", CD), c, d],
+            "import {n} from './a.mjs'",
+            "n",
+            SYNTAX,
+        )
+        .await;
+    }
+}
+
+// Inspect the same object during top-level evaluation and in on_start.
+// An extensible proxy target or a stale descriptor must fail either check.
+const INSPECT: &str = r#"
+    function inspect(ns, names, key, value) {
+        const d=Reflect.getOwnPropertyDescriptor(ns,key);
+        return !Object.isExtensible(ns) && d && !d.configurable && d.writable && d.enumerable
+            && d.value===value && Reflect.get(ns,key)===value && Reflect.has(ns,key)
+            && !Reflect.deleteProperty(ns,key) && Reflect.deleteProperty(ns,'absent')
+            && Object.keys(ns).join(',')===names && Reflect.ownKeys(ns).at(-1)===Symbol.toStringTag
+            && ns[Symbol.toStringTag]==='Module' && Object.getPrototypeOf(ns)===null
+            && Reflect.setPrototypeOf(ns,null) && !Reflect.setPrototypeOf(ns,{})
+            && !Reflect.set(ns,key,value) && !Reflect.defineProperty(ns,'absent',{value})
+            && !Reflect.defineProperty(ns,key,{configurable:true})
+            && !Reflect.defineProperty(ns,key,{writable:false})
+            && !Reflect.defineProperty(ns,key,{value:0})
+            && Reflect.defineProperty(ns,key,{value}) && Reflect.preventExtensions(ns)
+            && Object.isSealed(ns);
+    }
+    const before=verify();
+"#;
+
+#[tokio::test]
+async fn attributed_json_has_a_default_cell_even_before_evaluation() {
+    let json = ("data.json", r#"{"n":42,"extra":1,"__esModule":true}"#);
+    let a = "export const n=42; export {default as x} from './data.json' with {type:'json'};
+             export * from './data.json' with {type:'json'};
+             export * as group from './data.json' with {type:'json'}";
+    let imports = format!(
+        "{NS}; import * as j from './data.json' with {{type:'json'}};
+         function verify() {{
+             return inspect(ns,'group,n,x','n',42) && inspect(ns,'group,n,x','x',j.default)
+                 && inspect(j,'default','default',ns.x) && ns.group===j && ns.x.n===42;
+         }} {INSPECT}"
+    );
+    check(
+        &[("a", a), json],
+        &imports,
+        "before && verify() ? ns.n : 0",
+        ANSWER,
+    )
+    .await;
+    check(
+        &[
+            (
+                "a",
+                "import './b.mjs'; export {default as x} from './data.json' with {type:'json'}",
+            ),
+            (
+                "b",
+                "import * as ns from './a.mjs';
+                 if(Object.isExtensible(ns) || Object.keys(ns).join()!=='x'
+                 || Reflect.deleteProperty(ns,'x') || ns.x!==undefined) throw Error('early')",
+            ),
+            json,
+        ],
+        NS,
+        "ns.x.n",
+        ANSWER,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn cjs_namespace_shape_is_final_on_first_read_including_cycles() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    put(
+        root,
+        "src/data.cjs",
+        "module.exports={z:21}; module.exports['n'+'']=42; module.exports.a=21",
+    );
+    let entry = format!(
+        "import * as ns from './a.mjs'; import * as c from './data.cjs';
+         import obj from './data.cjs';
+         function verify() {{
+             return inspect(c,'a,default,n,z','n',obj.n) && c.default===obj &&
+                 inspect(ns,'a,alias,n,obj,z','n',obj.n) && ns.alias===obj.n && ns.obj===obj;
+         }}
+         {INSPECT}
+         obj.n++;
+         export default {{on_start(ctx){{ctx.log(String(before && verify() ? ns.n-1 : 0))}}}}"
+    );
+    put(
+        root,
+        "src/a.mjs",
+        "export {n as alias,default as obj} from './data.cjs'; export * from './data.cjs'",
+    );
+    assert_eq!(
+        run_bundle(root, &entry, Tier::Standard).await.unwrap(),
+        ["42"]
+    );
+
+    for export in [
+        "export * from './data.cjs'",
+        "export {n} from './data.cjs'",
+        "export {default as n} from './data.cjs'",
+    ] {
+        put(
+            root,
+            "src/a.mjs",
+            &format!("import './early.mjs'; {export}"),
+        );
+        put(
+            root,
+            "src/early.mjs",
+            "import * as ns from './a.mjs';
+             if(Object.isExtensible(ns) || Reflect.deleteProperty(ns,'n') ||
+                Object.getOwnPropertyDescriptor(ns,'n').configurable ||
+                !Object.keys(ns).includes('n')) throw Error('early');
+             export const early=ns",
+        );
+        let src = "import * as ns from './a.mjs'; import {early} from './early.mjs';
+                   export default {on_start(ctx){ctx.log(String(early===ns ? ns.n.n??ns.n : 0))}}";
+        assert_eq!(run_bundle(root, src, Tier::Standard).await.unwrap(), ["42"]);
+    }
+    // An early read that runs CJS can synchronously come back via require.
+    put(
+        root,
+        "src/a.mjs",
+        "import './early.mjs'; export {n} from './data.cjs'",
+    );
+    put(
+        root,
+        "src/data.cjs",
+        "exports.n=42; exports.ref=require('./a.mjs')",
+    );
+    let src = "import * as ns from './a.mjs'; import obj from './data.cjs';
+               export default {on_start(ctx){ctx.log(String(obj.ref===ns ? ns.n : 0))}}";
+    assert_eq!(run_bundle(root, src, Tier::Standard).await.unwrap(), ["42"]);
 }
 
 #[tokio::test]
