@@ -100,11 +100,16 @@ pub(crate) fn batch_bytes(chunk: usize) -> usize {
 
 // Each isolate has its own heap, two OOM grants and external backing stores.
 // Engine/cache overhead and a copy of one batch are charged once per lane.
-pub(crate) fn lane_bytes(instances: usize, chunk: usize) -> usize {
+pub(crate) fn lane_bytes(instances: usize, chunk: usize, extended: bool) -> usize {
     let isolate = DEFAULT_HEAP_LIMIT_BYTES
         + 2 * DEFAULT_OOM_HEADROOM_BYTES
         + DEFAULT_BUFFER_LIMIT_BYTES
-        + DEFAULT_HOST_BUFFER_BYTES;
+        + DEFAULT_HOST_BUFFER_BYTES
+        + if extended {
+            DEFAULT_HEAP_LIMIT_BYTES + DEFAULT_BUFFER_LIMIT_BYTES
+        } else {
+            0
+        };
     instances
         .saturating_mul(isolate)
         .saturating_add(32 * MIB)
@@ -241,15 +246,19 @@ mod tests {
         assert_eq!(DEFAULT_HOST_BUFFER_BYTES, 65_544);
         let heap = DEFAULT_HEAP_LIMIT_BYTES + 2 * DEFAULT_OOM_HEADROOM_BYTES;
         assert_eq!(
-            lane_bytes(3, 2048),
+            lane_bytes(3, 2048, false),
             3 * (heap + 16 * MIB + 65_544) + 32 * MIB + batch_bytes(2048)
         );
-        assert_eq!(lane_bytes(usize::MAX, 1), usize::MAX);
+        assert_eq!(
+            lane_bytes(3, 2048, true) - lane_bytes(3, 2048, false),
+            3 * 80 * MIB
+        );
+        assert_eq!(lane_bytes(usize::MAX, 1, false), usize::MAX);
     }
 
     #[test]
     fn overlapping_jobs_release_only_their_own_allocations() {
-        let single = lane_bytes(1, 2048);
+        let single = lane_bytes(1, 2048, false);
         let pool = HostMemory::new(single * 3);
         let run = pool.reserve(single).unwrap();
         let mut opt = pool.reserve(2 * single).unwrap();

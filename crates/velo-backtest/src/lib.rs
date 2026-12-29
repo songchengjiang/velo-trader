@@ -17,7 +17,7 @@ mod optimization;
 mod window_cache;
 
 #[cfg(feature = "ts")]
-pub use backtest_cli::{JobDiagnostics, execute};
+pub use backtest_cli::{JobDiagnostics, execute, execute_prepared};
 #[cfg(feature = "ts")]
 pub use budget::MemoryLease;
 #[cfg(feature = "ts")]

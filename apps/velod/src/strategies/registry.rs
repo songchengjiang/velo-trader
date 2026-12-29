@@ -6,7 +6,6 @@ use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, VecDeque},
     io,
-    path::PathBuf,
     rc::{Rc, Weak},
     sync::{
         Arc,
@@ -192,14 +191,9 @@ impl RunRegistry {
         let Some(idx) = self.entries.iter().position(|r| r.started == started) else {
             return;
         };
-        let run = self.entries.remove(idx).expect("found stopped run");
+        self.entries.remove(idx).expect("found stopped run");
         self.stopped.push_back(StoppedRun {
             started,
-            run_id: status.run_id.clone(),
-            name: status.name.clone(),
-            instrument_id: status.instrument_id,
-            bars: run.bars,
-            workdir: run.workdir,
             historical_status: keep_status.then(|| status.clone()),
         });
         self.record_finish(started);
@@ -215,30 +209,14 @@ impl RunRegistry {
     }
 }
 
-/// A restart by run ID inherits omitted options. Explicit `auto` resets a
-/// previously forced source even when the candle period stays unchanged.
 #[derive(Clone, Default)]
 pub(super) struct RunBars {
     pub(super) candle: Option<String>,
     pub(super) source: Option<BarSource>,
 }
 
-impl RunBars {
-    pub(super) fn inherit(self, previous: Self) -> Self {
-        Self {
-            candle: self.candle.or(previous.candle),
-            source: self.source.or(previous.source),
-        }
-    }
-}
-
 pub(super) struct StoppedRun {
     pub(super) started: u128,
-    pub(super) run_id: String,
-    pub(super) name: String,
-    pub(super) instrument_id: Option<InstrumentId>,
-    pub(super) bars: RunBars,
-    pub(super) workdir: Option<PathBuf>,
     pub(super) historical_status: Option<StrategyStatus>,
 }
 
@@ -323,8 +301,6 @@ impl RunTask {
 pub(super) struct ManagedRun {
     pub(super) task: Weak<RunTask>,
     pub(super) started: u128,
-    pub(super) bars: RunBars,
-    pub(super) workdir: Option<PathBuf>,
     pub(super) status: watch::Receiver<StrategyStatus>,
     pub(super) telemetry: Option<BridgeTelemetry>,
     pub(super) counters: Option<Arc<RunCounters>>,
@@ -427,28 +403,47 @@ pub(super) fn select_run<'a>(
     if let Some(run) = entries.iter().find(|r| r.status.borrow().run_id == target) {
         return Ok(run);
     }
-    let name = target.strip_suffix(".ts").unwrap_or(target);
-    let mut matches = entries.iter().filter(|r| {
-        let s = r.status.borrow();
-        s.name == name && is_active(s.state)
-    });
-    let selected = matches.next();
-    if matches.next().is_some() {
-        return Err(error(
-            "strategy_target_ambiguous",
-            format!(
-                "More than one active run matches {name}. Run 'strat status {name}' and specify a Run ID."
-            ),
-        ));
-    }
-    selected
-        .or_else(|| entries.iter().find(|r| r.status.borrow().name == name))
+    active_by_name(entries, target)?
+        .or_else(|| entries.iter().find(|r| r.status.borrow().name == target))
         .ok_or_else(|| {
             error(
                 "strategy_not_found",
                 format!("No strategy run matches {target}"),
             )
         })
+}
+
+pub(super) fn active_by_name<'a>(
+    entries: &'a VecDeque<ManagedRun>,
+    target: &str,
+) -> Result<Option<&'a ManagedRun>, CommandError> {
+    let mut matches = entries.iter().filter(|r| {
+        let s = r.status.borrow();
+        s.name == target && is_active(s.state)
+    });
+    let selected = matches.next();
+    if let Some(first) = selected
+        && let Some(second) = matches.next()
+    {
+        let ids = [first, second]
+            .into_iter()
+            .chain(matches)
+            .map(|r| {
+                let s = r.status.borrow();
+                format!(
+                    "{} ({})",
+                    s.run_id,
+                    s.instrument_id.map(|id| id.to_string()).unwrap_or_default()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(error(
+            "ambiguous_strategy_target",
+            format!("ambiguous_strategy_target: specify a run_id for {target}: {ids}"),
+        ));
+    }
+    Ok(selected)
 }
 
 pub(super) async fn send_control_request(
@@ -539,14 +534,7 @@ pub(super) async fn send_control(
 }
 
 pub(super) fn matches_target(status: &StrategyStatus, target: &str) -> bool {
-    target == "*"
-        || status.run_id == target
-        || target.strip_suffix(".ts").unwrap_or(target) == status.name
-}
-pub(super) fn looks_like_run_id(target: &str) -> bool {
-    target.split_once('-').is_some_and(|(p, n)| {
-        p.parse::<u32>().is_ok() && n.len() >= 19 && n.parse::<u128>().is_ok()
-    })
+    target == "*" || status.run_id == target || target == status.name
 }
 pub(super) fn is_active(state: StrategyState) -> bool {
     matches!(

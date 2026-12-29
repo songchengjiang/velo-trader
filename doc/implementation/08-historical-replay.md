@@ -1,6 +1,6 @@
 # 08 · 历史数据、确定性回放与命令行研究报告
 
-**前置阶段 06。** `velo bt run` 和 `velo bt opt` 通过本地 IPC 向 `velod --environment backtest` 提交作业。[历史数据层](../../crates/velo-backtest/src/data/mod.rs)读取 Parquet、验证目录并按可见时间归并行情。[回放层](../../crates/velo-backtest/src/replay/stream.rs)按批次交付单文件、目录或寻优缓存中的数据。[回测宿主](../../crates/velo-backtest/src/execution/host.rs) 在 Nautilus `BacktestEngine` 上挂载策略，按虚拟时钟推进回放。[实施总览](README.md) · [行情选择与模拟撮合](../design/market-data-and-execution.md) · [账本口径](../design/execution.md)
+**前置阶段 06。** `velo strat bt run` 和 `velo strat bt opt` 通过本地 IPC 向 `velod --environment backtest` 提交作业。[历史数据层](../../crates/velo-backtest/src/data/mod.rs)读取 Parquet、验证目录并按可见时间归并行情。[回放层](../../crates/velo-backtest/src/replay/stream.rs)按批次交付单文件、目录或寻优缓存中的数据。[回测宿主](../../crates/velo-backtest/src/execution/host.rs) 在 Nautilus `BacktestEngine` 上挂载策略，按虚拟时钟推进回放。[实施总览](README.md) · [行情选择与模拟撮合](../design/market-data-and-execution.md) · [账本口径](../design/execution.md)
 
 ## Nautilus `BacktestEngine` 历史路径与在线路径对照
 
@@ -29,7 +29,7 @@
 1. 将阶段 04 的事件原样录入不可变 Parquet 分区，记录小数位、场所时间和本机接收顺序 `ingress_seq`。先写临时文件，核对记录数与哈希后发布清单；重试同一内容只引用一次。远程归档按已授权来源和版本导入，经同一校验流程发布。损坏、缺期和仅有交易所时间的分区写明覆盖局限。DuckDB 只读历史快照，交互 SQL 的权限隔离在阶段 13 实现。
 2. 给每次研究作业创建独立纸面账户、事务库和时钟，关闭交易签名。虚拟时钟前进到下一输入或定时器的较早时刻。同刻先按记录顺序消费行情，再按注册序号触发定时器；新意图最早在决策事件之后且满足模拟延迟的下一合格事件上成交。运行使用接收顺序和当时可见的修订，延迟到达的 K 线修正不能改写早先决策。
 3. 配置 NautilusTrader 回测撮合，验证 L2 主动单按价格优先、限价边界和可见数量撮合，一帧的流动性供所有待撮合订单共享。部分成交、撤单和费用均进入 M4/M5。被动队列、仅有 K 线、缺失资金费等各自声明模型或标出无模型。严格模式遇到影响策略输入的缺口终止，并给出最后可信序号。
-4. 用 `velo bt run` 和 `velo bt opt` 提交回测与寻优作业。通过终端列出/校验数据清单，选择时间区间、模型及策略，查看作业进度或直接读取 `--json` 输出的成交摘要与策略状态。规范化摘要将随机标识按首次出现映射为稳定序号，保留请求、订单和成交的关联，排除进程 ID、真实墙钟和临时路径。比较两次运行的事件顺序、经济字段、费用、仓位和权益。
+4. 用 `velo strat bt run` 和 `velo strat bt opt` 提交回测与寻优作业。通过终端列出/校验数据清单，选择时间区间、模型及策略，查看作业进度或直接读取 `--json` 输出的成交摘要与策略状态。规范化摘要将随机标识按首次出现映射为稳定序号，保留请求、订单和成交的关联，排除进程 ID、真实墙钟和临时路径。比较两次运行的事件顺序、经济字段、费用、仓位和权益。
 5. 计算净收益、最大回撤、手续费和成交笔数。注明权益由抵押余额及标记价未实现盈亏构成，区分资金进出与交易收益。最大回撤取历次峰值至后续低点的最大跌幅；缺标记价、零起始权益或缺历史时明确列出未计算项。给阶段 09 提供可指定采样周期、年化频率与无风险收益口径的指标接口。
 
 ## 可复现验收

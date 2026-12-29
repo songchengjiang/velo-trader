@@ -207,8 +207,8 @@ fn bench_ts_v8_step_batch_to_step_done_order_slo() {
 
 fn compare_quote_drivers(warmup: usize, samples: usize, measure: bool) {
     let dir = tempfile::tempdir().unwrap();
-    let strategy_path = dir.path().join("bench_mm_v3.ts");
-    fs::write(
+    let strategy_path = dir.path().join("bench_mm_v3");
+    velo_command::test_project::write_test_strategy_project(
         &strategy_path,
         r#"
 export default {
@@ -225,7 +225,12 @@ export default {
         .enable_all()
         .build()
         .unwrap()
-        .block_on(run_quote_drivers(&strategy_path, warmup, samples, measure));
+        .block_on(run_quote_drivers(
+            &velo_command::test_project::bundle(&strategy_path).path,
+            warmup,
+            samples,
+            measure,
+        ));
 }
 
 async fn run_quote_drivers(
@@ -442,8 +447,9 @@ fn bench_100k_l2_catalog_backtest_speedup_4x() {
     )
     .unwrap();
 
-    let strat_path = dir.path().join("noop.ts");
-    fs::write(&strat_path, "export default {};\n").unwrap();
+    let strat_path = dir.path().join("noop");
+    velo_command::test_project::write_test_strategy_project(&strat_path, "export default {};\n")
+        .unwrap();
 
     // Baseline: pre-Phase-5 behavior (2x preflight full-clear decode + 1x full-clear BacktestEngine run).
     let base_t0 = Instant::now();
@@ -666,8 +672,8 @@ fn bench_in_process_opt_20_trials_speedup_10x() {
     let dir = tempfile::tempdir().unwrap();
     let pq_path = dir.path().join("opt_30k.parquet");
     write_l2_levels_parquet(&pq_path, FRAMES, DEPTH, T0);
-    let strat_path = dir.path().join("grid_strat.ts");
-    fs::write(
+    let strat_path = dir.path().join("grid_strat");
+    velo_command::test_project::write_test_strategy_project(
         &strat_path,
         r#"
 import { VeloStrategy } from "@velo/strategy-sdk";
@@ -689,9 +695,13 @@ export default VeloStrategy({
         let dir = PathBuf::from(dir);
         fs::create_dir_all(&dir).unwrap();
         fs::copy(&pq_path, dir.join("opt_30k.parquet")).unwrap();
-        fs::copy(&strat_path, dir.join("grid_strat.ts")).unwrap();
+        velo_command::test_project::write_test_strategy_project(
+            dir.join("grid_strat"),
+            fs::read(strat_path.join("src/index.ts")).unwrap(),
+        )
+        .unwrap();
     }
-    // Use the actual archived runner when available. The fallback measures serial C/S only.
+    // Use a project-capable baseline velo CLI when available. The fallback measures serial C/S only.
     let baseline = std::env::var_os("VELO_BENCH_BASE_RUNNER");
     println!(
         "serial baseline: {}",
@@ -706,14 +716,14 @@ export default VeloStrategy({
     let base_t0 = Instant::now();
     for trial in 1..=TRIALS {
         let mut command = if let Some(service) = &serial {
-            let mut cmd = service.cli();
-            cmd.arg("bt");
-            cmd
+            service.cli()
         } else {
             std::process::Command::new(baseline.as_ref().unwrap())
         };
         let out = command
             .args([
+                "strat",
+                "bt",
                 "run",
                 "--funding-catalog",
                 funding_catalog.to_str().unwrap(),
@@ -756,6 +766,7 @@ export default VeloStrategy({
             .cli()
             .env("VELO_BENCH_IPC", "1")
             .args([
+                "strat",
                 "bt",
                 "opt",
                 "--profile",
@@ -830,7 +841,7 @@ export default VeloStrategy({
     let cold_speedup = baseline_ms / first.wall;
     let hot_speedup = baseline_ms / hot.wall;
     println!(
-        "[SLO velo bt opt ({TRIALS} trials)] jobs={jobs}, cores={cores}, serial={baseline_ms:.1}ms, cold={cold_speedup:.2}x (>= {cold_target:.2}x), warm={hot_speedup:.2}x (>= {hot_target:.2}x)"
+        "[SLO velo strat bt opt ({TRIALS} trials)] jobs={jobs}, cores={cores}, serial={baseline_ms:.1}ms, cold={cold_speedup:.2}x (>= {cold_target:.2}x), warm={hot_speedup:.2}x (>= {hot_target:.2}x)"
     );
     assert!(
         cold_speedup >= cold_target && hot_speedup >= hot_target,
@@ -844,8 +855,8 @@ fn opt_revalidates_replaced_parquet_with_unchanged_size_and_timestamp() {
     let path = dir.path().join("history.parquet");
     let from = 1_704_083_260_000i64;
     write_l2_levels_parquet(&path, 64, 20, from);
-    let strategy = dir.path().join("idle.ts");
-    fs::write(
+    let strategy = dir.path().join("idle");
+    velo_command::test_project::write_test_strategy_project(
         &strategy,
         r#"import { VeloStrategy } from "@velo/strategy-sdk";
 export default VeloStrategy({
@@ -858,7 +869,7 @@ export default VeloStrategy({
     let run = || {
         service
             .cli()
-            .args(["bt", "opt"])
+            .args(["strat", "bt", "opt"])
             .arg("--funding-catalog")
             .arg(&catalog)
             .arg("--parquet")

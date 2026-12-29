@@ -43,6 +43,7 @@ async fn historical_service_isolates_jobs_and_rejects_duplicate_identity() {
         assert!(info.capabilities.iter().any(|c| c == CAPABILITY));
         let request = |id| {
             IpcRequest::Backtest(JobRequest {
+                bundles: vec![],
                 server_instance_id: info.server_instance_id.clone().unwrap(),
                 session_id: "test-client".into(),
                 request_id: id,

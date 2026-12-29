@@ -408,8 +408,8 @@ impl RunningTestnetVelod {
     }
 
     fn write_strategy(&self, name: &str, source: &str) {
-        fs::write(
-            self.workdir.join("strategies").join(format!("{name}.ts")),
+        velo_command::test_project::write_test_strategy_project(
+            self.workdir.join("strategies").join(name),
             source,
         )
         .expect("write strategy");
@@ -423,11 +423,13 @@ impl RunningTestnetVelod {
         let mut conn = connect(&self.endpoint())
             .await
             .map_err(|e| format!("connect failed: {e}"))?;
+        let mut command = velo_command::command::Command::parse_repl(raw)
+            .map_err(|e| format!("parse failed: {}", e.message))?;
+        velo_command::test_project::bind_start(&mut command, &self.workdir.join("strategies"));
         let req = IpcRequest::Command(Request {
-            command: velo_command::command::Command::parse_repl(raw)
-                .map_err(|e| format!("parse failed: {}", e.message))?,
+            command,
             instrument: None,
-            workdir: Some(self.workdir.clone()),
+            project_scoped: false,
         });
         write_frame(&mut conn, &req)
             .await
@@ -480,8 +482,7 @@ impl RunningTestnetVelod {
 
     fn run_cli(&self, args: &[&str]) -> String {
         let mut cmd = Command::new(velo_cli_bin());
-        cmd.args(["--environment", "testnet", "--workdir"])
-            .arg(&self.workdir)
+        cmd.args(["--environment", "testnet"])
             .args(args)
             .current_dir(&self.workdir)
             .stdin(Stdio::null())
@@ -560,15 +561,15 @@ fn parse_bar_perf(logs: &[String]) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn internal_bar_subscribes_to_trades_and_retains_source_on_restart() {
+async fn project_restart_uses_explicit_bar_source_and_subscription() {
     let mut venue = CandleVenue::start().await;
     let daemon = RunningTestnetVelod::spawn("internal", &venue);
     daemon.write_strategy("candle_perf", CANDLE_PERF_TS);
-    let mut target = "candle_perf".to_owned();
+    let target = "candle_perf";
     for (args, feed) in [
         (" --symbol BTC --candle 1m --bar-source internal", "trades"),
-        ("", "trades"),
-        (" --bar-source auto", "candle"),
+        (" --symbol BTC --candle 1m --bar-source internal", "trades"),
+        (" --symbol BTC --candle 1m --bar-source auto", "candle"),
     ] {
         let cmd = format!("strat start {target}{args}");
         let run_id = daemon.send_runs(&cmd).await[0].run_id.clone();
@@ -580,7 +581,6 @@ async fn internal_bar_subscribes_to_trades_and_retains_source_on_restart() {
         let stopped = daemon.send_runs(&format!("strat stop {run_id}")).await;
         assert_eq!(stopped[0].state, StrategyState::Stopped);
         venue.expect_source("unsubscribe", feed).await;
-        target = run_id;
     }
     daemon.shutdown().await;
 }

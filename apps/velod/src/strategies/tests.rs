@@ -129,7 +129,10 @@ fn ordered_ingress_preserves_quotes_versions_and_fences_before_delivery() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn invalid_source_fails_startup_on_worker_thread() {
-    let file = tempfile::Builder::new().suffix(".ts").tempfile().unwrap();
+    let file = tempfile::Builder::new()
+        .suffix(".velo.mjs")
+        .tempfile()
+        .unwrap();
     std::fs::write(file.path(), "const !invalid").unwrap();
     let res = super::driver::spawn_strategy(file.path(), None, 8).await;
     assert!(res.is_err());

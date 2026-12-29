@@ -155,7 +155,7 @@ fn load(root: &Path, v: &Value) -> Result<Catalog, velo_backtest::data::ReplayEr
 
 fn run_for(symbols: &[&str], market_data: &[&str]) -> RunFile {
     serde_json::from_value(json!({
-        "version": 1, "strategy": "signals.ts", "data_dir": ".", "funding": "disabled",
+        "version": 1, "strategy": "signals", "data_dir": ".", "funding": "disabled",
         "symbols": symbols, "market_data": market_data
     }))
     .unwrap()

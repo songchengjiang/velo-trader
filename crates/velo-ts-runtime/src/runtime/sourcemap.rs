@@ -10,6 +10,14 @@ pub(super) struct LazyMap {
 }
 
 impl LazyMap {
+    pub(super) fn inline(source: &str) -> Result<Self, String> {
+        let map = SourceMap::from_json_string(source).map_err(|e| e.to_string())?;
+        Ok(Self {
+            path: PathBuf::new(),
+            parsed: OnceLock::from(Some(map)),
+        })
+    }
+
     pub fn new(path: PathBuf) -> Result<Self, String> {
         if path.metadata().map_err(|e| e.to_string())?.len() > MAX_MAP_BYTES as u64 {
             return Err("SourceMap exceeds 8 MiB".into());

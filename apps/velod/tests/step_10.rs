@@ -143,8 +143,8 @@ fn e2e_backtest_charges_hourly_funding_once() {
     )
     .unwrap();
 
-    let strategy = tmp.path().join("funding.ts");
-    std::fs::write(
+    let strategy = tmp.path().join("funding");
+    velo_command::test_project::write_test_strategy_project(
         &strategy,
         r#"
         import { VeloStrategy } from "@velo/strategy-sdk";
@@ -158,6 +158,7 @@ fn e2e_backtest_charges_hourly_funding_once() {
         .with_file_name(format!("velo{}", std::env::consts::EXE_SUFFIX));
     let output = Command::new(cli)
         .args([
+            "strat",
             "bt",
             "run",
             "--data-dir",
@@ -205,7 +206,7 @@ fn e2e_multi_instrument_hft_ts_strategy_isomorphic_across_paper_and_backtest() {
     let workdir = tmp.path().join("workspace");
     let strat_dir = workdir.join("strategies");
     std::fs::create_dir_all(&strat_dir).unwrap();
-    let strat_path = strat_dir.join("mm_isomorphic.ts");
+    let strat_path = strat_dir.join("mm_isomorphic");
     let strat_src = r#"
 import { VeloStrategy } from "@velo/strategy-sdk";
 
@@ -280,7 +281,7 @@ export default VeloStrategy({
   },
 });
 "#;
-    std::fs::write(&strat_path, strat_src).unwrap();
+    velo_command::test_project::write_test_strategy_project(&strat_path, strat_src).unwrap();
 
     // Build canonical 2-instrument (BTC + ETH) Catalog v1 with L2 books + hourly funding crossing 3_600_000 ms.
     let cat_dir = tmp.path().join("catalog");
@@ -464,11 +465,11 @@ export default VeloStrategy({
         );
     };
 
-    // 1. BACKTEST mode (`velo bt run` with `--leverage`, `--submit-latency-ms`, `--cancel-latency-ms`, `--bind`).
+    // 1. BACKTEST mode (`velo strat bt run` with `--leverage`, `--submit-latency-ms`, `--cancel-latency-ms`, `--bind`).
     let runner_bin = Path::new(env!("CARGO_BIN_EXE_velod"))
         .with_file_name(format!("velo{}", std::env::consts::EXE_SUFFIX));
     let bt_out = Command::new(&runner_bin)
-        .arg("bt")
+        .args(["strat", "bt"])
         .args([
             "run",
             "--data-dir",
@@ -519,13 +520,16 @@ export default VeloStrategy({
         where
             S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
         {
-            let cmd = velo_command::command::Command::parse_repl(line).unwrap();
+            let mut cmd = velo_command::command::Command::parse_repl(line).unwrap();
+            if let Some(root) = workdir {
+                velo_command::test_project::bind_start(&mut cmd, &root.join("strategies"));
+            }
             velo_command::ipc::write_frame(
                 conn,
                 &velo_command::protocol::IpcRequest::Command(velo_command::protocol::Request {
                     command: cmd,
                     instrument: None,
-                    workdir,
+                    project_scoped: false,
                 }),
             )
             .await

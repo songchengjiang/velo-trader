@@ -4,8 +4,8 @@ use super::*;
 fn same_strategy_only_receives_callbacks_for_selected_market_streams() {
     let dir = tempfile::tempdir().unwrap();
     dataset(dir.path(), &["BTC"]);
-    let strategy = dir.path().join("alpha.ts");
-    fs::write(
+    let strategy = dir.path().join("alpha");
+    velo_command::test_project::write_test_strategy_project(
         &strategy,
         r#"
 export default {
@@ -67,8 +67,8 @@ fn single_file_l2_run_keeps_an_unavailable_bar_callback_dormant() {
     let dir = tempfile::tempdir().unwrap();
     let parquet = dir.path().join("book.parquet");
     write_l2_parquet(&parquet, &[(1000, "50000.0", "50001.0")]);
-    let strategy = dir.path().join("bars.ts");
-    fs::write(
+    let strategy = dir.path().join("bars");
+    velo_command::test_project::write_test_strategy_project(
         &strategy,
         r#"
 export default {

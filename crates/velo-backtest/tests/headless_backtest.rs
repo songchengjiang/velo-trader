@@ -1,4 +1,4 @@
-//! Integration tests for PR 3 headless parallel backtest (`velo bt run` & `velo backtest run`),
+//! Integration tests for PR 3 headless parallel backtest (`velo strat bt run` & `velo strat bt run`),
 //! multi-strategy risk sharing, `--json` contract, OOM/Watchdog/stop_flag isolation, 4-way
 //! concurrent parallel execution, and unified `&Cache` `on_quote`/`on_trade`/`on_bar` parity.
 
@@ -65,7 +65,7 @@ use velo_engine_core::execution::CommandRejection;
 use velo_engine_core::{
     bridge::{BridgeSubscriptions, BridgeTelemetry, VeloStrategyBridge},
     risk_guard::VeloRiskGuard,
-    strategy_staging::stage_strategy_file,
+    strategy_staging::stage,
 };
 use velo_ts_runtime::RuntimeGuardConfig;
 
@@ -87,7 +87,7 @@ fn cli_bin() -> PathBuf {
 }
 fn bt_command() -> Command {
     let mut cmd = Command::new(cli_bin());
-    cmd.arg("bt");
+    cmd.args(["strat", "bt"]);
     cmd
 }
 
@@ -183,14 +183,15 @@ fn run_depth_strategy(source: &str) -> Value {
         (t, [bids, asks])
     });
     write_l2_snapshots(&dir.path().join("depth.parquet"), frames);
-    fs::write(dir.path().join("depth.ts"), source).unwrap();
+    velo_command::test_project::write_test_strategy_project(dir.path().join("depth"), source)
+        .unwrap();
 
     let args = [
         "run",
         "--parquet",
         "depth.parquet",
         "--strategy",
-        "depth.ts",
+        "depth",
         "--funding",
         "disabled",
         "--chunk-frames",
@@ -349,8 +350,8 @@ fn multi_strategy_risk_json_contract_and_cli_passthrough() {
         ],
     );
 
-    let indicators_dir = dir.path().join("indicators");
-    fs::create_dir(&indicators_dir).unwrap();
+    let indicators_dir = dir.path().join("alpha/indicators");
+    fs::create_dir_all(&indicators_dir).unwrap();
     fs::write(
         indicators_dir.join("spread_flag.ts"),
         r#"
@@ -367,8 +368,8 @@ export default VeloIndicator({
     .unwrap();
 
     // Strategy A opens 0.02 BTC (~$2.01 notional) on Frame 0 (fits within max-market-exposure 2.50).
-    let strat_a = dir.path().join("alpha.ts");
-    fs::write(
+    let strat_a = dir.path().join("alpha");
+    velo_command::test_project::write_test_strategy_project(
         &strat_a,
         r#"
 import { VeloStrategy } from "@velo/strategy-sdk";
@@ -397,8 +398,8 @@ export default VeloStrategy({
 
     // Strategy B attempts 0.02 BTC (~$2.02 notional) on Frame 1 -> shared VeloRiskGuard
     // (`--max-market-exposure 2.50`) MUST deny Strategy B because Strategy A already holds 0.02 BTC!
-    let strat_b = dir.path().join("beta.ts");
-    fs::write(
+    let strat_b = dir.path().join("beta");
+    velo_command::test_project::write_test_strategy_project(
         &strat_b,
         r#"
 import { VeloStrategy } from "@velo/strategy-sdk";
@@ -437,8 +438,6 @@ export default VeloStrategy({
         "10000",
         "--symbol",
         "BTC",
-        "--indicators",
-        indicators_dir.to_str().unwrap(),
         "--max-order-notional",
         "5",
         "--max-market-exposure",
@@ -449,7 +448,7 @@ export default VeloStrategy({
         strat_b.to_str().unwrap(),
     ];
 
-    // 1. Direct `velo bt run --json`
+    // 1. Direct `velo strat bt run --json`
     let direct = bt_command()
         .arg("run")
         .args(base_args)
@@ -526,17 +525,17 @@ export default VeloStrategy({
         "{human_stdout}"
     );
 
-    // 3. `velo backtest run` and `velo bt run` CLI passthrough produce identical summary & logs
-    for prefix in ["backtest", "bt"] {
+    // 3. `velo strat bt run` CLI passthrough produce identical summary & logs
+    {
         let cli_out = Command::new(cli_bin())
-            .args([prefix, "run"])
+            .args(["strat", "bt", "run"])
             .args(base_args)
             .arg("--json")
             .output()
             .unwrap();
         assert!(
             cli_out.status.success(),
-            "velo {prefix} run failed: stderr={}",
+            "velo strat bt run failed: stderr={}",
             String::from_utf8_lossy(&cli_out.stderr)
         );
         let cli_json: Value = serde_json::from_slice(&cli_out.stdout).unwrap();
@@ -562,8 +561,8 @@ fn oom_strategy_faults_cleanly_and_skips_on_stop() {
         &parquet,
         &[(T0, "100.0", "101.0"), (T0 + 100, "100.0", "101.0")],
     );
-    let strat = dir.path().join("oom_bomb.ts");
-    fs::write(
+    let strat = dir.path().join("oom_bomb");
+    velo_command::test_project::write_test_strategy_project(
         &strat,
         r#"
 const sink: any[] = [];
@@ -638,8 +637,8 @@ fn infinite_loop_strategy_triggers_watchdog_timeout_and_faults_cleanly() {
         &parquet,
         &[(T0, "100.0", "101.0"), (T0 + 100, "100.0", "101.0")],
     );
-    let strat = dir.path().join("infinite_loop.ts");
-    fs::write(
+    let strat = dir.path().join("infinite_loop");
+    velo_command::test_project::write_test_strategy_project(
         &strat,
         r#"
 export default {
@@ -695,8 +694,8 @@ fn on_start_error_records_faulted_status_and_exits_nonzero() {
     let dir = tempfile::tempdir().unwrap();
     let parquet = dir.path().join("start_err.parquet");
     write_l2_parquet(&parquet, &[(T0, "100.0", "101.0")]);
-    let strat = dir.path().join("bad_start.ts");
-    fs::write(
+    let strat = dir.path().join("bad_start");
+    velo_command::test_project::write_test_strategy_project(
         &strat,
         r#"
 export default {
@@ -743,8 +742,8 @@ fn stop_flag_cancels_in_process_strategy_loop_within_200ms() {
     let dir = tempfile::tempdir().unwrap();
     let parquet = dir.path().join("cancel.parquet");
     write_l2_parquet(&parquet, &[(T0, "100.0", "101.0")]);
-    let strat = dir.path().join("slow_loop.ts");
-    fs::write(
+    let strat = dir.path().join("slow_loop");
+    velo_command::test_project::write_test_strategy_project(
         &strat,
         r#"
 export default {
@@ -756,7 +755,7 @@ export default {
     )
     .unwrap();
 
-    let (staged, hash) = stage_strategy_file(&strat, None).unwrap();
+    let (staged, hash) = stage_project(&strat);
     let initial_balance = Money::new(10_000.0, Currency::USDC());
     let sim_venue = hyperliquid_simulated_venue_spec(initial_balance).unwrap();
     let venue = sim_venue.venue;
@@ -875,8 +874,8 @@ fn four_way_parallel_headless_backtests_are_isolated_and_deterministic() {
         ],
     );
 
-    let strat_buy = dir.path().join("buy_hold.ts");
-    fs::write(
+    let strat_buy = dir.path().join("buy_hold");
+    velo_command::test_project::write_test_strategy_project(
         &strat_buy,
         r#"
 import { VeloStrategy } from "@velo/strategy-sdk";
@@ -892,8 +891,8 @@ export default VeloStrategy({
     )
     .unwrap();
 
-    let strat_short = dir.path().join("short_scalp.ts");
-    fs::write(
+    let strat_short = dir.path().join("short_scalp");
+    velo_command::test_project::write_test_strategy_project(
         &strat_short,
         r#"
 import { VeloStrategy } from "@velo/strategy-sdk";
@@ -909,7 +908,7 @@ export default VeloStrategy({
     )
     .unwrap();
 
-    // Launch 4 concurrent processes: 2 via `velo backtest run`, 2 via `velo bt run`
+    // Launch 4 concurrent processes: 2 via `velo strat bt run`, 2 via `velo strat bt run`
     let configs = [
         (true, T0, T0 + 500, strat_buy.clone(), "10000"),
         (false, T0, T0 + 500, strat_buy.clone(), "10000"),
@@ -926,7 +925,7 @@ export default VeloStrategy({
                 let to_s = to.to_string();
                 let mut cmd = if via_cli {
                     let mut c = Command::new(cli_bin());
-                    c.args(["backtest", "run"]);
+                    c.args(["strat", "bt", "run"]);
                     c
                 } else {
                     let mut c = bt_command();
@@ -978,8 +977,8 @@ export default VeloStrategy({
 #[test]
 fn in_process_bridge_provides_cache_queries_in_on_quote_on_trade_and_on_bar() {
     let dir = tempfile::tempdir().unwrap();
-    let strat = dir.path().join("all_callbacks_query.ts");
-    fs::write(
+    let strat = dir.path().join("all_callbacks_query");
+    velo_command::test_project::write_test_strategy_project(
         &strat,
         r#"
 import { VeloStrategy } from "@velo/strategy-sdk";
@@ -1005,7 +1004,7 @@ export default VeloStrategy({
     )
     .unwrap();
 
-    let (staged, hash) = stage_strategy_file(&strat, None).unwrap();
+    let (staged, hash) = stage_project(&strat);
     let decoder = HyperliquidL2ParquetDecoder::default_btc_perp().unwrap();
     let instrument = decoder.instrument().clone();
     let inst_id = instrument.id();
@@ -1270,8 +1269,8 @@ fn thread_bridge_provides_cache_queries_in_on_quote_on_trade_and_on_bar() {
     }
 
     let dir = tempfile::tempdir().unwrap();
-    let strat = dir.path().join("all_callbacks_query.ts");
-    fs::write(
+    let strat = dir.path().join("all_callbacks_query");
+    velo_command::test_project::write_test_strategy_project(
         &strat,
         r#"
 import { VeloStrategy } from "@velo/strategy-sdk";
@@ -1296,7 +1295,7 @@ export default VeloStrategy({
     )
     .unwrap();
 
-    let (staged, hash) = stage_strategy_file(&strat, None).unwrap();
+    let (staged, hash) = stage_project(&strat);
     let decoder = HyperliquidL2ParquetDecoder::default_btc_perp().unwrap();
     let instrument = decoder.instrument().clone();
     let inst_id = instrument.id();
@@ -1574,8 +1573,8 @@ fn book_frame(inst_id: nautilus_model::identifiers::InstrumentId, ts: u64, seq: 
 #[test]
 fn quote_and_timer_in_one_engine_dispatch_have_independent_action_budgets() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("callbacks.ts");
-    fs::write(
+    let path = dir.path().join("callbacks");
+    velo_command::test_project::write_test_strategy_project(
         &path,
         r#"
     function orders(ctx, n) {
@@ -1591,7 +1590,7 @@ fn quote_and_timer_in_one_engine_dispatch_have_independent_action_budgets() {
     "#,
     )
     .unwrap();
-    let (staged, hash) = stage_strategy_file(&path, None).unwrap();
+    let (staged, hash) = stage_project(&path);
     let instrument = HyperliquidL2ParquetDecoder::default_btc_perp()
         .unwrap()
         .instrument()
@@ -1639,8 +1638,8 @@ fn quote_and_timer_in_one_engine_dispatch_have_independent_action_budgets() {
 #[test]
 fn explicit_timeframe_indicator_receives_bars_without_bar_callback() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("indicator_only.ts");
-    fs::write(
+    let path = dir.path().join("indicator_only");
+    velo_command::test_project::write_test_strategy_project(
         &path,
         r#"
         import { Indicators } from "@velo/strategy-sdk";
@@ -1651,7 +1650,7 @@ fn explicit_timeframe_indicator_receives_bars_without_bar_callback() {
     "#,
     )
     .unwrap();
-    let (staged, hash) = stage_strategy_file(&path, None).unwrap();
+    let (staged, hash) = stage_project(&path);
     let instrument = HyperliquidL2ParquetDecoder::default_btc_perp()
         .unwrap()
         .instrument()
@@ -1724,7 +1723,7 @@ fn check_buffered_cancel(all_owned: bool) {
     let mut statuses = Vec::new();
     let mut pending = Vec::new();
     for sid in [caller, peer] {
-        let path = dir.path().join(format!("{sid}.ts"));
+        let path = dir.path().join(sid.to_string());
         let action = if sid == peer {
             ""
         } else if all_owned {
@@ -1751,8 +1750,8 @@ fn check_buffered_cancel(all_owned: bool) {
                 }
             };
         "#.replace("CALLER", if sid == caller { "true" } else { "false" }).replace("CANCEL", action);
-        fs::write(&path, source).unwrap();
-        let (staged, hash) = stage_strategy_file(&path, None).unwrap();
+        velo_command::test_project::write_test_strategy_project(&path, source).unwrap();
+        let (staged, hash) = stage_project(&path);
         let (tx, rx) = initial_status(sid.as_str(), sid.as_str(), btc.id(), hash);
         statuses.push(rx);
         let factory = Box::new(SyncDirectDriverFactory::new_multi(
@@ -1970,7 +1969,7 @@ fn check_order_action(
     let peer = StrategyId::from("VELO-PEER-102");
     let mut statuses = Vec::new();
     for sid in [caller, peer] {
-        let path = tmp.path().join(format!("{sid}.ts"));
+        let path = tmp.path().join(sid.to_string());
         let cancel = if sid == caller { scope } else { "" };
         let source = r#"
             let n = 0;
@@ -1992,8 +1991,8 @@ fn check_order_action(
         "#
         .replace("PX", if sid == caller { "90" } else { "92" })
         .replace("CANCEL", cancel);
-        fs::write(&path, source).unwrap();
-        let (staged, hash) = stage_strategy_file(&path, None).unwrap();
+        velo_command::test_project::write_test_strategy_project(&path, source).unwrap();
+        let (staged, hash) = stage_project(&path);
         let (tx, rx) = initial_status(sid.as_str(), sid.as_str(), inst_id, hash);
         statuses.push(rx);
         let factory = Box::new(SyncDirectDriverFactory::new(
@@ -2164,8 +2163,8 @@ fn finish_trade_settlement_exception_marks_faulted_and_skips_on_stop() {
     // (no QuoteTick) so Phase A flushes and fills the order into `trailing_exec_events`, then
     // `on_finish_with_context` settles the trade Promise whose `.then(...)` throws a JS error.
     let dir = tempfile::tempdir().unwrap();
-    let settled_strat = dir.path().join("finish_settled_throw.ts");
-    fs::write(
+    let settled_strat = dir.path().join("finish_settled_throw");
+    velo_command::test_project::write_test_strategy_project(
         &settled_strat,
         r#"
 import { VeloStrategy } from "@velo/strategy-sdk";
@@ -2191,7 +2190,7 @@ export default VeloStrategy({
     )
     .unwrap();
 
-    let (staged, hash) = stage_strategy_file(&settled_strat, None).unwrap();
+    let (staged, hash) = stage_project(&settled_strat);
     let decoder = HyperliquidL2ParquetDecoder::default_btc_perp().unwrap();
     let instrument = decoder.instrument().clone();
     let inst_id = instrument.id();
@@ -2262,13 +2261,13 @@ export default VeloStrategy({
         st.recent_logs
     );
 
-    // Case 2 (throwing inside `on_stop` via `velo bt run --json`):
+    // Case 2 (throwing inside `on_stop` via `velo strat bt run --json`):
     const T0: i64 = 1_704_083_260_000;
     let parquet = dir.path().join("single_frame.parquet");
     write_l2_parquet(&parquet, &[(T0, "100.0", "100.5")]);
 
-    let unsettled_strat = dir.path().join("finish_unsettled_throw.ts");
-    fs::write(
+    let unsettled_strat = dir.path().join("finish_unsettled_throw");
+    velo_command::test_project::write_test_strategy_project(
         &unsettled_strat,
         r#"
 import { VeloStrategy } from "@velo/strategy-sdk";
@@ -2350,8 +2349,8 @@ fn faulted_strategy_discards_buffered_orders_and_releases_risk_reservations() {
         ],
     );
 
-    let faulty_strat = dir.path().join("faulty_latency.ts");
-    fs::write(
+    let faulty_strat = dir.path().join("faulty_latency");
+    velo_command::test_project::write_test_strategy_project(
         &faulty_strat,
         r#"
 import { VeloStrategy } from "@velo/strategy-sdk";
@@ -2421,8 +2420,8 @@ export default VeloStrategy({
         ],
     );
 
-    let healthy_strat = dir.path().join("healthy_peer.ts");
-    fs::write(
+    let healthy_strat = dir.path().join("healthy_peer");
+    velo_command::test_project::write_test_strategy_project(
         &healthy_strat,
         r#"
 import { VeloStrategy } from "@velo/strategy-sdk";
@@ -2496,8 +2495,8 @@ fn failed_startup_finalizes_mounted_and_unstarted_strategies_in_both_orders() {
         &[(T0, "100.0", "100.5"), (T0 + 100, "100.0", "100.5")],
     );
 
-    let healthy = dir.path().join("healthy.ts");
-    fs::write(
+    let healthy = dir.path().join("healthy");
+    velo_command::test_project::write_test_strategy_project(
         &healthy,
         r#"
 import { VeloStrategy } from "@velo/strategy-sdk";
@@ -2514,8 +2513,8 @@ export default VeloStrategy({
     )
     .unwrap();
 
-    let bad_start = dir.path().join("bad_start.ts");
-    fs::write(
+    let bad_start = dir.path().join("bad_start");
+    velo_command::test_project::write_test_strategy_project(
         &bad_start,
         r#"
 import { VeloStrategy } from "@velo/strategy-sdk";
@@ -2613,8 +2612,8 @@ fn on_stop_cancellation_receives_receipt_and_propagates_settlement_faults() {
 
     // Case A: valid fire-and-forget ctx.trade.cancel() inside on_stop completes cleanly
     // without submitting any venue order past the final frame.
-    let cancel_ok = dir.path().join("on_stop_cancel_ok.ts");
-    fs::write(
+    let cancel_ok = dir.path().join("on_stop_cancel_ok");
+    velo_command::test_project::write_test_strategy_project(
         &cancel_ok,
         r#"
 import { VeloStrategy } from "@velo/strategy-sdk";
@@ -2674,8 +2673,8 @@ export default VeloStrategy({
     );
 
     // Case B: throwing inside on_stop marks strategy Faulted while preserving prior logs.
-    let cancel_throw = dir.path().join("on_stop_cancel_throw.ts");
-    fs::write(
+    let cancel_throw = dir.path().join("on_stop_cancel_throw");
+    velo_command::test_project::write_test_strategy_project(
         &cancel_throw,
         r#"
 import { VeloStrategy } from "@velo/strategy-sdk";
@@ -2735,8 +2734,8 @@ fn streaming_input_error_finalizes_strategies_and_preserves_partial_summary() {
     const T0: i64 = 1_704_083_260_000;
     let dir = tempfile::tempdir().unwrap();
 
-    let strat = dir.path().join("streaming_err_strat.ts");
-    fs::write(
+    let strat = dir.path().join("streaming_err_strat");
+    velo_command::test_project::write_test_strategy_project(
         &strat,
         r#"
 import { VeloStrategy } from "@velo/strategy-sdk";
@@ -3020,8 +3019,8 @@ mod windows_ctrl_c_passthrough {
         // Process the first chunk at full speed so partial frames (> 0) are committed quickly even
         // under parallel test load, then pace subsequent chunks with CPU work so the run stays
         // active well past the Ctrl+C delivery window without tripping the per-callback watchdog.
-        let strat = dir.path().join("steady_slow.ts");
-        fs::write(
+        let strat = dir.path().join("steady_slow");
+        velo_command::test_project::write_test_strategy_project(
             &strat,
             format!(
                 r#"
@@ -3048,7 +3047,7 @@ export default VeloStrategy({{
         let to_s = (T0 + (total_rows as i64) * 100 + 100).to_string();
         let current_exe = env::current_exe().unwrap();
 
-        for mode in ["runner", "backtest", "bt"] {
+        for mode in ["runner", "strat"] {
             let run_dir = dir.path().join(format!("run-{mode}"));
             fs::create_dir(&run_dir).unwrap();
             let stdout_file = run_dir.join("stdout.json");
@@ -3157,9 +3156,9 @@ export default VeloStrategy({{
                 c.arg("run");
                 c
             }
-            "backtest" | "bt" => {
+            "strat" => {
                 let mut c = Command::new(cli_bin());
-                c.args([mode.as_str(), "run"]);
+                c.args(["strat", "bt", "run"]);
                 c
             }
             other => panic!("unexpected mode: {other}"),
@@ -3239,8 +3238,8 @@ fn param_overrides_apply_all_types_and_reject_invalid_before_stepping_frames() {
         ],
     );
 
-    let strat = dir.path().join("typed_params.ts");
-    fs::write(
+    let strat = dir.path().join("typed_params");
+    velo_command::test_project::write_test_strategy_project(
         &strat,
         r#"
 import { VeloStrategy } from "@velo/strategy-sdk";
@@ -3295,13 +3294,13 @@ export default VeloStrategy({
         "--json",
     ];
 
-    // Direct `velo bt run` + `velo backtest run` + `velo bt run`
+    // Direct `velo strat bt run` + `velo strat bt run` + `velo strat bt run`
     let mut expected_params = None;
-    for mode in ["runner", "backtest", "bt"] {
+    for mode in ["runner", "strat"] {
         let out = match mode {
             "runner" => bt_command().arg("run").args(base_args).output().unwrap(),
-            prefix => Command::new(cli_bin())
-                .args([prefix, "run"])
+            _ => Command::new(cli_bin())
+                .args(["strat", "bt", "run"])
                 .args(base_args)
                 .output()
                 .unwrap(),
@@ -3427,8 +3426,8 @@ fn return_bucket_ms_emits_optional_return_stats_and_omits_by_default() {
         ],
     );
 
-    let strat = dir.path().join("buy_and_hold.ts");
-    fs::write(
+    let strat = dir.path().join("buy_and_hold");
+    velo_command::test_project::write_test_strategy_project(
         &strat,
         r#"
 import { VeloStrategy } from "@velo/strategy-sdk";
@@ -3524,4 +3523,11 @@ export default VeloStrategy({
         .output()
         .unwrap();
     assert!(!zero_out.status.success());
+}
+
+fn stage_project(
+    root: &std::path::Path,
+) -> (velo_engine_core::strategy_staging::StagedStrategy, String) {
+    let bundle = velo_command::test_project::bundle(root);
+    (stage(&bundle).unwrap(), bundle.expected_sha256)
 }

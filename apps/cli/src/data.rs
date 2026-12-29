@@ -1,7 +1,7 @@
 //! Thin HTTP v1 client for `velo data ls` and `velo data pull`.
 //!
 //! Downloads opaque immutable Parquet/JSON shards, verifies SHA-256, and synthesizes a
-//! local `catalog.json` v1 ready for `velo bt run --data-dir`. Zero Parquet or engine deps.
+//! local `catalog.json` v1 ready for `velo strat bt run --data-dir`. Zero Parquet or engine deps.
 
 use std::{
     collections::{BTreeMap, BTreeSet, hash_map::DefaultHasher},

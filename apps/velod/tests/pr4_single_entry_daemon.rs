@@ -218,7 +218,7 @@ async fn shutdown_under_idle_persistent_connections_completes_without_deadlock()
         &IpcRequest::Command(Request {
             command: Command::parse_repl("query instruments").unwrap(),
             instrument: None,
-            workdir: None,
+            project_scoped: false,
         }),
     )
     .await

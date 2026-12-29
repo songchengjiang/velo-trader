@@ -458,7 +458,7 @@ pub fn inspect(
     Ok(report)
 }
 
-pub fn bundle(source: &str) -> Result<Vec<String>, String> {
+pub fn bundle(source: &str, test: bool) -> Result<Vec<String>, String> {
     let alloc = Allocator::default();
     let parsed = Parser::new(&alloc, source, SourceType::mjs()).parse();
     if let Some(err) = parsed.errors.first() {
@@ -469,7 +469,7 @@ pub fn bundle(source: &str) -> Result<Vec<String>, String> {
     let analysis = SemanticBuilder::new()
         .with_check_syntax_error(true)
         .build(&parsed.program);
-    let report = inspect(&analysis.semantic, source, "bundle", true, false)?;
+    let report = inspect(&analysis.semantic, source, "bundle", true, test)?;
     if let Some(err) = analysis.errors.first() {
         return Err(format!("invalid bundle: {err}"));
     }

@@ -95,7 +95,11 @@ impl RunFile {
         let base = path.parent().ok_or("manifest path")?;
         file.data_dir = base.join(file.data_dir);
         file.strategy = base.join(file.strategy);
-        file.indicators = file.indicators.map(|d| base.join(d));
+        if file.indicators.is_some() {
+            return Err(
+                "move custom indicators into the strategy project indicators/ directory".into(),
+            );
+        }
         file.specs()?;
         let mut keys = BTreeSet::new();
         for entry in &file.params {
@@ -128,7 +132,7 @@ mod tests {
     #[test]
     fn v1_manifest_keeps_raw_inputs_and_requested_bars_separate() {
         let mut file = serde_json::json!({
-            "version": 1, "data_dir": ".", "strategy": "alpha.ts", "symbols": ["BTC"]
+            "version": 1, "data_dir": ".", "strategy": "alpha", "symbols": ["BTC"]
         });
         let defaults: RunFile = serde_json::from_value(file.clone()).unwrap();
         assert!(defaults.market_data.is_empty() && defaults.bars.is_empty());

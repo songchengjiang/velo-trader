@@ -2,12 +2,6 @@
   "use strict";
 
   const { runMicrotasks, ops } = globalThis.Deno.core;
-  const {
-    op_strategy_query: queryOp,
-    op_strategy_trade_bin: tradeBinOp,
-    op_strategy_book: bookOp,
-    op_strategy_indicator_read: indicatorReadOp,
-  } = ops;
   delete globalThis.Deno;
   delete globalThis.__bootstrap;
   delete globalThis.console;
@@ -75,6 +69,16 @@
     globalThis.Date = HistoricalDate;
   }
 
+  // Each test harness needs independent routing, parameter and frame state.
+  // Production builds create exactly one dispatcher factory per isolate.
+  return ops.op_test_init ? createDispatcher : createDispatcher(ops);
+  function createDispatcher(ops) {
+  const {
+    op_strategy_query: queryOp,
+    op_strategy_trade_bin: tradeBinOp,
+    op_strategy_book: bookOp,
+    op_strategy_indicator_read: indicatorReadOp,
+  } = ops;
   // Allocate once, before the strategy. Capture intrinsics so writing the
   // checked frame cannot call strategy code or expose the shared scratch buffer.
   const frameCapacity = 64 * 1024;
@@ -1214,4 +1218,5 @@
       indicators.hasCustom,
     ];
   };
+  }
 })();

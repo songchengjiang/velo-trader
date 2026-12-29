@@ -143,7 +143,7 @@ fn read(root: &Path, path: &Path) -> Result<String, String> {
         .map_err(|e| e.to_string())
 }
 
-pub fn build(project: &Project) -> Result<Artifact, String> {
+fn graph<'a>(project: &'a Project<'a>) -> Result<Graph<'a>, String> {
     let root = project.root.canonicalize().map_err(|e| e.to_string())?;
     let config_file = root.join("tsconfig.json");
     let resolver = Resolver::new(ResolveOptions {
@@ -163,15 +163,54 @@ pub fn build(project: &Project) -> Result<Artifact, String> {
             })),
         ..Default::default()
     });
-    let mut graph = Graph {
+    Ok(Graph {
         root,
         resolver,
         project,
         files: BTreeMap::new(),
         pending: Vec::new(),
         packages: BTreeMap::new(),
-    };
+    })
+}
+
+/// Re-resolve every recorded import, including package conditions, path aliases
+/// and symlinks. A content hit skips TypeScript transformation and linking.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Inputs {
+    entry: String,
+    files: BTreeMap<String, (String, BTreeMap<String, String>)>,
+}
+impl Inputs {
+    pub fn matches(&self, project: &Project) -> Result<bool, String> {
+        let mut g = graph(project)?;
+        if g.enqueue(&project.root.join(project.entry), "")? != self.entry {
+            return Ok(false);
+        }
+        while let Some((path, chain)) = g.pending.pop() {
+            let id = &g.files[&path];
+            let Some((digest, imports)) = self.files.get(id) else {
+                return Ok(false);
+            };
+            if *digest != sha256(read(&g.root, &path)?.as_bytes()) {
+                return Ok(false);
+            }
+            for (specifier, expected) in imports {
+                if g.resolve(&path, &chain, specifier)? != *expected {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(g.files.len() == self.files.len())
+    }
+}
+
+pub fn build(project: &Project) -> Result<Artifact, String> {
+    let mut graph = graph(project)?;
     let entry = graph.enqueue(&project.root.join(project.entry), "")?;
+    let mut inputs = Inputs {
+        entry: entry.clone(),
+        ..Default::default()
+    };
     let mut globals = link::Names::default();
     let mut modules = BTreeMap::new();
     let mut edges = BTreeMap::new();
@@ -181,9 +220,11 @@ pub fn build(project: &Project) -> Result<Artifact, String> {
         let id = graph.files[&path].clone();
         let source = read(&graph.root, &path).map_err(|e| format!("{chain}: {e}"))?;
         fingerprints.insert(id.clone(), sha256(source.as_bytes()));
+        let mut imports = BTreeMap::new();
         let mut deps = Vec::new();
         let module = link::compile(&id, &source, project, &mut globals, |s| {
             let target = graph.resolve(&path, &chain, s)?;
+            imports.insert(s.to_owned(), target.clone());
             if target != SDK_IMPORT && target != TESTING {
                 deps.push(target.clone());
             }
@@ -191,6 +232,9 @@ pub fn build(project: &Project) -> Result<Artifact, String> {
         })
         .map_err(|e| format!("{e}\nimport chain: {chain}"))?;
         warnings.extend(module.warnings.iter().cloned());
+        inputs
+            .files
+            .insert(id.clone(), (fingerprints[&id].clone(), imports));
         edges.insert(id.clone(), deps);
         modules.insert(id, module);
     }
@@ -302,6 +346,7 @@ pub fn build(project: &Project) -> Result<Artifact, String> {
         "module_count":modules.len(),"dependencies":dependencies,"sandbox_audit":{"passed":true,"warnings":warnings}
     });
     Ok(Artifact {
+        inputs,
         code,
         map,
         meta,

@@ -1,7 +1,7 @@
 """Compare two local runner builds using the exact opt fixture from perf_benchmarks.
 
 Set VELO_BENCH_FIXTURES to an empty directory when running the release SLO tests.
-Give both runners and their corresponding perf_benchmarks executables to this script.
+Give both velo CLI builds and their corresponding perf_benchmarks executables to this script.
 Timings include child startup. The original Rust SLO tests remain mandatory.
 """
 
@@ -21,9 +21,9 @@ CATALOG = ROOT / "crates/velo-backtest/tests/fixtures/short-funding"
 
 def run_opt(binary, data, jobs):
     cmd = [
-        binary, *(["bt"] if binary.stem == "velo" else []), "opt", "--funding-catalog", CATALOG,
+        binary, "strat", "bt", "opt", "--funding-catalog", CATALOG,
         "--parquet", data / "opt_30k.parquet", "--from", "1704083260000",
-        "--to", "1704083560000", "--strategy", data / "grid_strat.ts",
+        "--to", "1704083560000", "--strategy", data / "grid_strat",
         "--param", "bias=1..20:1", "--return-bucket-ms", "1000", "--json",
     ]
     if jobs:

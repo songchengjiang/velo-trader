@@ -620,11 +620,7 @@ async fn dispatch_request(
     // 2. Strategy lifecycle & hot params
     if let Command::Strat { cmd } = &command {
         let runs = supervisor
-            .handle(
-                cmd,
-                request.instrument.as_deref(),
-                request.workdir.as_deref(),
-            )
+            .handle(cmd, request.instrument.as_deref(), request.project_scoped)
             .await?;
         result.exchange = Some(ExchangeResult::StrategyRuns(runs));
         return Ok((environment == Environment::Paper, result));
@@ -879,7 +875,7 @@ mod param_tests {
         IpcRequest::Command(Request {
             command: Command::parse_repl(expression.as_ref()).unwrap(),
             instrument: None,
-            workdir: None,
+            project_scoped: false,
         })
     }
 
@@ -970,8 +966,8 @@ mod param_tests {
             .unwrap();
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("strategies")).unwrap();
-        std::fs::write(
-            dir.path().join("strategies/pcheck.ts"),
+        velo_command::test_project::write_test_strategy_project(
+            dir.path().join("strategies/pcheck"),
             r#"export default {
             params:{size:{type:"integer",default:1,min:1,max:9}},on_bar(c){c.log("B"+c.params.size)}
         }"#,
@@ -1025,7 +1021,10 @@ mod param_tests {
             ) else {
                 unreachable!()
             };
-            start.workdir = Some(dir.path().to_owned());
+            velo_command::test_project::bind_start(
+                &mut start.command,
+                &dir.path().join("strategies"),
+            );
             write_frame(&mut main, &IpcRequest::Command(start))
                 .await
                 .unwrap();
@@ -1073,8 +1072,7 @@ mod param_tests {
                 let mut cmd = std::process::Command::new(bin);
                 cmd.env("VELO_IPC_NAMESPACE", &namespace)
                     .env("VELO_DATA_DIR", dir.path())
-                    .args(["--environment", "paper", "--no-autostart", "--workdir"])
-                    .arg(dir.path())
+                    .args(["--environment", "paper", "--no-autostart"])
                     .arg(set(value));
                 tokio::task::spawn_blocking(move || {
                     cmd.output().expect("build velo-cli before the IPC tests")

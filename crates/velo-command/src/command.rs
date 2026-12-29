@@ -395,11 +395,18 @@ impl QueryTarget {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Subcommand)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum StratCmd {
-    /// List strategy files in the active workspace.
+    /// List strategy projects.
     List,
-    /// Start a TypeScript strategy.
+    /// Start a strategy project (defaults to the enclosing project).
     Start {
+        #[arg(value_name = "PROJECT", default_value = "")]
         name: String,
+        #[arg(long)]
+        #[serde(default)]
+        prebuilt: bool,
+        #[arg(skip)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bundle: Option<Box<crate::strategy_bundle::BundleRef>>,
         #[arg(long, short = 's')]
         symbol: Option<String>,
         #[arg(long, value_delimiter = ',')]
@@ -415,13 +422,23 @@ pub enum StratCmd {
         params: Vec<ParamAssignment>,
     },
     /// Pause a running strategy (`*` for all).
-    Pause { target: String },
+    Pause {
+        #[arg(default_value = "")]
+        target: String,
+    },
     /// Resume a paused strategy (`*` for all).
-    Resume { target: String },
+    Resume {
+        #[arg(default_value = "")]
+        target: String,
+    },
     /// Stop a strategy (`*` for all).
-    Stop { target: String },
+    Stop {
+        #[arg(default_value = "")]
+        target: String,
+    },
     /// Hot-update strategy parameters.
     Set {
+        #[arg(default_value = "")]
         target: String,
         #[arg(short = 'p', long = "param", required = true)]
         params: Vec<ParamAssignment>,
@@ -429,6 +446,9 @@ pub enum StratCmd {
     /// Show strategy status.
     Status {
         target: Option<String>,
+        #[arg(long, conflicts_with = "target")]
+        #[serde(default)]
+        all: bool,
         #[arg(long)]
         watch: bool,
     },

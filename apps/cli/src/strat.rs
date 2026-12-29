@@ -31,7 +31,24 @@ enum LocalCommand {
         force: bool,
     },
     /// Compile the project locally into a self-contained strategy bundle.
-    Build { dir: Option<PathBuf> },
+    Build {
+        dir: Option<PathBuf>,
+    },
+    /// Run strategy tests offline in isolated, short-lived V8 processes.
+    Test {
+        path: Option<PathBuf>,
+        #[arg(long, default_value = "")]
+        filter: String,
+        #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u64).range(1..=60000))]
+        timeout_ms: u64,
+        #[arg(long)]
+        bail: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    List {
+        dir: Option<PathBuf>,
+    },
     /// Manage the local copy of the strategy SDK.
     #[command(subcommand)]
     Sdk(SdkCommand),
@@ -57,7 +74,7 @@ pub fn try_strat_passthrough(args: &[String], json_output: bool) -> Option<io::R
     let [prefix, cmd, rest @ ..] = args else {
         return None;
     };
-    if prefix != "strat" || !matches!(cmd.as_str(), "init" | "sdk" | "build") {
+    if prefix != "strat" || !matches!(cmd.as_str(), "init" | "sdk" | "build" | "list" | "test") {
         return None;
     }
     Some(env::current_dir().and_then(|cwd| {
@@ -69,7 +86,11 @@ pub fn try_strat_passthrough(args: &[String], json_output: bool) -> Option<io::R
             .iter()
             .map(String::as_str)
             .chain(help.then_some("--help"));
-        run(&cwd, LocalCommand::parse_from(args), json_output)
+        match LocalCommand::try_parse_from(args) {
+            Ok(command) => run(&cwd, command, json_output),
+            Err(err) if !err.use_stderr() => err.print(),
+            Err(err) => Err(io::Error::new(io::ErrorKind::InvalidInput, err.to_string())),
+        }
     }))
 }
 
@@ -88,6 +109,14 @@ fn run(cwd: &Path, command: LocalCommand, json_output: bool) -> io::Result<()> {
             }
             ("Initialized", init(&cwd.join(dir), template, name, force)?)
         }
+        LocalCommand::Test {
+            path,
+            filter,
+            timeout_ms,
+            bail,
+            json,
+        } => return tests_run(cwd, path, &filter, timeout_ms, bail, json || json_output),
+        LocalCommand::List { dir } => return list(cwd, dir, json_output),
         LocalCommand::Build { dir } => {
             return build(ProjectContext::resolve(cwd, dir.as_deref())?, json_output);
         }
@@ -109,7 +138,6 @@ fn run(cwd: &Path, command: LocalCommand, json_output: bool) -> io::Result<()> {
 }
 
 fn build(project: ProjectContext, json_output: bool) -> io::Result<()> {
-    use velo_strategy_bundler::{Project, Tier};
     let manifest = &project.manifest;
     let sdk = project_path(&project.root, ".velo/sdk/.sdk-meta.json")?;
     if sdk.is_file()
@@ -121,22 +149,7 @@ fn build(project: ProjectContext, json_output: bool) -> io::Result<()> {
     {
         eprintln!("WARN: SDK changed. Run velo strat sdk sync");
     }
-    let tier = match manifest.bundle.tier {
-        velo_command::strategy_project::Tier::Standard => Tier::Standard,
-        velo_command::strategy_project::Tier::Extended => Tier::Extended,
-    };
-    let artifact = velo_strategy_bundler::build(&Project {
-        root: &project.root,
-        name: &manifest.name,
-        version: &manifest.version,
-        entry: &manifest.entry,
-        indicators_dir: &manifest.indicators_dir,
-        sdk_version: SDK_VERSION,
-        tier,
-        sourcemap: manifest.bundle.sourcemap,
-        test_mode: false,
-    })
-    .map_err(io::Error::other)?;
+    let artifact = velo_strategy_bundler::build(&project.compiler()).map_err(io::Error::other)?;
     let base = format!("{}/{}.velo", manifest.bundle.out_dir, manifest.name);
     let bundle = format!("{base}.mjs");
     let map = format!("{bundle}.map");
@@ -301,6 +314,236 @@ fn write_files(root: &Path, files: Vec<(&str, String)>, replace: bool) -> io::Re
         } else {
             temp.persist_noclobber(path)?;
         }
+    }
+    Ok(())
+}
+
+pub fn reject_retired(args: &[String]) -> io::Result<()> {
+    let msg = match args.first().map(String::as_str) {
+        Some("bt" | "backtest") => "use velo strat bt run/opt --strategy <project-dir>",
+        Some("indicator") => {
+            "global indicator commands were removed. Put custom indicators in the strategy project's indicators/ directory"
+        }
+        _ => return Ok(()),
+    };
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("'velo {}' was removed. {msg}", args[0]),
+    ))
+}
+
+pub fn resolve(command: &mut velo_command::command::Command) -> io::Result<bool> {
+    use velo_command::command::{Command, StratCmd::*};
+    let Command::Strat { cmd } = command else {
+        return Ok(false);
+    };
+    let cwd = env::current_dir()?;
+    match cmd {
+        Start {
+            name,
+            prebuilt,
+            bundle,
+            ..
+        } => {
+            let p = ProjectContext::resolve(&cwd, (!name.is_empty()).then(|| Path::new(name)))?;
+            let prepared = p.prepare(*prebuilt)?;
+            if prepared.extended {
+                eprintln!("strategy {} [extended]", prepared.name)
+            }
+            *name = prepared.name.clone();
+            *bundle = Some(Box::new(prepared));
+        }
+        Pause { target } | Resume { target } | Stop { target } | Set { target, .. }
+            if target.is_empty() =>
+        {
+            *target = ProjectContext::resolve(&cwd, None)?.manifest.name;
+            return Ok(true);
+        }
+        Status {
+            target, all: false, ..
+        } if target.is_none()
+            && velo_command::strategy_project::discover_project_root(&cwd)?.is_some() =>
+        {
+            *target = Some(ProjectContext::resolve(&cwd, None)?.manifest.name);
+            return Ok(true);
+        }
+        _ => (),
+    }
+    Ok(false)
+}
+
+fn list(cwd: &Path, dir: Option<PathBuf>, json_output: bool) -> io::Result<()> {
+    let mut projects = vec![];
+    if dir.is_none() && velo_command::strategy_project::discover_project_root(cwd)?.is_some() {
+        projects.push(ProjectContext::resolve(cwd, None)?)
+    } else {
+        for entry in fs::read_dir(dir.as_deref().unwrap_or(cwd))? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() && entry.path().join(MANIFEST).is_file() {
+                projects.push(ProjectContext::resolve(cwd, Some(&entry.path()))?)
+            }
+        }
+    }
+    projects.sort_by(|a, b| a.root.cmp(&b.root));
+    let mut rows = Vec::new();
+    for p in projects {
+        let m = &p.manifest;
+        let dist = if p.prepare(true).is_ok() {
+            "verified"
+        } else {
+            "missing or invalid"
+        };
+        rows.push(json!({"root":p.root,"name":m.name,"version":m.version,"entry":m.entry,"tier":m.bundle.tier,"dist":dist}));
+        if !json_output {
+            println!(
+                "{} {} {} {:?} dist: {dist}",
+                m.name, m.version, m.entry, m.bundle.tier
+            )
+        }
+    }
+    if json_output {
+        println!("{}", json!(rows))
+    } else if rows.is_empty() {
+        println!("No strategy projects found.")
+    }
+    Ok(())
+}
+fn collect_tests(dir: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        let Some(meta) = unlinked_metadata(&path)? else {
+            continue;
+        };
+        if meta.is_dir() {
+            collect_tests(&path, files)?
+        } else if meta.is_file() && path.to_string_lossy().ends_with(".test.ts") {
+            files.push(path)
+        }
+    }
+    Ok(())
+}
+
+fn tests_run(
+    cwd: &Path,
+    path: Option<PathBuf>,
+    filter: &str,
+    timeout_ms: u64,
+    bail: bool,
+    json_output: bool,
+) -> io::Result<()> {
+    use std::process::{Command, Stdio};
+    let mut files = Vec::new();
+    let project = if let Some(path) = &path
+        && path.to_string_lossy().ends_with(".test.ts")
+    {
+        unlinked_metadata(path)?;
+        let file = path.canonicalize()?;
+        let p = ProjectContext::resolve(
+            file.parent()
+                .ok_or_else(|| io::Error::other("missing parent"))?,
+            None,
+        )?;
+        files.push(file);
+        p
+    } else {
+        let p = ProjectContext::resolve(cwd, path.as_deref())?;
+        collect_tests(&project_path(&p.root, "tests")?, &mut files)?;
+        p
+    };
+    let mut report = Vec::new();
+    let binary = crate::daemon::resolve_velod_binary()?;
+    let relative = |p: &Path| {
+        p.strip_prefix(&project.root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/")
+    };
+    files.sort_by_key(|p| relative(p));
+    for path in files {
+        let entry = relative(&path);
+        let run = || -> io::Result<Vec<serde_json::Value>> {
+            let built = velo_strategy_bundler::build(&velo_strategy_bundler::Project {
+                test_mode: true,
+                sourcemap: true,
+                entry: &entry,
+                ..project.compiler()
+            })
+            .map_err(io::Error::other)?;
+            let input = json!({
+                "code": built.code, "sha256": built.meta["bundle_sha256"], "map": built.map,
+                "filter": filter, "timeout_ms": timeout_ms, "bail": bail
+            });
+            let mut child = Command::new(&binary)
+                .arg("--run-strategy-tests")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            let sent = child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input.to_string().as_bytes());
+            let output = child.wait_with_output()?;
+            if !output.status.success() {
+                return Err(io::Error::other(format!(
+                    "{} {}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr)
+                )));
+            }
+            sent?;
+            Ok(serde_json::from_slice(&output.stdout)?)
+        };
+        let results = run().unwrap_or_else(|err| {
+            vec![json!({
+                "name": "load", "passed": false, "duration_ms": 0,
+                "error": err.to_string(), "logs": []
+            })]
+        });
+        for mut row in results {
+            row["file"] = json!(entry);
+            if !json_output {
+                let label = if row["passed"] == true {
+                    "PASS"
+                } else {
+                    "FAIL"
+                };
+                println!(
+                    "{label} {entry} {} ({} ms)",
+                    row["name"], row["duration_ms"]
+                );
+                if let Some(err) = row["error"].as_str() {
+                    eprintln!("{err}")
+                }
+                if let Some(lines) = row["logs"].as_array() {
+                    for line in lines {
+                        println!("  {line}")
+                    }
+                }
+            }
+            report.push(row);
+        }
+        if bail && report.iter().any(|r| r["passed"] != true) {
+            break;
+        }
+    }
+    let passed = report.iter().filter(|r| r["passed"] == true).count();
+    let failed = report.len() - passed;
+    if json_output {
+        println!(
+            "{}",
+            json!({"total":report.len(),"passed":passed,"failed":failed,"tests":report})
+        )
+    } else {
+        println!("{passed} passed, {failed} failed")
+    }
+    if failed != 0 || report.is_empty() {
+        return Err(io::Error::other(if failed == 0 {
+            "no matching tests"
+        } else {
+            "strategy tests failed"
+        }));
     }
     Ok(())
 }

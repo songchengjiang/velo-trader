@@ -13,7 +13,7 @@ Velo 是面向 Hyperliquid 的低延迟量化交易终端。你可以在命令�
 
 ```sh
 cargo build --locked --workspace --bins
-./target/debug/velo start --environment paper --offline --workdir examples
+./target/debug/velo start --environment paper --offline
 ```
 
 在 `velo[paper]>` 下查看品种，选择 BTC 并预览一笔名义价值 500 USDC 的限价单。离线模式不会向交易所发单。
@@ -26,11 +26,11 @@ limit buy 0.01 50000 --post-only
 
 ## 运行 TypeScript 策略
 
-在同一会话中启动 [observe_btc.ts](examples/strategies/observe_btc.ts)。它只记录行情，不下单。
+在同一会话中启动 [observe-btc](examples/strategies/observe-btc)。它只记录行情，不下单。
 
 ```text
-strat list
-strat start observe_btc --symbol BTC
+strat list examples/strategies
+strat start examples/strategies/observe-btc --symbol BTC
 strat status
 ```
 
@@ -42,6 +42,19 @@ strat status
 
 离线 Paper 使用内置样本。要改用实时行情，先停止离线服务，再去掉 `--offline` 启动 Paper。此时可在 `strat start` 命令末尾加 `--candle 1m` 订阅 1 分钟 K 线。
 
+## 独立策略工程
+
+每个工程用 `velo.strategy.json` 指定唯一入口。以下命令在终端中执行。测试用一次性 `velod` 进程运行，不需要启动服务或安装 Node。
+
+```sh
+./target/debug/velo strat init my-strategy
+./target/debug/velo strat test my-strategy --json
+./target/debug/velo strat build my-strategy
+./target/debug/velo strat start my-strategy --prebuilt -s BTC
+```
+
+在工程根目录和子目录内可省略工程路径及回测的 `--strategy`。默认按源码构建并缓存，`--prebuilt` 只加载通过校验的 dist 产物。自定义指标放在工程内的 `indicators/`。用 `strat status --all` 查看全部实例，同一工程有多个活跃实例时请按运行 ID 操作。
+
 ## 历史回测
 
 ### 离线验证
@@ -49,24 +62,24 @@ strat status
 用仓库自带的盘口数据离线回测同一策略，摘要应显示 `Frames 30`。本节示例均用 `--funding disabled` 关闭资金费结算。
 
 ```sh
-./target/debug/velo bt run \
+./target/debug/velo strat bt run \
   --parquet apps/cli/tests/fixtures/opt_l2.parquet \
   --from 1704083260000 --to 1704083290000 \
-  --strategy examples/strategies/observe_btc.ts --funding disabled
+  --strategy examples/strategies/observe-btc --funding disabled
 ```
 
-在 PowerShell 中运行时，去掉行末的 `\` 并将命令合为一行。参数寻优选项见 `./target/debug/velo bt opt --help`。
+在 PowerShell 中运行时，去掉行末的 `\` 并将命令合为一行。参数寻优选项见 `./target/debug/velo strat bt opt --help`。
 
 ### 拉取主网行情（`velo data`）
 
 公开只读行情源 `https://data.velod.ai/v1` 无需 Token。服务端滚动保留 30 天的 Hyperliquid 主网永续行情，覆盖 `BTC`、`ETH`、`SOL`、`HYPE`。
 
-先查看 BTC 的连续区间（`segment`）和缺口（`gap`），再拉取行情，把下载目录传给 `bt run`。
+先查看 BTC 的连续区间（`segment`）和缺口（`gap`），再拉取行情，把下载目录传给 `velo strat bt run`。
 
 ```sh
 ./target/debug/velo data ls --source https://data.velod.ai/v1 --symbol BTC
 ./target/debug/velo data pull --source https://data.velod.ai/v1 --symbols BTC --last 45m --out ./market-data
-./target/debug/velo bt run --data-dir ./market-data --symbols BTC --strategy examples/strategies/observe_btc.ts --funding disabled
+./target/debug/velo strat bt run --data-dir ./market-data --symbols BTC --strategy examples/strategies/observe-btc --funding disabled
 ```
 
 - `--last` 从服务端最新数据往前取，支持正整数加 `m`、`h` 或 `d`。客户端不设天数上限，超出已有历史时自动从最早的分片开始。

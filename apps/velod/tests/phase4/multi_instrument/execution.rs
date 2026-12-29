@@ -27,7 +27,7 @@ fn cross_seed_repeated_runs() {
                 "--data-dir",
                 root.to_str().unwrap(),
                 "--strategy",
-                root.join("alpha.ts").to_str().unwrap(),
+                root.join("alpha").to_str().unwrap(),
                 "--symbols",
                 "BTC",
                 "--from",
@@ -75,7 +75,7 @@ fn seeded_run_and_opt_replay_the_same_fills_and_reports() {
     "#,
     );
     let path = root.join("run.json");
-    let strategy = root.join("alpha.ts");
+    let strategy = root.join("alpha");
     let execute = |args: &[&str]| {
         let args = [
             args,
@@ -189,7 +189,7 @@ fn startup_cancel_precedes_the_first_trade_of_each_role() {
         json!({"version":1,"instruments":instruments}).to_string(),
     )
     .unwrap();
-    let strategy = root.join("startup.ts");
+    let strategy = root.join("startup");
     let a = ("BTC-USD-PERP.HYPERLIQUID", 60200);
     let b = ("ETH-USD-PERP.HYPERLIQUID", 60000);
     let c = ("SOL-USD-PERP.HYPERLIQUID", 60100);
@@ -211,7 +211,7 @@ fn startup_cancel_precedes_the_first_trade_of_each_role() {
         // B's replacement is denied at B's first price, without waiting for A.
         (over_limit, "60150", 2, 1, vec![c]),
     ] {
-        fs::write(
+        velo_command::test_project::write_test_strategy_project(
             &strategy,
             r#"
             export default {
@@ -296,7 +296,7 @@ fn write_btc_trades_eth_quotes(root: &Path, quotes: &[i64]) {
 fn reentrant_cancel_withdraws_the_unsent_submit_on_dispatch_denial() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let strategy = root.join("reentrant.ts");
+    let strategy = root.join("reentrant");
     let mut failures = Vec::new();
     // At 65000 only the first lease has expired. The second submit is
     // exactly due, still 1 ms away, or already due on that same quote.
@@ -311,7 +311,7 @@ fn reentrant_cancel_withdraws_the_unsent_submit_on_dispatch_denial() {
             "ctx.trade.cancelAll({instrument:'b'});",
             "",
         ] {
-            fs::write(
+            velo_command::test_project::write_test_strategy_project(
                 &strategy,
                 r#"
                 let n = 0;
@@ -380,8 +380,8 @@ fn all_owned_cancel_follows_the_resting_market_when_the_primary_goes_quiet() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     write_btc_trades_eth_quotes(root, &[60000, 60200, 60400, 60600, 60800]);
-    let strategy = root.join("alpha.ts");
-    fs::write(
+    let strategy = root.join("alpha");
+    velo_command::test_project::write_test_strategy_project(
         &strategy,
         r#"
         let n = 0;
@@ -498,7 +498,7 @@ fn market_notional_denies_both_sides_before_execution_but_allows_a_real_close() 
             "--data-dir",
             root.to_str().unwrap(),
             "--strategy",
-            root.join("alpha.ts").to_str().unwrap(),
+            root.join("alpha").to_str().unwrap(),
             "--symbols",
             "BTC",
             "--from",
@@ -595,7 +595,7 @@ fn rounded_sell_budget_rejects_every_slippage_even_if_the_next_quote_can_fill() 
                 "--data-dir",
                 root.to_str().unwrap(),
                 "--strategy",
-                root.join("alpha.ts").to_str().unwrap(),
+                root.join("alpha").to_str().unwrap(),
                 "--symbols",
                 "BTC",
                 "--from",
@@ -1771,7 +1771,7 @@ fn bar_warmup_updates_indicators_without_replaying_callbacks_or_backdating_order
         "--data-dir",
         root.to_str().unwrap(),
         "--strategy",
-        root.join("alpha.ts").to_str().unwrap(),
+        root.join("alpha").to_str().unwrap(),
         "--symbols",
         "BTC",
         "--from",

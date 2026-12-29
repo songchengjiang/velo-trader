@@ -1108,10 +1108,10 @@ async fn r10_real_pull_repair_replay_and_live_only() {
     };
     let replay = || {
         let strategy =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/strategies/observe_btc.ts");
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/strategies/observe-btc");
         Command::new(&velo)
             .env("VELO_DATA_DIR", out.path().join(".bt"))
-            .args(["bt", "run", "--data-dir"])
+            .args(["strat", "bt", "run", "--data-dir"])
             .arg(out.path())
             .args([
                 "--symbols",

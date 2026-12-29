@@ -116,7 +116,7 @@ fn stalled_resume(prior_deadline: bool) {
             run_with_node_exit(&mut listener,env,std::future::pending(),backend,reports,info,Some(rx)).await
         });
         let mut stream = connect(&endpoint).await.unwrap();
-        write_frame(&mut stream,&IpcRequest::Command(Request {command: Command::Resume,instrument:None,workdir:None})).await.unwrap();
+        write_frame(&mut stream,&IpcRequest::Command(Request {command: Command::Resume,instrument:None,project_scoped:false})).await.unwrap();
         timeout(Duration::from_secs(5),reached).await.unwrap().unwrap();
         tokio::time::pause();
         if prior_deadline {
@@ -313,7 +313,7 @@ fn resume_at_exit(stop: Stop) {
             result = &mut ipc => panic!("premature exit: {result:?}"),
             () = async {
                 write_frame(&mut client, &IpcRequest::Command(Request {
-                    command: Command::Resume, instrument: None, workdir: None,
+                    command: Command::Resume, instrument: None, project_scoped:false,
                 })).await.unwrap();
                 reached.await.unwrap();
             } => {}

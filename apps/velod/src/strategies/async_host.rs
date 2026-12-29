@@ -617,8 +617,8 @@ mod tests {
             .unwrap();
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("strategies")).unwrap();
-        std::fs::write(
-            dir.path().join("strategies/revoke.ts"),
+        velo_command::test_project::write_test_strategy_project(
+            dir.path().join("strategies/revoke"),
             r#"
                 let sent = false;
                 export default {
@@ -695,6 +695,10 @@ mod tests {
             supervisor
                 .handle(
                     &StratCmd::Start {
+                        prebuilt: false,
+                        bundle: Some(Box::new(velo_command::test_project::bundle(
+                            dir.path().join("strategies").join("revoke"),
+                        ))),
                         name: "revoke".into(),
                         symbol: Some("BTC".into()),
                         bind: vec![],
@@ -703,7 +707,7 @@ mod tests {
                         params: vec![],
                     },
                     None,
-                    Some(dir.path()),
+                    false,
                 )
                 .await
                 .unwrap();
@@ -795,8 +799,8 @@ mod tests {
             .unwrap();
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("strategies")).unwrap();
-        std::fs::write(
-            dir.path().join("strategies/deferred.ts"),
+        velo_command::test_project::write_test_strategy_project(
+            dir.path().join("strategies/deferred"),
             r#"
             let sent = false;
             export default {
@@ -849,6 +853,10 @@ mod tests {
             supervisor
                 .handle(
                     &StratCmd::Start {
+                        prebuilt: false,
+                        bundle: Some(Box::new(velo_command::test_project::bundle(
+                            dir.path().join("strategies").join("deferred"),
+                        ))),
                         name: "deferred".into(),
                         symbol: Some("BTC".into()),
                         bind: vec![],
@@ -857,7 +865,7 @@ mod tests {
                         params: vec![],
                     },
                     None,
-                    Some(dir.path()),
+                    false,
                 )
                 .await
                 .unwrap();

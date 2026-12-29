@@ -157,12 +157,12 @@ pub struct ReadyStrategy {
 
 pub async fn spawn_strategy(
     source: &Path,
-    indicators: Option<&Path>,
+    sourcemap: Option<&Path>,
     pending_limit: usize,
 ) -> io::Result<ReadyStrategy> {
     spawn_strategy_for_run(
         source,
-        indicators,
+        sourcemap,
         pending_limit,
         "standalone",
         Arc::default(),
@@ -173,7 +173,7 @@ pub async fn spawn_strategy(
 /// The supervisor can interrupt V8 even while the host is waiting on a reply.
 pub async fn spawn_strategy_for_run(
     source: &Path,
-    indicators: Option<&Path>,
+    sourcemap: Option<&Path>,
     pending_limit: usize,
     run_id: &str,
     stop_flag: Arc<AtomicBool>,
@@ -188,7 +188,7 @@ pub async fn spawn_strategy_for_run(
     let (replies, output) = output::channel(1024);
     let (done, exit) = oneshot::channel();
     let path = source.to_owned();
-    let dir = indicators.map(Path::to_owned);
+    let dir = sourcemap.map(Path::to_owned);
     let stop = CancelOnDrop(stop_flag.clone());
     crate::init_platform();
     std::thread::Builder::new()
@@ -326,7 +326,7 @@ impl StrategyHostChannel for ThreadChannel {
 async fn run_loop(
     connection: Rc<RefCell<ThreadChannel>>,
     path: PathBuf,
-    indicator_dir: Option<PathBuf>,
+    sourcemap: Option<PathBuf>,
     stop_flag: Arc<AtomicBool>,
 ) -> Result<(), Box<dyn Error>> {
     let channel: SharedChannel = connection.clone();
@@ -336,7 +336,7 @@ async fn run_loop(
             &path,
             &source,
             Some(channel),
-            indicator_dir,
+            sourcemap,
             Some(RuntimeGuardConfig::default().with_stop_flag(stop_flag.clone())),
         )
         .await

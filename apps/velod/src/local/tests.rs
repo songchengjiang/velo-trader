@@ -13,7 +13,7 @@ fn command_request(expression: impl AsRef<str>) -> IpcRequest {
     IpcRequest::Command(Request {
         command: Command::parse_repl(expression.as_ref()).unwrap(),
         instrument: None,
-        workdir: None,
+        project_scoped: false,
     })
 }
 

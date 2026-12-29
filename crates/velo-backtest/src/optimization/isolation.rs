@@ -10,12 +10,11 @@ fn trials_start_clean_and_match_serial_replay() {
         include_bytes!("../../../../apps/cli/tests/fixtures/opt_l2.parquet"),
     )
     .unwrap();
-    std::fs::write(root.join("fresh.ts"), r#"
+    velo_command::test_project::write_test_strategy_project(root.join("fresh"), r#"
 import { VeloStrategy } from "@velo/strategy-sdk";
 const global = globalThis as any;
 if (global.seen || Date.UTC(1970, 0, 1) !== 0) throw Error("prior global or clock");
-try { Date.now(); throw Error("unexpected wall clock"); }
-catch (e) { if (e.name !== "DeterminismError") throw e; }
+if (new Date(0).getTime() !== 0) throw Error("explicit timestamp changed");
 global.seen = true;
 Date.UTC = () => -1;
 class State { static times = new Set<number>(); }
@@ -45,7 +44,7 @@ export default VeloStrategy({
                 "--parquet",
                 "book.parquet",
                 "--strategy",
-                "fresh.ts",
+                "fresh",
                 "--from",
                 "1704083260000",
                 "--to",

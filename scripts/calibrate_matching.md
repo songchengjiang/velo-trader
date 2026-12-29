@@ -12,7 +12,7 @@ python -B scripts/test_calibrate_matching.py -v
 
 做实际比较时，准备同一合约、同一策略及同一市场时段的数据，尽量让各组使用相同的订单意图、行情、参数及资金约束。审计文件须包含订单从提交到结束的完整过程。脚本按合约过滤审计，将该合约的所有策略一起统计。若要研究单一策略，请先准备独立的审计样本。回测统计覆盖整次运行，请勿使用多合约回测。
 
-用 `velo bt run` 的 `--json` 和 `--export-trades` 同时导出报告及成交明细。请保留完整的 JSON 输出。下面的示例比较两组回测和一次 Paper 审计，路径替换为对应文件。每个 `--sim` 的首个参数是唯一组名。
+用 `velo strat bt run` 的 `--json` 和 `--export-trades` 同时导出报告及成交明细。请保留完整的 JSON 输出。下面的示例比较两组回测和一次 Paper 审计，路径替换为对应文件。每个 `--sim` 的首个参数是唯一组名。
 
 ```powershell
 python -B scripts/calibrate_matching.py --instrument BTC-USD-PERP.HYPERLIQUID --audit observed.jsonl --sim baseline baseline.json baseline.csv --sim queued queued.json queued.csv --sim paper paper.jsonl

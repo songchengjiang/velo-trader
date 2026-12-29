@@ -6,7 +6,7 @@ const T: i64 = H + 6;
 
 fn write_json(path: &Path, value: &Value) -> String {
     let bytes = serde_json::to_vec(value).unwrap();
-    fs::write(path, &bytes).unwrap();
+    velo_command::test_project::write_test_strategy_project(path, &bytes).unwrap();
     format!("{:x}", Sha256::digest(bytes))
 }
 
@@ -66,11 +66,11 @@ fn fixture(root: &Path, times: &[i64], to: i64, periods: &[(i64, &str, &str)]) {
     );
     write_json(
         &root.join("run.json"),
-        &json!({"version":1,"data_dir":".","strategy":"pair.ts",
+        &json!({"version":1,"data_dir":".","strategy":"pair",
         "symbols":["ETH","BTC"],"from":H-2000,"to":to,"warmup_ms":1000}),
     );
-    fs::write(
-        root.join("pair.ts"),
+    velo_command::test_project::write_test_strategy_project(
+        root.join("pair"),
         SOURCE.replace(
             r#"side:"BUY""#,
             r#"side:q.instrument_id.startsWith("BTC")?"BUY":"SELL""#,
@@ -143,8 +143,8 @@ fn funding_before_first_tick_keeps_the_first_two_hour_close_at_utc_midnight_orig
         v["warmup_ms"] = json!(0);
         v["symbols"] = json!(["BTC"]);
     });
-    fs::write(
-        root.join("pair.ts"),
+    velo_command::test_project::write_test_strategy_project(
+        root.join("pair"),
         r#"
         export default {
             on_quote(ctx,q) { ctx.log("quote/" + q.ts_event); },
@@ -193,8 +193,8 @@ fn settlement_precedes_independently_visible_mark_and_rate() {
         T + 250,
         &[(T, "0.001", "0.002")],
     );
-    fs::write(
-        root.join("pair.ts"),
+    velo_command::test_project::write_test_strategy_project(
+        root.join("pair"),
         r#"
         let sent = false, count = 0;
         export default {
@@ -255,8 +255,8 @@ fn visible_mark_cancels_before_the_first_later_book() {
         T + 300,
         &[(T, "0.001", "0.002")],
     );
-    fs::write(
-        root.join("pair.ts"),
+    velo_command::test_project::write_test_strategy_project(
+        root.join("pair"),
         r#"
         export default {
             on_quote(ctx,q) {
@@ -290,11 +290,11 @@ fn visible_mark_cancels_before_the_first_later_book() {
         assert_eq!(report["summary"]["funding_cashflow"], "0");
     }
     // The same buffered order must actually fill on that L2 frame without the cancellation.
-    let path = root.join("pair.ts");
+    let path = root.join("pair");
     let control = fs::read_to_string(&path)
         .unwrap()
         .replace("ctx.trade.cancelAll({all_owned:true});", "");
-    fs::write(path, control).unwrap();
+    velo_command::test_project::write_test_strategy_project(path, control).unwrap();
     let report = run(root, "1");
     assert_eq!(report["summary"]["fill_count"], 1);
     assert!(
@@ -317,8 +317,8 @@ fn marks_in_an_idle_gap_observe_only_their_own_settlement_before_bars_and_eof() 
     revise_btc(root, "settlement_oracle", |v| {
         v[0]["rate_visible_ms"] = json!(T + H + 200);
     });
-    fs::write(
-        root.join("pair.ts"),
+    velo_command::test_project::write_test_strategy_project(
+        root.join("pair"),
         r#"
         export default {
             on_quote(ctx,q) {
@@ -381,8 +381,8 @@ fn a_delayed_notice_belongs_to_its_visible_window_only() {
         v[1]["visible_ms"] = json!(boundary + 300);
         v[1]["rate_visible_ms"] = json!(boundary + 300);
     });
-    fs::write(
-        root.join("pair.ts"),
+    velo_command::test_project::write_test_strategy_project(
+        root.join("pair"),
         r#"
         export default {
             on_quote(ctx,q) {
@@ -440,8 +440,8 @@ fn gap_drains_rate_before_later_mark_and_excludes_window_end() {
         T + 250,
         &[(T, "0.001", "0.002")],
     );
-    fs::write(
-        root.join("pair.ts"),
+    velo_command::test_project::write_test_strategy_project(
+        root.join("pair"),
         r#"
         export default {
             on_mark_funding(ctx, e) {
@@ -566,8 +566,8 @@ fn independent_mark_changes_the_callback_but_not_the_single_oracle_debit() {
         v[0]["visible_ms"] = json!(T);
         v[0]["rate_visible_ms"] = json!(T);
     });
-    fs::write(
-        root.join("pair.ts"),
+    velo_command::test_project::write_test_strategy_project(
+        root.join("pair"),
         r#"
         export default {
             on_quote(ctx, q) {
@@ -631,8 +631,8 @@ fn flat_windows_report_mixed_marks_and_refresh_both_prices_before_the_rate() {
     revise_btc_receipt(root, T + H, |v| {
         v["settlement_oracle_price"] = json!("49000")
     });
-    fs::write(
-        root.join("pair.ts"),
+    velo_command::test_project::write_test_strategy_project(
+        root.join("pair"),
         r#"
         export default {
             params: { qty: {type:"decimal", default:"0.01", min:"0.001", max:"0.05"} },
@@ -842,8 +842,8 @@ fn settlement_precedes_same_time_open_and_close_and_skips_warmup() {
     assert_eq!(opened["summary"]["fill_count"], 2);
     assert_eq!(opened["summary"]["funding_cashflow"], "0");
     fixture(dir, &[H - 2000, H - 1000, T, T + 10], T + 100, &periods);
-    fs::write(
-        dir.join("pair.ts"),
+    velo_command::test_project::write_test_strategy_project(
+        dir.join("pair"),
         r#"
 let n=0;
 export default {on_quote(ctx,q){
@@ -884,7 +884,7 @@ export default {on_quote(ctx,q){
 
 fn opt(dir: &Path, jobs: &str, extra: &[&str]) -> Output {
     background_command(velo_cli_bin())
-        .args(["bt", "opt", "--manifest"])
+        .args(["strat", "bt", "opt", "--manifest"])
         .arg(dir.join("run.json"))
         .args(["--jobs", jobs, "--param", "qty=0.01,0.02", "--json"])
         .args(extra)
@@ -895,7 +895,15 @@ fn opt(dir: &Path, jobs: &str, extra: &[&str]) -> Output {
 fn parquet_command(dir: &Path, from: i64, to: i64, optimize: bool) -> Command {
     let mut cmd = if optimize {
         let mut opt = background_command(velo_cli_bin());
-        opt.args(["bt", "opt", "--param", "qty=0.01,0.02", "--jobs", "2"]);
+        opt.args([
+            "strat",
+            "bt",
+            "opt",
+            "--param",
+            "qty=0.01,0.02",
+            "--jobs",
+            "2",
+        ]);
         opt
     } else {
         let mut runner = backtest_command();
@@ -905,7 +913,7 @@ fn parquet_command(dir: &Path, from: i64, to: i64, optimize: bool) -> Command {
     cmd.arg("--parquet")
         .arg(dir.join("BTC.parquet"))
         .arg("--strategy")
-        .arg(dir.join("pair.ts"))
+        .arg(dir.join("pair"))
         .arg("--from")
         .arg(from.to_string())
         .arg("--to")
@@ -1085,7 +1093,7 @@ fn parquet_funding_catalog_cannot_select_the_input_mode() {
         let command = || {
             if optimize {
                 let mut cmd = background_command(velo_cli_bin());
-                cmd.args(["bt", "opt", "--param", "qty=0.01"]);
+                cmd.args(["strat", "bt", "opt", "--param", "qty=0.01"]);
                 cmd
             } else {
                 let mut cmd = backtest_command();
@@ -1288,8 +1296,8 @@ fn same_event_funding_reaches_available_balance_and_percentage_order_admission()
             v["symbols"] = json!(["BTC"]);
             v["max_order_notional"] = json!(cap);
         });
-        fs::write(
-            dir.join("pair.ts"),
+        velo_command::test_project::write_test_strategy_project(
+            dir.join("pair"),
             r#"
 let n=0;
 export default {on_quote(ctx,q){
@@ -1594,8 +1602,8 @@ fn shared_clock_checks_pre_match_exposure_not_peak_or_closing_exposure() {
         if known {
             remove_btc_inputs(dir);
         }
-        fs::write(
-            dir.join("pair.ts"),
+        velo_command::test_project::write_test_strategy_project(
+            dir.join("pair"),
             r#"
 let n=0;
 export default {on_quote(ctx,q){

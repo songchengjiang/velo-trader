@@ -45,5 +45,5 @@ velo-collector backfill --out ./data --coins BTC --stream funding --from 2026-12
 export VELO_DATA_URL="https://data.velo.example/v1"
 velo data ls
 velo data pull --symbols BTC,ETH --last 24h --out ./datasets/hl-24h
-velo bt run --data-dir ./datasets/hl-24h --symbols BTC,ETH --strategy ./alpha.ts --verify-hash --funding disabled
+velo strat bt run --data-dir ./datasets/hl-24h --symbols BTC,ETH --strategy ./alpha --verify-hash --funding disabled
 ```

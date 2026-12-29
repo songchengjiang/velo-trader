@@ -72,11 +72,11 @@ pub(super) fn setup(root: &Path, shards: &[Value], strategy: &str) {
         "specs":[{"version":1,"from":0,"to":360000,"szDecimals":5}], "shards":shards
     }]});
     fs::write(root.join("catalog.json"), data.to_string()).unwrap();
-    fs::write(root.join("alpha.ts"), strategy).unwrap();
+    velo_command::test_project::write_test_strategy_project(root.join("alpha"), strategy).unwrap();
     fs::write(
         root.join("run.json"),
         json!({
-            "version":1,"data_dir":".","strategy":"alpha.ts","symbols":["BTC"],"from":1,"to":360000
+            "version":1,"data_dir":".","strategy":"alpha","symbols":["BTC"],"from":1,"to":360000
         })
         .to_string(),
     )
@@ -85,7 +85,7 @@ pub(super) fn setup(root: &Path, shards: &[Value], strategy: &str) {
 
 pub(super) fn opt(args: &[&str], jobs: &str) -> Value {
     let out = background_command(velo_cli_bin())
-        .args(["bt", "opt"])
+        .args(["strat", "bt", "opt"])
         .args(args)
         .args(["--param", "qty=0.01,0.02", "--jobs", jobs, "--json"])
         .output()

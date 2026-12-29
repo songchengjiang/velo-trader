@@ -37,8 +37,12 @@ class RecorderTests(unittest.TestCase):
             trade["tid"] += 2
         self.frames.insert(-1, later)
         recorder.record(self.out, self.frames, "BTC", 5)
-        strategy = self.out.parent / "queue_probe.ts"
-        strategy.write_text("""
+        strategy = self.out.parent / "queue-probe"
+        strategy.mkdir()
+        (strategy / "velo.strategy.json").write_text(json.dumps({
+            "schema_version": 1, "name": "queue-probe", "version": "0.1.0", "entry": "index.ts"
+        }), encoding="utf-8")
+        (strategy / "index.ts").write_text("""
 let placed = false;
 export default {
   on_quote(ctx) {
@@ -52,7 +56,7 @@ export default {
         cli = os.environ["VELO_TEST_CLI"]
         env = dict(os.environ, VELO_IPC_NAMESPACE="queue-" + uuid.uuid4().hex,
                    VELO_DATA_DIR=str(self.out.parent / "backtest"))
-        args = [cli, "bt", "run", "--data-dir", str(self.out), "--symbols", "BTC",
+        args = [cli, "strat", "bt", "run", "--data-dir", str(self.out), "--symbols", "BTC",
                 "--strategy", str(strategy), "--funding", "disabled", "--verify-hash", "--json"]
         try:
             for queued in [False, True]:

@@ -65,7 +65,17 @@ async fn repeated_ctrl_c_waits_for_the_terminal_frame() {
     let ep = Endpoint::with_namespace(Environment::Backtest, &namespace).unwrap();
     let mut listener = LocalListener::bind(&ep).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_velo"))
-        .args(["bt", &mode, "--json"])
+        .args([
+            "strat",
+            "bt",
+            &mode,
+            "--json",
+            "--strategy",
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../examples/strategies/observe-btc"
+            ),
+        ])
         .env("VELO_IPC_NAMESPACE", &namespace)
         .env("VELO_DATA_DIR", dir.path())
         .env("VELO_DAEMON_BIN", dir.path().join("absent"))

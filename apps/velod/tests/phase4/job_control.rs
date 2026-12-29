@@ -46,8 +46,8 @@ async fn slow_export_supports_peer_jobs_cancel_and_disconnect() {
     let temp = tempfile::tempdir().unwrap();
     let rows: Vec<_> = (1..=7500).map(|n| (n * 10, "50000.0", "50001.0")).collect();
     write_l2_parquet(&temp.path().join("book.parquet"), &rows);
-    std::fs::write(
-        temp.path().join("trade.ts"),
+    velo_command::test_project::write_test_strategy_project(
+        temp.path().join("trade"),
         r#"import { VeloStrategy } from "@velo/strategy-sdk";
 let n = 0;
 export default VeloStrategy({
@@ -88,12 +88,15 @@ export default VeloStrategy({
         drop(control);
         let request = |request_id, export| {
             let args = if export {
-                "run --parquet book.parquet --strategy trade.ts --from 10 --to 75010 \
+                "run --parquet book.parquet --strategy trade --from 10 --to 75010 \
                  --funding disabled --json --export-trades local.csv"
             } else {
                 "run --help"
             };
             IpcRequest::Backtest(JobRequest {
+                bundles: vec![velo_command::test_project::bundle(
+                    temp.path().join("trade"),
+                )],
                 server_instance_id: info.server_instance_id.clone().unwrap(),
                 session_id: format!("export-{request_id}"),
                 request_id,

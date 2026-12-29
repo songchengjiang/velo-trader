@@ -1,4 +1,4 @@
-//! In-process shared-memory parallel parameter optimizer (`velo bt opt ...`).
+//! In-process shared-memory parallel parameter optimizer (`velo strat bt opt ...`).
 
 use std::{
     cmp::Ordering,
@@ -40,7 +40,7 @@ use velo_command::{
 use velo_engine_core::{
     bridge::BridgeTelemetry,
     risk_guard::VeloRiskGuard,
-    strategy_staging::{StagedStrategy, stage_strategy_file},
+    strategy_staging::{StagedStrategy, stage},
 };
 use velo_ts_runtime::RuntimeGuardConfig;
 use velo_venues_core::funding::FundingPlan;
@@ -101,7 +101,7 @@ pub struct OptArgs {
     pub symbols: Option<String>,
     #[arg(long, requires = "data_dir")]
     pub bind: Option<String>,
-    #[arg(long, conflicts_with_all = ["parquet","symbol","data_dir","symbols","bind","from","to","strategies","balance","latency_ms","indicators","max_order_notional","max_market_exposure","seed","warmup_ms"])]
+    #[arg(long, conflicts_with_all = ["parquet","symbol","data_dir","symbols","bind","from","to","strategies","balance","latency_ms","max_order_notional","max_market_exposure","seed","warmup_ms"])]
     pub manifest: Option<PathBuf>,
     #[arg(long, requires = "data_dir", default_value_t = 0)]
     pub seed: u64,
@@ -119,8 +119,6 @@ pub struct OptArgs {
     pub latency_ms: u64,
     #[arg(long, value_name = "SYM")]
     pub symbol: Option<String>,
-    #[arg(long, value_name = "DIR")]
-    pub indicators: Option<PathBuf>,
     #[arg(long = "max-order-notional", value_parser = positive_decimal, value_name = "DECIMAL")]
     pub max_order_notional: Option<Decimal>,
     #[arg(long = "max-market-exposure", value_parser = positive_decimal, value_name = "DECIMAL")]
@@ -128,7 +126,7 @@ pub struct OptArgs {
     #[arg(
         long = "strategy",
         required_unless_present = "manifest",
-        value_name = "FILE"
+        value_name = "PROJECT"
     )]
     pub strategies: Vec<PathBuf>,
     #[arg(long = "param", required = true, value_name = "KEY=SPEC")]
@@ -774,6 +772,8 @@ pub struct CalmarMethodology {
 
 #[derive(Debug, Serialize)]
 pub struct OptReport<'a> {
+    pub tier: &'static str,
+    pub bundle_sha256: String,
     pub status: String,
     pub strategy: String,
     pub parquet: String,
@@ -1347,6 +1347,7 @@ fn fmt_f64(v: Option<f64>) -> String {
 fn write_human_report(out: &mut dyn Write, r: &OptReport<'_>) -> io::Result<()> {
     writeln!(out, "Parameter Optimization Summary ({})", r.status)?;
     writeln!(out, "  {:<24} {}", "Strategy", r.strategy)?;
+    writeln!(out, "  {:<24} {}", "Tier", r.tier)?;
     writeln!(out, "  {:<24} {}", "Parquet", r.parquet)?;
     writeln!(
         out,
@@ -1472,6 +1473,7 @@ fn write_human_report(out: &mut dyn Write, r: &OptReport<'_>) -> io::Result<()> 
 
 pub(crate) fn run_opt(
     args: &mut OptArgs,
+    bundles: &[velo_command::strategy_bundle::BundleRef],
     stop_flag: Arc<AtomicBool>,
     out: &mut dyn Write,
     workers: &WorkerBudget,
@@ -1499,7 +1501,6 @@ pub(crate) fn run_opt(
         if let Some(bal) = run.balance {
             args.balance = bal;
         }
-        args.indicators = run.indicators;
         args.max_order_notional = run.max_order_notional;
         args.max_market_exposure = run.max_market_exposure;
     }
@@ -1507,18 +1508,17 @@ pub(crate) fn run_opt(
         return Err("--queue-position requires a catalog with both L2 and trades".into());
     }
     if args.funding == FundingMode::Disabled {
-        return Err("funding=disabled is an unranked experiment, use bt run".to_owned());
+        return Err("funding=disabled is an unranked experiment, use velo strat bt run".to_owned());
     }
     if args.strategies.len() != 1 {
-        return Err("`velo backtest opt` requires a single --strategy file; multiple --strategy arguments were provided".to_owned());
+        return Err("`velo strat bt opt` requires a single --strategy project; multiple --strategy arguments were provided".to_owned());
     }
     let strategy_path = args.strategies[0].clone();
-    if !strategy_path.is_file() {
-        return Err(format!(
-            "Strategy file not found: {}",
-            strategy_path.display()
-        ));
-    }
+    let root = strategy_path.canonicalize().map_err(|e| e.to_string())?;
+    let reference = bundles
+        .iter()
+        .find(|b| b.root == root)
+        .ok_or("missing prepared strategy bundle")?;
     let input_path = args
         .data_dir
         .clone()
@@ -1546,16 +1546,9 @@ pub(crate) fn run_opt(
     }
     let initial_balance = Money::from_decimal_exact(args.balance, Currency::USDC())
         .map_err(|e| format!("Invalid --balance: {e}"))?;
-    let (staged, strategy_hash) =
-        stage_strategy_file(&strategy_path, args.indicators.as_deref())
-            .map_err(|e| format!("Could not load {}: {e}", strategy_path.display()))?;
-    let strategy_name = strategy_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("strategy")
-        .to_owned();
-
+    let staged = stage(reference)?;
+    let strategy_hash = reference.expected_sha256.clone();
+    let strategy_name = reference.name.clone();
     let source = velo_ts_runtime::read_source(staged.source.path())?;
     let start = Instant::now();
     let mut prepared =
@@ -1623,7 +1616,7 @@ pub(crate) fn run_opt(
         .dataset
         .as_ref()
         .map_or(1, |ds| ds.bindings.len());
-    let lane = lane_bytes(instances, chunk_frames);
+    let lane = lane_bytes(instances, chunk_frames, reference.extended);
     let total = grid.len();
     let results: Vec<Mutex<Option<TrialReport>>> = (0..total).map(|_| Mutex::new(None)).collect();
     let next_idx = AtomicUsize::new(0);
@@ -1806,6 +1799,12 @@ pub(crate) fn run_opt(
     let report = OptReport {
         profile: ctx.profile.as_ref().map(|p| p.lock().unwrap().clone()),
         status: status.to_owned(),
+        tier: if reference.extended {
+            "extended"
+        } else {
+            "standard"
+        },
+        bundle_sha256: reference.expected_sha256.clone(),
         strategy: strategy_path.display().to_string(),
         parquet: input_path.display().to_string(),
         metric: args.metric.as_str().to_owned(),
@@ -1920,14 +1919,14 @@ mod tests {
         )
         .unwrap();
         fs::write(root.join("catalog.json"), catalog.to_string()).unwrap();
-        fs::write(root.join("opt.ts"), r#"export default {
+        velo_command::test_project::write_test_strategy_project(root.join("opt"), r#"export default {
             params: { bias: { type: "integer", default: 0 }, period: { type: "integer", default: 1 } },
             on_quote() {}
         }"#).unwrap();
         fs::write(
             root.join("run.json"),
             json!({
-                "version":1, "strategy":"opt.ts", "symbols":["BTC"], "data_dir":".",
+                "version":1, "strategy":"opt", "symbols":["BTC"], "data_dir":".",
                 "from":1704083260000_u64, "to":1704083267000_u64, "seed":9, "latency_ms":3,
                 "params":["period=3"]
             })
@@ -2008,7 +2007,7 @@ mod tests {
 
     #[test]
     fn holdout_decoder_reuses_training_capacity_and_readmits_only_top_trials() {
-        let lane = lane_bytes(1, DEFAULT_CHUNK_FRAMES);
+        let lane = lane_bytes(1, DEFAULT_CHUNK_FRAMES, false);
         let pool = WorkerBudget::new(12, 2, HostMemory::new(2 * lane));
         let stop = AtomicBool::new(false);
         let train = pool
@@ -2032,11 +2031,11 @@ mod tests {
     #[test]
     fn invalid_job_count_is_rejected_before_reading_strategy_or_market_data() {
         let pool = WorkerBudget::new(2, 2, HostMemory::new(1));
-        let err = crate::execute(
+        let err = crate::execute_prepared(
             [
                 "opt",
                 "--strategy",
-                "missing.ts",
+                "missing",
                 "--param",
                 "x=1",
                 "--jobs",
@@ -2045,7 +2044,7 @@ mod tests {
             .into_iter()
             .map(str::to_owned)
             .collect(),
-            std::path::Path::new("."),
+            (std::path::Path::new("."), &[]),
             Arc::new(AtomicBool::new(false)),
             &mut io::sink(),
             &mut io::sink(),
@@ -2059,6 +2058,7 @@ mod tests {
     #[test]
     fn session_reservation_survives_disconnect_and_oversized_queue_is_rejected() {
         let request = velo_command::jobs::JobRequest {
+            bundles: vec![],
             args: vec!["run".into()],
             cwd: PathBuf::new(),
             server_instance_id: "test".into(),
@@ -2118,7 +2118,7 @@ mod tests {
     #[test]
     fn capped_pool_reserves_one_lane_for_a_later_run_or_opt() {
         let limit = 8192 * crate::budget::MIB;
-        let lane = lane_bytes(1, DEFAULT_CHUNK_FRAMES);
+        let lane = lane_bytes(1, DEFAULT_CHUNK_FRAMES, false);
         let stop = AtomicBool::new(false);
         let pools = [32, 33, 64].map(|cpus| WorkerBudget::new(cpus, 2, HostMemory::new(limit)));
         let first = pools

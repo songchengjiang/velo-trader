@@ -398,6 +398,32 @@ fn resolve_testnet_override_url(
 }
 
 fn main() -> ExitCode {
+    if std::env::args_os()
+        .skip(1)
+        .eq([std::ffi::OsString::from("--run-strategy-tests")])
+    {
+        use std::io::Read;
+        let result = (|| -> Result<_, String> {
+            let input = serde_json::from_reader(io::stdin().lock().take(32 << 20))
+                .map_err(|e| e.to_string())?;
+            Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?
+                .block_on(velo_ts_runtime::runtime::testing::run(input))
+        })();
+        return match result {
+            Ok(results) => {
+                println!("{}", serde_json::json!(results));
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     let args = match parse_service_args(std::env::args_os()) {
         Ok(args) => args,
         Err(err) => {

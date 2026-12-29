@@ -21,7 +21,7 @@
 | [05 纸面交易与账本](05-paper-execution.md) | 02、03、04 | 在线 `paper`（`LiveNode` + `VeloPaperExecClientFactory` / `SimulatedExchange`）与离线夹具闭环：下单、成交、撤单、改单与仓位查询 |
 | [06 对账、熔断与故障恢复](06-recovery-halt.md) | 05 | 丢回执与重启按 CLOID 恢复、`IntentPersistenceFence` 故障封闭栅栏、保守原生 TWAP 对账与 `resolve twap`、`halt`/`resume` 持久化与限额控制 |
 | [07 引擎适配与 Hyperliquid 测试网](07-hyperliquid-testnet.md) | 06 | 通过 `crates/velo-venues` + `vendor/nautilus-hyperliquid/src/velo.rs` 接入 Hyperliquid 测试网与主网，覆盖多市场目录、下单/改单/撤单/保护单/TWAP/追踪止损与账户查询 |
-| [08 历史数据与确定性回放](08-historical-replay.md) | 06 | `velo-backtest` 统一单文件、目录、缓存窗口与原生模拟执行。`velo bt run` 和 `velo bt opt` 由独立的回测服务端处理。 |
+| [08 历史数据与确定性回放](08-historical-replay.md) | 06 | `velo-backtest` 统一单文件、目录、缓存窗口与原生模拟执行。`velo strat bt run` 和 `velo strat bt opt` 由独立的回测服务端处理。 |
 | [09 策略宿主与算法执行](09-strategies-algos.md) | 08 | 共享 `crates/velo-ts-runtime`（V8 + Oxc + `nautilus-indicators` + `guard.rs`）与 `apps/velo-runner`（隔离 `strategy-host` + `strategy_wire` v1 二进制专线 / 无头并行 `run`）经 `VeloStrategyBridge` 同构接入 Live/Paper/Replay/Backtest，支持 `ctx.query`/`ctx.trade`（含 50 腿 `batch` 与 `after` 依赖）；本地算法调度与 `opt` 寻优待扩展 |
 | [10 完整 CLI 验收与交付](10-cli-acceptance.md) | 07、09 | 从干净数据目录、通过真实 CLI 完成交易与研究，输出可重复的运行、恢复和诊断记录 |
 | [11 VeloUI 编译器与草稿](11-veloui-compiler.md) | 10 | 从 Rust 类型导出 Schema，示例 YAML 完成往返校验，非法布局给出字段路径，草稿预览无交易副作用 |

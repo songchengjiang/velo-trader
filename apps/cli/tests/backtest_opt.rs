@@ -37,8 +37,8 @@ fn fixture_parquet() -> PathBuf {
 #[test]
 fn backtest_opt_deterministic_parallel_and_strict_holdout_isolation() {
     let dir = tempfile::tempdir().unwrap();
-    let strat = dir.path().join("directional_bias.ts");
-    fs::write(
+    let strat = dir.path().join("directional_bias");
+    velo_command::test_project::write_test_strategy_project(
         &strat,
         r#"
 import { VeloStrategy } from "@velo/strategy-sdk";
@@ -68,11 +68,12 @@ export default VeloStrategy({
     let from_s = T0.to_string();
     let to_s = (T0 + 30_000).to_string();
 
-    let run_opt = |alias: &str, jobs: &str, extra: &[&str]| -> Value {
+    let run_opt = |jobs: &str, extra: &[&str]| -> Value {
         let out = Command::new(velo_bin())
             .env("VELO_DAEMON_BIN", daemon_bin())
             .args([
-                alias,
+                "strat",
+                "bt",
                 "opt",
                 "--funding-catalog",
                 FUNDING_CATALOG,
@@ -103,15 +104,15 @@ export default VeloStrategy({
             .unwrap();
         assert!(
             out.status.success(),
-            "velo {alias} opt --jobs {jobs} failed: stdout={} stderr={}",
+            "velo strat bt opt --jobs {jobs} failed: stdout={} stderr={}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
         serde_json::from_slice(&out.stdout).unwrap()
     };
 
-    let report_j1 = run_opt("backtest", "1", &[]);
-    let report_j2 = run_opt("bt", "2", &[]);
+    let report_j1 = run_opt("1", &[]);
+    let report_j2 = run_opt("2", &[]);
 
     assert_eq!(report_j1["status"], "completed");
     assert_eq!(report_j1["selection_window"], "validate");
@@ -126,7 +127,7 @@ export default VeloStrategy({
     );
     let no_clock = Command::new(velo_bin())
         .env("VELO_DAEMON_BIN", daemon_bin())
-        .args(["bt", "opt", "--parquet"])
+        .args(["strat", "bt", "opt", "--parquet"])
         .arg(&parquet)
         .args(["--from", &from_s, "--to", &to_s, "--strategy"])
         .arg(&strat)
@@ -212,7 +213,8 @@ export default VeloStrategy({
     let human = Command::new(velo_bin())
         .env("VELO_DAEMON_BIN", daemon_bin())
         .args([
-            "backtest",
+            "strat",
+            "bt",
             "opt",
             "--funding-catalog",
             FUNDING_CATALOG,
@@ -260,8 +262,8 @@ export default VeloStrategy({
 #[test]
 fn backtest_opt_isolates_faulting_trial_while_siblings_succeed() {
     let dir = tempfile::tempdir().unwrap();
-    let strat = dir.path().join("faulting_param.ts");
-    fs::write(
+    let strat = dir.path().join("faulting_param");
+    velo_command::test_project::write_test_strategy_project(
         &strat,
         r#"
 import { VeloStrategy } from "@velo/strategy-sdk";
@@ -289,7 +291,8 @@ export default VeloStrategy({
     let out = Command::new(velo_bin())
         .env("VELO_DAEMON_BIN", daemon_bin())
         .args([
-            "backtest",
+            "strat",
+            "bt",
             "opt",
             "--funding-catalog",
             FUNDING_CATALOG,
@@ -343,10 +346,11 @@ export default VeloStrategy({
 fn cli_surface_preserves_option_a_and_validates_opt_guards() {
     let parquet = fixture_parquet();
     let dir = tempfile::tempdir().unwrap();
-    let strat = dir.path().join("dummy.ts");
-    fs::write(&strat, "export default {};\n").unwrap();
+    let strat = dir.path().join("dummy");
+    velo_command::test_project::write_test_strategy_project(&strat, "export default {};\n")
+        .unwrap();
 
-    // 1. Top-level `velo opt` MUST NOT be accepted (Option A: unified under `velo backtest` / `velo bt`)
+    // Top-level opt is not a supported entry point.
     let top_opt = Command::new(velo_bin())
         .args([
             "opt",
@@ -364,22 +368,18 @@ fn cli_surface_preserves_option_a_and_validates_opt_guards() {
         "top-level `velo opt` must be rejected under Option A"
     );
 
-    // 2. `velo backtest --help` and `velo bt --help` document both `run` and `opt`
-    for alias in ["backtest", "bt"] {
-        let help = Command::new(velo_bin())
+    // 2. Retired spellings fail locally, including help.
+    for alias in ["backtest", "bt", "indicator"] {
+        let retired = Command::new(velo_bin())
             .args([alias, "--help"])
             .output()
             .unwrap();
-        assert!(help.status.success());
-        let text = String::from_utf8(help.stdout).unwrap();
-        assert!(
-            text.contains("backtest run") && text.contains("backtest opt"),
-            "{text}"
-        );
-        assert!(text.contains("bt run") && text.contains("bt opt"), "{text}");
-
+        assert_eq!(retired.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&retired.stderr).contains("removed"));
+    }
+    {
         let opt_help = Command::new(velo_bin())
-            .args([alias, "opt", "--help"])
+            .args(["strat", "bt", "opt", "--help"])
             .output()
             .unwrap();
         assert!(opt_help.status.success());
@@ -393,7 +393,8 @@ fn cli_surface_preserves_option_a_and_validates_opt_guards() {
     // 3. Reject multiple --strategy arguments
     let multi_strat = Command::new(velo_bin())
         .args([
-            "backtest",
+            "strat",
+            "bt",
             "opt",
             "--parquet",
             parquet.to_str().unwrap(),
@@ -420,7 +421,8 @@ fn cli_surface_preserves_option_a_and_validates_opt_guards() {
     // 4. Reject grid exceeding --max-trials before spawning
     let over_limit = Command::new(velo_bin())
         .args([
-            "backtest",
+            "strat",
+            "bt",
             "opt",
             "--parquet",
             parquet.to_str().unwrap(),
@@ -451,8 +453,8 @@ fn holdout_total_and_partial_failures_report_explicit_status_exit_code_and_human
     let holdout_start_ms = T0 + 24_000;
 
     // 1. Total holdout failure: every top-K trial throws only in the holdout window.
-    let total_strat = dir.path().join("total_holdout_fail.ts");
-    fs::write(
+    let total_strat = dir.path().join("total_holdout_fail");
+    velo_command::test_project::write_test_strategy_project(
         &total_strat,
         format!(
             r#"
@@ -486,7 +488,8 @@ export default VeloStrategy({{
     let total_json_out = Command::new(velo_bin())
         .env("VELO_DAEMON_BIN", daemon_bin())
         .args([
-            "backtest",
+            "strat",
+            "bt",
             "opt",
             "--funding-catalog",
             FUNDING_CATALOG,
@@ -544,7 +547,8 @@ export default VeloStrategy({{
     let total_human_out = Command::new(velo_bin())
         .env("VELO_DAEMON_BIN", daemon_bin())
         .args([
-            "backtest",
+            "strat",
+            "bt",
             "opt",
             "--funding-catalog",
             FUNDING_CATALOG,
@@ -581,8 +585,8 @@ export default VeloStrategy({{
     assert!(total_human.contains("holdout_only_boom"), "{total_human}");
 
     // 2. Partial holdout failure: rank 1 succeeds in holdout, rank 2 throws only in holdout.
-    let partial_strat = dir.path().join("partial_holdout_fail.ts");
-    fs::write(
+    let partial_strat = dir.path().join("partial_holdout_fail");
+    velo_command::test_project::write_test_strategy_project(
         &partial_strat,
         format!(
             r#"
@@ -612,7 +616,8 @@ export default VeloStrategy({{
     let partial_json_out = Command::new(velo_bin())
         .env("VELO_DAEMON_BIN", daemon_bin())
         .args([
-            "backtest",
+            "strat",
+            "bt",
             "opt",
             "--funding-catalog",
             FUNDING_CATALOG,
@@ -661,7 +666,8 @@ export default VeloStrategy({{
     let partial_human_out = Command::new(velo_bin())
         .env("VELO_DAEMON_BIN", daemon_bin())
         .args([
-            "backtest",
+            "strat",
+            "bt",
             "opt",
             "--funding-catalog",
             FUNDING_CATALOG,
@@ -703,8 +709,8 @@ export default VeloStrategy({{
 #[test]
 fn empty_validation_window_fails_trial_instead_of_ranking_winner() {
     let dir = tempfile::tempdir().unwrap();
-    let strat = dir.path().join("simple.ts");
-    fs::write(
+    let strat = dir.path().join("simple");
+    velo_command::test_project::write_test_strategy_project(
         &strat,
         r#"
 import { VeloStrategy } from "@velo/strategy-sdk";
@@ -724,7 +730,8 @@ export default VeloStrategy({
     let out = Command::new(velo_bin())
         .env("VELO_DAEMON_BIN", daemon_bin())
         .args([
-            "backtest",
+            "strat",
+            "bt",
             "opt",
             "--parquet",
             parquet.to_str().unwrap(),
@@ -770,9 +777,9 @@ export default VeloStrategy({
 #[test]
 fn backtest_run_realistic_sim_flags_and_export_trades_csv() {
     let dir = tempfile::tempdir().unwrap();
-    let strat = dir.path().join("maker_taker.ts");
+    let strat = dir.path().join("maker_taker");
     let csv_path = dir.path().join("trades.csv");
-    fs::write(
+    velo_command::test_project::write_test_strategy_project(
         &strat,
         r#"
 import { VeloStrategy } from "@velo/strategy-sdk";
@@ -794,6 +801,7 @@ export default VeloStrategy({
     let out = Command::new(velo_bin())
         .env("VELO_DAEMON_BIN", daemon_bin())
         .args([
+            "strat",
             "bt",
             "run",
             "--funding",

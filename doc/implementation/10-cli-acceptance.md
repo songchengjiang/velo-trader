@@ -18,7 +18,7 @@
 | 行情、账户和本地查询 | 从另一个 CLI 读取盘口、余额、仓位、活动委托、历史成交、费用及指定请求的状态。使用固定账户、品种和时间范围查询，账户变化的修订号可追踪，断线后取得一致快照 |
 | 手动交易与风控 | 运行限价买卖、预演、带预期版本的改单、按单号撤单、只减仓、条件表达式和 `risk ... stop`。展示费用、滑点、规则版本和保护能力。纸面覆盖正常与拒绝；测试网逐项启用有场所证据的能力。没有有效点选来源的 `$click` 拒绝求值，终端可直接输入显式价格完成同一业务操作 |
 | 算法与策略 | 用终端提交 TWAP、Chase、Scale、Swarm；查看父子单、预算和到期结果。通过 `strat start/pause/status/set`、本地 `handover` 和一个自定义策略命令，验证参数更新、调度移交、暂停及宿主异常。旧策略代次不能派发新单 |
-| 历史与研究 | 导入或选择本地样本，执行交互回放 `replay`、无头并行回测 `velo bt run` 与统一参数寻优 `velo bt opt`（含 `--split` 训练/验证/留出切分与 `--metric sharpe` 等）。按运行 ID 或 `--json` 输出读取数据覆盖、假设、净收益、回撤与样本外结果；倍速和并行度变化后保持可重现。研究进程仅持有纸面能力 |
+| 历史与研究 | 导入或选择本地样本，执行交互回放 `replay`、无头并行回测 `velo strat bt run` 与统一参数寻优 `velo strat bt opt`（含 `--split` 训练/验证/留出切分与 `--metric sharpe` 等）。按运行 ID 或 `--json` 输出读取数据覆盖、假设、净收益、回撤与样本外结果；倍速和并行度变化后保持可重现。研究进程仅持有纸面能力 |
 | 日常处置与恢复 | 对已受理单断线后按原 ID 查询；用 `nuke --all` 查看确认范围、撤单和只减仓的逐项进度、残仓及锁存，再按授权复位。通过终端执行备份或恢复操作、查看对账差异、导出脱敏诊断。恢复旧备份后，旧确认和旧代次均不能发单 |
 
 ## 三个贯穿场景
@@ -44,7 +44,7 @@
 
 `candle_burst_observability` 全部执行。`phase2_live_node` 和 `phase4_e2e_backtest_paper` 按工作流列出的用例执行。真实场所的重连与对账、授权测试网委托、限流和 Release 性能抽测继续由第 07 和第 10 阶段验收。
 
-以下是实现阶段要建立的验收目标。从仓库根目录执行，使用同一构建的 `velo`、`velod` 与 `velo-runner` 二进制（单入口守护进程通过 `velo start -d` / `velo status` / `velo stop` 托管，无头回测与寻优通过 `velo bt run` / `velo bt opt` 执行）。
+以下是实现阶段要建立的验收目标。从仓库根目录执行，使用同一构建的 `velo` 与 `velod` 二进制（单入口守护进程通过 `velo start -d` / `velo status` / `velo stop` 托管，无头回测与寻优通过 `velo strat bt run` / `velo strat bt opt` 执行）。
 
 ```powershell
 cargo build --locked --workspace --bins

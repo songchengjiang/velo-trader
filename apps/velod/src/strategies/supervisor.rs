@@ -6,8 +6,7 @@ use super::{
     registry::{
         Control, ControlAction, ManagedRun, RunBars, RunCounters, RunRegistry, RunTask,
         SupervisorBackend, apply_bridge_drops, apply_run_counters, error, instrument_required,
-        is_active, looks_like_run_id, matches_target, select_run, send_control,
-        send_control_request, summarize_runs,
+        matches_target, select_run, send_control, send_control_request, summarize_runs,
     },
 };
 use futures_util::future::join_all;
@@ -21,7 +20,6 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     io,
-    path::{Path, PathBuf},
     rc::{Rc, Weak},
     sync::Arc,
 };
@@ -37,12 +35,10 @@ use velo_command::{
         STRATEGY_STOP_TIMEOUT, StrategyParamSpec, StrategyParamType, StrategyState, StrategyStatus,
         validate_param_updates,
     },
-    strategy_workspace::valid_strategy_name,
+    strategy_bundle::BundleRef,
+    strategy_project::valid_strategy_name,
 };
-use velo_engine_core::{
-    strategy_staging::{resolve_start_workdir, stage_source},
-    strategy_status::bounded_message,
-};
+use velo_engine_core::{strategy_staging::stage, strategy_status::bounded_message};
 use velod::{bridge::BridgeTelemetry, paper_sim::parse_candle_bar_type_with_source};
 
 /// Unified Nautilus-native TS strategy supervisor.
@@ -132,13 +128,58 @@ impl VeloStrategySupervisor {
         &self,
         command: &StratCmd,
         session_instrument: Option<&str>,
-        workdir: Option<&Path>,
+        project_scoped: bool,
     ) -> Result<Vec<StrategyStatus>, CommandError> {
+        // A project name can itself look like a run id. Never resolve it as an explicit id.
+        if project_scoped {
+            let target = match command {
+                StratCmd::Status {
+                    target: Some(name), ..
+                } => {
+                    let runs = self.runs.borrow();
+                    let all = runs.entries.iter().map(|r| r.status_snapshot()).chain(
+                        runs.stopped
+                            .iter()
+                            .filter_map(|r| r.historical_status.clone()),
+                    );
+                    return Ok(summarize_runs(all.filter(|s| s.name == *name).collect()));
+                }
+                StratCmd::Pause { target }
+                | StratCmd::Resume { target }
+                | StratCmd::Stop { target }
+                | StratCmd::Set { target, .. } => target,
+                _ => {
+                    return Err(error(
+                        "invalid_strategy_target",
+                        "expected a scoped command",
+                    ));
+                }
+            };
+            let id = {
+                let runs = self.runs.borrow();
+                let run =
+                    super::registry::active_by_name(&runs.entries, target)?.ok_or_else(|| {
+                        error("strategy_not_found", format!("No active run for {target}"))
+                    })?;
+                run.status.borrow().run_id.clone()
+            };
+            return match command {
+                StratCmd::Pause { .. } => self.control(&id, ControlAction::Pause).await,
+                StratCmd::Resume { .. } => self.control(&id, ControlAction::Resume).await,
+                StratCmd::Stop { .. } => self.control(&id, ControlAction::Stop).await,
+                StratCmd::Set { params, .. } => {
+                    self.set_params(&id, params, None).await.map(|s| vec![s])
+                }
+                _ => unreachable!("scoped command checked above"),
+            };
+        }
         match command {
             StratCmd::List => self.status_list(None).await,
             StratCmd::Status { target, .. } => self.status_list(target.as_deref()).await,
             StratCmd::Start {
                 name,
+                bundle,
+                prebuilt: _,
                 symbol,
                 bind,
                 candle,
@@ -160,7 +201,16 @@ impl VeloStrategySupervisor {
                     candle: candle.clone(),
                     source: *bar_source,
                 };
-                self.start_target(name, explicit, bind, params, bars, workdir)
+                let reference = bundle
+                    .as_deref()
+                    .filter(|b| b.name == *name)
+                    .ok_or_else(|| {
+                        error(
+                            "invalid_strategy_project",
+                            "Missing verified bundle: use velo strat start <project-dir>",
+                        )
+                    })?;
+                self.start_target(name, explicit, bind, params, bars, reference)
                     .await
                     .map(|s| vec![s])
             }
@@ -243,68 +293,9 @@ impl VeloStrategySupervisor {
         bind: &[BindSpec],
         params: &[ParamAssignment],
         bars: RunBars,
-        workdir: Option<&Path>,
+        reference: &BundleRef,
     ) -> Result<StrategyStatus, CommandError> {
         let resolved_bind = self.resolve_bindings(bind)?;
-        let previous = {
-            let runs = self.runs.borrow();
-            runs.entries
-                .iter()
-                .find_map(|r| {
-                    let s = r.status.borrow();
-                    (s.run_id == target).then(|| {
-                        (
-                            s.name.clone(),
-                            s.instrument_id,
-                            s.state,
-                            r.bars.clone(),
-                            r.workdir.clone(),
-                        )
-                    })
-                })
-                .or_else(|| {
-                    runs.stopped.iter().find(|r| r.run_id == target).map(|r| {
-                        (
-                            r.name.clone(),
-                            r.instrument_id,
-                            StrategyState::Stopped,
-                            r.bars.clone(),
-                            r.workdir.clone(),
-                        )
-                    })
-                })
-        };
-        let (start_name, bound, prev_bars, start_wd) =
-            if let Some((name, inst, state, prev_bars, prev_wd)) = previous {
-                if is_active(state) {
-                    return Err(error(
-                        "invalid_strategy_state",
-                        format!(
-                            "Strategy run {target} is {}. Stop it before restarting by Run ID.",
-                            state.as_str()
-                        ),
-                    ));
-                }
-                (
-                    name,
-                    inst,
-                    prev_bars,
-                    prev_wd.or_else(|| workdir.map(Path::to_path_buf)),
-                )
-            } else if looks_like_run_id(target) {
-                return Err(error(
-                    "strategy_not_found",
-                    format!("No strategy run matches {target}"),
-                ));
-            } else {
-                (
-                    target.to_owned(),
-                    None,
-                    RunBars::default(),
-                    workdir.map(Path::to_path_buf),
-                )
-            };
-
         let (instruments, roles) = if !resolved_bind.is_empty() {
             let (mut insts, mut roles) = (
                 Vec::with_capacity(resolved_bind.len()),
@@ -317,31 +308,14 @@ impl VeloStrategySupervisor {
             (insts, roles)
         } else {
             (
-                vec![self.resolve_target(explicit_instrument, bound)?],
+                vec![
+                    self.resolve_instrument(explicit_instrument.ok_or_else(instrument_required)?)?,
+                ],
                 Vec::new(),
             )
         };
-        self.start(
-            &start_name,
-            instruments,
-            roles,
-            bars.inherit(prev_bars),
-            start_wd,
-            params,
-        )
-        .await
-    }
-
-    fn resolve_target(
-        &self,
-        explicit: Option<&str>,
-        bound: Option<InstrumentId>,
-    ) -> Result<InstrumentAny, CommandError> {
-        if let Some(symbol) = explicit {
-            return self.resolve_instrument(symbol);
-        }
-        let id = bound.ok_or_else(instrument_required)?;
-        self.resolve_instrument(&id.to_string())
+        self.start(target, instruments, roles, bars, reference, params)
+            .await
     }
 
     fn resolve_instrument(&self, selector: &str) -> Result<InstrumentAny, CommandError> {
@@ -435,7 +409,7 @@ impl VeloStrategySupervisor {
         instruments: Vec<InstrumentAny>,
         roles: Vec<(String, InstrumentId)>,
         bars: RunBars,
-        workdir: Option<PathBuf>,
+        reference: &BundleRef,
         params: &[ParamAssignment],
     ) -> Result<StrategyStatus, CommandError> {
         let instrument_id = instruments[0].id();
@@ -445,12 +419,9 @@ impl VeloStrategySupervisor {
             .as_deref()
             .map(|iv| parse_candle_bar_type_with_source(instrument_id, iv, bar_source))
             .transpose()?;
-        let name = target.strip_suffix(".ts").unwrap_or(target);
+        let name = target;
         if !valid_strategy_name(name) {
-            return Err(error(
-                "invalid_strategy_name",
-                "Enter a strategy name from the local strategy directory",
-            ));
+            return Err(error("invalid_strategy_name", "Invalid project name"));
         }
 
         if let SupervisorBackend::Live { .. } = self.backend
@@ -464,24 +435,16 @@ impl VeloStrategySupervisor {
         let run = self.runs.borrow_mut().register()?;
         let (run_epoch, started) = (run.generation, run.started);
         let prepare = async {
-            let strategy_name = name.to_owned();
-            let (staged, hash, resolved_workdir) = tokio::task::spawn_blocking(move || {
-                let wd = workdir.as_deref().map(resolve_start_workdir).transpose()?;
-                let (staged, hash) = stage_source(&strategy_name, wd.as_deref()).map_err(|e| {
-                    error(
-                        "strategy_load_failed",
-                        format!("Could not load {strategy_name}.ts: {e}"),
-                    )
-                })?;
-                Ok::<_, CommandError>((staged, hash, wd))
-            })
-            .await
-            .map_err(|e| error("strategy_load_failed", e.to_string()))??;
-
+            let reference = reference.clone();
+            let hash = reference.expected_sha256.clone();
+            let staged = tokio::task::spawn_blocking(move || stage(&reference))
+                .await
+                .map_err(|e| error("strategy_load_failed", e.to_string()))?
+                .map_err(|e| error("strategy_load_failed", e))?;
             let pre_handshake = if !params.is_empty() || !roles.is_empty() {
                 let mut probe = spawn_strategy_for_run(
                     staged.source.path(),
-                    staged.indicators.as_ref().map(|d| d.path()),
+                    staged.sourcemap.as_ref().map(|d| d.path()),
                     self.backend.pending_trade_limit(),
                     &run.id,
                     run.stop.clone(),
@@ -494,9 +457,9 @@ impl VeloStrategySupervisor {
                 None
             };
 
-            Ok::<_, CommandError>((staged, hash, resolved_workdir, pre_handshake))
+            Ok::<_, CommandError>((staged, hash, pre_handshake))
         };
-        let (staged, hash, resolved_workdir, pre_handshake) = tokio::select! {
+        let (staged, hash, pre_handshake) = tokio::select! {
             biased;
             _ = run.wake.notified() => return Err(error("strategy_start_cancelled", "Emergency cancellation interrupted strategy launch")),
             prepared = prepare => prepared?,
@@ -580,8 +543,6 @@ impl VeloStrategySupervisor {
                 self.runs.borrow_mut().entries.push_front(ManagedRun {
                     task: task_weak,
                     started,
-                    bars,
-                    workdir: resolved_workdir,
                     status: status_rx,
                     telemetry: Some(telemetry),
                     counters: Some(counters),

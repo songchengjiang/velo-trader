@@ -213,10 +213,6 @@ pub struct StartArgs {
     #[arg(long, value_name = "SYMBOL")]
     pub instrument: Option<String>,
 
-    /// Use this workspace's strategies and indicators directories in the session.
-    #[arg(long, value_name = "PATH")]
-    pub workdir: Option<PathBuf>,
-
     /// Disable public market data and exchange execution.
     #[arg(long)]
     pub offline: bool,
@@ -400,9 +396,9 @@ pub fn parse_control_command(
     }
     if has_session_flags {
         let message = if first == "start" {
-            "Pass --instrument and --workdir after `velo start`".to_owned()
+            "Pass --instrument after `velo start`".to_owned()
         } else {
-            format!("--instrument and --workdir cannot be used with `velo {first}`")
+            format!("--instrument cannot be used with `velo {first}`")
         };
         return Err(ControlParseOutcome::Error(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -631,7 +627,6 @@ pub fn auto_start_spec(environment: Environment) -> StartArgs {
         detach: true,
         live: false,
         instrument: None,
-        workdir: None,
         offline: false,
         perp_dexes: None,
         ws_action_inflight: None,
@@ -1183,7 +1178,7 @@ fn detach_child(command: &mut ProcessCommand) {
     command.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
 }
 
-fn resolve_velod_binary() -> io::Result<PathBuf> {
+pub(crate) fn resolve_velod_binary() -> io::Result<PathBuf> {
     if let Some(override_bin) = std::env::var_os("VELO_DAEMON_BIN").filter(|v| !v.is_empty()) {
         return Ok(PathBuf::from(override_bin));
     }
@@ -1271,8 +1266,13 @@ mod tests {
     async fn finish_backtest(endpoint: &Endpoint, info: &DaemonInfo) {
         use velo_command::jobs::{JobEvent, JobRequest, StreamKind};
         let cwd = velo_data_dir().unwrap();
-        std::fs::write(cwd.join("test.ts"), "export default { on_quote() {} }").unwrap();
+        velo_command::test_project::write_test_strategy_project(
+            cwd.join("test"),
+            "export default { on_quote() {} }",
+        )
+        .unwrap();
         let request = JobRequest {
+            bundles: vec![velo_command::test_project::bundle(cwd.join("test"))],
             server_instance_id: info.server_instance_id.clone().unwrap(),
             session_id: format!("handoff-{}", std::process::id()),
             request_id: 7,
@@ -1280,7 +1280,7 @@ mod tests {
             args: [
                 "run",
                 "--strategy",
-                "test.ts",
+                "test",
                 "--json",
                 "--parquet",
                 concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/opt_l2.parquet"),
@@ -2254,7 +2254,7 @@ mod tests {
         let mut request = Request {
             command: Command::parse_repl("close -s BTC").unwrap(),
             instrument: None,
-            workdir: None,
+            project_scoped: false,
         };
         let error = client
             .send_command(&request, Duration::from_millis(100), false)
@@ -2339,7 +2339,7 @@ mod tests {
                     target: QueryTarget::Risk,
                 },
                 instrument: None,
-                workdir: None,
+                project_scoped: false,
             };
             let reply = client
                 .send_command(&req, Duration::from_secs(2), true)
