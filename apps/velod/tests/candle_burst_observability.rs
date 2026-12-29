@@ -2,6 +2,9 @@
 //! observability across Hyperliquid WS -> Nautilus LiveNode -> VeloStrategyBridge ->
 //! VeloStrategySupervisor -> velo-backtest -> TS `on_bar` -> `velo` CLI `strat status`.
 
+#[path = "support/cli_session.rs"]
+mod cli_session;
+
 use std::{
     fs,
     io::{BufRead, BufReader},
@@ -480,12 +483,10 @@ impl RunningTestnetVelod {
         }
     }
 
-    fn run_cli(&self, args: &[&str]) -> String {
+    fn run_cli(&self, expression: &str) -> String {
         let mut cmd = Command::new(velo_cli_bin());
         cmd.args(["--environment", "testnet"])
-            .args(args)
             .current_dir(&self.workdir)
-            .stdin(Stdio::null())
             .env("VELO_IPC_NAMESPACE", &self.namespace)
             .env("VELO_DATA_DIR", &self.data_dir)
             .env("VELO_ALIASES_FILE", self.workdir.join("aliases.json"));
@@ -495,7 +496,7 @@ impl RunningTestnetVelod {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        let output = cmd.output().expect("run velo cli");
+        let output = cli_session::run(&mut cmd, expression);
         assert!(
             output.status.success(),
             "velo cli failed: stdout={} stderr={}",
@@ -673,7 +674,7 @@ async fn candle_backpressure_overflow_reports_exact_drops_in_status_and_cli() {
 
     // Verify the human CLI table and the structured IPC status surface exact drop counts.
     let status_cmd = format!("strat status {run_id}");
-    let table_out = daemon.run_cli(&[&status_cmd]);
+    let table_out = daemon.run_cli(&status_cmd);
     assert!(
         table_out.contains("dropped=24 (24 bars)"),
         "expected `dropped=24 (24 bars)` in CLI output:\n{table_out}"

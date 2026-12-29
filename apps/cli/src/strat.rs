@@ -1,5 +1,5 @@
-//! Local strategy project commands. Dispatched before Tokio, aliases and daemon setup.
-use clap::{Parser, Subcommand, ValueEnum};
+//! Local strategy project commands. Top-level development commands and session project resolution.
+use clap::{Parser, ValueEnum};
 use serde_json::json;
 use std::{
     env, fs,
@@ -8,6 +8,7 @@ use std::{
 };
 use tempfile::NamedTempFile;
 use velo_command::{
+    command::{Command, StratCmd},
     sdk_assets::{SDK_PACKAGE, SDK_SHA256, SDK_SOURCE, SDK_TESTING, SDK_VERSION},
     strategy_project::{
         MANIFEST, ProjectContext, ProjectManifest, ensure_no_subprojects, ensure_outside_project,
@@ -30,10 +31,8 @@ enum LocalCommand {
         #[arg(long)]
         force: bool,
     },
-    /// Compile the project locally into a self-contained strategy bundle.
-    Build {
-        dir: Option<PathBuf>,
-    },
+    /// Refresh the local SDK as needed and compile a self-contained bundle.
+    Build { dir: Option<PathBuf> },
     /// Run strategy tests offline with a fresh V8 isolate per file.
     Test {
         path: Option<PathBuf>,
@@ -46,12 +45,24 @@ enum LocalCommand {
         #[arg(long)]
         json: bool,
     },
-    List {
-        dir: Option<PathBuf>,
-    },
-    /// Manage the local copy of the strategy SDK.
+}
+
+#[derive(Parser)]
+#[command(
+    bin_name = "strat list",
+    about = "Show the enclosing project or scan the immediate children of a directory."
+)]
+struct ListArgs {
+    dir: Option<PathBuf>,
+}
+
+// Use the shared runtime grammar with the actual session invocation name,
+// including in nested help and clap diagnostics.
+#[derive(Parser)]
+#[command(name = "strat")]
+struct SessionArgs {
     #[command(subcommand)]
-    Sdk(SdkCommand),
+    cmd: StratCmd,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -60,56 +71,137 @@ enum Template {
     MultiRole,
 }
 
-#[derive(Subcommand)]
-enum SdkCommand {
-    /// Sync the embedded SDK to the given root or the enclosing project.
-    Sync { dir: Option<PathBuf> },
+pub const HELP: &str = "\
+Strategy development and backtests (shell):
+  velo strat init <dir>           Create a strategy project
+  velo strat test [dir|file]      Run local strategy tests
+  velo strat build [dir]          Build and refresh the embedded SDK as needed
+  velo strat bt run [OPTIONS]     Run a historical backtest
+  velo strat bt opt [OPTIONS]     Optimize strategy parameters
+
+Strategy session only (run velo start or pipe commands to velo --stdin):
+  strat start [project]           Start a strategy
+  strat pause [target]            Pause a running strategy
+  strat resume [target]           Resume a paused strategy
+  strat stop [target]             Stop a strategy
+  strat set [target] -p KEY=VALUE Update parameters
+  strat status [--watch]          Inspect running strategies
+  strat logs [-f] [--offline]     Read or follow logs
+  strat list [dir]                Show local strategy projects";
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
 
-pub fn try_strat_passthrough(
-    args: &[String],
-    json_output: bool,
-    env: velo_command::protocol::Environment,
-) -> Option<io::Result<()>> {
-    let (args, help) = match args {
-        [help, args @ ..] if help == "help" => (args, true),
-        _ => (args, false),
+fn sdk_removed() -> io::Error {
+    invalid(
+        "The SDK sync command was removed. Run velo strat build to automatically sync .velo/sdk as needed.",
+    )
+}
+
+pub fn invocation(tokens: &[String]) -> Option<(&[String], bool)> {
+    let (args, help) = match tokens {
+        [first, args @ ..] if first == "help" => (args, true),
+        _ => (tokens, false),
     };
-    let [prefix, cmd, rest @ ..] = args else {
-        return None;
-    };
-    if prefix == "strat"
-        && cmd == "logs"
-        && !help
-        && rest.iter().any(|s| s == "--offline")
-        && !rest
-            .iter()
-            .any(|s| matches!(s.as_str(), "-h" | "--help" | "-f" | "--follow"))
-    {
-        return Some(crate::strategy_logs::offline(env, args, json_output));
-    }
-    if prefix != "strat" || !matches!(cmd.as_str(), "init" | "sdk" | "build" | "list" | "test") {
-        return None;
-    }
-    Some(env::current_dir().and_then(|cwd| {
-        // Even a missing <dir> inside a project must report ERR_ALREADY_IN_PROJECT.
-        if cmd == "init" && !help && !rest.iter().any(|s| matches!(s.as_str(), "--help" | "-h")) {
-            ensure_outside_project(&cwd)?;
+    args.first()
+        .is_some_and(|s| s == "strat")
+        .then_some((args, help))
+}
+
+/// Every top-level strat invocation ends here, before trading daemon setup.
+pub fn top_level(args: &[String], help: bool, json: bool) -> io::Result<i32> {
+    let command = args.get(1).map(String::as_str);
+    match command {
+        None if help => println!("{HELP}"),
+        Some("-h" | "--help") if args.len() == 2 => println!("{HELP}"),
+        Some("init" | "test" | "build") => local(args, help, json)?,
+        Some("bt") => {
+            let mut job = args[2..].to_vec();
+            if help {
+                job.push("--help".into());
+            }
+            match job.first().map(String::as_str) {
+                Some("run" | "opt") => {
+                    if json && !job.iter().any(|s| s == "--json") {
+                        job.push("--json".into());
+                    }
+                }
+                Some("-h" | "--help") if job.len() == 1 => (),
+                _ => {
+                    return Err(invalid(
+                        "Expected velo strat bt run or velo strat bt opt. See velo help strat.",
+                    ));
+                }
+            }
+            return crate::backtest::run(job);
         }
-        let args = args
-            .iter()
-            .map(String::as_str)
-            .chain(help.then_some("--help"));
-        match LocalCommand::try_parse_from(args) {
-            Ok(command) => run(&cwd, command, json_output),
-            Err(err) if !err.use_stderr() => err.print(),
-            Err(err) => Err(io::Error::new(io::ErrorKind::InvalidInput, err.to_string())),
+        Some("sdk") => return Err(sdk_removed()),
+        Some(
+            cmd @ ("start" | "stop" | "pause" | "resume" | "set" | "status" | "logs" | "list"),
+        ) => {
+            return Err(invalid(format!(
+                "Run velo start to open a session, then enter 'strat {cmd} ...' (or pipe commands to velo --stdin)."
+            )));
         }
-    }))
+        _ => {
+            return Err(invalid(
+                "Expected velo strat init, test, build, bt run or bt opt. See velo help strat. For session commands run velo start, then enter 'strat ...'.",
+            ));
+        }
+    }
+    Ok(0)
+}
+
+pub fn session_command(args: &[String], help: bool, json: bool) -> io::Result<Option<Command>> {
+    match args.get(1).map(String::as_str) {
+        None if help => println!("{HELP}"),
+        Some("-h" | "--help") if args.len() == 2 => println!("{HELP}"),
+        Some("list") => {
+            if let Some(opts) = parse::<ListArgs>(&args[1..], help)? {
+                list(&env::current_dir()?, opts.dir, json)?;
+            }
+        }
+        Some("sdk") => return Err(sdk_removed()),
+        Some("init" | "test" | "build") => local(args, help, json)?,
+        _ => {
+            return Ok(
+                parse::<SessionArgs>(args, help)?.map(|opts| Command::Strat { cmd: opts.cmd })
+            );
+        }
+    }
+    Ok(None)
+}
+
+fn parse<T: Parser>(args: &[String], help: bool) -> io::Result<Option<T>> {
+    let args = args
+        .iter()
+        .map(String::as_str)
+        .chain(help.then_some("--help"));
+    match T::try_parse_from(args) {
+        Ok(command) => Ok(Some(command)),
+        Err(err) if !err.use_stderr() => {
+            err.print()?;
+            Ok(None)
+        }
+        Err(err) => Err(invalid(err.to_string())),
+    }
+}
+
+fn local(args: &[String], help: bool, json_output: bool) -> io::Result<()> {
+    let cwd = env::current_dir()?;
+    // Even a missing <dir> inside a project must report ERR_ALREADY_IN_PROJECT.
+    if args[1] == "init" && !help && !args.iter().any(|s| matches!(s.as_str(), "--help" | "-h")) {
+        ensure_outside_project(&cwd)?;
+    }
+    if let Some(command) = parse(args, help)? {
+        run(&cwd, command, json_output)?;
+    }
+    Ok(())
 }
 
 fn run(cwd: &Path, command: LocalCommand, json_output: bool) -> io::Result<()> {
-    let (action, root) = match command {
+    let root = match command {
         LocalCommand::Init {
             dir,
             template,
@@ -121,7 +213,7 @@ fn run(cwd: &Path, command: LocalCommand, json_output: bool) -> io::Result<()> {
                     "expected a target directory: velo strat init <dir>",
                 ));
             }
-            ("Initialized", init(&cwd.join(dir), template, name, force)?)
+            init(&cwd.join(dir), template, name, force)?
         }
         LocalCommand::Test {
             path,
@@ -130,14 +222,8 @@ fn run(cwd: &Path, command: LocalCommand, json_output: bool) -> io::Result<()> {
             bail,
             json,
         } => return tests_run(cwd, path, &filter, timeout_ms, bail, json || json_output),
-        LocalCommand::List { dir } => return list(cwd, dir, json_output),
         LocalCommand::Build { dir } => {
             return build(ProjectContext::resolve(cwd, dir.as_deref())?, json_output);
-        }
-        LocalCommand::Sdk(SdkCommand::Sync { dir }) => {
-            let project = ProjectContext::resolve(cwd, dir.as_deref())?;
-            write_files(&project.root, sdk_files(), true)?;
-            ("Synced SDK for", project.root)
         }
     };
     if json_output {
@@ -146,23 +232,16 @@ fn run(cwd: &Path, command: LocalCommand, json_output: bool) -> io::Result<()> {
             json!({"project_root": root, "sdk_version": SDK_VERSION})
         );
     } else {
-        println!("{action} {} (SDK {SDK_VERSION})", root.display());
+        println!("Initialized {} (SDK {SDK_VERSION})", root.display());
     }
     Ok(())
 }
 
 fn build(project: ProjectContext, json_output: bool) -> io::Result<()> {
     let manifest = &project.manifest;
-    let sdk = project_path(&project.root, ".velo/sdk/.sdk-meta.json")?;
-    if sdk.is_file()
-        && serde_json::from_slice::<serde_json::Value>(&fs::read(sdk)?)
-            .ok()
-            .and_then(|m| m["sdk_sha256"].as_str().map(String::from))
-            .as_ref()
-            != Some(&*SDK_SHA256)
-    {
-        eprintln!("WARN: SDK changed. Run velo strat sdk sync");
-    }
+    // Compare all embedded bytes, including the SDK_SHA256 metadata. This also
+    // repairs individual missing files when the metadata is still current.
+    write_files(&project.root, sdk_files(), true)?;
     let artifact = velo_strategy_bundler::build(&project.compiler()).map_err(io::Error::other)?;
     let base = format!("{}/{}.velo", manifest.bundle.out_dir, manifest.name);
     let bundle = format!("{base}.mjs");
@@ -311,6 +390,16 @@ fn write_files(root: &Path, files: Vec<(&str, String)>, replace: bool) -> io::Re
                     path.display()
                 )));
             }
+            #[cfg(unix)]
+            let links = std::os::unix::fs::MetadataExt::nlink(&meta);
+            #[cfg(windows)]
+            let links = winapi_util::file::information(&fs::File::open(&path)?)?.number_of_links();
+            if links != 1 {
+                return Err(io::Error::other(format!(
+                    "refusing hard link: {}",
+                    path.display()
+                )));
+            }
             if meta.len() == contents.len() as u64 && fs::read(&path)? == contents.as_bytes() {
                 continue;
             }
@@ -346,8 +435,8 @@ pub fn reject_retired(args: &[String]) -> io::Result<()> {
     ))
 }
 
-pub fn resolve(command: &mut velo_command::command::Command) -> io::Result<bool> {
-    use velo_command::command::{Command, StratCmd::*};
+pub fn resolve(command: &mut Command) -> io::Result<bool> {
+    use StratCmd::*;
     let Command::Strat { cmd } = command else {
         return Ok(false);
     };

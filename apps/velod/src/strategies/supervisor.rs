@@ -227,7 +227,7 @@ impl VeloStrategySupervisor {
                     .ok_or_else(|| {
                         error(
                             "invalid_strategy_project",
-                            "Missing verified bundle: use velo strat start <project-dir>",
+                            "Missing verified bundle: run velo start, then enter strat start <project-dir>",
                         )
                     })?;
                 self.start_target(name, explicit, bind, params, bars, reference)

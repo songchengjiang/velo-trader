@@ -14,6 +14,9 @@
 #[path = "support/execution_probe.rs"]
 mod execution_probe;
 
+#[path = "support/cli_session.rs"]
+mod cli_session;
+
 use std::{
     fs,
     io::{BufRead, BufReader},
@@ -286,15 +289,16 @@ impl E2eDaemon {
     }
 
     fn cli(&self, expression: &str) -> Value {
-        let out = Command::new(velo_cli_bin())
-            .env("VELO_IPC_NAMESPACE", &self.namespace)
-            .env(
-                "VELO_ALIASES_FILE",
-                std::env::temp_dir().join(format!("{}-aliases.json", self.namespace)),
-            )
-            .args(["--environment", self.environment.as_str(), expression])
-            .output()
-            .expect("spawn velo cli");
+        let out = cli_session::run(
+            Command::new(velo_cli_bin())
+                .env("VELO_IPC_NAMESPACE", &self.namespace)
+                .env(
+                    "VELO_ALIASES_FILE",
+                    std::env::temp_dir().join(format!("{}-aliases.json", self.namespace)),
+                )
+                .args(["--environment", self.environment.as_str()]),
+            expression,
+        );
         assert!(
             out.status.success(),
             "CLI `{expression}` failed: stdout={} stderr={}",

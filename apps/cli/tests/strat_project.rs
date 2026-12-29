@@ -4,8 +4,9 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs,
+    io::Write,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
     time::SystemTime,
 };
 use tempfile::tempdir;
@@ -19,7 +20,7 @@ fn cli(cwd: &Path, args: &[&str]) -> Output {
     let output = Command::new(env!("CARGO_BIN_EXE_velo"))
         .current_dir(cwd)
         .env("VELO_DAEMON_BIN", data.join("no-velod"))
-        .env("VELO_ALIASES_FILE", data.join("aliases.json"))
+        .env("VELO_ALIASES_FILE", cwd.join("aliases.json"))
         .env("VELO_DATA_DIR", &data)
         .env("VELO_IPC_NAMESPACE", "invalid/namespace")
         .args(args)
@@ -27,6 +28,154 @@ fn cli(cwd: &Path, args: &[&str]) -> Output {
         .unwrap();
     assert!(!data.exists(), "{args:?} touched daemon state");
     output
+}
+
+fn session(cwd: &Path, input: &str) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_velo"))
+        .current_dir(cwd)
+        .env("VELO_DAEMON_BIN", cwd.join("no-velod"))
+        .env("VELO_ALIASES_FILE", cwd.join("aliases.json"))
+        .env("VELO_DATA_DIR", cwd.join("session-data"))
+        .env(
+            "VELO_IPC_NAMESPACE",
+            format!("local-{}", std::process::id()),
+        )
+        .args(["--environment", "paper", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn reject_in_session(cwd: &Path, input: &str, reason: &str) {
+    let output = session(cwd, input);
+    assert!(
+        !output.status.success() && String::from_utf8_lossy(&output.stderr).contains(reason),
+        "{input}: {output:?}"
+    );
+}
+
+#[test]
+fn only_development_and_backtests_reach_top_level_strat() {
+    let dir = tempdir().unwrap();
+    let cwd = dir.path();
+    fs::write(cwd.join("aliases.json"),r#"{"launch":"strat start demo -s BTC","tail":"strat logs * --offline","projects":"strat list","watch":"strat status --watch"}"#).unwrap();
+    let rejected = |args: &[&str], hint: &str| {
+        let output = cli(cwd, args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(hint),
+            "{args:?}: {output:?}"
+        );
+        assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
+    };
+    for input in [
+        "strat",
+        "strat start demo -s BTC",
+        "strat stop *",
+        "strat pause demo",
+        "strat resume demo",
+        "strat set demo -p qty=1",
+        "strat status",
+        "strat status --watch",
+        "strat logs demo -f",
+        "strat logs * --offline",
+        "strat list",
+        "strat unknown",
+        "strat start --help",
+        "strat logs --offline --help",
+        "strat list -h",
+    ] {
+        let split = input.split_whitespace().collect::<Vec<_>>();
+        rejected(&split, "velo start");
+        rejected(&[input], "velo start");
+    }
+    for input in [
+        "--environment paper strat start demo",
+        "--json strat status",
+        "--no-autostart strat logs",
+        "--json strat list",
+        "launch",
+        "--environment paper launch",
+        "--json tail",
+        "projects",
+        "--no-autostart watch",
+    ] {
+        rejected(&input.split_whitespace().collect::<Vec<_>>(), "velo start");
+    }
+    for input in ["strat sdk", "strat sdk sync", "strat sdk sync --help"] {
+        rejected(
+            &input.split_whitespace().collect::<Vec<_>>(),
+            "velo strat build",
+        );
+        rejected(&[input], "velo strat build");
+    }
+    rejected(&["strat", "bt", "unknown"], "velo strat bt run");
+    rejected(&["strat", "bt"], "velo strat bt run");
+    rejected(&["--json", "strat sdk sync"], "velo strat build");
+    rejected(
+        &["--environment", "paper", "strat start demo"],
+        "velo start",
+    );
+}
+
+#[test]
+fn help_separates_shell_from_session_and_list_is_local() {
+    let dir = tempdir().unwrap();
+    let cwd = dir.path();
+    for args in [
+        &["--help"][..],
+        &["help"],
+        &["help", "strat"],
+        &["strat", "-h"],
+        &["strat", "--help"],
+    ] {
+        let output = cli(cwd, args);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        let help = String::from_utf8(output.stdout).unwrap();
+        for word in [
+            "velo strat init",
+            "velo strat test",
+            "velo strat build",
+            "velo strat bt run",
+            "velo strat bt opt",
+            "velo start",
+            "--stdin",
+            "strat logs",
+            "strat list",
+        ] {
+            assert!(help.contains(word), "{args:?}: {help}");
+        }
+        assert!(!help.contains("sdk sync") && !help.contains("velo strat start"));
+    }
+    for cmd in ["init", "build", "test", "bt"] {
+        ok(cwd, &["strat", cmd, "--help"]);
+        ok(cwd, &["help", "strat", cmd]);
+    }
+    ok(cwd, &["strat init demo"]);
+    let output = session(
+        cwd,
+        "help\nhelp strat\nhelp strat start\nstrat logs --help\nstrat list .\n",
+    );
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(text.matches("velo strat bt opt").count(), 2, "{text}");
+    assert_eq!(text.matches("strat status [--watch]").count(), 2);
+    assert!(
+        text.contains("Usage: strat start") && text.contains("Usage: strat logs"),
+        "{text}"
+    );
+    assert!(!text.contains("velo strat start") && !text.contains("velo strat logs"));
+    reject_in_session(cwd, "strat set", "Usage: strat set");
+    assert!(text.contains("demo 0.1.0") && text.contains("dist: missing or invalid"));
 }
 
 fn ok(cwd: &Path, args: &[&str]) {
@@ -124,7 +273,6 @@ fn offline_templates_are_single_entry_projects_with_complete_type_paths() {
             })
         );
         check_sdk(&root);
-        ok(&root, &["strat", "sdk", "sync"]);
     }
     reject(base, &["init", "other"], "init");
     reject(base, &["strat", "init"], "<DIR>");
@@ -311,10 +459,14 @@ fn force_only_regenerates_template_paths_and_protects_nonempty_src() {
 
     let other = base.join("other");
     fs::create_dir(&other).unwrap();
+    fs::create_dir_all(other.join(".velo/sdk")).unwrap();
+    fs::write(other.join(".velo/sdk/.sdk-meta.json"), "{}").unwrap();
+    fs::write(other.join(".velo/sdk/index.ts"), "stale").unwrap();
     fs::write(other.join("keep"), "keep").unwrap();
     fs::write(other.join("tsconfig.json"), "{}").unwrap();
     reject(base, &["strat", "init", "other"], "not empty");
     ok(base, &["strat", "init", "other", "--force"]);
+    check_sdk(&other);
     assert_eq!(fs::read(other.join("keep")).unwrap(), b"keep");
     assert_eq!(
         read_json(&other, "tsconfig.json")["compilerOptions"]["strict"],
@@ -323,14 +475,10 @@ fn force_only_regenerates_template_paths_and_protects_nonempty_src() {
 }
 
 #[test]
-fn sync_requires_a_root_and_repairs_drift_without_touching_the_wrong_project() {
+fn build_sync_requires_a_root_and_repairs_drift_without_touching_the_wrong_project() {
     let tmp = tempdir().unwrap();
     let base = tmp.path();
-    reject(
-        base,
-        &["strat", "sdk", "sync"],
-        "ERR_NOT_IN_STRATEGY_PROJECT",
-    );
+    reject(base, &["strat", "build"], "ERR_NOT_IN_STRATEGY_PROJECT");
     for name in ["one", "two"] {
         ok(base, &["strat", "init", name]);
         fs::write(base.join(name).join(".velo/sdk/index.ts"), "drift").unwrap();
@@ -338,32 +486,77 @@ fn sync_requires_a_root_and_repairs_drift_without_touching_the_wrong_project() {
     let one = base.join("one");
     let src = one.join("src/signals");
     let two = base.join("two");
-    ok(&src, &["strat", "sdk", "sync", "../../../two"]);
+    ok(&src, &["strat", "build", "../../../two"]);
     check_sdk(&two);
     let index = one.join(".velo/sdk/index.ts");
     assert_eq!(fs::read(&index).unwrap(), b"drift");
-    ok(&src, &["strat", "sdk", "sync"]);
+    ok(&src, &["strat", "build"]);
     check_sdk(&one);
     let modified = fs::metadata(&index).unwrap().modified().unwrap();
-    ok(base, &["strat", "sdk", "sync", "one"]);
+    ok(base, &["strat", "build", "one"]);
     assert_eq!(fs::metadata(&index).unwrap().modified().unwrap(), modified);
     for name in ["package.json", "testing.ts", ".sdk-meta.json"] {
         fs::write(one.join(".velo/sdk").join(name), "drift").unwrap();
     }
-    ok(&one.join("tests"), &["strat", "sdk", "sync"]);
+    ok(&one.join("tests"), &["strat", "build"]);
     check_sdk(&one);
+    let sdk = one.join(".velo/sdk");
+    fs::rename(&sdk, one.join("old-sdk")).unwrap();
+    ok(&one, &["strat", "build"]);
+    check_sdk(&one);
+    for file in ["index.ts", "testing.ts", "package.json", ".sdk-meta.json"] {
+        fs::remove_file(sdk.join(file)).unwrap();
+        ok(&one, &["strat", "build"]);
+        check_sdk(&one);
+    }
+    for field in ["sdk_version", "sdk_sha256", "velo_version"] {
+        let mut meta = read_json(&sdk, ".sdk-meta.json");
+        meta[field] = json!("outdated");
+        fs::write(sdk.join(".sdk-meta.json"), meta.to_string()).unwrap();
+        ok(&one, &["strat", "build"]);
+        check_sdk(&one);
+    }
     for bad in ["src", "src/index.ts", "unknown"] {
-        reject(
-            &one,
-            &["strat", "sdk", "sync", bad],
-            "ERR_EXPECTED_PROJECT_ROOT",
-        );
+        reject(&one, &["strat", "build", bad], "ERR_EXPECTED_PROJECT_ROOT");
     }
     reject(
         &one,
-        &["strat", "sdk", "sync", "demo.velo.mjs"],
+        &["strat", "build", "demo.velo.mjs"],
         "ERR_BUNDLE_FILE_NOT_ACCEPTED",
     );
+}
+
+#[test]
+fn sdk_sync_preflights_links_before_repairing_any_files() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("demo");
+    ok(tmp.path(), &["strat", "init", "demo"]);
+    let sdk = root.join(".velo/sdk");
+    let outside = tmp.path().join("outside");
+    fs::write(&outside, "untouched").unwrap();
+    fs::write(sdk.join("index.ts"), "stale").unwrap();
+    fs::remove_file(sdk.join(".sdk-meta.json")).unwrap();
+    fs::hard_link(&outside, sdk.join(".sdk-meta.json")).unwrap();
+    reject(&root, &["strat", "build"], "hard link");
+    assert_eq!(fs::read(&outside).unwrap(), b"untouched");
+    assert_eq!(fs::read(sdk.join("index.ts")).unwrap(), b"stale");
+    let external_dir = tmp.path().join("external-sdk");
+    fs::rename(&sdk, &external_dir).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&external_dir, &sdk).unwrap();
+    #[cfg(windows)]
+    assert!(
+        Command::new("cmd.exe")
+            .current_dir(root.join(".velo"))
+            .args(["/d", "/c", "mklink", "/J", "sdk", r"..\..\external-sdk"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    reject(&root, &["strat", "build"], "symlink");
+    assert_eq!(fs::read(external_dir.join("index.ts")).unwrap(), b"stale");
+    assert!(!root.join("dist").exists());
 }
 
 #[test]
@@ -385,7 +578,7 @@ fn malformed_or_escaping_manifest_cannot_authorize_sync() {
         let mut bad = manifest.clone();
         bad[key] = value;
         fs::write(root.join(MANIFEST), bad.to_string()).unwrap();
-        reject(&root, &["strat", "sdk", "sync"], MANIFEST);
+        reject(&root, &["strat", "build"], MANIFEST);
         assert_eq!(fs::read(&index).unwrap(), b"unchanged");
     }
     reject(&root, &["strat", "init"], "ERR_ALREADY_IN_PROJECT");
@@ -414,7 +607,7 @@ fn refuses_symlinked_manifest_entry_sdk_and_output_parents() {
         return;
     }
     result.unwrap();
-    reject(&fake, &["strat", "sdk", "sync"], "symlink");
+    reject(&fake, &["strat", "build"], "symlink");
     let outside = base.join("outside");
     fs::create_dir(&outside).unwrap();
     let partial = base.join("partial");
@@ -427,7 +620,7 @@ fn refuses_symlinked_manifest_entry_sdk_and_output_parents() {
     link_dir(outside.join("sdk"), &sdk).unwrap();
     let external = outside.join("sdk/index.ts");
     fs::write(&external, "untouched").unwrap();
-    reject(&root, &["strat", "sdk", "sync"], "symlink");
+    reject(&root, &["strat", "build"], "symlink");
     assert_eq!(fs::read(&external).unwrap(), b"untouched");
     let entry = root.join("src/index.ts");
     fs::rename(&entry, outside.join("entry.ts")).unwrap();
@@ -542,7 +735,8 @@ fn local_build_discovers_overrides_and_checks_artifacts() {
     fs::write(second.join(".velo/sdk/.sdk-meta.json"), "{}").unwrap();
     let result = cli(&nested, &["strat", "build", second.to_str().unwrap()]);
     assert!(result.status.success(), "{result:?}");
-    assert!(String::from_utf8_lossy(&result.stderr).contains("velo strat sdk sync"));
+    check_sdk(&second);
+    assert!(!String::from_utf8_lossy(&result.stderr).contains("sdk sync"));
     assert!(String::from_utf8_lossy(&result.stdout).contains("extended"));
     assert!(second.join("artifacts/second.velo.mjs").is_file());
     assert!(!second.join("artifacts/second.velo.mjs.map").exists());
@@ -578,8 +772,7 @@ fn retired_commands_and_explicit_non_roots_never_start_a_daemon() {
         assert!(String::from_utf8_lossy(&out.stderr).contains("removed"));
     }
     for prefix in [
-        &["strat", "start"][..],
-        &["strat", "bt", "run", "--strategy"],
+        &["strat", "bt", "run", "--strategy"][..],
         &["strat", "bt", "opt", "--strategy"],
     ] {
         for path in [
@@ -597,6 +790,7 @@ fn retired_commands_and_explicit_non_roots_never_start_a_daemon() {
             } else {
                 "ERR_EXPECTED_PROJECT_ROOT"
             };
+            reject_in_session(&root, &format!("strat start {path}"), expected);
             assert!(
                 String::from_utf8_lossy(&out.stderr).contains(expected),
                 "{out:?}"
@@ -604,22 +798,14 @@ fn retired_commands_and_explicit_non_roots_never_start_a_daemon() {
         }
     }
     for cmd in ["pause", "resume", "stop", "start"] {
-        reject(cwd, &["strat", cmd], "ERR_NOT_IN_STRATEGY_PROJECT")
+        reject_in_session(cwd, &format!("strat {cmd}"), "ERR_NOT_IN_STRATEGY_PROJECT")
     }
-    reject(
-        cwd,
-        &["strat", "set", "-p", "n=1"],
-        "ERR_NOT_IN_STRATEGY_PROJECT",
-    );
+    reject_in_session(cwd, "strat set -p n=1", "ERR_NOT_IN_STRATEGY_PROJECT");
     for mode in ["run", "opt"] {
         reject(cwd, &["strat", "bt", mode], "ERR_NOT_IN_STRATEGY_PROJECT")
     }
     let src = root.join("src");
-    reject(
-        &src,
-        &["strat", "start", "--prebuilt", "-s", "BTC"],
-        "--prebuilt",
-    );
+    reject_in_session(&src, "strat start --prebuilt -s BTC", "--prebuilt");
     ok(&src, &["strat", "build"]);
     let bundle = root.join("dist/demo.velo.mjs");
     let expected = fs::read(&bundle).unwrap();
@@ -641,8 +827,8 @@ fn retired_commands_and_explicit_non_roots_never_start_a_daemon() {
         expected
     );
     fs::write(&bundle, "changed").unwrap();
+    reject_in_session(&src, "strat start --prebuilt", "bundle_hash_mismatch");
     for args in [
-        vec!["strat", "start", "--prebuilt"],
         vec!["strat", "bt", "run", "--prebuilt"],
         vec!["strat", "bt", "opt", "--prebuilt"],
     ] {
@@ -732,6 +918,8 @@ test("bail sentinel",()=>assert.ok(false));
         include_str!("fixtures/market.test.ts"),
     )
     .unwrap();
+    // Tests load the embedded SDK, even without a local type mirror.
+    fs::rename(root.join(".velo/sdk"), root.join("old-sdk")).unwrap();
     let report = run(&root.join("src"), &["--timeout-ms", "300"], false);
     assert_eq!(report["passed"], 10, "{report}");
     assert_eq!(report["failed"], 4, "{report}");

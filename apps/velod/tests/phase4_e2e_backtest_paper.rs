@@ -8,6 +8,9 @@ const FUNDING_CATALOG: &str = concat!(
     "/../../crates/velo-backtest/tests/fixtures/short-funding"
 );
 
+#[path = "support/cli_session.rs"]
+mod cli_session;
+
 use std::{
     fs,
     io::{BufRead, BufReader},
@@ -224,6 +227,9 @@ impl E2eDaemon {
     }
 
     fn run_cli(&self, expression: &str) -> Output {
+        if expression.starts_with("strat ") {
+            return cli_session::run(&mut self.cli_command(&[]), expression);
+        }
         self.cli_command(&[expression])
             .output()
             .expect("run velo cli")
