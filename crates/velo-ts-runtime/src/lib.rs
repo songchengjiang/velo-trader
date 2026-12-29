@@ -17,7 +17,12 @@ pub fn init_platform() {
     INIT.call_once(|| {
         // V8 142 omits SharedArrayBuffer from every new context unless an
         // embedder callback explicitly enables it. We never install one.
-        deno_core::v8::V8::set_flags_from_string("--enable-sharedarraybuffer-per-context");
+        // V8 142's background baseline compiler can retry allocations while
+        // the main thread is terminating an over-quota isolate. Keep compiler
+        // allocations on the isolate thread, including during disposal.
+        deno_core::v8::V8::set_flags_from_string(
+            "--enable-sharedarraybuffer-per-context --no-concurrent-sparkplug --no-concurrent-recompilation",
+        );
         deno_core::JsRuntime::init_platform(None, false);
     });
 }

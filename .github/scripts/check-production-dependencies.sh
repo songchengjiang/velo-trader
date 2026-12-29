@@ -35,6 +35,7 @@ v8='v8 deno_core velo-ts-runtime'
 removed='rusqlite smart-orders'
 network='hyper hyper-util hyper-rustls reqwest sockudo-ws tokio-tungstenite tungstenite'
 collect_tree velo-cli "$removed $v8 $live_adapters parquet nautilus-backtest velo-engine-core velo-backtest"
+collect_tree velo-strategy-bundler "$removed $v8 $live_adapters $network parquet nautilus-core nautilus-model nautilus-backtest velo-engine-core velo-backtest"
 collect_tree velod "$removed"
 collect_tree velo-venues-core "$removed $live_adapters $network $v8"
 collect_tree velo-engine-core "$removed $live_adapters $v8 velo-backtest nautilus-backtest velo-venues-core parquet"

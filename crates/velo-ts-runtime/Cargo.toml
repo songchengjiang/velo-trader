@@ -16,6 +16,8 @@ oxc = { version = "=0.101.0", default-features = false, features = ["semantic", 
 serde.workspace = true
 serde_json.workspace = true
 velo-command.workspace = true
+velo-strategy-bundler.workspace = true
+oxc_sourcemap = "=6.1.1"
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -30,6 +30,8 @@ enum LocalCommand {
         #[arg(long)]
         force: bool,
     },
+    /// Compile the project locally into a self-contained strategy bundle.
+    Build { dir: Option<PathBuf> },
     /// Manage the local copy of the strategy SDK.
     #[command(subcommand)]
     Sdk(SdkCommand),
@@ -55,7 +57,7 @@ pub fn try_strat_passthrough(args: &[String], json_output: bool) -> Option<io::R
     let [prefix, cmd, rest @ ..] = args else {
         return None;
     };
-    if prefix != "strat" || !matches!(cmd.as_str(), "init" | "sdk") {
+    if prefix != "strat" || !matches!(cmd.as_str(), "init" | "sdk" | "build") {
         return None;
     }
     Some(env::current_dir().and_then(|cwd| {
@@ -86,6 +88,9 @@ fn run(cwd: &Path, command: LocalCommand, json_output: bool) -> io::Result<()> {
             }
             ("Initialized", init(&cwd.join(dir), template, name, force)?)
         }
+        LocalCommand::Build { dir } => {
+            return build(ProjectContext::resolve(cwd, dir.as_deref())?, json_output);
+        }
         LocalCommand::Sdk(SdkCommand::Sync { dir }) => {
             let project = ProjectContext::resolve(cwd, dir.as_deref())?;
             write_files(&project.root, sdk_files(), true)?;
@@ -99,6 +104,63 @@ fn run(cwd: &Path, command: LocalCommand, json_output: bool) -> io::Result<()> {
         );
     } else {
         println!("{action} {} (SDK {SDK_VERSION})", root.display());
+    }
+    Ok(())
+}
+
+fn build(project: ProjectContext, json_output: bool) -> io::Result<()> {
+    use velo_strategy_bundler::{Project, Tier};
+    let manifest = &project.manifest;
+    let sdk = project_path(&project.root, ".velo/sdk/.sdk-meta.json")?;
+    if sdk.is_file()
+        && serde_json::from_slice::<serde_json::Value>(&fs::read(sdk)?)
+            .ok()
+            .and_then(|m| m["sdk_sha256"].as_str().map(String::from))
+            .as_ref()
+            != Some(&*SDK_SHA256)
+    {
+        eprintln!("WARN: SDK changed. Run velo strat sdk sync");
+    }
+    let tier = match manifest.bundle.tier {
+        velo_command::strategy_project::Tier::Standard => Tier::Standard,
+        velo_command::strategy_project::Tier::Extended => Tier::Extended,
+    };
+    let artifact = velo_strategy_bundler::build(&Project {
+        root: &project.root,
+        name: &manifest.name,
+        version: &manifest.version,
+        entry: &manifest.entry,
+        indicators_dir: &manifest.indicators_dir,
+        sdk_version: SDK_VERSION,
+        tier,
+        sourcemap: manifest.bundle.sourcemap,
+        test_mode: false,
+    })
+    .map_err(io::Error::other)?;
+    let base = format!("{}/{}.velo", manifest.bundle.out_dir, manifest.name);
+    let bundle = format!("{base}.mjs");
+    let map = format!("{bundle}.map");
+    let metadata = format!("{base}.meta.json");
+    let mut files = vec![(bundle.as_str(), artifact.code)];
+    if let Some(contents) = artifact.map {
+        files.push((&map, contents))
+    }
+    files.push((&metadata, format!("{:#}\n", artifact.meta)));
+    write_files(&project.root, files, true)?;
+    for warning in artifact.warnings {
+        eprintln!("WARN: {warning}")
+    }
+    let meta = artifact.meta;
+    if json_output {
+        println!("{meta}")
+    } else {
+        println!(
+            "Built {bundle} [{}] {} bytes, {} modules\nbundle_sha256 {}",
+            meta["tier"].as_str().unwrap(),
+            meta["bundle_bytes"],
+            meta["module_count"],
+            meta["bundle_sha256"].as_str().unwrap()
+        );
     }
     Ok(())
 }
@@ -233,6 +295,7 @@ fn write_files(root: &Path, files: Vec<(&str, String)>, replace: bool) -> io::Re
         fs::create_dir_all(parent)?;
         let mut temp = NamedTempFile::new_in(parent)?;
         temp.write_all(contents.as_bytes())?;
+        temp.as_file().sync_all()?;
         if replace {
             temp.persist(path)?;
         } else {

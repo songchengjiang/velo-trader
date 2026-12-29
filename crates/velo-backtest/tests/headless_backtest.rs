@@ -3018,7 +3018,7 @@ mod windows_ctrl_c_passthrough {
         write_chunked_l2_parquet(&parquet, T0, chunks, DEFAULT_CHUNK_FRAMES);
 
         // Process the first chunk at full speed so partial frames (> 0) are committed quickly even
-        // under parallel test load, then pace subsequent chunks (~512ms each) so the run stays
+        // under parallel test load, then pace subsequent chunks with CPU work so the run stays
         // active well past the Ctrl+C delivery window without tripping the per-callback watchdog.
         let strat = dir.path().join("steady_slow.ts");
         fs::write(
@@ -3032,8 +3032,10 @@ export default VeloStrategy({{
   on_quote(_ctx, _q) {{
     seen += 1;
     if (seen > {DEFAULT_CHUNK_FRAMES} && (seen & 15) === 0) {{
-      const start = Date.now();
-      while (Date.now() - start < 4) {{}}
+      // Keep the computation observable without reading the host clock.
+      let x = seen;
+      for (let i = 0; i < 500000; i++) x = Math.sqrt(x + i);
+      if (!(x > 0)) throw Error("invalid pacing result");
     }}
   }},
 }});

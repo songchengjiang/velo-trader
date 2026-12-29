@@ -1,0 +1,16 @@
+[package]
+name = "velo-strategy-bundler"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+oxc = { version = "=0.101.0", default-features = false, features = ["semantic", "transformer", "codegen", "ast_visit"] }
+oxc_sourcemap = "=6.1.1"
+oxc_resolver = { version = "11", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile.workspace = true

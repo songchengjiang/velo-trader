@@ -23,16 +23,18 @@ pub const DEFAULT_HOST_BUFFER_BYTES: usize = TRADE_BUFFER_BYTES + CALL_SITE_BYTE
 // pinned rusty_v8 build already puts every nonempty array off heap.
 const _: () = assert!(v8::TYPED_ARRAY_MAX_SIZE_IN_HEAP == 0);
 
-pub(crate) struct BufferBudget {
-    limit: usize,
+pub(crate) struct MemoryBudget {
+    buffer_limit: usize,
+    heap_limit: usize,
     used: AtomicUsize,
     oom: AtomicBool,
 }
 
-impl BufferBudget {
-    pub(crate) fn new(strategy_bytes: usize) -> Arc<Self> {
+impl MemoryBudget {
+    pub(crate) fn new(strategy_bytes: usize, heap_limit: usize) -> Arc<Self> {
         Arc::new(Self {
-            limit: strategy_bytes.saturating_add(DEFAULT_HOST_BUFFER_BYTES),
+            heap_limit,
+            buffer_limit: strategy_bytes.saturating_add(DEFAULT_HOST_BUFFER_BYTES),
             used: AtomicUsize::new(0),
             oom: AtomicBool::new(false),
         })
@@ -49,8 +51,22 @@ impl BufferBudget {
         self.oom.load(Ordering::Acquire)
     }
 
-    fn reject(&self) -> *mut c_void {
+    pub(crate) fn mark_oom(&self) {
         self.oom.store(true, Ordering::Release);
+    }
+
+    // A single allocation in new large-object space can cross the configured
+    // limit without any GC or near-limit callback. Check before returning to
+    // the host, including pending futures. Both budgets share a sticky fault.
+    pub(crate) fn check_heap(&self, isolate: &mut v8::Isolate) -> bool {
+        if !self.exceeded() && isolate.get_heap_statistics().used_heap_size() > self.heap_limit {
+            self.mark_oom();
+        }
+        self.exceeded()
+    }
+
+    fn reject(&self) -> *mut c_void {
+        self.mark_oom();
         ptr::null_mut()
     }
 
@@ -61,7 +77,7 @@ impl BufferBudget {
         if self
             .used
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                used.checked_add(len).filter(|&n| n <= self.limit)
+                used.checked_add(len).filter(|&n| n <= self.buffer_limit)
             })
             .is_err()
         {
@@ -91,7 +107,7 @@ fn layout(len: usize) -> Option<Layout> {
 // These callbacks can run on V8 worker threads. Only non-panicking operations
 // on atomics, checked layouts and the global allocator are permitted here.
 // In particular, no logging, locks, V8 reentry or unwinding across the ABI.
-static VTABLE: v8::RustAllocatorVtable<BufferBudget> = v8::RustAllocatorVtable {
+static VTABLE: v8::RustAllocatorVtable<MemoryBudget> = v8::RustAllocatorVtable {
     allocate: zeroed,
     allocate_uninitialized: uninitialized,
     free,
@@ -99,16 +115,16 @@ static VTABLE: v8::RustAllocatorVtable<BufferBudget> = v8::RustAllocatorVtable {
 };
 
 // SAFETY: The allocator owns a live Arc for every call. V8 requires zeroed bytes.
-unsafe extern "C" fn zeroed(budget: &BufferBudget, len: usize) -> *mut c_void {
+unsafe extern "C" fn zeroed(budget: &MemoryBudget, len: usize) -> *mut c_void {
     budget.allocate(len, alloc_zeroed)
 }
 
 // SAFETY: Same lifetime as zeroed. V8 initializes this memory before JS can read it.
-unsafe extern "C" fn uninitialized(budget: &BufferBudget, len: usize) -> *mut c_void {
+unsafe extern "C" fn uninitialized(budget: &MemoryBudget, len: usize) -> *mut c_void {
     budget.allocate(len, alloc)
 }
 
-unsafe extern "C" fn free(budget: &BufferBudget, data: *mut c_void, len: usize) {
+unsafe extern "C" fn free(budget: &MemoryBudget, data: *mut c_void, len: usize) {
     if !data.is_null()
         && let Some(layout) = layout(len)
     {
@@ -119,9 +135,9 @@ unsafe extern "C" fn free(budget: &BufferBudget, data: *mut c_void, len: usize) 
     }
 }
 
-unsafe extern "C" fn release(handle: *const BufferBudget) {
+unsafe extern "C" fn release(handle: *const MemoryBudget) {
     // SAFETY: RustAllocator's destructor runs once after all callbacks, consuming
-    // the one Arc::into_raw reference. BufferBudget has no user-defined Drop.
+    // the one Arc::into_raw reference. MemoryBudget has no user-defined Drop.
     unsafe { drop(Arc::from_raw(handle)) };
 }
 
@@ -131,7 +147,7 @@ mod tests {
 
     #[test]
     fn failure_rolls_back_and_overflow_never_wraps() {
-        let b = BufferBudget::new(usize::MAX);
+        let b = MemoryBudget::new(usize::MAX, usize::MAX);
         assert!(b.allocate(77, |_| ptr::null_mut()).is_null());
         assert!(b.exceeded());
         assert_eq!(b.used(), 0);
@@ -143,7 +159,7 @@ mod tests {
 
     #[test]
     fn concurrent_allocations_return_every_byte() {
-        let b = BufferBudget::new(0);
+        let b = MemoryBudget::new(0, usize::MAX);
         std::thread::scope(|scope| {
             for _ in 0..8 {
                 scope.spawn(|| {

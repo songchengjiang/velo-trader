@@ -91,6 +91,13 @@ for pkg in velo-engine-core velo-backtest; do
     "$(printf '0 %s v0.1.0\n1 velo-storage v0.1.0' "$pkg")" 0 "$pkg passed"
 done
 check_case 'CLI cannot link parquet' velo-cli 0 $'0 velo-cli v0.1.0\n1 parquet v60.2.0' 1 'velo-cli -> parquet'
+for dep in rusqlite smart-orders v8 deno_core velo-ts-runtime velo-venues nautilus-live nautilus-network \
+           reqwest hyper sockudo-ws tungstenite parquet nautilus-core nautilus-model nautilus-backtest velo-engine-core velo-backtest; do
+  check_case "bundler rejects $dep" velo-strategy-bundler 0 \
+    "$(printf '0 velo-strategy-bundler v0.1.0\n1 intermediate v0.1.0\n2 %s v0.1.0' "$dep")" 1 \
+    "velo-strategy-bundler -> intermediate -> $dep"
+done
+
 check_case 'thin CLI' velo-cli 0 $'0 velo-cli v0.1.0\n1 velo-engine-core v0.1.0' 1 'velo-cli -> velo-engine-core'
 check_case 'CLI cannot link the backtest engine' velo-cli 0 \
   $'0 velo-cli v0.1.0\n1 intermediate v0.1.0\n2 nautilus-backtest v0.69.0' 1 \

@@ -27,6 +27,7 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "rt", "macros", "signal", "sync", "time"] }
 unicode-width = "0.2"
 velo-command.workspace = true
+velo-strategy-bundler.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
