@@ -51,6 +51,9 @@ const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 mod tests;
 
 #[cfg(test)]
+#[path = "../tests/support/cli_session.rs"]
+mod cli_session;
+#[cfg(test)]
 #[path = "../tests/supervision/ipc.rs"]
 mod supervision_tests;
 
@@ -1077,11 +1080,11 @@ mod param_tests {
                 let mut cmd = std::process::Command::new(bin);
                 cmd.env("VELO_IPC_NAMESPACE", &namespace)
                     .env("VELO_DATA_DIR", dir.path())
-                    .args(["--environment", "paper", "--no-autostart"])
-                    .arg(set(value));
-                tokio::task::spawn_blocking(move || {
-                    cmd.output().expect("build velo-cli before the IPC tests")
-                })
+                    .env("VELO_DAEMON_BIN", dir.path().join("no-autostart"))
+                    .env("VELO_ALIASES_FILE", dir.path().join("aliases.json"))
+                    .args(["--environment", "paper"]);
+                let input = set(value);
+                tokio::task::spawn_blocking(move || cli_session::run(&mut cmd, &input))
             };
             command(&endpoint, &pause).await;
             publish(1);
