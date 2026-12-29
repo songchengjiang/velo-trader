@@ -1,9 +1,13 @@
 //! Per-coin continuity evidence. No socket or disk I/O in this module.
 use crate::{
     config::WsConfig,
-    validate::{ValidatedBook, ValidatedTrade},
+    validate::{TradeSide, ValidatedBook, ValidatedTrade},
 };
-use std::{collections::VecDeque, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap, VecDeque},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{sync::Notify, time::Instant};
 
 pub(super) enum Frame {
@@ -19,32 +23,58 @@ impl Frame {
     }
 }
 
+const STANDBY_TRADE_CAPACITY: usize = 4096;
+type TradeSignatures = HashMap<String, (i128, i128, TradeSide)>;
+
+// A timestamp can span many WS frames and Parquet row groups. Never discard
+// part of a millisecond: an early ID may be repeated at the end of the burst.
 #[derive(Default)]
-pub(super) struct RecentTradeWindow(VecDeque<ValidatedTrade>);
+pub(super) struct RecentTradeWindow {
+    by_ms: BTreeMap<u64, TradeSignatures>,
+    len: usize,
+}
 impl RecentTradeWindow {
     pub fn clear(&mut self) {
-        self.0.clear()
+        self.by_ms.clear();
+        self.len = 0;
     }
     pub fn matches(&self, t: &ValidatedTrade) -> Result<bool, &'static str> {
-        for x in self.0.iter().rev().take_while(|x| x.time_ms >= t.time_ms) {
-            if x.time_ms == t.time_ms && x.trade_id == t.trade_id {
-                return if x == t {
-                    Ok(true)
-                } else {
-                    Err("conflicting_trade_id")
-                };
-            }
+        match self
+            .by_ms
+            .get(&t.time_ms)
+            .and_then(|ids| ids.get(&t.trade_id))
+        {
+            None => Ok(false),
+            Some(&sig) if sig == (t.price_i128, t.size_i128, t.side) => Ok(true),
+            Some(_) => Err("conflicting_trade_id"),
         }
-        Ok(false)
     }
-    pub fn saturated_at(&self, ms: u64) -> bool {
-        self.0.len() == 512 && self.0.front().is_some_and(|t| t.time_ms == ms)
+    fn insert(&mut self, t: ValidatedTrade) {
+        let ids = self.by_ms.entry(t.time_ms).or_default();
+        let old = ids.insert(t.trade_id, (t.price_i128, t.size_i128, t.side));
+        debug_assert!(old.is_none(), "only append new trades");
+        self.len += 1;
+    }
+    fn remove(&mut self, t: &ValidatedTrade) {
+        let ids = self.by_ms.get_mut(&t.time_ms).expect("buffered timestamp");
+        let removed = ids.remove(&t.trade_id);
+        debug_assert!(removed.is_some());
+        if ids.is_empty() {
+            self.by_ms.remove(&t.time_ms);
+        }
+        self.len -= 1;
     }
     pub fn push(&mut self, t: ValidatedTrade) {
-        if self.0.len() == 512 {
-            self.0.pop_front();
+        self.insert(t);
+        // Keep at least one standby ring of exact evidence. Older timestamps
+        // without proof still fail closed during replay.
+        while let Some((_, oldest)) = self.by_ms.first_key_value() {
+            if self.len - oldest.len() < STANDBY_TRADE_CAPACITY {
+                break;
+            }
+            self.len -= oldest.len();
+            self.by_ms.pop_first();
         }
-        self.0.push_back(t);
     }
 }
 
@@ -84,37 +114,23 @@ impl LegHealth {
 pub(super) struct StandbyBuffer {
     frames: VecDeque<Frame>,
     books: usize,
-    trades: usize,
+    trades: RecentTradeWindow,
     // A book is a complete snapshot. A later trade proves nothing about an earlier tid.
     book_evicted: Option<u64>,
     unconfirmed: Vec<ValidatedTrade>,
     missed: bool,
 }
 impl StandbyBuffer {
-    // The standby ring is itself a bounded per-leg history. No second copy of
-    // every trade is needed just for duplicate checks.
+    // Index exactly the buffered trades. Scanning a burst for every new ID
+    // would make the standby path quadratic even with a fast active leg.
     pub fn matches(&self, t: &ValidatedTrade) -> Result<bool, &'static str> {
-        for f in self.frames.iter().rev() {
-            if let Frame::Trade(x) = f {
-                if x.time_ms < t.time_ms {
-                    break;
-                }
-                if x.time_ms == t.time_ms && x.trade_id == t.trade_id {
-                    return if x == t {
-                        Ok(true)
-                    } else {
-                        Err("conflicting_trade_id")
-                    };
-                }
-            }
-        }
-        Ok(false)
+        self.trades.matches(t)
     }
     fn remove(&mut self, i: usize) -> Frame {
         let f = self.frames.remove(i).unwrap();
         match f {
             Frame::Book(_) => self.books -= 1,
-            Frame::Trade(_) => self.trades -= 1,
+            Frame::Trade(ref t) => self.trades.remove(t),
         }
         f
     }
@@ -149,27 +165,26 @@ impl StandbyBuffer {
             }
         }
         self.books = 0;
-        self.trades = 0;
+        self.trades.clear();
         self.book_evicted = None;
     }
 
     pub fn push(&mut self, f: Frame, window: u64, book: u64, seen: &RecentTradeWindow) {
         let now = f.time();
         let is_book = matches!(f, Frame::Book(_));
-        if is_book {
-            self.books += 1
-        } else {
-            self.trades += 1
+        match &f {
+            Frame::Book(_) => self.books += 1,
+            Frame::Trade(t) => self.trades.insert(t.clone()),
         }
         self.frames.push_back(f);
         while self.books > 64
-            || self.trades > 4096
+            || self.trades.len > STANDBY_TRADE_CAPACITY
             || self
                 .frames
                 .front()
                 .is_some_and(|x| x.time().saturating_add(window) < now)
         {
-            let i = if self.books > 64 || self.trades > 4096 {
+            let i = if self.books > 64 || self.trades.len > STANDBY_TRADE_CAPACITY {
                 self.frames
                     .iter()
                     .position(|x| matches!(x, Frame::Book(_)) == is_book)
@@ -195,12 +210,12 @@ impl StandbyBuffer {
                 false
             }
             Frame::Trade(t) if t.time_ms < trade && seen.matches(t) == Ok(true) => {
-                self.trades -= 1;
+                self.trades.remove(t);
                 false
             }
             Frame::Trade(t) if t.time_ms < trade.saturating_sub(2000) => {
                 self.missed |= seen.matches(t) != Ok(true);
-                self.trades -= 1;
+                self.trades.remove(t);
                 false
             }
             _ => true,
@@ -226,7 +241,7 @@ impl StandbyBuffer {
                 Frame::Book(b) if b.time_ms <= book => continue,
                 Frame::Trade(t) => match seen.matches(t) {
                     Ok(true) => continue,
-                    Ok(false) if t.time_ms >= trade && !seen.saturated_at(t.time_ms) => {}
+                    Ok(false) if t.time_ms >= trade => {}
                     _ => return Err("ws_failover_missed_trade"),
                 },
                 _ => {}
@@ -280,5 +295,39 @@ impl DualLegArbitrator {
             && h.first.is_some_and(|t| t <= book)
             && h.received
                 .is_some_and(|t| t.elapsed() <= Duration::from_secs(self.cfg.pong_timeout_secs))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_bursts_are_evicted_whole_and_unknown_old_trades_block_replay() {
+        let tick = |ms, id: usize| ValidatedTrade {
+            time_ms: ms,
+            price_i128: 1,
+            size_i128: 1,
+            side: TradeSide::Buy,
+            trade_id: id.to_string(),
+        };
+        let mut seen = RecentTradeWindow::default();
+        for id in 0..=STANDBY_TRADE_CAPACITY {
+            seen.push(tick(1, id));
+        }
+        for id in 1..STANDBY_TRADE_CAPACITY {
+            seen.push(tick(2, id));
+        }
+        assert_eq!(seen.matches(&tick(1, 0)), Ok(true));
+        seen.push(tick(2, 0));
+        assert_eq!(seen.len, STANDBY_TRADE_CAPACITY);
+        assert_eq!(seen.matches(&tick(1, 0)), Ok(false));
+        assert_eq!(seen.matches(&tick(2, 0)), Ok(true));
+        let mut standby = StandbyBuffer::default();
+        standby.push(Frame::Trade(tick(1, 0)), 1000, 1, &seen);
+        assert!(matches!(
+            standby.replay(1, 2, &seen),
+            Err("ws_failover_missed_trade")
+        ));
     }
 }

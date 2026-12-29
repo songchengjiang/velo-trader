@@ -345,7 +345,8 @@ fn run_check(dir: PathBuf, verify_hash: bool, json_out: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         println!(
-            "Dataset OK (verify_hash={verify_hash}, instruments={})",
+            "Dataset {} (verify_hash={verify_hash}, instruments={})",
+            if report.valid { "OK" } else { "INVALID" },
             report.instruments.len()
         );
         for inst in &report.instruments {
@@ -374,8 +375,15 @@ fn run_check(dir: PathBuf, verify_hash: bool, json_out: bool) -> Result<()> {
                     gap.from, gap.to, gap.reason
                 );
             }
+            for gap in &inst.unreported_gaps {
+                println!(
+                    "    unreported_gap: [{}, {}) source={:?}",
+                    gap.from, gap.to, gap.source
+                );
+            }
         }
     }
+    ensure!(report.valid, "unreported market data gaps");
     Ok(())
 }
 

@@ -10,6 +10,7 @@ use parquet::arrow::arrow_reader::ArrowReaderMetadata;
 use serde::Serialize;
 
 use crate::{
+    coverage::{UnreportedGap, unreported_gaps},
     index::{
         ContinuousSegment, DailyIndex, GapEntry, Manifest, ShardSource, derive_continuous_segments,
         sha256_bytes_hex, sha256_file_hex, validate_relative_posix_path,
@@ -38,6 +39,7 @@ pub struct InstrumentCheckReport {
     pub missing_funding_hours: u64,
     pub continuous_segments: Vec<ContinuousSegment>,
     pub gaps: Vec<GapEntry>,
+    pub unreported_gaps: Vec<UnreportedGap<ShardSource>>,
 }
 
 pub fn check_dataset(dir: &Path, verify_hash: bool) -> Result<CheckReport> {
@@ -197,6 +199,16 @@ pub fn check_dataset(dir: &Path, verify_hash: bool) -> Result<CheckReport> {
             .count();
         let missing_funding_hours = end.saturating_sub(first).saturating_sub(present as u64);
         let segments = derive_continuous_segments(&all_shards);
+        let unreported_gaps = unreported_gaps(
+            all_shards
+                .iter()
+                .filter(|s| s.source != ShardSource::Funding)
+                .map(|s| (s.source, s.from, s.to)),
+            all_gaps
+                .iter()
+                .filter(|g| g.status == crate::index::GapStatus::Open)
+                .map(|g| (g.from, g.to)),
+        );
         instruments.push(InstrumentCheckReport {
             instrument_id: inst.instrument_id.clone(),
             sz_decimals: inst.sz_decimals,
@@ -210,11 +222,12 @@ pub fn check_dataset(dir: &Path, verify_hash: bool) -> Result<CheckReport> {
             missing_funding_hours,
             continuous_segments: segments,
             gaps: all_gaps,
+            unreported_gaps,
         });
     }
 
     Ok(CheckReport {
-        valid: true,
+        valid: instruments.iter().all(|i| i.unreported_gaps.is_empty()),
         verify_hash,
         instruments,
     })
