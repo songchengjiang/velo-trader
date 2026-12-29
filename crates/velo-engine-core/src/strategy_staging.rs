@@ -32,6 +32,7 @@ pub fn stage(reference: &BundleRef) -> Result<StagedStrategy, String> {
 
 pub struct StagedStrategy {
     pub source: NamedTempFile,
+    pub source_tree_sha256: String,
     pub name: String,
     pub extended: bool,
     pub sourcemap: Option<NamedTempFile>,
@@ -77,6 +78,7 @@ pub fn stage_bundle(
     Ok(StagedStrategy {
         source: snapshot(&code, ".velo.mjs")?,
         name: header.name,
+        source_tree_sha256: header.source_tree_sha256,
         extended: header.tier == velo_strategy_bundler::Tier::Extended,
         sourcemap: sourcemap
             .map(|p| snapshot(&bytes(p, MAX_MAP_BYTES)?, ".map"))

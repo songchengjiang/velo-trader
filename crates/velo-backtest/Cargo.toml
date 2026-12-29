@@ -6,9 +6,11 @@ rust-version.workspace = true
 
 [features]
 default = ["ts"]
-ts = ["dep:tempfile", "dep:clap", "dep:sysinfo", "dep:velo-ts-runtime"]
+ts = ["dep:flate2", "dep:base64", "dep:tempfile", "dep:clap", "dep:sysinfo", "dep:velo-ts-runtime"]
 
 [dependencies]
+base64 = { version = "0.22", optional = true }
+flate2 = { version = "1", optional = true }
 anyhow.workspace = true
 arrow-array = "60.2"
 arrow-schema = "60.2"

@@ -174,6 +174,17 @@ impl JobHistory {
                 let _ = self.failure.set(error.clone());
             })
     }
+    /// The curve is moved from the engine to the exporters. Keep it
+    /// charged across the handoff, including spare Vec capacity.
+    pub(crate) fn reserve_exports(&self, curve: bool, html: bool) -> Result<(), String> {
+        let samples = if curve {
+            crate::analytics::LIMIT * size_of::<crate::analytics::Point>()
+        } else {
+            0
+        };
+        // Compressed tables, chart points and escaped JSON scratch space.
+        self.retain(samples + if html { 16 * MIB } else { 0 })
+    }
     pub(crate) fn decode_control(
         self: &Arc<Self>,
         stop: Arc<AtomicBool>,
@@ -239,6 +250,21 @@ impl WorkerBudget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn curve_lease_is_per_job_and_remains_until_export_finishes() {
+        let bytes = crate::analytics::LIMIT * size_of::<crate::analytics::Point>();
+        let pool = HostMemory::new(bytes + 16 * MIB);
+        let export = JobHistory::new(pool.reserve(0).unwrap());
+        let other = JobHistory::new(pool.reserve(0).unwrap());
+        other.reserve_exports(false, false).unwrap();
+        export.reserve_exports(true, true).unwrap();
+        assert_eq!(pool.free(), 0);
+        assert!(other.reserve_exports(true, false).is_err());
+        assert!(export.check().is_ok());
+        drop(export);
+        assert_eq!(pool.free(), bytes + 16 * MIB);
+    }
 
     #[test]
     fn every_isolate_includes_strategy_and_host_backing_stores() {

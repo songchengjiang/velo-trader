@@ -462,7 +462,12 @@ export default VeloStrategy({
     );
     let direct_json: Value = serde_json::from_slice(&direct.stdout).unwrap();
     let obj = direct_json.as_object().unwrap();
-    assert_eq!(obj.len(), 3, "fixed top-level JSON schema keys: {obj:?}");
+    assert_eq!(obj.len(), 4, "fixed top-level JSON schema keys: {obj:?}");
+    assert_eq!(direct_json["analytics"]["schema_version"], 1);
+    let cycles = &direct_json["analytics"]["trading"];
+    assert_eq!(cycles["closed_position_count"], 0);
+    assert_eq!(cycles["open_position_count"], 1);
+    assert_eq!(cycles["win_rate_unavailable_reason"], "no_closed_trades");
     assert_eq!(direct_json["status"], "completed");
     assert_eq!(direct_json["summary"]["frames"], 4);
     assert_eq!(direct_json["summary"]["fill_count"], 1);
@@ -3446,7 +3451,7 @@ export default VeloStrategy({
     let from_s = T0.to_string();
     let to_s = (T0 + 6000).to_string();
 
-    // Default run omits return_stats (byte-compatible 3-key top-level JSON)
+    // The default analytics bucket does not enable the legacy return_stats field.
     let default_out = bt_command()
         .args([
             "run",
@@ -3466,7 +3471,12 @@ export default VeloStrategy({
         .unwrap();
     assert!(default_out.status.success());
     let default_json: Value = serde_json::from_slice(&default_out.stdout).unwrap();
-    assert_eq!(default_json.as_object().unwrap().len(), 3);
+    assert_eq!(default_json.as_object().unwrap().len(), 4);
+    assert_eq!(default_json["analytics"]["schema_version"], 1);
+    assert_eq!(
+        default_json["analytics"]["performance"]["bucket_ms"],
+        3_600_000
+    );
     assert!(default_json.get("return_stats").is_none());
 
     // With --return-bucket-ms 1000, return_stats is present with finite Sharpe
@@ -3495,6 +3505,7 @@ export default VeloStrategy({
         String::from_utf8_lossy(&bucket_out.stderr)
     );
     let bucket_json: Value = serde_json::from_slice(&bucket_out.stdout).unwrap();
+    assert_eq!(bucket_json["analytics"]["performance"]["bucket_ms"], 1000);
     let rs = bucket_json["return_stats"]
         .as_object()
         .expect("return_stats must be present");

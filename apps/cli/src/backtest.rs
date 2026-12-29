@@ -1,6 +1,10 @@
 //! Pure IPC client for the isolated historical service.
+mod exports;
+
+use exports::{ReportDir, Targets};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     io::{self, Seek, Write},
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -93,29 +97,7 @@ async fn submit(
     .await
     .map_err(io::Error::other)??;
     let connected = ipc_start.map(|t| t.elapsed());
-    let export = args.iter().enumerate().find_map(|(i, a)| {
-        if a == "--export-trades" {
-            args.get(i + 1).map(PathBuf::from)
-        } else {
-            a.strip_prefix("--export-trades=").map(PathBuf::from)
-        }
-    });
-    let log_path = args.iter().enumerate().find_map(|(i, a)| {
-        if a == "--export-logs" {
-            args.get(i + 1).map(PathBuf::from)
-        } else {
-            a.strip_prefix("--export-logs=").map(PathBuf::from)
-        }
-    });
-    if log_path.is_some() && log_path == export {
-        return Err(io::Error::other(
-            "use separate paths for --export-trades and --export-logs",
-        ));
-    }
-    let mut output = JobOutput::new(args.first().map(String::as_str), export)?;
-    if let Some(path) = log_path {
-        output.logs = Some((Sink::new(Some(&path))?, path));
-    }
+    let output = JobOutput::parse(&args, info.capabilities.iter().any(|c| c == CAPABILITY_V2))?;
     let session_id = format!(
         "{}-{}",
         std::process::id(),
@@ -151,22 +133,141 @@ async fn submit(
 }
 
 struct JobOutput {
-    logs: Option<(Sink, PathBuf)>,
-    report: Sink,
-    trades: Sink,
-    export: Option<PathBuf>,
+    streams: BTreeMap<StreamKind, (Sink, Option<PathBuf>)>,
+    directory: Option<ReportDir>,
     is_run: bool,
+}
+
+fn target(path: &Path) -> io::Result<PathBuf> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("expected an export file name"))?;
+    #[cfg(windows)]
+    if name.to_string_lossy().contains(':') || name.to_string_lossy().ends_with([' ', '.']) {
+        return Err(io::Error::other("invalid export file name"));
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    Ok(parent.canonicalize()?.join(name))
 }
 
 impl JobOutput {
     fn new(mode: Option<&str>, export: Option<PathBuf>) -> io::Result<Self> {
-        Ok(Self {
-            logs: None,
-            report: Sink::new(None)?,
-            trades: Sink::new(export.as_deref())?,
-            export,
+        let mut output = Self {
+            streams: BTreeMap::new(),
+            directory: None,
             is_run: mode == Some("run"),
-        })
+        };
+        output.add(StreamKind::Report, None)?;
+        output.add(StreamKind::Trades, export)?;
+        Ok(output)
+    }
+    fn add(&mut self, kind: StreamKind, path: Option<PathBuf>) -> io::Result<()> {
+        let path = path.as_deref().map(target).transpose()?;
+        self.streams
+            .insert(kind, (Sink::new(path.as_deref())?, path));
+        Ok(())
+    }
+    fn parse(args: &[String], v2: bool) -> io::Result<Self> {
+        let mut out = Self::new(args.first().map(String::as_str), None)?;
+        if !out.is_run
+            || args
+                .iter()
+                .any(|s| matches!(s.as_str(), "-h" | "--help" | "--version"))
+        {
+            return Ok(out);
+        }
+        let arg = |flag: &str| -> io::Result<Option<PathBuf>> {
+            let mut found = None;
+            for (i, a) in args.iter().enumerate() {
+                let value = if a == flag {
+                    Some(args.get(i + 1).ok_or_else(invalid)?.as_str())
+                } else {
+                    a.strip_prefix(flag).and_then(|s| s.strip_prefix('='))
+                };
+                if let Some(s) = value {
+                    if s.is_empty() || found.is_some() {
+                        return Err(io::Error::other(format!("invalid or repeated {flag}")));
+                    }
+                    found = Some(PathBuf::from(s))
+                }
+            }
+            Ok(found)
+        };
+        let dir = arg("--report-dir")?;
+        if !v2
+            && (dir.is_some()
+                || args.iter().any(|s| {
+                    matches!(
+                        s.split('=').next(),
+                        Some(
+                            "--export-equity"
+                                | "--export-positions"
+                                | "--export-json"
+                                | "--export-html"
+                                | "--equity-sample-ms"
+                        )
+                    )
+                }))
+        {
+            return Err(io::Error::other(
+                "upgrade velod: analytics exports require backtest_jobs_v2",
+            ));
+        }
+        out.directory = dir.as_deref().map(ReportDir::new).transpose()?;
+        for (kind, flag, name) in REPORT_FILES {
+            let path = arg(flag)?;
+            if let Some(dir) = &out.directory {
+                if path.is_some() {
+                    return Err(io::Error::other(format!(
+                        "{flag} conflicts with --report-dir"
+                    )));
+                }
+                out.add(kind, Some(dir.stage.path().join(name)))?
+            } else if path.is_some() {
+                out.add(kind, path)?
+            }
+        }
+        if let Some(mut path) = arg("--export-logs")? {
+            if let Some(dir) = &out.directory {
+                path = dir.log_path(&path)?;
+            }
+            out.add(StreamKind::Logs, Some(path))?
+        }
+        Targets::check(&out)?;
+        Ok(out)
+    }
+    fn sink(&mut self, kind: StreamKind) -> io::Result<&mut Sink> {
+        Ok(&mut self.streams.get_mut(&kind).ok_or_else(invalid)?.0)
+    }
+    fn complete(&self, kind: StreamKind) -> bool {
+        self.streams.get(&kind).is_some_and(|(s, _)| s.complete)
+    }
+    fn finish(mut self, code: u8) -> io::Result<i32> {
+        if !self.complete(StreamKind::Report) || !self.complete(StreamKind::Trades) {
+            return Err(invalid());
+        }
+        let (mut report, _) = self.streams.remove(&StreamKind::Report).unwrap();
+        if code == 0 {
+            for (kind, (sink, path)) in &self.streams {
+                if !sink.complete
+                    || (path.is_some() && *kind != StreamKind::Logs && sink.bytes == 0)
+                {
+                    return Err(invalid());
+                }
+                if path.is_some() {
+                    sink.file.as_file().sync_all()?
+                }
+            }
+            Targets::check(&self)?.publish(self)?;
+        }
+        report.file.rewind()?;
+        let mut out = io::stdout().lock();
+        io::copy(&mut report.file, &mut out)?;
+        out.flush()?;
+        Ok(i32::from(code))
     }
 }
 
@@ -179,13 +280,7 @@ async fn receive(
     drain_timeout: Duration,
 ) -> io::Result<i32> {
     tokio::pin!(stop);
-    let JobOutput {
-        mut logs,
-        mut report,
-        mut trades,
-        export,
-        is_run,
-    } = output;
+    let mut output = output;
     // A short job can finish before the first read. An immediate heartbeat can
     // race a closed Windows pipe even when the entire report is buffered.
     let mut pulse = interval_at(Instant::now() + HEARTBEAT, HEARTBEAT);
@@ -239,7 +334,12 @@ async fn receive(
                 error: Some(error),
             } if id == job_id && code != 0 => {
                 eprintln!("velo: {error}");
-                if accepted && !acknowledged && report.complete && trades.complete {
+                if accepted
+                    && !acknowledged
+                    && output.complete(StreamKind::Report)
+                    && output.complete(StreamKind::Trades)
+                {
+                    let report = output.sink(StreamKind::Report)?;
                     report.file.rewind()?;
                     io::copy(&mut report.file, &mut io::stdout().lock())?;
                 }
@@ -252,7 +352,9 @@ async fn receive(
                 job_id: id,
                 partial,
             } if id == job_id => {
-                if is_run && let Some(summary) = partial {
+                if output.is_run
+                    && let Some(summary) = partial
+                {
                     println!("{summary}");
                 }
                 return Ok(130);
@@ -263,11 +365,7 @@ async fn receive(
                 seq,
                 data,
             } if id == job_id => {
-                let sink = match kind {
-                    StreamKind::Report => &mut report,
-                    StreamKind::Trades => &mut trades,
-                    StreamKind::Logs => &mut logs.as_mut().ok_or_else(invalid)?.0,
-                };
+                let sink = output.sink(kind)?;
                 sink.append(seq, &data)?;
             }
             JobEvent::End {
@@ -277,11 +375,7 @@ async fn receive(
                 total_bytes,
                 sha256,
             } if id == job_id => {
-                let sink = match kind {
-                    StreamKind::Report => &mut report,
-                    StreamKind::Trades => &mut trades,
-                    StreamKind::Logs => &mut logs.as_mut().ok_or_else(invalid)?.0,
-                };
+                let sink = output.sink(kind)?;
                 sink.verify(seq, total_bytes, &sha256)?;
             }
             JobEvent::Finished {
@@ -289,30 +383,10 @@ async fn receive(
                 code,
                 error: None,
             } if id == job_id => {
-                if !report.complete || !trades.complete {
-                    return Err(invalid());
+                if acknowledged {
+                    return Ok(130);
                 }
-                if code == 0
-                    && let Some((log, path)) = logs
-                {
-                    if !log.complete {
-                        return Err(invalid());
-                    }
-                    log.file.as_file().sync_all()?;
-                    log.file.persist(path).map_err(|e| e.error)?;
-                }
-                if code == 0
-                    && let Some(path) = export
-                    && trades.bytes > 0
-                {
-                    trades.file.as_file().sync_all()?;
-                    trades.file.persist(path).map_err(|e| e.error)?;
-                }
-                report.file.rewind()?;
-                let mut out = io::stdout().lock();
-                io::copy(&mut report.file, &mut out)?;
-                out.flush()?;
-                return Ok(i32::from(code));
+                return output.finish(code);
             }
             _ => return Err(invalid()),
         }
@@ -379,6 +453,127 @@ mod tests {
 
     fn output(mode: &str) -> JobOutput {
         JobOutput::new(Some(mode), None).unwrap()
+    }
+
+    #[test]
+    fn v2_negotiation_and_destination_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let arg = |flag: &str, file: &str| format!("{flag}={}", dir.path().join(file).display());
+        let trades = arg("--export-trades", "one");
+        let equity = arg("--export-equity", "one");
+        let batch = arg("--report-dir", "batch");
+        let run = "run".to_string();
+        assert!(JobOutput::parse(&[run.clone(), trades.clone()], false).is_ok());
+        assert!(JobOutput::parse(&[run.clone(), equity.clone()], false).is_err());
+        assert!(JobOutput::parse(&[run.clone(), trades, equity.clone()], true).is_err());
+        assert!(JobOutput::parse(&[run.clone(), batch.clone(), equity], true).is_err());
+        assert!(
+            JobOutput::parse(
+                &[run, batch, arg("--export-logs", "batch/equity.csv")],
+                true
+            )
+            .is_err()
+        );
+        assert!(dir.path().read_dir().unwrap().next().is_none());
+    }
+
+    #[tokio::test]
+    async fn multi_stream_interruption_cancel_invalid_digest_and_missing_end_leave_no_files() {
+        for mode in ["eof", "canceled", "bad_hash", "missing", "success"] {
+            let dir = tempfile::tempdir().unwrap();
+            let dest = dir.path().join("report");
+            let sinks = JobOutput::parse(
+                &[
+                    "run".into(),
+                    format!("--report-dir={}", dest.display()),
+                    format!("--export-logs={}", dest.join("strategy.jsonl").display()),
+                ],
+                true,
+            )
+            .unwrap();
+            let (client, mut peer) = duplex(65536);
+            let (reader, writer) = tokio::io::split(client);
+            let job_id = 1;
+            write_frame(&mut peer, &JobEvent::BacktestAccepted { job_id })
+                .await
+                .unwrap();
+            for &kind in sinks.streams.keys() {
+                let bytes = if kind == StreamKind::Report {
+                    vec![]
+                } else {
+                    vec![7]
+                };
+                if !bytes.is_empty() {
+                    write_frame(
+                        &mut peer,
+                        &JobEvent::Chunk {
+                            job_id,
+                            kind,
+                            seq: 0,
+                            data: bytes.clone(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                }
+                if kind == StreamKind::HtmlReport && mode == "missing" {
+                    continue;
+                }
+                let digest = if kind == StreamKind::HtmlReport && mode == "bad_hash" {
+                    String::new()
+                } else {
+                    format!("{:x}", Sha256::digest(&bytes))
+                };
+                write_frame(
+                    &mut peer,
+                    &JobEvent::End {
+                        job_id,
+                        kind,
+                        seq: bytes.len() as u64,
+                        total_bytes: bytes.len() as u64,
+                        sha256: digest,
+                    },
+                )
+                .await
+                .unwrap();
+            }
+            if mode != "eof" {
+                let terminal = if mode == "canceled" {
+                    JobEvent::BacktestCanceled {
+                        job_id,
+                        partial: None,
+                    }
+                } else {
+                    JobEvent::Finished {
+                        job_id,
+                        code: 0,
+                        error: None,
+                    }
+                };
+                write_frame(&mut peer, &terminal).await.unwrap();
+            }
+            drop(peer);
+            let result = receive(
+                reader,
+                writer,
+                std::future::pending(),
+                job_id,
+                sinks,
+                DRAIN_TIMEOUT,
+            )
+            .await;
+            if mode == "success" {
+                assert_eq!(result.unwrap(), 0);
+                assert_eq!(dest.read_dir().unwrap().count(), 6);
+            } else {
+                if mode == "canceled" {
+                    assert_eq!(result.unwrap(), 130)
+                } else {
+                    assert!(result.is_err())
+                }
+                assert!(dir.path().read_dir().unwrap().next().is_none(), "{mode}");
+            }
+        }
     }
 
     struct ObserveWrite<W> {

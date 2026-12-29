@@ -1,6 +1,7 @@
 //! Historical market data, streaming playback and native backtest execution.
 //! The default `ts` feature adds TypeScript strategies and daemon jobs.
 
+pub mod analytics;
 pub mod data;
 pub mod execution;
 pub mod replay;
@@ -13,6 +14,8 @@ mod budget;
 pub mod in_process_ts;
 #[cfg(feature = "ts")]
 mod optimization;
+#[cfg(feature = "ts")]
+mod report_html;
 #[cfg(feature = "ts")]
 mod window_cache;
 

@@ -778,7 +778,8 @@ export default VeloStrategy({
 fn backtest_run_realistic_sim_flags_and_export_trades_csv() {
     let dir = tempfile::tempdir().unwrap();
     let strat = dir.path().join("maker_taker");
-    let csv_path = dir.path().join("trades.csv");
+    let report = dir.path().join("report");
+
     velo_command::test_project::write_test_strategy_project(
         &strat,
         r#"
@@ -835,8 +836,8 @@ export default VeloStrategy({
             "debug",
             "--export-logs",
             dir.path().join("logs.jsonl").to_str().unwrap(),
-            "--export-trades",
-            csv_path.to_str().unwrap(),
+            "--report-dir",
+            report.to_str().unwrap(),
             "--json",
         ])
         .output()
@@ -862,7 +863,70 @@ export default VeloStrategy({
     assert_eq!(row["level"], "debug");
     assert_eq!(row["fields"]["qty"], 2);
     assert_eq!(row["hook"], "on_quote");
-    let csv = fs::read_to_string(&csv_path).unwrap();
+    let analytics = &payload["analytics"];
+    assert_eq!(analytics["schema_version"], 1);
+    assert_eq!(analytics["performance"]["bucket_ms"], 3_600_000);
+    assert_eq!(
+        analytics["costs"]["slippage_basis"],
+        "arrival_bbo_touch_vs_fill_px"
+    );
+    assert!(analytics["costs"]["taker_slippage_usdc"].is_string());
+    assert!(payload.get("return_stats").is_none());
+    let package: Value =
+        serde_json::from_slice(&fs::read(report.join("summary.json")).unwrap()).unwrap();
+    assert_eq!(package["analytics_version"], 1);
+    assert_eq!(package["analytics"], *analytics);
+    assert_eq!(package["summary"], *s);
+    assert_eq!(
+        package["provenance"]["source_tree_sha256"]
+            .as_str()
+            .unwrap()
+            .len(),
+        64
+    );
+    let curve = fs::read_to_string(report.join("equity.csv")).unwrap();
+    assert_eq!(
+        curve.lines().next().unwrap(),
+        "ts_ms,equity,balance,unrealized_pnl,realized_pnl,cum_fees,cum_funding,drawdown_abs,drawdown_pct,gross_exposure,open_positions"
+    );
+    let samples = package["equity_curve"].as_array().unwrap();
+    assert_eq!(samples.len() + 1, curve.lines().count());
+    let mut peak = 0f64;
+    let mut dd = 0f64;
+    let mut pct = 0f64;
+    for (p, line) in samples.iter().zip(curve.lines().skip(1)) {
+        let fields: Vec<_> = line.split(',').collect();
+        assert_eq!(fields.len(), 11);
+        assert_eq!(p["equity"], fields[1]);
+        let eq = fields[1].parse::<f64>().unwrap();
+        peak = peak.max(eq);
+        dd = dd.max(peak - eq);
+        pct = pct.max(100. * (peak - eq) / peak);
+    }
+    assert!((dd - s["max_drawdown"].as_str().unwrap().parse::<f64>().unwrap()).abs() < 1e-9);
+    assert!(
+        (pct - analytics["drawdown"]["max_drawdown_pct"]
+            .as_str()
+            .unwrap()
+            .parse::<f64>()
+            .unwrap())
+        .abs()
+            < 1e-9
+    );
+    assert_eq!(
+        fs::read_to_string(report.join("positions.csv"))
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap(),
+        "cycle_id,instrument,side,ts_opened_ms,ts_closed_ms,duration_ms,peak_qty,avg_px_open,avg_px_close,gross_pnl,commission,net_pnl,return_bps"
+    );
+    assert!(
+        fs::read_to_string(report.join("report.html"))
+            .unwrap()
+            .contains("velo-report-data")
+    );
+    let csv = fs::read_to_string(report.join("trades.csv")).unwrap();
     let mut lines = csv.lines();
     assert_eq!(
         lines.next(),
@@ -874,4 +938,42 @@ export default VeloStrategy({
         lines.next().is_some(),
         "expected at least one exported fill row: {csv}"
     );
+
+    let mut individual = Command::new(velo_bin());
+    individual
+        .current_dir(&strat)
+        .env("VELO_DAEMON_BIN", daemon_bin())
+        .args([
+            "strat",
+            "bt",
+            "run",
+            "--funding",
+            "disabled",
+            "--parquet",
+            parquet.to_str().unwrap(),
+            "--from",
+            &T0.to_string(),
+            "--to",
+            &(T0 + 18_000).to_string(),
+            "--equity-sample-ms",
+            "100",
+            "--return-bucket-ms",
+            "2000",
+            "--json",
+        ]);
+    for (_, flag, file) in velo_command::jobs::REPORT_FILES {
+        individual.arg(flag).arg(dir.path().join(file));
+    }
+    let out = individual.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let payload: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(payload["return_stats"]["bucket_ms"], 2000);
+    assert_eq!(payload["analytics"]["performance"]["bucket_ms"], 2000);
+    for (_, _, file) in velo_command::jobs::REPORT_FILES {
+        assert!(dir.path().join(file).is_file())
+    }
 }

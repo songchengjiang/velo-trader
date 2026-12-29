@@ -10,6 +10,7 @@ use std::{
     },
 };
 
+use crate::analytics::{self, Cycle, Point};
 use crate::execution::host::{
     BacktestHostHandle, BacktestReturnStats, BacktestRunConfig, MountedBacktestStrategy,
     MountedHandler, validate_historical_instrument,
@@ -30,7 +31,9 @@ use nautilus_model::{
 };
 use rust_decimal::Decimal;
 use serde::Serialize;
+use serde_json::{Value, json};
 use tokio::sync::watch;
+use velo_command::jobs::StreamKind;
 use velo_command::{
     manifest::{BarSource, FundingMode, RunFile},
     protocol::{BacktestState, BacktestSummary},
@@ -61,9 +64,9 @@ struct Cli {
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Run a stateless in-process V8 backtest over historical market data.
-    Run(RunArgs),
+    Run(Box<RunArgs>),
     /// Run a shared-memory in-process parallel parameter optimization over historical market data.
-    Opt(crate::optimization::OptArgs),
+    Opt(Box<crate::optimization::OptArgs>),
 }
 
 #[derive(Clone, Debug, Args)]
@@ -257,6 +260,24 @@ pub struct RunArgs {
     return_bucket_ms: Option<u64>,
     #[arg(long = "export-trades", value_name = "PATH")]
     export_trades: Option<PathBuf>,
+    /// Write equity CSV v1 to a client-local file.
+    #[arg(long, value_name = "PATH")]
+    export_equity: Option<PathBuf>,
+    /// Write closed position cycles CSV v1.
+    #[arg(long, value_name = "PATH")]
+    export_positions: Option<PathBuf>,
+    /// Write the complete analytics v1 package.
+    #[arg(long, value_name = "PATH")]
+    export_json: Option<PathBuf>,
+    /// Write the interactive offline report.
+    #[arg(long, value_name = "PATH")]
+    export_html: Option<PathBuf>,
+    /// Atomically publish all five files to a new or empty local directory.
+    #[arg(long,value_name="DIR",conflicts_with_all=["export_trades","export_equity","export_positions","export_json","export_html"])]
+    report_dir: Option<PathBuf>,
+    /// Override adaptive curve sampling (milliseconds).
+    #[arg(long,value_parser=clap::value_parser!(u64).range(1..))]
+    equity_sample_ms: Option<u64>,
     #[command(flatten)]
     sim: SimArgs,
     #[arg(long)]
@@ -397,6 +418,7 @@ struct BacktestJsonOutput {
     single_file_manifest: Option<serde_json::Value>,
     status: &'static str,
     summary: JsonSummary,
+    analytics: Value,
     strategies: Vec<StrategyStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     return_stats: Option<BacktestReturnStats>,
@@ -406,6 +428,7 @@ struct BacktestJsonOutput {
 pub struct JobDiagnostics {
     /// Anonymous spool. Only the IPC client opens the requested destination.
     pub logs: Option<std::fs::File>,
+    pub exports: Vec<(StreamKind, std::fs::File)>,
     pub error: Option<String>,
     pub partial: Option<serde_json::Value>,
 }
@@ -476,7 +499,7 @@ pub fn execute_prepared(
     match cli.command {
         Commands::Run(mut args) => {
             resolve_args!(args);
-            execute_run(args, bundles, stop_flag, out, trades, diagnostics, workers)
+            execute_run(*args, bundles, stop_flag, out, trades, diagnostics, workers)
         }
         Commands::Opt(mut args) => {
             resolve_args!(args);
@@ -679,6 +702,27 @@ fn execute_run(
         args.sim.to_sim_params(args.seed, args.latency_ms),
     )
     .map_err(|e| format!("Failed to configure simulated venue: {e}"))?;
+    let all = args.report_dir.is_some();
+    let html = all || args.export_html.is_some();
+    let package = all || args.export_json.is_some();
+    let sample = html || package || args.export_equity.is_some();
+    let analysis = crate::execution::host::Analysis {
+        sample_ms: sample.then(|| {
+            args.equity_sample_ms
+                .unwrap_or_else(|| analytics::sample_step(to - from))
+        }),
+    };
+    history.reserve_exports(sample, html)?;
+    let simulation = json!({
+        "maker_fee": sim_venue.maker_fee,
+        "taker_fee": sim_venue.taker_fee,
+        "latency_insert_ms": sim_venue.latency_insert_ms,
+        "latency_update_ms": sim_venue.latency_update_ms,
+        "latency_cancel_ms": sim_venue.latency_cancel_ms,
+        "queue_position": sim_venue.queue_position,
+        "prob_fill_on_limit": sim_venue.prob_fill_on_limit,
+        "prob_slippage": sim_venue.prob_slippage
+    });
     let venue = sim_venue.venue;
     let trade_execution = sim_venue.trade_execution;
     let decoder = default_decoder_for_venue(venue)
@@ -783,6 +827,7 @@ fn execute_run(
         Vec::with_capacity(instances.len()),
         Vec::with_capacity(instances.len()),
     );
+    let mut identities = Vec::new();
     for (index, (strategy_path, inst, role_bindings)) in instances.into_iter().enumerate() {
         if stop_flag.load(Ordering::Acquire) {
             return Ok(130);
@@ -793,6 +838,13 @@ fn execute_run(
             .find(|b| b.root == root)
             .ok_or("missing prepared strategy bundle")?;
         let staged = stage(reference)?;
+        identities.push(json!({
+            "strategy": reference.name,
+            "instrument": inst.id(),
+            "roles": role_bindings.as_ref().map(|pairs|pairs.iter().map(|(role,i)|(role,i.id())).collect::<BTreeMap<_,_>>()),
+            "source_tree_sha256": staged.source_tree_sha256,
+            "bundle_sha256": reference.expected_sha256
+        }));
         let hash = reference.expected_sha256.clone();
         let name = reference.name.clone();
         let ordinal = index + 1;
@@ -872,7 +924,7 @@ fn execute_run(
     };
     let mark_source = Arc::new(OnceLock::new());
     let handle = match dataset.clone() {
-        Some(ds) => BacktestHostHandle::spawn_metered(
+        Some(ds) => BacktestHostHandle::spawn_configured(
             sim_venue,
             ManifestSource {
                 inner: ds,
@@ -882,8 +934,9 @@ fn execute_run(
             Arc::clone(&stop_flag),
             args.return_bucket_ms,
             Some(history.meter()),
+            Some(analysis),
         ),
-        None => BacktestHostHandle::spawn_metered(
+        None => BacktestHostHandle::spawn_configured(
             sim_venue,
             ManifestSource {
                 inner: single_file,
@@ -893,6 +946,7 @@ fn execute_run(
             Arc::clone(&stop_flag),
             args.return_bucket_ms,
             Some(history.meter()),
+            Some(analysis),
         ),
     }
     .map_err(|e| format!("Failed to start backtest engine: {e}"))?;
@@ -902,6 +956,7 @@ fn execute_run(
         diagnostics.logs = Some(export.finish()?);
     }
     history.check()?;
+    history.retain(snapshot.closed_positions.capacity() * size_of::<Cycle>())?;
     drop(decoder_memory);
     // The engine has joined. Keep only the moved report vectors charged during export.
     engine_memory.resize(
@@ -938,7 +993,56 @@ fn execute_run(
         }
         return Ok(130);
     }
-    if args.export_trades.is_some() {
+    if succeeded {
+        let series = Series {
+            equity_curve: &snapshot.equity_curve,
+            closed_positions: &snapshot.closed_positions,
+        };
+        if all || args.export_equity.is_some() {
+            diagnostics.spool(StreamKind::Equity, |out| series.equity_csv(out))?
+        }
+        if all || args.export_positions.is_some() {
+            diagnostics.spool(StreamKind::Positions, |out| series.positions_csv(out))?
+        }
+        if package || html {
+            for (identity, strategy) in identities.iter_mut().zip(&strategies) {
+                identity["params"] = json!(strategy.params);
+            }
+            let mut provenance = identities.first().cloned().unwrap_or_else(|| json!({}));
+            provenance["bindings"] = json!(identities);
+            provenance["catalog_sha256"] = json!(dataset.as_ref().map(|ds| &ds.catalog_hash));
+            provenance["funding_catalog_sha256"] = json!(
+                funding_manifest
+                    .as_ref()
+                    .map(|m| &m["funding_catalog_sha256"])
+            );
+            provenance["funding_disabled"] = json!(summary.funding_disabled);
+            provenance["seed"] = json!(args.seed);
+            provenance["simulation"] = simulation;
+            provenance["from_ms"] = json!(from);
+            provenance["to_ms"] = json!(to);
+            provenance["equity_sample_ms"] = json!(analysis.sample_ms);
+            provenance["status"] = json!(status_label);
+            let bundle = Package {
+                analytics_version: 1,
+                summary: &summary,
+                analytics: &snapshot.analytics,
+                series,
+                provenance,
+            };
+            if package {
+                diagnostics.spool(StreamKind::AnalyticsJson, |out| {
+                    Ok(serde_json::to_writer(out, &bundle)?)
+                })?
+            }
+            if html {
+                diagnostics.spool(StreamKind::HtmlReport, |out| {
+                    crate::report_html::write(out, &bundle, &snapshot.fills, &strategies)
+                })?
+            }
+        }
+    }
+    if all || args.export_trades.is_some() {
         export_fills_csv(trades, &snapshot.fills)
             .map_err(|e| format!("Failed to export trades: {e}"))?;
     }
@@ -1001,6 +1105,7 @@ fn execute_run(
             accounting,
             single_file_manifest,
             status: status_label,
+            analytics: snapshot.analytics,
             summary: JsonSummary {
                 metrics: summary,
                 funding_catalog,
@@ -1012,6 +1117,29 @@ fn execute_run(
         writeln!(out).map_err(|e| e.to_string())?;
         out.flush().map_err(|e| e.to_string())?;
     } else {
+        let a = &snapshot.analytics;
+        if a["performance"]["annualized_unreliable"] == true {
+            writeln!(out, "Warning: annualized returns unreliable (<24h)")
+                .map_err(|e| e.to_string())?;
+        }
+        let win = a["trading"]["win_rate"]
+            .as_str()
+            .and_then(|x| x.parse::<f64>().ok())
+            .map_or_else(|| "n/a".to_owned(), |x| format!("{:.2}%", 100.0 * x));
+        let display = |v: &Value| match v {
+            Value::String(s) => s.clone(),
+            Value::Null => "n/a".into(),
+            _ => v.to_string(),
+        };
+        writeln!(
+            out,
+            "Closed cycle win rate: {win}   Sharpe: {}   Sortino: {}   Calmar: {}   Max DD (%): {}",
+            display(&a["performance"]["sharpe"]),
+            display(&a["performance"]["sortino"]),
+            display(&a["performance"]["calmar"]),
+            display(&a["drawdown"]["max_drawdown_pct"])
+        )
+        .map_err(|e| e.to_string())?;
         write_human_summary(
             out,
             status_label,
@@ -1120,6 +1248,100 @@ fn write_human_summary(
     out.flush()
 }
 
+impl JobDiagnostics {
+    fn spool(
+        &mut self,
+        kind: StreamKind,
+        write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+    ) -> Result<(), String> {
+        use std::io::Seek;
+        let mut file = tempfile::tempfile().map_err(|e| e.to_string())?;
+        let mut out = BufWriter::new(&mut file);
+        write(&mut out)
+            .and_then(|()| out.rewind())
+            .map_err(|e| e.to_string())?;
+        drop(out);
+        self.exports.push((kind, file));
+        Ok(())
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct Package<'a> {
+    pub analytics_version: u8,
+    pub summary: &'a BacktestSummary,
+    pub analytics: &'a Value,
+    #[serde(flatten)]
+    pub series: Series<'a>,
+    pub provenance: Value,
+}
+#[derive(Serialize)]
+pub(crate) struct Series<'a> {
+    pub equity_curve: &'a [Point],
+    pub closed_positions: &'a [Cycle],
+}
+impl Series<'_> {
+    fn equity_csv(&self, w: &mut dyn Write) -> io::Result<()> {
+        write!(
+            w,
+            "ts_ms,equity,balance,unrealized_pnl,realized_pnl,cum_fees,cum_funding,drawdown_abs,drawdown_pct,gross_exposure,open_positions\r\n"
+        )?;
+        for p in self.equity_curve {
+            write!(
+                w,
+                "{},{},{},{},{},{},{},{},{},{},{}\r\n",
+                p.ts_ms,
+                p.equity,
+                p.balance,
+                p.unrealized_pnl,
+                p.realized_pnl,
+                p.cum_fees,
+                p.cum_funding,
+                p.drawdown_abs,
+                p.drawdown_pct,
+                p.gross_exposure,
+                p.open_positions
+            )?;
+        }
+        Ok(())
+    }
+    fn positions_csv(&self, w: &mut dyn Write) -> io::Result<()> {
+        write!(
+            w,
+            "cycle_id,instrument,side,ts_opened_ms,ts_closed_ms,duration_ms,peak_qty,avg_px_open,avg_px_close,gross_pnl,commission,net_pnl,return_bps\r\n"
+        )?;
+        for c in self.closed_positions {
+            write!(
+                w,
+                "{},{},{},{},{},{},{},{},{},{},{},{},{}\r\n",
+                c.cycle_id,
+                csv_field(c.instrument),
+                c.side,
+                c.ts_opened_ms,
+                c.ts_closed_ms,
+                c.duration_ms,
+                c.peak_qty,
+                c.avg_px_open,
+                c.avg_px_close.map(|x| x.to_string()).unwrap_or_default(),
+                c.gross_pnl,
+                c.commission,
+                c.net_pnl,
+                c.return_bps.map(|x| x.to_string()).unwrap_or_default()
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn csv_field(value: impl std::fmt::Display) -> String {
+    let text = value.to_string();
+    if text.contains([',', '"', '\r', '\n']) {
+        format!("\"{}\"", text.replace('"', "\"\""))
+    } else {
+        text
+    }
+}
+
 fn export_fills_csv(out: &mut dyn Write, fills: &[FillReport]) -> io::Result<()> {
     let mut w = BufWriter::new(out);
     writeln!(
@@ -1130,16 +1352,16 @@ fn export_fills_csv(out: &mut dyn Write, fills: &[FillReport]) -> io::Result<()>
         writeln!(
             w,
             "{},{},{},{},{},{},{},{},{},{}",
-            f.trade_id,
+            csv_field(f.trade_id),
             f.ts_event.as_u64() / 1_000_000,
-            f.instrument_id,
+            csv_field(f.instrument_id),
             f.order_side,
             f.liquidity_side,
             f.last_qty,
             f.last_px,
             f.commission.as_decimal(),
-            f.client_order_id.map(|c| c.to_string()).unwrap_or_default(),
-            f.venue_order_id
+            f.client_order_id.map(csv_field).unwrap_or_default(),
+            csv_field(f.venue_order_id)
         )?;
     }
     w.flush()
