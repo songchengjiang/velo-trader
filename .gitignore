@@ -1,7 +1,10 @@
 /target/
 /vendor/nautilus-hyperliquid/target/
 /tools/velo-collector/target/
-/.velo/indicators/
+**/.velo/cache/
+**/.velo/sdk/
+**/dist/*.velo.mjs*
+**/dist/*.velo.meta.json
 /.env
 /.env.mainnet
 /.velo-testnet.sqlite3

@@ -180,7 +180,7 @@ async fn malformed_ipc_v8_frames_do_not_interrupt_subsequent_commands() {
             let req = IpcRequest::Command(Request {
                 command: Command::parse_repl(line).unwrap(),
                 instrument: Some("BTC".into()),
-                workdir: None,
+                project_scoped: false,
             });
             write_frame(&mut healthy, &req).await.unwrap();
             let reply: Reply = read_frame(&mut healthy).await.unwrap().unwrap();
@@ -239,7 +239,7 @@ async fn blocked_service_stdout_does_not_delay_order_replies() {
         let req = IpcRequest::Command(Request {
             command: Command::parse_repl("query risk").unwrap(),
             instrument: None,
-            workdir: None,
+            project_scoped: false,
         });
         for _ in 0..300 {
             write_frame(&mut conn, &req).await.unwrap();
@@ -249,7 +249,7 @@ async fn blocked_service_stdout_does_not_delay_order_replies() {
         let limit_req = IpcRequest::Command(Request {
             command: Command::parse_repl("limit buy 500$ 50000 --symbol BTC").unwrap(),
             instrument: Some("BTC".into()),
-            workdir: None,
+            project_scoped: false,
         });
         write_frame(&mut conn, &limit_req).await.unwrap();
         let reply: Reply = read_frame(&mut conn).await.unwrap().unwrap();

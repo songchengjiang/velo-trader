@@ -12,7 +12,7 @@ export default {
 "#;
 
 fn run(root: &Path, args: &[&str]) -> Value {
-    let strategy = root.join("alpha.ts");
+    let strategy = root.join("alpha");
     let base = [
         "--data-dir",
         root.to_str().unwrap(),
@@ -53,7 +53,7 @@ fn trade_bars_do_not_duplicate_execution_or_leak_into_neighboring_intervals() {
         };
     "#,
     );
-    let path = root.join("alpha.ts");
+    let path = root.join("alpha");
     let args = [
         "--data-dir",
         root.to_str().unwrap(),
@@ -217,7 +217,7 @@ fn quote_bars_use_the_requested_price_and_require_prints_for_last() {
             .args(["run", "--data-dir"])
             .arg(root)
             .args(["--symbols", "BTC", "--strategy"])
-            .arg(root.join("alpha.ts"))
+            .arg(root.join("alpha"))
             .args([
                 "--data",
                 "quotes",
@@ -316,7 +316,7 @@ fn single_file_and_catalog_l2_share_the_same_derived_mid_bars() {
         "--to",
         "360000",
         "--strategy",
-        root.join("alpha.ts").to_str().unwrap(),
+        root.join("alpha").to_str().unwrap(),
         "--bars",
         "1m:mid",
         "--chunk-frames",
@@ -348,7 +348,7 @@ fn single_file_and_catalog_l2_share_the_same_derived_mid_bars() {
 fn single_file_keeps_both_closing_quotes_before_bar_and_cancel() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("minute.parquet");
-    let strategy = dir.path().join("minute.ts");
+    let strategy = dir.path().join("minute");
     write_l2_parquet(
         &file,
         &[
@@ -360,7 +360,7 @@ fn single_file_keeps_both_closing_quotes_before_bar_and_cancel() {
             (61000, "48998", "49000"),
         ],
     );
-    fs::write(
+    velo_command::test_project::write_test_strategy_project(
         &strategy,
         r#"
         export default {

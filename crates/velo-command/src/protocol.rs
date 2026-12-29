@@ -12,7 +12,7 @@ use nautilus_model::{
 };
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, ffi::OsStr, fmt, path::PathBuf, str::FromStr, time::Duration};
+use std::{collections::BTreeMap, ffi::OsStr, fmt, str::FromStr, time::Duration};
 use thiserror::Error;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -233,8 +233,8 @@ pub struct Request {
     pub command: Command,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instrument: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workdir: Option<PathBuf>,
+    #[serde(default)]
+    pub project_scoped: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -1043,7 +1043,7 @@ mod tests {
                 },
             },
             instrument: Some("BTC".into()),
-            workdir: None,
+            project_scoped: false,
         });
         let wire = serde_json::to_value(&req).unwrap();
         let decoded: IpcRequest = serde_json::from_value(wire).unwrap();

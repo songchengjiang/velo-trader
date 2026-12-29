@@ -1,5 +1,11 @@
 //! The portable, single-entry strategy project contract. No daemon or runtime dependencies.
-use crate::strategy_workspace::valid_strategy_name;
+pub fn valid_strategy_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
+}
+
 use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
@@ -250,7 +256,7 @@ impl ProjectContext {
                 && !dir.is_dir()
             {
                 return Err(invalid(
-                    "ERR_BUNDLE_FILE_NOT_ACCEPTED: pass the strategy project root",
+                    "ERR_BUNDLE_FILE_NOT_ACCEPTED: pass the strategy project root (use --prebuilt to lock dist)",
                 ));
             }
             if !unlinked_metadata(&dir)?.is_some_and(|m| m.is_dir()) || !has_manifest(&dir)? {

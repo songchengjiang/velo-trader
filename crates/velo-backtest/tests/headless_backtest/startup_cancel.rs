@@ -27,8 +27,8 @@ fn replay(actions: &str, latency: u64) -> Value {
         .to_string(),
     )
     .unwrap();
-    fs::write(
-        dir.path().join("startup.ts"),
+    velo_command::test_project::write_test_strategy_project(
+        dir.path().join("startup"),
         r#"
         const prices = new Map();
         export default {
@@ -55,7 +55,7 @@ fn replay(actions: &str, latency: u64) -> Value {
         "--symbols",
         "BTC",
         "--strategy",
-        "startup.ts",
+        "startup",
         "--from",
         &START.to_string(),
         "--to",
@@ -178,7 +178,7 @@ fn staggered_trades(root: &Path, end: u64) -> velo_backtest::replay::Dataset {
     )
     .unwrap();
     let run: RunFile = serde_json::from_value(json!({
-        "version":1,"data_dir":root,"strategy":"BTC.ts","symbols":["BTC","ETH"],
+        "version":1,"data_dir":root,"strategy":"BTC","symbols":["BTC","ETH"],
         "from":START,"to":end
     }))
     .unwrap();
@@ -237,9 +237,9 @@ fn check_denial_chain(scope: &str, active: bool, denials: u32) {
     ] {
         let strategy_id = StrategyId::from(sid);
         let id = InstrumentId::from(format!("{symbol}-USD-PERP.HYPERLIQUID").as_str());
-        let path = root.join(format!("{symbol}.ts"));
-        fs::write(&path, source).unwrap();
-        let (staged, hash) = stage_strategy_file(&path, None).unwrap();
+        let path = root.join(symbol);
+        velo_command::test_project::write_test_strategy_project(&path, source).unwrap();
+        let (staged, hash) = stage_project(&path);
         let (tx, rx) = initial_status(sid, sid, id, hash);
         states.push(rx);
         let factory = SyncDirectDriverFactory::new(
@@ -354,7 +354,7 @@ fn check_risk(warm: bool) {
     let mut statuses = Vec::new();
     let mut pending = Vec::new();
     for sid in [peer, caller] {
-        let path = dir.path().join(format!("{sid}.ts"));
+        let path = dir.path().join(sid.to_string());
         let src = r#"
             const ids = new Map();
             let probed = false;
@@ -385,8 +385,8 @@ fn check_risk(warm: bool) {
                 }
             }"#
         .replace("PEER", if sid == peer { "true" } else { "false" });
-        fs::write(&path, src).unwrap();
-        let (staged, hash) = stage_strategy_file(&path, None).unwrap();
+        velo_command::test_project::write_test_strategy_project(&path, src).unwrap();
+        let (staged, hash) = stage_project(&path);
         let (tx, rx) = initial_status(sid.as_str(), sid.as_str(), btc.id(), hash);
         statuses.push(rx);
         let (handler, subs) = Box::new(SyncDirectDriverFactory::new(

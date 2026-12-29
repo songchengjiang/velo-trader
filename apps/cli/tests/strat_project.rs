@@ -559,3 +559,192 @@ fn local_build_discovers_overrides_and_checks_artifacts() {
     );
     assert_eq!(fs::read(first.join("dist/first.velo.mjs")).unwrap(), bytes);
 }
+
+#[test]
+fn retired_commands_and_explicit_non_roots_never_start_a_daemon() {
+    let temp = tempdir().unwrap();
+    let cwd = temp.path();
+    ok(cwd, &["strat", "init", "demo"]);
+    let root = cwd.join("demo");
+    for args in [
+        vec!["bt", "run"],
+        vec!["backtest", "opt"],
+        vec!["indicator", "list"],
+        vec!["indicator", "register", "x"],
+        vec!["--workdir", ".", "strat", "list"],
+    ] {
+        let out = cli(cwd, &args);
+        assert_eq!(out.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("removed"));
+    }
+    for prefix in [
+        &["strat", "start"][..],
+        &["strat", "bt", "run", "--strategy"],
+        &["strat", "bt", "opt", "--strategy"],
+    ] {
+        for path in [
+            "src",
+            "src/index.ts",
+            "old_name",
+            "demo.velo.mjs",
+            "demo.velo.mjs.map",
+            "demo.velo.meta.json",
+        ] {
+            let out = cli(&root, &[prefix, &[path]].concat());
+            assert_eq!(out.status.code(), Some(2), "{path}: {out:?}");
+            let expected = if path.contains(".velo.") {
+                "ERR_BUNDLE_FILE_NOT_ACCEPTED"
+            } else {
+                "ERR_EXPECTED_PROJECT_ROOT"
+            };
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains(expected),
+                "{out:?}"
+            );
+        }
+    }
+    for cmd in ["pause", "resume", "stop", "start"] {
+        reject(cwd, &["strat", cmd], "ERR_NOT_IN_STRATEGY_PROJECT")
+    }
+    reject(
+        cwd,
+        &["strat", "set", "-p", "n=1"],
+        "ERR_NOT_IN_STRATEGY_PROJECT",
+    );
+    for mode in ["run", "opt"] {
+        reject(cwd, &["strat", "bt", mode], "ERR_NOT_IN_STRATEGY_PROJECT")
+    }
+    let src = root.join("src");
+    reject(
+        &src,
+        &["strat", "start", "--prebuilt", "-s", "BTC"],
+        "--prebuilt",
+    );
+    ok(&src, &["strat", "build"]);
+    let bundle = root.join("dist/demo.velo.mjs");
+    let expected = fs::read(&bundle).unwrap();
+    let project = ProjectContext::resolve(&src, None).unwrap();
+    let cached = project.prepare(false).unwrap();
+    assert!(cached.path.starts_with(project.root.join(".velo/cache")));
+    assert_eq!(
+        cached.expected_sha256,
+        project.prepare(true).unwrap().expected_sha256
+    );
+    fs::write(
+        src.join("index.ts"),
+        "export default {on_start(){Date.now()}}",
+    )
+    .unwrap();
+    assert!(project.prepare(false).is_err());
+    assert_eq!(
+        fs::read(project.prepare(true).unwrap().path).unwrap(),
+        expected
+    );
+    fs::write(&bundle, "changed").unwrap();
+    for args in [
+        vec!["strat", "start", "--prebuilt"],
+        vec!["strat", "bt", "run", "--prebuilt"],
+        vec!["strat", "bt", "opt", "--prebuilt"],
+    ] {
+        reject(&src, &args, "bundle_hash_mismatch");
+        assert_eq!(fs::read(&bundle).unwrap(), b"changed");
+    }
+}
+
+#[test]
+fn local_tests_use_real_bootstrap_isolation_guards_and_source_maps() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("demo");
+    ok(temp.path(), &["strat", "init", "demo"]);
+    let tests = root.join("tests");
+    fs::write(tests.join("strategy.test.ts"),r#"
+import {test,assert,createTestHarness} from "@velo/strategy-sdk/testing";
+import {Indicators} from "@velo/strategy-sdk";
+import {momentum} from "../src/signals/momentum";
+const btc="BTC-USD-PERP.HYPERLIQUID";
+test("native",()=>{
+  const h=createTestHarness({
+    indicators:{avg:Indicators.sma({input:"bar",period:2})},
+    on_bar(ctx,b){ if(b.close===12)assert.equal(ctx.indicators.avg.read().value,11); }
+  },{instrument:btc});
+  h.start();
+  for(const close of [10,12]) h.emitBar({open:close,close,high:close,low:close,volume:1,ts_ms:close*30000});
+  h.stop();
+});
+test("roles",()=>{
+  const h=createTestHarness({
+    roles:[{name:"leader",permission:"observe",inputs:["quote"]},{name:"maker",permission:"trade",inputs:["quote"]}],
+    on_start(ctx){
+      assert.throws(()=>ctx.trade.market({instrument:"leader",side:"BUY",amount:"1"}),/unauthorized_instrument/);
+      ctx.trade.market({instrument:"maker",side:"BUY",amount:"1"});
+    }
+  },{roles:{leader:btc,maker:"ETH-USD-PERP.HYPERLIQUID"}});
+  h.start();
+  assert.equal(h.trades.length,1);
+  assert.equal(h.trades[0].instrument_id,"ETH-USD-PERP.HYPERLIQUID");
+});
+test("params",()=>{
+  const h=createTestHarness({
+    params:{n:{type:"integer",default:1}},
+    on_param_change(ctx,p){if(p.n===2)ctx.trade.market({side:"BUY",amount:"1"});},
+    on_timer(ctx,ms){assert.equal(ctx.params.n,ms);ctx.log("timer");}
+  },{instrument:btc});
+  h.start();assert.throws(()=>h.updateParams({n:2}),/read-only/);
+  h.emitTimer(1);h.updateParams({n:3});h.emitTimer(3);
+  assert.equal(h.trades.length,0);
+});
+test("mapped failure",()=>assert.equal(momentum(1,2),5));
+test("bail sentinel",()=>assert.ok(false));
+"#).unwrap();
+    for (file, body) in [
+        ("timeout", "while(true){}"),
+        ("memory", "new ArrayBuffer(32000000)"),
+    ] {
+        fs::write(tests.join(format!("{file}.test.ts")),format!(r#"import {{test}} from "@velo/strategy-sdk/testing";test("{file}",()=>{{{body}}});"#)).unwrap();
+    }
+    let run = |cwd: &Path, args: &[&str], success: bool| {
+        let data = temp.path().join("unused");
+        let output = Command::new(env!("CARGO_BIN_EXE_velo"))
+            .current_dir(cwd)
+            .env_remove("VELO_DAEMON_BIN")
+            .env("VELO_DATA_DIR", &data)
+            .env("VELO_IPC_NAMESPACE", "invalid/namespace")
+            .args(["strat", "test", "--json"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!data.exists());
+        assert_eq!(output.status.success(), success, "{output:?}");
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    fs::write(
+        tests.join("native.test.ts"),
+        include_str!("fixtures/native.test.ts"),
+    )
+    .unwrap();
+    fs::write(
+        tests.join("market.test.ts"),
+        include_str!("fixtures/market.test.ts"),
+    )
+    .unwrap();
+    let report = run(&root.join("src"), &["--timeout-ms", "300"], false);
+    assert_eq!(report["passed"], 10, "{report}");
+    assert_eq!(report["failed"], 4, "{report}");
+    let rows = report["tests"].as_array().unwrap();
+    for (name, reason) in [
+        ("memory", "OOM"),
+        ("timeout", "execution time limit"),
+        ("mapped failure", "tests/strategy.test.ts:"),
+    ] {
+        let row = rows.iter().find(|r| r["name"] == name).unwrap();
+        assert!(row["error"].as_str().unwrap().contains(reason), "{report}");
+    }
+    let report = run(
+        temp.path(),
+        &["demo/tests/strategy.test.ts", "--bail"],
+        false,
+    );
+    assert_eq!(report["total"], 4);
+    let report = run(&root, &["--filter", "params"], true);
+    assert_eq!(report["tests"][0]["logs"], json!(["timer", "timer"]));
+}

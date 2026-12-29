@@ -3,6 +3,7 @@ mod bundle_tests;
 mod entered;
 mod market;
 mod sourcemap;
+pub mod testing;
 use crate::{
     allocator::MemoryBudget,
     channel::SharedChannel,
@@ -41,7 +42,6 @@ use std::{
     sync::{Arc, OnceLock},
 };
 use velo_command::{
-    indicator_registry::{read_module, valid_name},
     sdk_assets::SDK_SOURCE,
     strategy::{
         BookSnapshot, MarkFundingEvent, StrategyExecutionEvent, StrategyIndicatorSubscriptions,
@@ -58,8 +58,6 @@ use velo_strategy_bundler::{HEADER, MAX_BUNDLE_BYTES, Tier, verify_bundle};
 const STRATEGY_MODULE: &str = "velo:strategy.ts";
 const SDK_IMPORT: &str = "@velo/strategy-sdk";
 const SDK_MODULE: &str = "velo:strategy-sdk";
-const INDICATOR_IMPORT: &str = "@velo/indicators/";
-const INDICATOR_MODULE: &str = "velo:indicator/";
 const BOOTSTRAP: &str = include_str!("bootstrap.js");
 const MAX_SOURCE_BYTES: usize = 1024 * 1024;
 static TRANSPILED_SDK: OnceLock<String> = OnceLock::new();
@@ -579,12 +577,45 @@ enum FastCall<'a> {
     Execution(&'a StrategyExecutionEvent),
 }
 
+fn bind_native(
+    session: &Session,
+    declarations: BTreeMap<String, Value>,
+    bar_type: Option<BarType>,
+    indicator_bars: &BTreeMap<String, BarType>,
+) -> Result<NativeIndicators, String> {
+    let mut indicators = NativeIndicators::default();
+    for (name, mut decl) in declarations {
+        let target = decl
+            .as_object_mut()
+            .ok_or("invalid indicator")?
+            .remove("instrument");
+        let (instrument_id, indicator_bar) = session.indicator_source(
+            target
+                .as_ref()
+                .map(|v| v.as_str().ok_or("invalid indicator target"))
+                .transpose()?,
+            decl["input"].as_str().ok_or("missing input")?,
+            decl.get("timeframe").and_then(Value::as_str),
+            bar_type,
+            indicator_bars,
+        )?;
+        let id = indicators
+            .registry
+            .add(decl, instrument_id, indicator_bar)
+            .map_err(|e| format!("Indicator '{name}': {e}"))?;
+        if name.is_empty() || indicators.aliases.insert(name, id).is_some() {
+            return Err("invalid or duplicate indicator alias".into());
+        }
+    }
+    Ok(indicators)
+}
+
 impl TsStrategyCore {
     pub async fn new(
         path: &Path,
         source: &str,
         channel: Option<SharedChannel>,
-        indicators: Option<PathBuf>,
+        sourcemap: Option<PathBuf>,
     ) -> Result<
         (
             Self,
@@ -593,14 +624,14 @@ impl TsStrategyCore {
         ),
         String,
     > {
-        Self::new_with_guard(path, source, channel, indicators, None).await
+        Self::new_with_guard(path, source, channel, sourcemap, None).await
     }
 
     pub async fn new_with_guard(
         path: &Path,
         source: &str,
         channel: Option<SharedChannel>,
-        indicators: Option<PathBuf>,
+        sourcemap: Option<PathBuf>,
         guard_config: Option<RuntimeGuardConfig>,
     ) -> Result<
         (
@@ -611,13 +642,13 @@ impl TsStrategyCore {
         String,
     > {
         let prepared = PreparedStrategy::compile(path, source)?;
-        Self::from_prepared(&prepared, channel, indicators, guard_config).await
+        Self::from_prepared(&prepared, channel, sourcemap, guard_config).await
     }
 
     pub async fn from_prepared(
         prepared: &PreparedStrategy,
         channel: Option<SharedChannel>,
-        indicators: Option<PathBuf>,
+        sourcemap: Option<PathBuf>,
         guard_config: Option<RuntimeGuardConfig>,
     ) -> Result<
         (
@@ -627,13 +658,10 @@ impl TsStrategyCore {
         ),
         String,
     > {
-        let (guard_config, indicators) = if let Some(tier) = prepared.tier {
-            (
-                Some(guard_config.unwrap_or_default().with_bundle_tier(tier)),
-                None,
-            )
+        let guard_config = if let Some(tier) = prepared.tier {
+            Some(guard_config.unwrap_or_default().with_bundle_tier(tier))
         } else {
-            (guard_config, indicators)
+            guard_config
         };
         let source = prepared.source.clone();
         let sdk = transpiled_sdk()?;
@@ -652,7 +680,7 @@ impl TsStrategyCore {
             .as_ref()
             .map(|_| std::time::Instant::now());
         let raw_runtime = JsRuntime::try_new(RuntimeOptions {
-            module_loader: Some(Rc::new(StrategyLoader { sdk, indicators })),
+            module_loader: Some(Rc::new(StrategyLoader { sdk })),
             extensions: vec![strategy_ops::init()],
             create_params: Some(
                 v8::CreateParams::default()
@@ -667,7 +695,10 @@ impl TsStrategyCore {
         }
         let mut runtime =
             GuardedJsRuntime::new(raw_runtime, guard_config.as_ref(), budget.clone())?;
-        runtime.sourcemap = prepared.sourcemap.clone();
+        runtime.sourcemap = match sourcemap {
+            Some(path) => Some(Arc::new(LazyMap::new(path)?)),
+            None => prepared.sourcemap.clone(),
+        };
         let (
             invoke,
             callbacks,
@@ -1028,30 +1059,12 @@ impl TsStrategyCore {
         } else {
             validate_param_updates(&self.param_schema, &self.params, &initial_params)?
         };
-        let mut indicators = NativeIndicators::default();
-        for (name, mut decl) in std::mem::take(&mut self.native_declarations) {
-            let target = decl
-                .as_object_mut()
-                .ok_or("invalid indicator")?
-                .remove("instrument");
-            let (instrument_id, indicator_bar) = session.indicator_source(
-                target
-                    .as_ref()
-                    .map(|v| v.as_str().ok_or("invalid indicator target"))
-                    .transpose()?,
-                decl["input"].as_str().ok_or("missing input")?,
-                decl.get("timeframe").and_then(Value::as_str),
-                bar_type,
-                &indicator_bars,
-            )?;
-            let id = indicators
-                .registry
-                .add(decl, instrument_id, indicator_bar)
-                .map_err(|e| format!("Indicator '{name}': {e}"))?;
-            if name.is_empty() || indicators.aliases.insert(name, id).is_some() {
-                return Err("invalid or duplicate indicator alias".into());
-            }
-        }
+        let indicators = bind_native(
+            &session,
+            std::mem::take(&mut self.native_declarations),
+            bar_type,
+            &indicator_bars,
+        )?;
         self.params = resolved_params;
         self.param_version = 1;
         let invoke = self.invoke.as_ref().ok_or("Missing dispatcher")?;
@@ -1594,7 +1607,6 @@ pub fn read_source(path: &Path) -> Result<String, String> {
 
 struct StrategyLoader {
     sdk: String,
-    indicators: Option<PathBuf>,
 }
 
 impl ModuleLoader for StrategyLoader {
@@ -1607,13 +1619,6 @@ impl ModuleLoader for StrategyLoader {
         let resolved = match (kind, specifier) {
             (ResolutionKind::MainModule, STRATEGY_MODULE) => STRATEGY_MODULE,
             (ResolutionKind::Import, SDK_IMPORT) => SDK_MODULE,
-            (ResolutionKind::Import, s)
-                if let Some(name) = s.strip_prefix(INDICATOR_IMPORT)
-                    && valid_name(name) =>
-            {
-                return ModuleSpecifier::parse(&format!("{INDICATOR_MODULE}{name}"))
-                    .map_err(|e| JsErrorBox::generic(e.to_string()));
-            }
             _ => {
                 return Err(JsErrorBox::generic(format!(
                     "Strategy import is not allowed: {specifier}"
@@ -1631,18 +1636,6 @@ impl ModuleLoader for StrategyLoader {
     ) -> ModuleLoadResponse {
         let source = if specifier.as_str() == SDK_MODULE {
             Ok(self.sdk.clone())
-        } else if let Some(name) = specifier.as_str().strip_prefix(INDICATOR_MODULE)
-            && valid_name(name)
-        {
-            self.indicators
-                .as_ref()
-                .ok_or_else(|| format!("Indicator '{name}' is not registered"))
-                .and_then(|dir| {
-                    let path = dir.join(format!("{name}.ts"));
-                    read_module(&path)
-                        .map_err(|e| e.to_string())
-                        .and_then(|src| transpile(&path, &src, false))
-                })
         } else {
             Err(format!("Unsupported strategy module: {specifier}"))
         };

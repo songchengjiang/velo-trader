@@ -1,5 +1,5 @@
 //! Real end-to-end tests exercising `velod` + `velo` CLI + `velo-backtest` child processes
-//! across headless backtest (`velo bt run` / `velo backtest run`),
+//! across headless backtest (`velo strat bt run` / `velo strat bt run`),
 //! and `--environment paper` (`LiveNode` + `add_simulated_exec_client`).
 
 // Synthetic fundingHistory proves settlement before the short BTC windows.
@@ -108,43 +108,44 @@ fn background_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
 
 fn backtest_command() -> Command {
     let mut cmd = background_command(velo_cli_bin());
-    cmd.arg("bt");
+    cmd.args(["strat", "bt"]);
     cmd
 }
 fn run_headless_backtest_json(args: &[&str]) -> Value {
     let out = background_command(velo_cli_bin())
-        .arg("bt")
+        .args(["strat", "bt"])
         .arg("run")
         .args(args)
         .arg("--json")
         .output()
-        .expect("spawn velo bt run");
+        .expect("spawn velo strat bt run");
     assert!(
         out.status.success(),
-        "velo bt run failed: stdout={} stderr={}",
+        "velo strat bt run failed: stdout={} stderr={}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
     );
-    serde_json::from_slice(&out.stdout).expect("valid JSON output from velo bt run --json")
+    serde_json::from_slice(&out.stdout).expect("valid JSON output from velo strat bt run --json")
 }
 
-fn run_cli_bt_json(prefix: &str, args: &[&str]) -> Value {
+fn run_cli_bt_json(args: &[&str]) -> Value {
     let out = background_command(velo_cli_bin())
-        .args([prefix, "run"])
+        .args(["strat", "bt", "run"])
         .args(args)
         .arg("--json")
         .output()
-        .expect("spawn velo backtest run");
+        .expect("spawn velo strat bt run");
     assert!(
         out.status.success(),
-        "velo {prefix} run failed: stdout={} stderr={}",
+        "velo strat bt run failed: stdout={} stderr={}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
     );
-    serde_json::from_slice(&out.stdout).expect("valid JSON output from velo backtest run --json")
+    serde_json::from_slice(&out.stdout).expect("valid JSON output from velo strat bt run --json")
 }
 
 struct E2eDaemon {
+    projects: Option<PathBuf>,
     child: Child,
     namespace: String,
     environment: Environment,
@@ -178,9 +179,6 @@ impl E2eDaemon {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if let Some(dir) = strategy_dir {
-            cmd.env("VELO_STRATEGY_DIR", dir);
-        }
         for &(k, v) in extra_env {
             cmd.env(k, v);
         }
@@ -188,6 +186,7 @@ impl E2eDaemon {
         let stdout = spawn_reader(child.stdout.take().unwrap());
         let stderr = spawn_reader(child.stderr.take().unwrap());
         let daemon = Self {
+            projects: strategy_dir.map(Path::to_owned),
             child,
             namespace,
             environment,
@@ -209,6 +208,9 @@ impl E2eDaemon {
             "build velo-cli before running phase4 e2e tests"
         );
         let mut command = background_command(cli_bin);
+        if let Some(dir) = &self.projects {
+            command.current_dir(dir);
+        }
         command
             .env("VELO_IPC_NAMESPACE", &self.namespace)
             .env("VELO_DATA_DIR", self.tempdir.path())
@@ -334,12 +336,16 @@ fn e2e_historical_input_rejects_invalid_parquet_then_accepts_valid_input() {
     writer.write(&batch).unwrap();
     writer.close().unwrap();
 
-    // Headless `velo bt run` also rejects invalid and wrong-schema Parquet files cleanly.
-    let noop_strat = dir.path().join("noop.ts");
-    fs::write(&noop_strat, "export default { on_quote() {} };\n").unwrap();
+    // Headless `velo strat bt run` also rejects invalid and wrong-schema Parquet files cleanly.
+    let noop_strat = dir.path().join("noop");
+    velo_command::test_project::write_test_strategy_project(
+        &noop_strat,
+        "export default { on_quote() {} };\n",
+    )
+    .unwrap();
     for bad in [&invalid, &wrong_schema] {
         let out = background_command(velo_cli_bin())
-            .arg("bt")
+            .args(["strat", "bt"])
             .args([
                 "run",
                 "--parquet",
@@ -355,27 +361,24 @@ fn e2e_historical_input_rejects_invalid_parquet_then_accepts_valid_input() {
             .unwrap();
         assert!(!out.status.success(), "bad parquet must fail: {out:?}");
     }
-    let after = run_cli_bt_json(
-        "bt",
-        &[
-            "--parquet",
-            valid.to_str().unwrap(),
-            "--from",
-            "1000",
-            "--to",
-            "1001",
-            "--strategy",
-            noop_strat.to_str().unwrap(),
-        ],
-    );
+    let after = run_cli_bt_json(&[
+        "--parquet",
+        valid.to_str().unwrap(),
+        "--from",
+        "1000",
+        "--to",
+        "1001",
+        "--strategy",
+        noop_strat.to_str().unwrap(),
+    ]);
     assert_eq!(after["summary"]["frames"], 1, "{after}");
 }
 
 #[test]
 fn e2e_backtest_zero_frame_strategy_stops_and_restarts() {
     let dir = tempfile::tempdir().unwrap();
-    let strat_path = dir.path().join("window_lifecycle.ts");
-    fs::write(
+    let strat_path = dir.path().join("window_lifecycle");
+    velo_command::test_project::write_test_strategy_project(
         &strat_path,
         r#"
 export default {
@@ -390,7 +393,7 @@ export default {
     write_l2_parquet(&parquet, &[(1000, "50000.0", "50001.0")]);
 
     let bad_range = background_command(velo_cli_bin())
-        .arg("bt")
+        .args(["strat", "bt"])
         .args([
             "run",
             "--parquet",
@@ -443,8 +446,8 @@ export default {
 #[test]
 fn e2e_historical_queries_reject_other_instruments() {
     let dir = tempfile::tempdir().unwrap();
-    fs::write(
-        dir.path().join("selectors.ts"),
+    velo_command::test_project::write_test_strategy_project(
+        dir.path().join("selectors"),
         r#"
 import { VeloStrategy } from "@velo/strategy-sdk";
 
@@ -501,7 +504,7 @@ export default VeloStrategy({
         "--to",
         "1001",
         "--strategy",
-        dir.path().join("selectors.ts").to_str().unwrap(),
+        dir.path().join("selectors").to_str().unwrap(),
     ]);
     assert_eq!(json["status"], "completed", "{json}");
     assert_eq!(
@@ -522,8 +525,8 @@ fn e2e_backtest_premount_strict_next_frame_same_ms_final_frame_and_queries() {
     // - A 300 bps BUY at ask 100 skips Frame 1 (same ms) and takes Frame 2 at its 103 cap
     // - Exit order from PositionOpened fills on Frame 3 (T0+2, bid 104.0)
     // - Final-frame (Frame 3, T0+2) BUY stays buffered and NEVER phantom-fills!
-    let strat_path = strat_dir.join("bt_strict.ts");
-    fs::write(
+    let strat_path = strat_dir.join("bt_strict");
+    velo_command::test_project::write_test_strategy_project(
         &strat_path,
         r#"
 import { VeloStrategy } from "@velo/strategy-sdk";
@@ -570,23 +573,20 @@ export default VeloStrategy({
 
     let from_s = T0.to_string();
     let to_s = (T0 + 10).to_string();
-    let json = run_cli_bt_json(
-        "bt",
-        &[
-            "--funding-catalog",
-            FUNDING_CATALOG,
-            "--parquet",
-            parquet_path.to_str().unwrap(),
-            "--from",
-            &from_s,
-            "--to",
-            &to_s,
-            "--balance",
-            "5000",
-            "--strategy",
-            strat_path.to_str().unwrap(),
-        ],
-    );
+    let json = run_cli_bt_json(&[
+        "--funding-catalog",
+        FUNDING_CATALOG,
+        "--parquet",
+        parquet_path.to_str().unwrap(),
+        "--from",
+        &from_s,
+        "--to",
+        &to_s,
+        "--balance",
+        "5000",
+        "--strategy",
+        strat_path.to_str().unwrap(),
+    ]);
     assert_eq!(json["status"], "completed", "{json}");
     assert_eq!(json["summary"]["frames"], 4, "{json}");
     assert_eq!(json["summary"]["fill_count"], 2, "{json}");
@@ -620,8 +620,8 @@ export default VeloStrategy({
 #[test]
 fn e2e_historical_fill_queries_validate_time_ranges() {
     let dir = tempfile::tempdir().unwrap();
-    fs::write(
-        dir.path().join("fill_ranges.ts"),
+    velo_command::test_project::write_test_strategy_project(
+        dir.path().join("fill_ranges"),
         r#"
 import { VeloStrategy } from "@velo/strategy-sdk";
 
@@ -669,7 +669,7 @@ export default VeloStrategy({
         "--to",
         "1001",
         "--strategy",
-        dir.path().join("fill_ranges.ts").to_str().unwrap(),
+        dir.path().join("fill_ranges").to_str().unwrap(),
     ]);
     assert_eq!(json["status"], "completed", "{json}");
     assert_eq!(
@@ -770,7 +770,7 @@ fn check_paper_cancel_all_bounded_details(count: usize) {
         command: velo_command::command::Command::parse_repl("limit buy 0.001 49000 --symbol btc")
             .unwrap(),
         instrument: None,
-        workdir: None,
+        project_scoped: false,
     });
     tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
         for index in 0..count {
@@ -999,8 +999,8 @@ fn e2e_paper_manual_order_receives_fresh_quotes_without_a_strategy() {
 #[test]
 fn e2e_paper_startup_trades_keep_the_execution_quote_stream() {
     let dir = tempfile::tempdir().unwrap();
-    fs::write(
-        dir.path().join("consume_ask.ts"),
+    velo_command::test_project::write_test_strategy_project(
+        dir.path().join("consume_ask"),
         r#"
 export default {
   on_start(ctx) {
@@ -1015,8 +1015,8 @@ export default {
 "#,
     )
     .unwrap();
-    fs::write(
-        dir.path().join("follow_up.ts"),
+    velo_command::test_project::write_test_strategy_project(
+        dir.path().join("follow_up"),
         r#"
 let firstCid = "";
 let followUpCid = "";
@@ -1212,8 +1212,8 @@ fn e2e_paper_live_node_simulated_exec_with_real_ts_strategy_and_manual_desk() {
     let strat_dir = dir.path().join("strategies");
     fs::create_dir(&strat_dir).unwrap();
 
-    fs::write(
-        strat_dir.join("paper_trader.ts"),
+    velo_command::test_project::write_test_strategy_project(
+        strat_dir.join("paper_trader"),
         r#"
 import { VeloStrategy } from "@velo/strategy-sdk";
 
@@ -1320,8 +1320,8 @@ fn e2e_ts_strategy_batch_orders_work_in_backtest_and_paper() {
     let strat_dir = dir.path().join("strategies");
     fs::create_dir(&strat_dir).unwrap();
 
-    fs::write(
-        strat_dir.join("batch_trader.ts"),
+    velo_command::test_project::write_test_strategy_project(
+        strat_dir.join("batch_trader"),
         r#"
 import { VeloStrategy } from "@velo/strategy-sdk";
 
@@ -1398,7 +1398,7 @@ export default VeloStrategy({
     assert_eq!(stop_ev["result"]["exchange"]["data"][0]["state"], "stopped");
     daemon.stop();
 
-    // 2. Headless `velo bt run` with the exact same TS strategy (`ctx.trade.batch(...)`)
+    // 2. Headless `velo strat bt run` with the exact same TS strategy (`ctx.trade.batch(...)`)
     const T0: i64 = 1_704_083_260_000;
     let parquet_path = dir.path().join("batch_bt.parquet");
     write_l2_parquet(
@@ -1423,7 +1423,7 @@ export default VeloStrategy({
         "--balance",
         "10000",
         "--strategy",
-        strat_dir.join("batch_trader.ts").to_str().unwrap(),
+        strat_dir.join("batch_trader").to_str().unwrap(),
     ]);
     assert_eq!(bt_json["status"], "completed", "{bt_json}");
     assert_eq!(bt_json["summary"]["fill_count"], 2, "{bt_json}");
@@ -1451,8 +1451,8 @@ fn e2e_batch_dependencies_receipts_and_offline_paper_market_legs() {
     fs::create_dir(&strat_dir).unwrap();
 
     // 1. Paper LiveNode: partial batch rejection emits OrderFilled + OrderRejected in on_order_event.
-    fs::write(
-        strat_dir.join("paper_partial_dep.ts"),
+    velo_command::test_project::write_test_strategy_project(
+        strat_dir.join("paper_partial_dep"),
         r#"
 import { VeloStrategy } from "@velo/strategy-sdk";
 
@@ -1529,8 +1529,8 @@ export default VeloStrategy({
 
     // 2. Default Offline Paper (`--environment paper --offline` WITHOUT VELO_PAPER_SIM):
     //    batch containing market legs plans & dispatches cleanly without OrderDenied!
-    fs::write(
-        strat_dir.join("offline_paper_batch_mkt.ts"),
+    velo_command::test_project::write_test_strategy_project(
+        strat_dir.join("offline_paper_batch_mkt"),
         r#"
 import { VeloStrategy } from "@velo/strategy-sdk";
 
@@ -1588,8 +1588,8 @@ export default VeloStrategy({
 
     // 3. Backtest: valid batch emits OrderFilled (triggering follow-up order in
     //    on_order_event); invalid batch emits synthetic OrderDenied (blocking follow-up).
-    fs::write(
-        strat_dir.join("hist_batch_deps.ts"),
+    velo_command::test_project::write_test_strategy_project(
+        strat_dir.join("hist_batch_deps"),
         r#"
 import { VeloStrategy } from "@velo/strategy-sdk";
 
@@ -1647,7 +1647,7 @@ export default VeloStrategy({
         ],
     );
 
-    // 3a. Headless Backtest mode (`velo bt run`)
+    // 3a. Headless Backtest mode (`velo strat bt run`)
     let from_s = T0.to_string();
     let to_s = (T0 + 500).to_string();
     let bt_json = run_headless_backtest_json(&[
@@ -1662,7 +1662,7 @@ export default VeloStrategy({
         "--balance",
         "10000",
         "--strategy",
-        strat_dir.join("hist_batch_deps.ts").to_str().unwrap(),
+        strat_dir.join("hist_batch_deps").to_str().unwrap(),
     ]);
     assert_eq!(bt_json["status"], "completed", "{bt_json}");
     assert_eq!(
@@ -1695,8 +1695,8 @@ fn e2e_backtest_settle_batches_from_real_risk_and_post_only_outcomes() {
     fs::create_dir(&strat_dir).unwrap();
 
     // Strategy A: leg 1 is a crossing `alo` (post-only) limit order rejected by `SimulatedExchange`.
-    fs::write(
-        strat_dir.join("hist_post_only_dep.ts"),
+    velo_command::test_project::write_test_strategy_project(
+        strat_dir.join("hist_post_only_dep"),
         r#"
 import { VeloStrategy } from "@velo/strategy-sdk";
 
@@ -1730,8 +1730,8 @@ export default VeloStrategy({
     .unwrap();
 
     // Strategy B: batch notional ($10.05) exceeds `--max-order-notional 5` in `RiskGate`.
-    fs::write(
-        strat_dir.join("hist_risk_denied_dep.ts"),
+    velo_command::test_project::write_test_strategy_project(
+        strat_dir.join("hist_risk_denied_dep"),
         r#"
 import { VeloStrategy } from "@velo/strategy-sdk";
 
@@ -1768,7 +1768,7 @@ export default VeloStrategy({
         ],
     );
 
-    // Headless Backtest (`velo bt run`) Case A & Case B
+    // Headless Backtest (`velo strat bt run`) Case A & Case B
     let from_s = T0.to_string();
     let to_s = (T0 + 500).to_string();
     let bt_po = run_headless_backtest_json(&[
@@ -1783,7 +1783,7 @@ export default VeloStrategy({
         "--balance",
         "10000",
         "--strategy",
-        strat_dir.join("hist_post_only_dep.ts").to_str().unwrap(),
+        strat_dir.join("hist_post_only_dep").to_str().unwrap(),
     ]);
     assert_eq!(bt_po["status"], "completed", "{bt_po}");
     assert_eq!(bt_po["summary"]["fill_count"], 1, "{bt_po}");
@@ -1812,7 +1812,7 @@ export default VeloStrategy({
         "--max-order-notional",
         "5",
         "--strategy",
-        strat_dir.join("hist_risk_denied_dep.ts").to_str().unwrap(),
+        strat_dir.join("hist_risk_denied_dep").to_str().unwrap(),
     ]);
     assert_eq!(bt_risk["status"], "completed", "{bt_risk}");
     assert_eq!(bt_risk["summary"]["fill_count"], 0, "{bt_risk}");
@@ -1838,8 +1838,8 @@ fn e2e_backtest_on_start_and_final_frame_settlement() {
 
     // 1. `on_start` submits a valid limit batch; once both legs fill on Frame 0, on_order_event
     //    submits a follow-up market order; final-frame trade stays buffered with zero phantom fills.
-    fs::write(
-        strat_dir.join("hist_on_start_and_final.ts"),
+    velo_command::test_project::write_test_strategy_project(
+        strat_dir.join("hist_on_start_and_final"),
         r#"
 import { VeloStrategy } from "@velo/strategy-sdk";
 
@@ -1892,7 +1892,7 @@ export default VeloStrategy({
         ],
     );
 
-    // Headless Backtest (`velo bt run`) for `on_start` + final-frame isolation
+    // Headless Backtest (`velo strat bt run`) for `on_start` + final-frame isolation
     let from_s = T0.to_string();
     let to_s = (T0 + 500).to_string();
     let bt_json = run_headless_backtest_json(&[
@@ -1907,10 +1907,7 @@ export default VeloStrategy({
         "--balance",
         "10000",
         "--strategy",
-        strat_dir
-            .join("hist_on_start_and_final.ts")
-            .to_str()
-            .unwrap(),
+        strat_dir.join("hist_on_start_and_final").to_str().unwrap(),
     ]);
     assert_eq!(bt_json["status"], "completed", "{bt_json}");
     assert_eq!(bt_json["summary"]["fill_count"], 3, "{bt_json}");
@@ -1936,8 +1933,8 @@ fn e2e_consecutive_backtest_runs_release_final_frame_risk_reservations_and_settl
     let strat_dir = dir.path().join("strategies");
     fs::create_dir(&strat_dir).unwrap();
 
-    fs::write(
-        strat_dir.join("final_frame_leak_check.ts"),
+    velo_command::test_project::write_test_strategy_project(
+        strat_dir.join("final_frame_leak_check"),
         r#"
 import { VeloStrategy } from "@velo/strategy-sdk";
 
@@ -1963,8 +1960,8 @@ export default VeloStrategy({
     )
     .unwrap();
 
-    fs::write(
-        strat_dir.join("run2_fresh_open.ts"),
+    velo_command::test_project::write_test_strategy_project(
+        strat_dir.join("run2_fresh_open"),
         r#"
 import { VeloStrategy } from "@velo/strategy-sdk";
 
@@ -1987,8 +1984,8 @@ export default VeloStrategy({
     )
     .unwrap();
 
-    fs::write(
-        strat_dir.join("zero_frame_on_start.ts"),
+    velo_command::test_project::write_test_strategy_project(
+        strat_dir.join("zero_frame_on_start"),
         r#"
 import { VeloStrategy } from "@velo/strategy-sdk";
 
@@ -2039,10 +2036,7 @@ export default VeloStrategy({
         "--max-market-exposure",
         "2.5",
         "--strategy",
-        strat_dir
-            .join("final_frame_leak_check.ts")
-            .to_str()
-            .unwrap(),
+        strat_dir.join("final_frame_leak_check").to_str().unwrap(),
     ]);
     assert_eq!(bt1["status"], "completed", "{bt1}");
     assert_eq!(bt1["summary"]["fill_count"], 1, "{bt1}");
@@ -2060,7 +2054,7 @@ export default VeloStrategy({
         "--max-market-exposure",
         "2.5",
         "--strategy",
-        strat_dir.join("zero_frame_on_start.ts").to_str().unwrap(),
+        strat_dir.join("zero_frame_on_start").to_str().unwrap(),
     ]);
     assert_eq!(bt_zero["status"], "completed", "{bt_zero}");
     assert_eq!(bt_zero["summary"]["fill_count"], 0, "{bt_zero}");
@@ -2076,25 +2070,22 @@ export default VeloStrategy({
     );
     assert!(bt_zero_logs.contains(&"zero_stopped"), "{bt_zero_logs:?}");
 
-    let bt2 = run_cli_bt_json(
-        "bt",
-        &[
-            "--funding-catalog",
-            FUNDING_CATALOG,
-            "--parquet",
-            parquet_path.to_str().unwrap(),
-            "--from",
-            &from_s,
-            "--to",
-            &to_s,
-            "--balance",
-            "10000",
-            "--max-market-exposure",
-            "2.5",
-            "--strategy",
-            strat_dir.join("run2_fresh_open.ts").to_str().unwrap(),
-        ],
-    );
+    let bt2 = run_cli_bt_json(&[
+        "--funding-catalog",
+        FUNDING_CATALOG,
+        "--parquet",
+        parquet_path.to_str().unwrap(),
+        "--from",
+        &from_s,
+        "--to",
+        &to_s,
+        "--balance",
+        "10000",
+        "--max-market-exposure",
+        "2.5",
+        "--strategy",
+        strat_dir.join("run2_fresh_open").to_str().unwrap(),
+    ]);
     assert_eq!(bt2["status"], "completed", "{bt2}");
     assert_eq!(bt2["summary"]["fill_count"], 1, "{bt2}");
 }
@@ -2108,8 +2099,8 @@ fn e2e_backtest_batch_ioc_partial_fill_reports_canceled_and_blocks_after() {
 
     // Strategy submits a 2.5 BTC IOC batch leg against a book with only 2.0 BTC ask depth:
     // 2.0 BTC fills (`OrderFilled`) and 0.5 BTC is canceled (`OrderCanceled`).
-    fs::write(
-        strat_dir.join("hist_ioc_partial_batch.ts"),
+    velo_command::test_project::write_test_strategy_project(
+        strat_dir.join("hist_ioc_partial_batch"),
         r#"
 import { VeloStrategy } from "@velo/strategy-sdk";
 
@@ -2160,10 +2151,7 @@ export default VeloStrategy({
         "--balance",
         "100000",
         "--strategy",
-        strat_dir
-            .join("hist_ioc_partial_batch.ts")
-            .to_str()
-            .unwrap(),
+        strat_dir.join("hist_ioc_partial_batch").to_str().unwrap(),
     ]);
     assert_eq!(bt_ioc["status"], "completed", "{bt_ioc}");
     assert_eq!(bt_ioc["summary"]["fill_count"], 1, "{bt_ioc}");
@@ -2185,9 +2173,9 @@ fn e2e_differential_parity_headless_and_cli_results() {
     const T0: i64 = 1_704_083_260_000;
     let dir = tempfile::tempdir().unwrap();
     let strat_dir = dir.path().join("strategies");
-    let ind_dir = dir.path().join("indicators");
+    let ind_dir = strat_dir.join("parity_comprehensive/indicators");
     fs::create_dir(&strat_dir).unwrap();
-    fs::create_dir(&ind_dir).unwrap();
+    fs::create_dir_all(&ind_dir).unwrap();
 
     fs::write(
         ind_dir.join("quote_seq.ts"),
@@ -2252,8 +2240,9 @@ export default VeloStrategy({
   },
 });
 "#;
-    let strat_path = strat_dir.join("parity_comprehensive.ts");
-    fs::write(&strat_path, comprehensive_strategy).unwrap();
+    let strat_path = strat_dir.join("parity_comprehensive");
+    velo_command::test_project::write_test_strategy_project(&strat_path, comprehensive_strategy)
+        .unwrap();
 
     let parquet = dir.path().join("parity.parquet");
     write_l2_parquet(
@@ -2266,7 +2255,7 @@ export default VeloStrategy({
         ],
     );
 
-    // 1. Run via headless in-process V8 (`velo bt run --json`)
+    // 1. Run via headless in-process V8 (`velo strat bt run --json`)
     let from_s = T0.to_string();
     let to_s = (T0 + 500).to_string();
     let in_proc = run_headless_backtest_json(&[
@@ -2280,8 +2269,6 @@ export default VeloStrategy({
         &to_s,
         "--balance",
         "10000",
-        "--indicators",
-        ind_dir.to_str().unwrap(),
         "--strategy",
         strat_path.to_str().unwrap(),
     ]);
@@ -2289,25 +2276,20 @@ export default VeloStrategy({
     assert_eq!(in_proc["summary"]["frames"], 4, "{in_proc}");
     assert_eq!(in_proc["summary"]["fill_count"], 3, "{in_proc}");
 
-    let cli = run_cli_bt_json(
-        "bt",
-        &[
-            "--funding-catalog",
-            FUNDING_CATALOG,
-            "--parquet",
-            parquet.to_str().unwrap(),
-            "--from",
-            &from_s,
-            "--to",
-            &to_s,
-            "--balance",
-            "10000",
-            "--indicators",
-            ind_dir.to_str().unwrap(),
-            "--strategy",
-            strat_path.to_str().unwrap(),
-        ],
-    );
+    let cli = run_cli_bt_json(&[
+        "--funding-catalog",
+        FUNDING_CATALOG,
+        "--parquet",
+        parquet.to_str().unwrap(),
+        "--from",
+        &from_s,
+        "--to",
+        &to_s,
+        "--balance",
+        "10000",
+        "--strategy",
+        strat_path.to_str().unwrap(),
+    ]);
 
     assert_eq!(in_proc["summary"], cli["summary"]);
     assert_eq!(
@@ -2316,8 +2298,8 @@ export default VeloStrategy({
     );
     assert_eq!(in_proc["ledger"], cli["ledger"]);
     // 4. 0-frame `on_start` boundary differential parity (empty window outside dataset)
-    let zero_strat_path = strat_dir.join("parity_zero.ts");
-    fs::write(
+    let zero_strat_path = strat_dir.join("parity_zero");
+    velo_command::test_project::write_test_strategy_project(
         &zero_strat_path,
         r#"
 import { VeloStrategy } from "@velo/strategy-sdk";
@@ -2346,21 +2328,18 @@ export default VeloStrategy({
         zero_strat_path.to_str().unwrap(),
     ]);
 
-    let cli_zero = run_cli_bt_json(
-        "backtest",
-        &[
-            "--parquet",
-            parquet.to_str().unwrap(),
-            "--from",
-            &zfrom_s,
-            "--to",
-            &zto_s,
-            "--balance",
-            "10000",
-            "--strategy",
-            zero_strat_path.to_str().unwrap(),
-        ],
-    );
+    let cli_zero = run_cli_bt_json(&[
+        "--parquet",
+        parquet.to_str().unwrap(),
+        "--from",
+        &zfrom_s,
+        "--to",
+        &zto_s,
+        "--balance",
+        "10000",
+        "--strategy",
+        zero_strat_path.to_str().unwrap(),
+    ]);
 
     assert_eq!(
         in_proc_zero["strategies"][0]["recent_logs"],

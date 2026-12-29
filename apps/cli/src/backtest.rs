@@ -1,7 +1,6 @@
 //! Pure IPC client for the isolated historical service.
 use sha2::{Digest, Sha256};
 use std::{
-    ffi::OsString,
     io::{self, Seek, Write},
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -17,17 +16,21 @@ use velo_command::{
     protocol::{Environment, IpcRequest},
 };
 
-pub fn run(args: impl Iterator<Item = OsString>) -> io::Result<i32> {
-    let args = args
-        .map(|v| {
-            v.into_string()
-                .map_err(|_| io::Error::other("Backtest arguments must be UTF-8"))
-        })
-        .collect::<io::Result<Vec<_>>>()?;
+pub fn run(mut args: Vec<String>) -> io::Result<i32> {
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
+        println!(
+            "velo strat bt <run|opt> [--strategy <project-dir>] [--prebuilt] [--manifest <file>] [OPTIONS]"
+        );
+        return Ok(0);
+    }
+    if !matches!(args[0].as_str(), "run" | "opt") {
+        return Err(io::Error::other("expected velo strat bt run or opt"));
+    }
+    let bundles = velo_command::strategy_bundle::prepare_job(&mut args, &std::env::current_dir()?)?;
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(submit(args))
+        .block_on(submit(args, bundles))
 }
 async fn send<W: AsyncWrite + Unpin, T: serde::Serialize>(
     w: &mut W,
@@ -45,7 +48,10 @@ fn invalid() -> io::Error {
         "Invalid backtest service response or incomplete output",
     )
 }
-async fn submit(args: Vec<String>) -> io::Result<i32> {
+async fn submit(
+    args: Vec<String>,
+    bundles: Vec<velo_command::strategy_bundle::BundleRef>,
+) -> io::Result<i32> {
     // Windows restores default termination when the last receiver goes away.
     // Keep the subscription in this scope even after the first recv completes.
     #[cfg(windows)]
@@ -109,6 +115,7 @@ async fn submit(args: Vec<String>) -> io::Result<i32> {
         session_id,
         request_id: job_id,
         args,
+        bundles,
         cwd: std::env::current_dir()?,
     };
     let sending = connected.map(|_| Instant::now());

@@ -37,7 +37,7 @@ use velo_command::{
     strategy::{StrategyState, StrategyStatus},
 };
 use velo_engine_core::{
-    bridge::BridgeTelemetry, risk_guard::VeloRiskGuard, strategy_staging::stage_strategy_file,
+    bridge::BridgeTelemetry, risk_guard::VeloRiskGuard, strategy_staging::stage,
 };
 
 fn l2(path: &Path, invalid: Option<usize>) {
@@ -88,8 +88,8 @@ fn cli_reports_overflow_and_excludes_failed_trials() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     l2(&root.join("bt.parquet"), None);
-    fs::write(
-        root.join("bt.ts"),
+    velo_command::test_project::write_test_strategy_project(
+        root.join("bt"),
         r#"
         let n = 0;
         export default {
@@ -135,12 +135,13 @@ fn cli_reports_overflow_and_excludes_failed_trials() {
         );
         let to = (60000 + row.unwrap_or(515)).to_string();
         cmd.args([
+            "strat",
             "bt",
             mode,
             "--parquet",
             &parquet,
             "--strategy",
-            "bt.ts",
+            "bt",
             "--from",
             "60000",
             "--to",
@@ -362,7 +363,7 @@ fn direct(
     let dir = tempfile::tempdir().unwrap();
     let mount = |bad: bool, telemetry: BridgeTelemetry| {
         let strategy_id = StrategyId::from(if bad { "BAD-001" } else { "GOOD-002" });
-        let path = dir.path().join(format!("{strategy_id}.ts"));
+        let path = dir.path().join(strategy_id.to_string());
         let script = if bad {
             r#"let n=0; export default {on_quote(c){
                 const count = ++n <= 512 ? 8 : 1;
@@ -373,8 +374,8 @@ fn direct(
                 if (++n === 1) c.trade.limit({side:"BUY",amount:"0.01",price:"101"});
             }}"#
         };
-        fs::write(&path, script).unwrap();
-        let (staged, hash) = stage_strategy_file(&path, None).unwrap();
+        velo_command::test_project::write_test_strategy_project(&path, script).unwrap();
+        let (staged, hash) = stage_project(&path);
         let (tx, rx) = watch::channel(initial(btc.id(), hash));
         let factory = SyncDirectDriverFactory::new(
             staged,
@@ -535,8 +536,8 @@ fn healthy_ts_peer_sharing_fault_is_independent_of_mount_order() {
 
 fn reentrant(extra: usize, second_price: u64) {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("lease.ts");
-    fs::write(
+    let path = dir.path().join("lease");
+    velo_command::test_project::write_test_strategy_project(
         &path,
         r#"
         let btc=0, eth=0, denied=false;
@@ -566,7 +567,7 @@ fn reentrant(extra: usize, second_price: u64) {
         .replace("EXTRA", &extra.to_string()),
     )
     .unwrap();
-    let (staged, hash) = stage_strategy_file(&path, None).unwrap();
+    let (staged, hash) = stage_project(&path);
     let [btc, eth] = ["BTC-USD-PERP.HYPERLIQUID", "ETH-USD-PERP.HYPERLIQUID"].map(|s| {
         HyperliquidL2ParquetDecoder::perpetual(InstrumentId::from(s), 5)
             .unwrap()
@@ -710,4 +711,11 @@ fn reentrant_overflow_prevents_fill() {
 #[test]
 fn reentrant_overflow_prevents_resting_order() {
     reentrant(3, 98);
+}
+
+fn stage_project(
+    root: &std::path::Path,
+) -> (velo_engine_core::strategy_staging::StagedStrategy, String) {
+    let bundle = velo_command::test_project::bundle(root);
+    (stage(&bundle).unwrap(), bundle.expected_sha256)
 }

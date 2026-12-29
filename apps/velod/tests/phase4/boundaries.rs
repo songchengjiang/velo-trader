@@ -26,7 +26,7 @@ fn run_file(root: &Path, from: u64, to: u64, warmup: u64, assets: &[&str]) -> Pa
     fs::write(
         &file,
         json!({
-            "version":1,"data_dir":".","strategy":"alpha.ts","symbols":assets,
+            "version":1,"data_dir":".","strategy":"alpha","symbols":assets,
             "from":from,"to":to,"warmup_ms":warmup
         })
         .to_string(),
@@ -37,7 +37,7 @@ fn run_file(root: &Path, from: u64, to: u64, warmup: u64, assets: &[&str]) -> Pa
 
 fn optimize(file: &Path, split: &str) -> Value {
     let out = background_command(velo_cli_bin())
-        .args(["bt", "opt", "--manifest"])
+        .args(["strat", "bt", "opt", "--manifest"])
         .arg(file)
         .args([
             "--split",
@@ -81,7 +81,7 @@ fn warmup_does_not_trade_or_change_validation_and_holdout_ranking() {
     let root = dir.path();
     let strategy = SOURCE.replace("0.05","0.10").replace("if (sent) return;",
         r#"if (sent || (Number(ctx.params.qty) > 0.01 && q.instrument_id.startsWith("BTC"))) return;"#);
-    fs::write(root.join("alpha.ts"), strategy).unwrap();
+    velo_command::test_project::write_test_strategy_project(root.join("alpha"), strategy).unwrap();
     let assets = ["BTC", "ETH"];
     let mut baseline = None;
     for (warmup, perturb) in [(0, false), (0, true), (1000, false), (1000, true)] {
@@ -179,8 +179,8 @@ fn catalog_on_start_uses_each_backtest_and_opt_window_open_for_latency() {
     let mut btc = books(root, "BTC", &["BTC"], &rows);
     btc["shards"][0]["from"] = json!(900);
     catalog(root, &[btc]);
-    fs::write(
-        root.join("alpha.ts"),
+    velo_command::test_project::write_test_strategy_project(
+        root.join("alpha"),
         r#"
 export default {
   params: { qty: {type:"decimal", default:"0.01", min:"0.001", max:"0.10"} },
@@ -243,8 +243,8 @@ fn warmup_initializes_indicators_before_exact_open_and_excludes_the_end() {
         ],
     );
     catalog(root, &[btc]);
-    let path = root.join("alpha.ts");
-    fs::write(
+    let path = root.join("alpha");
+    velo_command::test_project::write_test_strategy_project(
         &path,
         r#"
 import { Indicators, VeloIndicator, VeloStrategy } from "@velo/strategy-sdk";
@@ -304,7 +304,7 @@ export default VeloStrategy({
         );
     }
 
-    fs::write(
+    velo_command::test_project::write_test_strategy_project(
         &path,
         r#"
 import { Indicators, VeloStrategy } from "@velo/strategy-sdk";

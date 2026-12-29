@@ -166,7 +166,7 @@ fn removed_flags_and_invalid_start_args_fail_before_touching_service() {
         &["start", "--help"][..],
         &["help"][..],
         &["help", "limit"][..],
-        &["bt", "--help"][..],
+        &["strat", "bt", "--help"][..],
     ] {
         let out = cli.run(args);
         assert!(out.status.success(), "{args:?}: {out:?}");

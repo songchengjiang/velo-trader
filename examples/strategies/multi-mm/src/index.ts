@@ -7,14 +7,14 @@ import { defineStrategy, type OrderEvent } from "@velo/strategy-sdk";
  * - Uses deterministic `on_timer`, zero-latency `ctx.book()`, `batchModify`, and Fire-and-Forget.
  *
  * Usage (Paper / Replay / Backtest):
- *   strat start multi_mm --bind leader=BTC,maker=ETH -p half_spread_bps=5 -p size=0.01
+ *   velo strat start examples/strategies/multi-mm --bind leader=BTC,maker=ETH -p half_spread_bps=5 -p size=0.01
  */
-interface Params {
+type Params = {
   readonly half_spread_bps: number;
   readonly size: string;
   readonly skew_bps: number;
   readonly ttl_ms: number;
-}
+};
 
 let bidOrderId: string | undefined;
 let askOrderId: string | undefined;

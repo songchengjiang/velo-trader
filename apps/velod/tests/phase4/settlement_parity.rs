@@ -550,7 +550,7 @@ fn same_ioc_fills_fees_and_flat_equity_across_three_modes() {
 }
 
 fn compare_backtest(root: &Path, form_b: bool, paper: &Outcome) {
-    let strategy = root.join("cross.ts");
+    let strategy = root.join("cross");
     let csv = root.join(if form_b { "bound.csv" } else { "fills.csv" });
     let roles = if form_b {
         r#"roles: [
@@ -560,7 +560,7 @@ fn compare_backtest(root: &Path, form_b: bool, paper: &Outcome) {
         ""
     };
     let target = if form_b { r#"instrument:"leg","# } else { "" };
-    fs::write(
+    velo_command::test_project::write_test_strategy_project(
         &strategy,
         r#"import { VeloStrategy } from "@velo/strategy-sdk";
 let i=0, resting;

@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, fs};
+use std::collections::BTreeMap;
 use velo_command::strategy_step::{Session, StepReply, StepRequest};
 use velo_ts_runtime::driver::spawn_strategy;
 
@@ -15,8 +15,8 @@ async fn worker_market_queries_never_send_host_requests_or_read_future_ticks() {
         strategy_step::{InputGap, StepBatch, StrategyMarketSnapshot},
     };
     let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("local.ts");
-    fs::write(
+    let path = tmp.path().join("local");
+    velo_command::test_project::write_test_strategy_project(
         &path,
         r#"
 export default {
@@ -48,7 +48,9 @@ export default {
 "#,
     )
     .unwrap();
-    let ready = spawn_strategy(&path, None, 8).await.unwrap();
+    let ready = spawn_strategy(&velo_command::test_project::bundle(&path).path, None, 8)
+        .await
+        .unwrap();
     let btc = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
     let eth = InstrumentId::from("ETH-USD-PERP.HYPERLIQUID");
     let session = velo_command::binding::RolePlan::compile(
@@ -143,8 +145,8 @@ async fn timer_only_worker_reads_current_prices_without_a_quote_hook() {
     use velo_command::strategy_step::StepBatch;
 
     let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("timer.ts");
-    fs::write(
+    let path = tmp.path().join("timer");
+    velo_command::test_project::write_test_strategy_project(
         &path,
         r#"
 export default {
@@ -157,7 +159,9 @@ export default {
 "#,
     )
     .unwrap();
-    let ready = spawn_strategy(&path, None, 8).await.unwrap();
+    let ready = spawn_strategy(&velo_command::test_project::bundle(&path).path, None, 8)
+        .await
+        .unwrap();
     assert!(ready.indicators.conflate_quotes);
     assert!(!ready.callbacks.quote && !ready.indicators.inputs.quote);
     let btc = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
@@ -222,13 +226,18 @@ async fn wedged_and_heap_exhausted_workers_do_not_block_a_healthy_strategy() {
             "const sink=[]; while(true){sink.push(new Array(262144).fill('retained'));}",
         ),
     ] {
-        let path = tmp.path().join(format!("{name}.ts"));
-        fs::write(
+        let path = tmp.path().join(name);
+        velo_command::test_project::write_test_strategy_project(
             &path,
             format!("export default {{ on_start(ctx) {{ {body} }} }};"),
         )
         .unwrap();
-        workers.push(spawn_strategy(&path, None, 8).await.unwrap().driver);
+        workers.push(
+            spawn_strategy(&velo_command::test_project::bundle(&path).path, None, 8)
+                .await
+                .unwrap()
+                .driver,
+        );
     }
     for worker in workers.iter_mut().rev() {
         worker
@@ -289,7 +298,7 @@ async fn wedged_and_heap_exhausted_workers_do_not_block_a_healthy_strategy() {
 #[tokio::test]
 async fn indicator_aliases_are_validated_before_ready() {
     let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("aliases.ts");
+    let path = tmp.path().join("aliases");
     let duplicate =
         r#"{ avg:{kind:"ema",input:"quote",period:2}, avg:{kind:"ema",input:"trade",period:3} }"#;
     let good = r#"{ avg:{kind:"ema",input:"quote",period:2} }"#;
@@ -370,9 +379,16 @@ async fn indicator_aliases_are_validated_before_ready() {
         ),
     ];
     for (i, (source, valid)) in cases.into_iter().enumerate() {
-        fs::write(&path, source).unwrap();
+        velo_command::test_project::write_test_strategy_project(&path, source).unwrap();
 
-        let ready = spawn_strategy(&path, None, 8).await;
+        let ready =
+            match velo_command::strategy_project::ProjectContext::resolve(tmp.path(), Some(&path))
+                .unwrap()
+                .prepare(false)
+            {
+                Ok(reference) => spawn_strategy(&reference.path, None, 8).await,
+                Err(e) => Err(e),
+            };
         if valid {
             let mut ready = ready.unwrap();
             assert!(

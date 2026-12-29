@@ -1,4 +1,4 @@
-//! In-process V8 backtest strategy handler for headless `velo bt run` / `velo bt opt`.
+//! In-process V8 backtest strategy handler for headless `velo strat bt run` / `velo strat bt opt`.
 
 use std::{
     cell::RefCell,
@@ -302,9 +302,9 @@ impl SyncDirectDriverFactory {
             emitted_trades: Rc::clone(&emitted_trades),
         }));
         let source_path = self.staged.source.path().to_path_buf();
-        let indicators_dir = self
+        let sourcemap = self
             .staged
-            .indicators
+            .sourcemap
             .as_ref()
             .map(|d| d.path().to_path_buf());
         let (mut runtime, callbacks, indicators) = tokio_rt
@@ -316,7 +316,7 @@ impl SyncDirectDriverFactory {
                 TsStrategyCore::from_prepared(
                     &prepared,
                     Some(shared_channel),
-                    indicators_dir,
+                    sourcemap,
                     Some(self.guard_config),
                 )
                 .await
@@ -1212,7 +1212,8 @@ mod receipt_tests {
         latency: u64,
     ) -> (u8, Vec<u8>) {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("probe.ts"), source).unwrap();
+        velo_command::test_project::write_test_strategy_project(dir.path().join("probe"), source)
+            .unwrap();
         let chunk = chunk.to_string();
         let latency = latency.to_string();
         let mut args = vec![
@@ -1225,7 +1226,7 @@ mod receipt_tests {
             "--funding-catalog",
             concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/short-funding"),
             "--strategy",
-            "probe.ts",
+            "probe",
             "--from",
             "1704083260000",
             "--to",
@@ -1680,7 +1681,7 @@ mod receipt_tests {
     fn canceled_opt_releases_engine_lane_and_publishes_no_rankings() {
         let workers = crate::WorkerBudget::for_host(1);
         let before = workers.memory.free();
-        let lane = crate::budget::lane_bytes(1, 1);
+        let lane = crate::budget::lane_bytes(1, 1, false);
         let stop = Arc::new(AtomicBool::new(false));
         std::thread::scope(|scope| {
             let task = scope.spawn(|| {

@@ -364,9 +364,9 @@ async fn session(mut stream: LocalConnection, state: Rc<State>) -> io::Result<()
             let mut out = ChunkWriter::new(&tx, job_id, StreamKind::Report, &job_stop);
             let mut csv = ChunkWriter::new(&tx, job_id, StreamKind::Trades, &job_stop);
             let mut diagnostics = velo_backtest::JobDiagnostics::default();
-            let result = velo_backtest::execute(
+            let result = velo_backtest::execute_prepared(
                 request.args,
-                &request.cwd,
+                (&request.cwd, &request.bundles),
                 job_stop.clone(),
                 &mut out,
                 &mut csv,
@@ -637,6 +637,7 @@ mod tests {
             ));
             let _ = send(&mut busy, &info).await;
             let job = JobRequest {
+                bundles: vec![],
                 server_instance_id: state.info.server_instance_id.clone().unwrap(),
                 session_id: "late".into(),
                 request_id: 7,
@@ -686,6 +687,7 @@ mod tests {
         let client = async {
             let mut peer = connect(&endpoint).await.unwrap();
             let job = JobRequest {
+                bundles: vec![],
                 server_instance_id: state.info.server_instance_id.clone().unwrap(),
                 session_id: "queued".into(),
                 request_id: 1,
@@ -832,8 +834,13 @@ mod tests {
                     format!("{callback}(c){{if(c.query.fills().length===1)while(true){{}}}}")
                 },
             );
-            std::fs::write(dir.path().join("race.ts"), script).unwrap();
+            velo_command::test_project::write_test_strategy_project(
+                dir.path().join("race"),
+                script,
+            )
+            .unwrap();
             let request = IpcRequest::Backtest(JobRequest {
+                bundles: vec![velo_command::test_project::bundle(dir.path().join("race"))],
                 server_instance_id: state.info.server_instance_id.clone().unwrap(),
                 session_id: "partial".into(),
                 request_id: id,
@@ -851,7 +858,7 @@ mod tests {
                         "/../../crates/velo-backtest/tests/fixtures/short-funding"
                     ),
                     "--strategy",
-                    "race.ts",
+                    "race",
                     "--from",
                     "1704083260000",
                     "--to",

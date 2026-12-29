@@ -4,7 +4,12 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
+[features]
+test-support = []
+
 [dependencies]
+tempfile.workspace = true
+velo-strategy-bundler.workspace = true
 clap.workspace = true
 nautilus-model.workspace = true
 nautilus-core.workspace = true

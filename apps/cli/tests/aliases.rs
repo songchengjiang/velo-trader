@@ -23,7 +23,7 @@ fn backtest_shorthand_takes_precedence_over_saved_aliases() {
     )
     .unwrap();
 
-    // Interactive `--environment backtest` is removed and guides users to `velo backtest run`.
+    // Interactive `--environment backtest` is removed and guides users to `velo strat bt run`.
     let removed_env = Command::new(env!("CARGO_BIN_EXE_velo"))
         .env("VELO_ALIASES_FILE", &aliases)
         .env("VELO_IPC_NAMESPACE", &namespace)
@@ -34,7 +34,7 @@ fn backtest_shorthand_takes_precedence_over_saved_aliases() {
     assert!(
         String::from_utf8(removed_env.stderr)
             .unwrap()
-            .contains("velo backtest run")
+            .contains("velo strat bt run")
     );
 
     let rejected = cli("alias Bt query risk");
@@ -52,7 +52,7 @@ fn backtest_shorthand_takes_precedence_over_saved_aliases() {
 }
 
 #[test]
-fn both_aliases_require_a_backtest_daemon_and_never_fall_back_to_runner() {
+fn retired_aliases_return_migration_errors_without_a_daemon() {
     let temp = tempfile::tempdir().unwrap();
     for alias in ["backtest", "bt"] {
         let out = Command::new(env!("CARGO_BIN_EXE_velo"))
@@ -67,6 +67,7 @@ fn both_aliases_require_a_backtest_daemon_and_never_fall_back_to_runner() {
             .output()
             .unwrap();
         assert!(!out.status.success());
-        assert!(!out.stderr.is_empty());
+        assert_eq!(out.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("velo strat bt"));
     }
 }

@@ -18,8 +18,8 @@ async fn shutdown_flushes_metadata_but_restart_has_no_run_or_resume_authority() 
                 supervisor
             };
             fs::create_dir(dir.path().join("strategies")).unwrap();
-            fs::write(
-                dir.path().join("strategies/sample.ts"),
+            velo_command::test_project::write_test_strategy_project(
+                dir.path().join("strategies/sample"),
                 r#"
             export default {
                 params: { spread: { type: "number", default: 5, min: 1, max: 50 } },
@@ -31,6 +31,10 @@ async fn shutdown_flushes_metadata_but_restart_has_no_run_or_resume_authority() 
             .unwrap();
             let supervisor = launch();
             let cmd = StratCmd::Start {
+                prebuilt: false,
+                bundle: Some(Box::new(velo_command::test_project::bundle(
+                    dir.path().join("strategies").join("sample"),
+                ))),
                 name: "sample".into(),
                 symbol: Some("BTC".into()),
                 bind: vec![],
@@ -39,7 +43,7 @@ async fn shutdown_flushes_metadata_but_restart_has_no_run_or_resume_authority() 
                 params: vec![],
             };
             let initial = supervisor
-                .handle(&cmd, None, Some(dir.path()))
+                .handle(&cmd, None, false)
                 .await
                 .unwrap()
                 .remove(0);
@@ -91,7 +95,7 @@ async fn shutdown_flushes_metadata_but_restart_has_no_run_or_resume_authority() 
             let restarted = launch();
             assert!(
                 restarted
-                    .handle(&StratCmd::List, None, None)
+                    .handle(&StratCmd::List, None, false)
                     .await
                     .unwrap()
                     .is_empty()
@@ -101,7 +105,7 @@ async fn shutdown_flushes_metadata_but_restart_has_no_run_or_resume_authority() 
             };
             assert_eq!(
                 restarted
-                    .handle(&resume, None, None)
+                    .handle(&resume, None, false)
                     .await
                     .unwrap_err()
                     .code,

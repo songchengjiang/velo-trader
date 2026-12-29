@@ -7143,9 +7143,11 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "thiserror",
  "tokio",
  "ustr",
+ "velo-strategy-bundler",
  "windows-sys 0.61.2",
 ]
 

@@ -362,8 +362,8 @@ async fn wait_for_market_fill(ctx: &LiveNodeContext, id: InstrumentId) -> anyhow
 }
 
 async fn ts_market(dir: &Path, id: InstrumentId, mailbox: &MarketMailbox) -> StrategyTrade {
-    let path = dir.join("book-only.ts");
-    fs::write(
+    let path = dir.join("book-only");
+    velo_command::test_project::write_test_strategy_project(
         &path,
         r#"
         export default {
@@ -373,9 +373,13 @@ async fn ts_market(dir: &Path, id: InstrumentId, mailbox: &MarketMailbox) -> Str
     "#,
     )
     .unwrap();
-    let ready = velo_ts_runtime::driver::spawn_strategy(&path, None, 128)
-        .await
-        .unwrap();
+    let ready = velo_ts_runtime::driver::spawn_strategy(
+        &velo_command::test_project::bundle(&path).path,
+        None,
+        128,
+    )
+    .await
+    .unwrap();
     let mut driver = ready.driver;
     driver
         .send(

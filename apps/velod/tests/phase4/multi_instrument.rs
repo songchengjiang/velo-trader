@@ -100,8 +100,8 @@ fn dataset_with_marks(root: &Path, assets: &[&str], offset: bool) {
         json!({"version":1,"instruments":entries}).to_string(),
     )
     .unwrap();
-    fs::write(root.join("alpha.ts"), SOURCE).unwrap();
-    fs::write(root.join("run.json"),json!({"version":1,"data_dir":".","strategy":"alpha.ts","symbols":assets,"from":59000,"to":62000}).to_string()).unwrap();
+    velo_command::test_project::write_test_strategy_project(root.join("alpha"), SOURCE).unwrap();
+    fs::write(root.join("run.json"),json!({"version":1,"data_dir":".","strategy":"alpha","symbols":assets,"from":59000,"to":62000}).to_string()).unwrap();
 }
 
 #[test]
@@ -115,9 +115,13 @@ fn opt_ranks_offsetting_marks_like_flat_marks_by_portfolio_drawdown() {
             "if (sent) return;",
             r#"if (sent || (Number(ctx.params.qty) > 0.01 && q.instrument_id.startsWith("ETH"))) return;"#,
         );
-        fs::write(root.path().join("alpha.ts"), strategy).unwrap();
+        velo_command::test_project::write_test_strategy_project(
+            root.path().join("alpha"),
+            strategy,
+        )
+        .unwrap();
         let output = background_command(velo_cli_bin())
-            .args(["bt", "opt", "--manifest"])
+            .args(["strat", "bt", "opt", "--manifest"])
             .arg(root.path().join("run.json"))
             .args([
                 "--metric",
@@ -153,7 +157,7 @@ fn btc_eth_catalog_permutations_chunk_sizes_and_opt_jobs() {
     let root = tempfile::tempdir().unwrap();
     dataset(root.path(), &["BTC", "ETH"]);
     let dir = root.path().to_str().unwrap();
-    let path = root.path().join("alpha.ts");
+    let path = root.path().join("alpha");
     let manifest = root.path().join("run.json");
     let manifest = manifest.to_str().unwrap();
     let shorthand = [
@@ -278,8 +282,8 @@ fn quote_trade_and_delayed_bar_decisions_wait_for_their_own_eligible_book() {
         ("bar", 300, 60500),
         ("bar", 301, 61000),
     ] {
-        fs::write(
-            root.path().join("alpha.ts"),
+        velo_command::test_project::write_test_strategy_project(
+            root.path().join("alpha"),
             SOURCE.replace("on_quote", &format!("on_{hook}")),
         )
         .unwrap();
@@ -313,20 +317,39 @@ fn quote_trade_and_delayed_bar_decisions_wait_for_their_own_eligible_book() {
 #[test]
 fn btc_eth_paper_two_runs_one_account() {
     let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("alpha.ts"), SOURCE).unwrap();
+    velo_command::test_project::write_test_strategy_project(dir.path().join("alpha"), SOURCE)
+        .unwrap();
     let daemon = E2eDaemon::spawn(
         Environment::Paper,
         &["--offline"],
         Some(dir.path()),
         &[("VELO_PAPER_SIM", "1")],
     );
-    for binding in ["--symbol BTC", "--symbol ETH"] {
-        let (_, ev) = daemon.cli(&format!("strat start alpha {binding} -p qty=0.02"));
+    let project = dir.path().join("alpha");
+    let build = daemon
+        .cli_command(&["strat", "build"])
+        .current_dir(&project)
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    let mut ids = Vec::new();
+    for (cwd, binding) in [
+        (&project, "-s BTC"),
+        (&project.join("src"), "--prebuilt -s ETH"),
+    ] {
+        let output = daemon
+            .cli_command(&[&format!("strat start {binding} -p qty=0.02")])
+            .current_dir(cwd)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let ev = daemon.event("command_result");
         let id = ev["result"]["exchange"]["data"][0]["run_id"]
             .as_str()
             .unwrap();
         let run = daemon.strategy_until(id, |s| s["quotes_processed"].as_u64().unwrap_or(0) > 0);
         assert_eq!(run["params"]["qty"], "0.02");
+        ids.push(id.to_owned());
         daemon.strategy_until(id, |s| s["state"] == "running");
     }
     let deadline = Instant::now() + WAIT;
@@ -340,6 +363,22 @@ fn btc_eth_paper_two_runs_one_account() {
         }
         assert!(Instant::now() < deadline, "{ev}");
         std::thread::sleep(Duration::from_millis(50));
+    }
+    for op in ["pause", "resume", "stop", "set -p qty=0.01"] {
+        let output = daemon
+            .cli_command(&[&format!("strat {op}")])
+            .current_dir(dir.path().join("alpha/src"))
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("ambiguous_strategy_target")
+                && stderr.contains("BTC")
+                && stderr.contains("ETH")
+                && ids.iter().all(|id| stderr.contains(id)),
+            "{stderr}"
+        );
     }
     daemon.stop();
 }
@@ -363,12 +402,12 @@ fn form_b_bar_signal_targets_only_eth_in_backtest_and_opt() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     dataset(root, &["BTC", "ETH"]);
-    let file = root.join("pair.ts");
-    fs::write(&file, PAIR).unwrap();
+    let file = root.join("pair");
+    velo_command::test_project::write_test_strategy_project(&file, PAIR).unwrap();
     let manifest = root.join("pair.json");
     fs::write(
         &manifest,
-        json!({"version":1,"data_dir":".","strategy":"pair.ts","bind":"target=ETH,leader=BTC","from":59000,"to":62000})
+        json!({"version":1,"data_dir":".","strategy":"pair","bind":"target=ETH,leader=BTC","from":59000,"to":62000})
             .to_string(),
     )
     .unwrap();
@@ -401,7 +440,7 @@ fn form_b_bar_signal_targets_only_eth_in_backtest_and_opt() {
 
     let opt = |args: &[&str], jobs: &str| {
         let out = background_command(velo_cli_bin())
-            .args(["bt", "opt"])
+            .args(["strat", "bt", "opt"])
             .args(args)
             .args(["--param", "qty=0.01,0.02", "--jobs", jobs, "--json"])
             .output()
@@ -430,8 +469,8 @@ fn form_b_dependency_rejects_one_leg_without_masking_or_atomic_rollback() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     dataset(root, &["BTC", "ETH"]);
-    fs::write(
-        root.join("legs.ts"),
+    velo_command::test_project::write_test_strategy_project(
+        root.join("legs"),
         r#"
         let sent = false;
         export default {
@@ -461,7 +500,7 @@ fn form_b_dependency_rejects_one_leg_without_masking_or_atomic_rollback() {
         "--data-dir",
         root.to_str().unwrap(),
         "--strategy",
-        root.join("legs.ts").to_str().unwrap(),
+        root.join("legs").to_str().unwrap(),
         "--bind",
         "leader=BTC,target=ETH",
         "--from",
@@ -483,8 +522,8 @@ fn order_lookup_checks_the_returned_instrument_in_paper_and_backtest() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     dataset(root, &["BTC", "ETH"]);
-    let path = root.join("lookup.ts");
-    fs::write(
+    let path = root.join("lookup");
+    velo_command::test_project::write_test_strategy_project(
         &path,
         r#"
         let sent = false, filled, checked = false;
@@ -561,8 +600,8 @@ fn form_b_query_role_precedence_and_indicator_dependency() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     dataset(root, &["BTC", "ETH"]);
-    fs::write(
-        root.join("ind.ts"),
+    velo_command::test_project::write_test_strategy_project(
+        root.join("ind"),
         r#"
         import { Indicators } from "@velo/strategy-sdk";
         let checked = false, attemptedEarly = false, attemptedWarm = false;
@@ -612,7 +651,7 @@ fn form_b_query_role_precedence_and_indicator_dependency() {
         "--data-dir",
         root.to_str().unwrap(),
         "--strategy",
-        root.join("ind.ts").to_str().unwrap(),
+        root.join("ind").to_str().unwrap(),
         "--bind",
         "leader=BTC,BTC=ETH",
         "--from",
@@ -635,15 +674,15 @@ fn form_b_query_role_precedence_and_indicator_dependency() {
 #[test]
 fn form_b_paper_all_owned_excludes_manual_and_sibling() {
     let dir = tempfile::tempdir().unwrap();
-    fs::write(
-        dir.path().join("sibling.ts"),
+    velo_command::test_project::write_test_strategy_project(
+        dir.path().join("sibling"),
         r#"export default {
             on_start(ctx) { ctx.trade.limit({ side: "BUY", amount: "0.01", price: "2600", tif: "gtc" }); }
         };"#,
     )
     .unwrap();
-    fs::write(
-        dir.path().join("owner.ts"),
+    velo_command::test_project::write_test_strategy_project(
+        dir.path().join("owner"),
         r#"
         let accepted = 0, cleared = false;
         const seen = new Set(), sent = new Set();
@@ -710,4 +749,105 @@ fn form_b_paper_all_owned_excludes_manual_and_sibling() {
         std::thread::sleep(Duration::from_millis(50));
     }
     daemon.stop();
+}
+
+#[test]
+fn shipped_projects_build_test_and_run_prebuilt_from_src() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    dataset(root, &["BTC", "ETH"]);
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for relative in [
+        "examples/strategies/observe-btc",
+        "examples/strategies/sma-crossover",
+        "examples/strategies/multi-mm",
+        "examples/strategies/inspect-market",
+        "examples/strategies/order-preview",
+        "scripts/fixtures/hyperliquid-observe",
+        "apps/velod/tests/fixtures/replay-backtest",
+    ] {
+        let original = repo.join(relative);
+        let project = root.join(original.file_name().unwrap());
+        for item in [
+            "velo.strategy.json",
+            "tsconfig.json",
+            "src/index.ts",
+            "indicators/close-change.ts",
+            "tests/strategy.test.ts",
+        ] {
+            if original.join(item).is_file() {
+                let destination = project.join(item);
+                fs::create_dir_all(destination.parent().unwrap()).unwrap();
+                fs::copy(original.join(item), destination).unwrap();
+            }
+        }
+        let invoke = |args: &[&str]| {
+            let output = background_command(velo_cli_bin())
+                .current_dir(project.join("src"))
+                .args(["--json", "strat"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{relative} {args:?}: {output:?}");
+            serde_json::from_slice::<Value>(&output.stdout).unwrap()
+        };
+        let meta = invoke(&["build"]);
+        assert_eq!(invoke(&["test"])["failed"], 0);
+        let mut args = vec![
+            "bt",
+            "run",
+            "--prebuilt",
+            "--data-dir",
+            root.to_str().unwrap(),
+            "--from",
+            "59000",
+            "--to",
+            "62000",
+            "--funding",
+            "disabled",
+        ];
+        if relative.ends_with("multi-mm") {
+            args.extend(["--bind", "leader=BTC,maker=ETH"]);
+        } else {
+            args.extend(["--symbols", "BTC"]);
+        }
+        if relative.ends_with("sma-crossover") {
+            args.extend(["--bars", "1m"]);
+        }
+        let result = invoke(&args);
+        assert_eq!(result["status"], "completed", "{result}");
+        assert_eq!(result["strategies"][0]["version"], meta["bundle_sha256"]);
+    }
+}
+
+#[test]
+fn opt_resolves_the_project_from_its_root_and_src() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    dataset(root, &["BTC"]);
+    let project = root.join("alpha");
+    for cwd in [&project, &project.join("src")] {
+        let out = background_command(velo_cli_bin())
+            .current_dir(cwd)
+            .args(["strat", "bt", "opt", "--data-dir"])
+            .arg(root)
+            .args([
+                "--from",
+                "59000",
+                "--to",
+                "62000",
+                "--symbols",
+                "BTC",
+                "--metric",
+                "max_drawdown",
+                "--param",
+                "qty=0.02,0.01",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["completed_trials"], 2, "{report}");
+    }
 }

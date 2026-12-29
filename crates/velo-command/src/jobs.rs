@@ -12,6 +12,8 @@ pub struct JobRequest {
     pub session_id: String,
     pub request_id: u64,
     pub args: Vec<String>,
+    #[serde(default)]
+    pub bundles: Vec<crate::strategy_bundle::BundleRef>,
     pub cwd: std::path::PathBuf,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]

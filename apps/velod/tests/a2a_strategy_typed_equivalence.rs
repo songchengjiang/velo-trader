@@ -5,7 +5,7 @@
 //! codes, and identical `VeloRiskGuard` outcomes across all 3 modes:
 //! - Live (loopback mock Hyperliquid HTTP + WS server)
 //! - Paper (`LiveNode` + `VeloPaperExecClientFactory`)
-//! - Backtest (`velo bt run` in-process V8 `BacktestEngine`)
+//! - Backtest (`velo strat bt run` in-process V8 `BacktestEngine`)
 //!
 //! Also verifies that live-only operations (`ctx.trade.twap`, `ctx.trade.cancelTwap`,
 //! `ctx.query.funding`, `ctx.query.leverage`, `ctx.query.twap`) fail closed with explicit
@@ -231,7 +231,6 @@ impl E2eDaemon {
             .stderr(Stdio::piped());
         if let Some(dir) = workdir {
             cmd.current_dir(dir);
-            cmd.env("VELO_STRATEGY_DIR", dir.join("strategies"));
         }
         for (k, v) in envs {
             cmd.env(k, v);
@@ -328,19 +327,19 @@ impl Drop for E2eDaemon {
 
 fn run_headless_backtest_json(args: &[&str]) -> Value {
     let out = Command::new(velo_cli_bin())
-        .arg("bt")
+        .args(["strat", "bt"])
         .arg("run")
         .args(args)
         .arg("--json")
         .output()
-        .expect("spawn velo bt run");
+        .expect("spawn velo strat bt run");
     assert!(
         out.status.success(),
-        "velo bt run failed: stdout={} stderr={}",
+        "velo strat bt run failed: stdout={} stderr={}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
     );
-    serde_json::from_slice(&out.stdout).expect("valid JSON from velo bt run --json")
+    serde_json::from_slice(&out.stdout).expect("valid JSON from velo strat bt run --json")
 }
 
 fn order_changes() -> (Arc<tokio::sync::Notify>, impl Drop) {
@@ -1885,7 +1884,7 @@ fn check_ts_depth(paper: bool, deltas: bool, feed: BookFeedMode) {
         let (host, dir, http, ws, state) = mock_host(None, false, None, None, paper, feed).await;
         // Shutdown still flushes risk.state.json after the hosted future
         // returns. Keep the TempDir alive through stop_and_dispose.
-        let path = dir.path().join("depth.ts");
+        let path = dir.path().join("depth");
         host.run_hosted(move |ctx| async move {
             ctx.wait_until_running(Duration::from_secs(5)).await?;
             timeout(Duration::from_secs(5), async {
@@ -1912,7 +1911,7 @@ fn check_ts_depth(paper: bool, deltas: bool, feed: BookFeedMode) {
                     DELTA_HANDLER
                 };
             "#;
-            fs::write(
+            velo_command::test_project::write_test_strategy_project(
                 &path,
                 source.replace(
                     "DELTA_HANDLER",
@@ -1924,9 +1923,13 @@ fn check_ts_depth(paper: bool, deltas: bool, feed: BookFeedMode) {
                 ),
             )
             .unwrap();
-            let ready = velo_ts_runtime::driver::spawn_strategy(&path, None, 128)
-                .await
-                .unwrap();
+            let ready = velo_ts_runtime::driver::spawn_strategy(
+                &velo_command::test_project::bundle(&path).path,
+                None,
+                128,
+            )
+            .await
+            .unwrap();
             let mut driver = ready.driver;
             let mailbox = MarketMailbox::strict_ordered(
                 vec![id],
@@ -3871,8 +3874,8 @@ fn three_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
     fs::create_dir_all(&strat_dir).unwrap();
     fs::create_dir_all(dir.path().join("indicators")).unwrap();
 
-    let strat_path = strat_dir.join("a2a_equiv.ts");
-    fs::write(
+    let strat_path = strat_dir.join("a2a_equiv");
+    velo_command::test_project::write_test_strategy_project(
         &strat_path,
         r#"
 import { VeloStrategy } from "@velo/strategy-sdk";
@@ -3941,7 +3944,7 @@ export default VeloStrategy({
         ],
     );
 
-    // Mode 3: Headless Backtest (`velo bt run`)
+    // Mode 3: Headless Backtest (`velo strat bt run`)
     let bt_json = run_headless_backtest_json(&[
         "--parquet",
         parquet.to_str().unwrap(),
@@ -4004,8 +4007,8 @@ fn structured_unsupported_live_only_operations_fail_closed_across_paper_and_back
     fs::create_dir_all(&strat_dir).unwrap();
     fs::create_dir_all(dir.path().join("indicators")).unwrap();
 
-    let strat_path = strat_dir.join("live_only_ops.ts");
-    fs::write(
+    let strat_path = strat_dir.join("live_only_ops");
+    velo_command::test_project::write_test_strategy_project(
         &strat_path,
         r#"
 import { VeloStrategy } from "@velo/strategy-sdk";
@@ -4042,7 +4045,7 @@ export default VeloStrategy({
         &[(1_000, "49999.0", "50000.0"), (2_000, "49999.0", "50000.0")],
     );
 
-    // 1. Backtest (`velo bt run`)
+    // 1. Backtest (`velo strat bt run`)
     let bt_json = run_headless_backtest_json(&[
         "--parquet",
         parquet.to_str().unwrap(),
@@ -4069,7 +4072,10 @@ export default VeloStrategy({
 
     // 3. Paper (`velod --environment paper --offline`)
     let paper_daemon = E2eDaemon::spawn(Environment::Paper, &["--offline"], Some(dir.path()), &[]);
-    paper_daemon.cli("strat start live_only_ops --symbol btc");
+    paper_daemon.cli(&format!(
+        "strat start \"{}\" --symbol btc",
+        strat_path.display()
+    ));
     let deadline = Instant::now() + WAIT;
     loop {
         let st = paper_daemon.cli("strat status live_only_ops");

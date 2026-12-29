@@ -1,9 +1,9 @@
 # Hyperliquid 线性永续的离线小时资金费
 
-`velo bt run` 和 `velo bt opt` 默认使用 `funding=required`。例如下面的命令让同一策略的两个独立实例共用一个 USDC 账户。
+`velo strat bt run` 和 `velo strat bt opt` 默认使用 `funding=required`。例如下面的命令让同一策略的两个独立实例共用一个 USDC 账户。
 
 ```sh
-velo bt run --data-dir ./history --symbols BTC,ETH --strategy ./pair.ts --from 3598000 --to 3600016 --return-bucket-ms 3600000 --json
+velo strat bt run --data-dir ./history --symbols BTC,ETH --strategy ./pair --from 3598000 --to 3600016 --return-bucket-ms 3600000 --json
 ```
 
 使用 `--manifest run.json` 时只在文件内写 `"funding":"required"` 或省略。只有 `bt run` 支持显式实验 `--funding disabled` 或 `"funding":"disabled"`。输出的 `summary.funding_disabled` 会标识该实验。`bt opt` 拒绝实验配置与标为禁用的结果。交互式 Replay 保留原控制时钟。
@@ -11,8 +11,8 @@ velo bt run --data-dir ./history --symbols BTC,ETH --strategy ./pair.ts --from 3
 单文件行情可用 `--funding-catalog` 显式指定存放 `catalog.json` 的目录。例如下列两次运行都只读 `btc.parquet` 的行情。
 
 ```sh
-velo bt run --parquet ./btc.parquet --funding-catalog ./evidence --from 3600001 --to 3600007 --strategy ./pair.ts --json
-velo bt opt --parquet ./btc.parquet --funding-catalog ./evidence --from 3600001 --to 3600007 --strategy ./pair.ts --param qty=0.01,0.02 --json
+velo strat bt run --parquet ./btc.parquet --funding-catalog ./evidence --from 3600001 --to 3600007 --strategy ./pair --json
+velo strat bt opt --parquet ./btc.parquet --funding-catalog ./evidence --from 3600001 --to 3600007 --strategy ./pair --param qty=0.01,0.02 --json
 ```
 
 该选项要求 `--parquet`，不能与 `--data-dir`、`--manifest` 混用。各分窗按解码器确定的场所、规范品种和精度核对目录，只载入相关期次的资金费证据。行情、策略、绑定、账户、窗口和运行配置仍由原入口指定。省略该选项时不会搜索同目录文件。即使整个窗口短于一小时，持仓期间仍可能遇到尚未证实的结算时点，正式运行会失败。

@@ -4,7 +4,7 @@ mod audit;
 mod graph;
 mod link;
 
-pub use graph::build;
+pub use graph::{Inputs, build};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -53,6 +53,7 @@ pub struct Project<'a> {
 
 #[derive(Debug)]
 pub struct Artifact {
+    pub inputs: Inputs,
     pub code: String,
     pub map: Option<String>,
     pub meta: serde_json::Value,
@@ -84,7 +85,15 @@ pub fn verify_hash(bytes: &[u8], expected: &str) -> Result<(), String> {
 pub fn audit_bundle(bytes: &[u8]) -> Result<Vec<String>, String> {
     Tier::Extended.check(bytes.len())?;
     let source = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
-    audit::bundle(source)
+    audit::bundle(source, false)
+}
+
+pub fn verify_test_bundle(
+    bytes: &[u8],
+    expected: &str,
+    sdk_version: &str,
+) -> Result<Header, String> {
+    verify(bytes, Some(expected), sdk_version, true)
 }
 
 pub fn verify_bundle(
@@ -92,10 +101,20 @@ pub fn verify_bundle(
     expected_sha256: Option<&str>,
     sdk_version: &str,
 ) -> Result<Header, String> {
+    verify(bytes, expected_sha256, sdk_version, false)
+}
+
+fn verify(
+    bytes: &[u8],
+    expected_sha256: Option<&str>,
+    sdk_version: &str,
+    test: bool,
+) -> Result<Header, String> {
     if let Some(expected) = expected_sha256 {
         verify_hash(bytes, expected)?
     }
-    audit_bundle(bytes)?;
+    Tier::Extended.check(bytes.len())?;
+    audit::bundle(std::str::from_utf8(bytes).map_err(|e| e.to_string())?, test)?;
     let line = bytes.split(|b| *b == b'\n').next().unwrap_or_default();
     let header: Header = serde_json::from_slice(
         line.strip_prefix(HEADER.as_bytes())

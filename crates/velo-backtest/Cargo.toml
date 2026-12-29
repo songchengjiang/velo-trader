@@ -34,6 +34,7 @@ velo-ts-runtime = { workspace = true, optional = true }
 velo-venues-core.workspace = true
 
 [dev-dependencies]
+velo-command = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "time"] }
 velo-engine-core = { workspace = true, features = ["test-support"] }

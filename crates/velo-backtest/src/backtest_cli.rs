@@ -1,4 +1,4 @@
-//! Stateless headless parallel backtest CLI (`velo bt run` / `velo bt opt`).
+//! Stateless headless parallel backtest CLI (`velo strat bt run` / `velo strat bt opt`).
 
 use std::{
     collections::BTreeMap,
@@ -39,7 +39,7 @@ use velo_command::{
 use velo_engine_core::{
     bridge::{BridgeSubscriptions, BridgeTelemetry},
     risk_guard::VeloRiskGuard,
-    strategy_staging::stage_strategy_file,
+    strategy_staging::stage,
 };
 use velo_ts_runtime::RuntimeGuardConfig;
 use velo_venues_core::funding::{FundingPlan, MarkPriceSource};
@@ -49,7 +49,7 @@ use crate::in_process_ts::SyncDirectDriverFactory;
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "velo bt",
+    name = "velo strat bt",
     version,
     about = "Velo TypeScript strategy runtime and headless parallel backtest runner"
 )]
@@ -218,7 +218,7 @@ pub struct RunArgs {
     symbols: Option<String>,
     #[arg(long, requires = "data_dir")]
     bind: Option<String>,
-    #[arg(long, conflicts_with_all = ["parquet","symbol","data_dir","symbols","bind","from","to","strategies","balance","latency_ms","params","indicators","max_order_notional","max_market_exposure","seed","warmup_ms"])]
+    #[arg(long, conflicts_with_all = ["parquet","symbol","data_dir","symbols","bind","from","to","strategies","balance","latency_ms","params","max_order_notional","max_market_exposure","seed","warmup_ms"])]
     manifest: Option<PathBuf>,
     #[arg(long, requires = "data_dir", default_value_t = 0)]
     warmup_ms: u64,
@@ -233,7 +233,7 @@ pub struct RunArgs {
     #[arg(
         long = "strategy",
         required_unless_present = "manifest",
-        value_name = "FILE"
+        value_name = "PROJECT"
     )]
     strategies: Vec<PathBuf>,
     #[arg(long, default_value = "10000", value_parser = positive_decimal, value_name = "USDC")]
@@ -242,8 +242,6 @@ pub struct RunArgs {
     latency_ms: u64,
     #[arg(long, value_name = "SYM")]
     symbol: Option<String>,
-    #[arg(long, value_name = "DIR")]
-    indicators: Option<PathBuf>,
     #[arg(long = "max-order-notional", value_parser = positive_decimal, value_name = "DECIMAL")]
     max_order_notional: Option<Decimal>,
     #[arg(long = "max-market-exposure", value_parser = positive_decimal, value_name = "DECIMAL")]
@@ -346,12 +344,24 @@ impl<S: BacktestDataSource> BacktestDataSource for ManifestSource<S> {
     }
 }
 
-pub(crate) fn record_simulation_inputs(
+pub(crate) fn record_simulation_inputs<'a>(
     manifest: &mut Option<serde_json::Value>,
     seed: u64,
     source: Option<MarkPriceSource>,
+    bundles: impl Iterator<Item = (&'a str, &'a str, bool)>,
 ) {
     if let Some(m) = manifest {
+        m["bundles"] = serde_json::Value::Array(
+            bundles
+                .map(|(name, hash, extended)| {
+                    serde_json::json!({
+                        "name": name,
+                        "bundle_sha256": hash,
+                        "tier": if extended { "extended" } else { "standard" }
+                    })
+                })
+                .collect(),
+        );
         m["seed"] = serde_json::json!(seed);
         if let Some(source) = source {
             m["mark_price_source"] = serde_json::json!(source);
@@ -394,7 +404,7 @@ pub struct JobDiagnostics {
 }
 
 pub fn execute(
-    args: Vec<String>,
+    mut args: Vec<String>,
     cwd: &Path,
     stop_flag: Arc<AtomicBool>,
     out: &mut dyn Write,
@@ -402,7 +412,29 @@ pub fn execute(
     workers: &crate::WorkerBudget,
     diagnostics: &mut JobDiagnostics,
 ) -> Result<u8, String> {
-    let cli = match Cli::try_parse_from(std::iter::once("velo bt".to_owned()).chain(args)) {
+    let bundles =
+        velo_command::strategy_bundle::prepare_job(&mut args, cwd).map_err(|e| e.to_string())?;
+    execute_prepared(
+        args,
+        (cwd, &bundles),
+        stop_flag,
+        out,
+        trades,
+        workers,
+        diagnostics,
+    )
+}
+
+pub fn execute_prepared(
+    args: Vec<String>,
+    (cwd, bundles): (&Path, &[velo_command::strategy_bundle::BundleRef]),
+    stop_flag: Arc<AtomicBool>,
+    out: &mut dyn Write,
+    trades: &mut dyn Write,
+    workers: &crate::WorkerBudget,
+    diagnostics: &mut JobDiagnostics,
+) -> Result<u8, String> {
+    let cli = match Cli::try_parse_from(std::iter::once("velo strat bt".to_owned()).chain(args)) {
         Ok(cli) => cli,
         Err(e) if !e.use_stderr() => {
             write!(out, "{e}").map_err(|e| e.to_string())?;
@@ -422,7 +454,6 @@ pub fn execute(
                 &mut $args.parquet,
                 &mut $args.data_dir,
                 &mut $args.funding_catalog,
-                &mut $args.indicators,
             ]
             .into_iter()
             .flatten()
@@ -438,16 +469,17 @@ pub fn execute(
     match cli.command {
         Commands::Run(mut args) => {
             resolve_args!(args);
-            execute_run(args, stop_flag, out, trades, diagnostics, workers)
+            execute_run(args, bundles, stop_flag, out, trades, diagnostics, workers)
         }
         Commands::Opt(mut args) => {
             resolve_args!(args);
-            crate::optimization::run_opt(&mut args, stop_flag, out, workers)
+            crate::optimization::run_opt(&mut args, bundles, stop_flag, out, workers)
         }
     }
 }
 fn execute_run(
     mut args: RunArgs,
+    bundles: &[velo_command::strategy_bundle::BundleRef],
     stop_flag: Arc<AtomicBool>,
     out: &mut dyn Write,
     trades: &mut dyn Write,
@@ -468,7 +500,6 @@ fn execute_run(
         args.params = f.params.clone();
         args.max_order_notional = f.max_order_notional;
         args.max_market_exposure = f.max_market_exposure;
-        args.indicators = f.indicators.clone();
         args.seed = f.seed;
         Some(f)
     } else if let Some(dir) = args.data_dir {
@@ -496,7 +527,7 @@ fn execute_run(
             balance: Some(args.balance),
             max_order_notional: args.max_order_notional,
             max_market_exposure: args.max_market_exposure,
-            indicators: args.indicators.clone(),
+            indicators: None,
             params: args.params.clone(),
         })
     } else {
@@ -518,7 +549,11 @@ fn execute_run(
         .as_ref()
         .map_or(args.strategies.len(), |ds| ds.bindings.len());
     let Some((cpu, mut engine_memory)) = workers.run_engine(
-        crate::budget::lane_bytes(instances, args.chunk_frames),
+        crate::budget::lane_bytes(
+            instances,
+            args.chunk_frames,
+            bundles.iter().any(|b| b.extended),
+        ),
         &stop_flag,
     )?
     else {
@@ -650,14 +685,14 @@ fn execute_run(
         if stop_flag.load(Ordering::Acquire) {
             return Ok(130);
         }
-        let (staged, hash) = stage_strategy_file(strategy_path, args.indicators.as_deref())
-            .map_err(|e| format!("Could not load {}: {e}", strategy_path.display()))?;
-        let name = strategy_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("strategy")
-            .to_owned();
+        let root = strategy_path.canonicalize().map_err(|e| e.to_string())?;
+        let reference = bundles
+            .iter()
+            .find(|b| b.root == root)
+            .ok_or("missing prepared strategy bundle")?;
+        let staged = stage(reference)?;
+        let hash = reference.expected_sha256.clone();
+        let name = reference.name.clone();
         let ordinal = index + 1;
         let strategy_id = StrategyId::from(format!("VELO-BT-{ordinal}").as_str());
         let (status_tx, status_rx) = watch::channel(StrategyStatus {
@@ -797,6 +832,9 @@ fn execute_run(
         export_fills_csv(trades, &snapshot.fills)
             .map_err(|e| format!("Failed to export trades: {e}"))?;
     }
+    if !args.json && bundles.iter().any(|b| b.extended) {
+        writeln!(out, "Strategy tier: extended").map_err(|e| e.to_string())?;
+    }
     if args.json {
         let mut manifest = dataset.as_ref().map(|ds| {
             let bindings: Vec<_> = ds.bindings.iter().zip(&strategies).map(|((id, targets), s)| {
@@ -831,7 +869,14 @@ fn execute_run(
             &mut single_file_manifest,
             &mut funding_manifest,
         ] {
-            record_simulation_inputs(details, args.seed, mark_source.get().copied());
+            record_simulation_inputs(
+                details,
+                args.seed,
+                mark_source.get().copied(),
+                bundles
+                    .iter()
+                    .map(|b| (b.name.as_str(), b.expected_sha256.as_str(), b.extended)),
+            );
         }
         let mk_acc = |m| AccountingOutput {
             manifest: m,
@@ -1007,8 +1052,8 @@ mod tests {
                     Commands::Opt(args) => args.market,
                 })
             };
-            let catalog = "--data-dir . --strategy alpha.ts --symbols BTC";
-            let single = "--strategy alpha.ts --parquet BTC.pq";
+            let catalog = "--data-dir . --strategy alpha --symbols BTC";
+            let single = "--strategy alpha --parquet BTC.pq";
             for input in [catalog, single, "--manifest run.json"] {
                 let market = parse(input).unwrap();
                 assert!(market.market_data.is_empty() && market.bars.is_empty());

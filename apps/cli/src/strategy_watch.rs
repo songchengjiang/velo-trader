@@ -2,7 +2,6 @@ use std::{
     error::Error,
     future::pending,
     io::{self, Write},
-    path::Path,
     time::Duration,
 };
 
@@ -42,10 +41,12 @@ pub(crate) fn interrupt() -> io::Result<Interrupt> {
 
 pub(crate) fn extract_watch_command(cmd: &Command) -> Option<(Command, String)> {
     let Command::Strat {
-        cmd: StratCmd::Status {
-            target,
-            watch: true,
-        },
+        cmd:
+            StratCmd::Status {
+                target,
+                watch: true,
+                ..
+            },
     } = cmd
     else {
         return None;
@@ -58,6 +59,7 @@ pub(crate) fn extract_watch_command(cmd: &Command) -> Option<(Command, String)> 
         cmd: StratCmd::Status {
             target: target.clone(),
             watch: false,
+            all: false,
         },
     };
     Some((poll, label))
@@ -68,7 +70,7 @@ pub(crate) async fn run(
     client: &mut SessionClient,
     environment: Environment,
     instrument: Option<&str>,
-    workdir: Option<&Path>,
+    project_scoped: bool,
     poll_cmd: Command,
     label: &str,
     interrupt: &mut Interrupt,
@@ -79,7 +81,7 @@ pub(crate) async fn run(
             let (frames, status) = watch::channel(String::new());
             return tokio::select! {
                 result = screen.run(status) => Ok(result?),
-                result = refresh(client, environment, instrument, workdir, poll_cmd, label, |frame| {
+                result = refresh(client, environment, instrument, project_scoped, poll_cmd, label, |frame| {
                     frames.send_replace(frame);
                     Ok(())
                 }) => result,
@@ -92,7 +94,7 @@ pub(crate) async fn run(
         };
         tokio::select! {
             result = quit_from_line_input(input) => Ok(result?),
-            result = refresh(client, environment, instrument, workdir, poll_cmd, label, |frame| {
+            result = refresh(client, environment, instrument, project_scoped, poll_cmd, label, |frame| {
                 let mut stdout = io::stdout().lock();
                 stdout.write_all(exit_hint.as_bytes())?;
                 stdout.write_all(frame.as_bytes())?;
@@ -123,7 +125,7 @@ async fn refresh(
     client: &mut SessionClient,
     environment: Environment,
     instrument: Option<&str>,
-    workdir: Option<&Path>,
+    project_scoped: bool,
     poll_cmd: Command,
     label: &str,
     mut publish: impl FnMut(String) -> io::Result<()>,
@@ -137,7 +139,7 @@ async fn refresh(
         let req = Request {
             command: poll_cmd.clone(),
             instrument: instrument.map(str::to_owned),
-            workdir: workdir.map(Path::to_path_buf),
+            project_scoped,
         };
         let (simulated, result) = match client.send_command(&req, timeout, true).await? {
             Reply::CommandResult { simulated, result } => (simulated, result),

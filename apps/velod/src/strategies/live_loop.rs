@@ -93,7 +93,7 @@ pub(super) async fn supervise_async(
                 None => {
                     spawn_strategy_for_run(
                         staged.source.path(),
-                        staged.indicators.as_ref().map(|d| d.path()),
+                        staged.sourcemap.as_ref().map(|d| d.path()),
                         backend.pending_trade_limit(),
                         run_id,
                         run.stop.clone(),
@@ -1123,8 +1123,8 @@ mod market_tests {
             .unwrap();
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("strategies")).unwrap();
-        std::fs::write(
-            dir.path().join("strategies/barrier.ts"),
+        velo_command::test_project::write_test_strategy_project(
+            dir.path().join("strategies/barrier"),
             r#"
             export default {
                 params: { size: { type: "integer", default: 1, min: 1, max: 3 } },
@@ -1140,6 +1140,10 @@ mod market_tests {
                 state: new_shared_live_state(ctx, true, None),
             });
             let start = StratCmd::Start {
+                prebuilt: false,
+                bundle: Some(Box::new(velo_command::test_project::bundle(
+                    dir.path().join("strategies").join("barrier"),
+                ))),
                 name: "barrier".into(),
                 symbol: Some("BTC".into()),
                 bind: vec![],
@@ -1148,7 +1152,7 @@ mod market_tests {
                 params: vec![],
             };
             let target = supervisor
-                .handle(&start, None, Some(dir.path()))
+                .handle(&start, None, false)
                 .await
                 .unwrap()
                 .remove(0)
@@ -1175,7 +1179,7 @@ mod market_tests {
                         target: target.clone(),
                     },
                     None,
-                    None,
+                    false,
                 )
                 .await
                 .unwrap();
@@ -1199,7 +1203,7 @@ mod market_tests {
                         target: target.clone(),
                     },
                     None,
-                    None,
+                    false,
                 )
                 .await
                 .unwrap();
@@ -1221,7 +1225,7 @@ mod market_tests {
             let (set, stopped) = timeout(limit, async {
                 tokio::join!(biased;
                     supervisor.set_params(&target, &params, Some(2)),
-                    supervisor.handle(&stop, None, None))
+                    supervisor.handle(&stop, None, false))
             })
             .await?;
             assert_eq!(set.unwrap_err().code, "strategy_control_unavailable");

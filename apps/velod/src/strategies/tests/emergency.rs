@@ -35,8 +35,12 @@ use crate::{
     },
 };
 
-fn start(name: &str) -> StratCmd {
+fn start(dir: &tempfile::TempDir, name: &str) -> StratCmd {
     StratCmd::Start {
+        prebuilt: false,
+        bundle: Some(Box::new(velo_command::test_project::bundle(
+            dir.path().join("strategies").join(name),
+        ))),
         name: name.into(),
         symbol: Some("BTC".into()),
         bind: vec![],
@@ -51,12 +55,16 @@ async fn emergency_freeze_fences_starts_before_the_registry_has_a_status() {
     let supervisor = VeloStrategySupervisor::new(SupervisorBackend::OfflinePaperFixture);
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("strategies")).unwrap();
-    std::fs::write(dir.path().join("strategies/starting.ts"), "while (true) {}").unwrap();
-    let mut cmd = start("starting");
+    velo_command::test_project::write_test_strategy_project(
+        dir.path().join("strategies/starting"),
+        "while (true) {}",
+    )
+    .unwrap();
+    let mut cmd = start(&dir, "starting");
     if let StratCmd::Start { params, .. } = &mut cmd {
         params.push("size=1".parse().unwrap()); // forces the pre-launch probe
     }
-    let mut launch = Box::pin(supervisor.handle(&cmd, None, Some(dir.path())));
+    let mut launch = Box::pin(supervisor.handle(&cmd, None, false));
     assert!(futures_util::poll!(&mut launch).is_pending());
     assert!(supervisor.runs.borrow().entries.is_empty());
     let freeze = supervisor
@@ -92,17 +100,24 @@ fn driver_start() -> StepRequest {
 async fn check_driver_interruption(stopping: bool) {
     let supervisor = VeloStrategySupervisor::new(SupervisorBackend::OfflinePaperFixture);
     let run = supervisor.runs.borrow_mut().register().unwrap();
-    let file = tempfile::Builder::new().suffix(".ts").tempfile().unwrap();
-    std::fs::write(
-        file.path(),
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("worker");
+    velo_command::test_project::write_test_strategy_project(
+        &root,
         "export default { HOOK(ctx) { ctx.query.risk(); while(true) {} } };"
             .replace("HOOK", if stopping { "on_stop" } else { "on_start" }),
     )
     .unwrap();
-    let mut driver = spawn_strategy_for_run(file.path(), None, 8, &run.id, run.stop.clone())
-        .await
-        .unwrap()
-        .driver;
+    let mut driver = spawn_strategy_for_run(
+        &velo_command::test_project::bundle(root).path,
+        None,
+        8,
+        &run.id,
+        run.stop.clone(),
+    )
+    .await
+    .unwrap()
+    .driver;
     driver.send(driver_start(), run.generation, 1).unwrap();
     if stopping {
         assert!(matches!(
@@ -156,15 +171,22 @@ async fn worker_exit_error_after_finish_stop_reaches_the_host_caller() {
     use nautilus_model::instruments::InstrumentAny;
     let supervisor = VeloStrategySupervisor::new(SupervisorBackend::OfflinePaperFixture);
     let run = supervisor.runs.borrow_mut().register().unwrap();
-    let file = tempfile::Builder::new().suffix(".ts").tempfile().unwrap();
-    std::fs::write(
-        file.path(),
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("worker");
+    velo_command::test_project::write_test_strategy_project(
+        &root,
         "export default { on_stop(ctx) {ctx.log('completed')} };",
     )
     .unwrap();
-    let ready = spawn_strategy_for_run(file.path(), None, 8, &run.id, run.stop.clone())
-        .await
-        .unwrap();
+    let ready = spawn_strategy_for_run(
+        &velo_command::test_project::bundle(root).path,
+        None,
+        8,
+        &run.id,
+        run.stop.clone(),
+    )
+    .await
+    .unwrap();
     let mut host = AsyncHost::from_handshake(
         ready,
         run.strategy_id(),
@@ -235,13 +257,13 @@ fn exercise_paper_fault(oom: bool) {
         let dir = tempfile::tempdir().unwrap();
         let scripts = dir.path().join("strategies");
         std::fs::create_dir(&scripts).unwrap();
-        std::fs::write(scripts.join("healthy.ts"), "export default { on_quote() {}, on_stop() { throw Error('nuke must bypass on_stop'); } };").unwrap();
+        velo_command::test_project::write_test_strategy_project(scripts.join("healthy"), "export default { on_quote() {}, on_stop() { throw Error('nuke must bypass on_stop'); } };").unwrap();
         let faulty = if oom {
             "const sink = []; export default { on_quote() { while(true) { sink.push(new Array(262144).fill('payload')); } } };"
         } else {
             "export default { on_quote(ctx) { ctx.trade.market({side:'BUY',amount:'0.01'}); while(true) {} } };"
         };
-        std::fs::write(scripts.join("wedged.ts"), faulty).unwrap();
+        velo_command::test_project::write_test_strategy_project(scripts.join("wedged"), faulty).unwrap();
         let host = LiveNodeHost::build_paper(
             TraderId::from("TRADER-EMERGENCY"), Venue::from("HYPERLIQUID"),
             Money::from("100000 USDC"), true, None, None, None,
@@ -261,7 +283,7 @@ fn exercise_paper_fault(oom: bool) {
             }));
             ctx.register_emergency_participant(Rc::downgrade(&supervisor) as std::rc::Weak<dyn EmergencyStopParticipant>);
             for name in ["healthy", "wedged"] {
-                supervisor.handle(&start(name), None, Some(dir.path())).await.unwrap();
+                supervisor.handle(&start(&dir,name), None, false).await.unwrap();
                 let mut state = supervisor.runs.borrow().entries[0].status.clone();
                 let ready = timeout(Duration::from_secs(5), state.wait_for(|s| s.state != StrategyState::Starting)).await??;
                 assert_eq!(ready.state, StrategyState::Running, "{ready:?}");
@@ -341,7 +363,7 @@ impl StopFixture {
     async fn stop(&self) -> Result<Vec<StrategyStatus>, CommandError> {
         let target = self.state.borrow().run_id.clone();
         self.supervisor
-            .handle(&StratCmd::Stop { target }, None, None)
+            .handle(&StratCmd::Stop { target }, None, false)
             .await
     }
 
@@ -460,13 +482,13 @@ fn with_stop_orders(on_stop: &str, exercise: impl AsyncFnOnce(StopFixture)) {
                 on_stop(ctx) { ON_STOP }
             };
         "#;
-        std::fs::write(
-            scripts.join("peer.ts"),
+        velo_command::test_project::write_test_strategy_project(
+            scripts.join("peer"),
             source.replace("ON_QUOTE", "").replace("ON_STOP", ""),
         )
         .unwrap();
-        std::fs::write(
-            scripts.join("crossstop.ts"),
+        velo_command::test_project::write_test_strategy_project(
+            scripts.join("crossstop"),
             source
                 .replace(
                     "ON_QUOTE",
@@ -485,7 +507,7 @@ fn with_stop_orders(on_stop: &str, exercise: impl AsyncFnOnce(StopFixture)) {
         );
         let launch = async |name: &str| {
             supervisor
-                .handle(&start(name), None, Some(dir.path()))
+                .handle(&start(&dir, name), None, false)
                 .await
                 .unwrap();
             let mut state = supervisor.runs.borrow().entries[0].status.clone();
@@ -641,7 +663,7 @@ fn shutdown_deadline_fences_sweeps_and_replies_before_abort() {
             .unwrap();
         let target = f.peer_state.borrow().run_id.clone();
         f.supervisor
-            .handle(&StratCmd::Stop { target }, None, None)
+            .handle(&StratCmd::Stop { target }, None, false)
             .await
             .unwrap();
         let err = f
@@ -895,8 +917,8 @@ fn exercise_stop_cancel_denial(nuke_eth: bool) {
             .unwrap();
         let dir = tempfile::tempdir()?;
         std::fs::create_dir(dir.path().join("strategies"))?;
-        std::fs::write(
-            dir.path().join("strategies/denied.ts"),
+        velo_command::test_project::write_test_strategy_project(
+            dir.path().join("strategies/denied"),
             r#"
             let placed = false;
             export default {
@@ -918,7 +940,7 @@ fn exercise_stop_cancel_denial(nuke_eth: bool) {
             Rc::downgrade(&supervisor) as std::rc::Weak<dyn EmergencyStopParticipant>
         );
         supervisor
-            .handle(&start("denied"), None, Some(dir.path()))
+            .handle(&start(&dir, "denied"), None, false)
             .await
             .unwrap();
         let (task, mut state, metrics) = {
@@ -1081,7 +1103,7 @@ fn eth_nuke_on_a_second_connection_does_not_cancel_btc_during_stop() {
         IpcRequest::Command(Request {
             command: Command::parse_repl(text).unwrap(),
             instrument: None,
-            workdir: None,
+            project_scoped: false,
         })
     }
     async fn exchange(client: &mut LocalClient, req: &IpcRequest) -> ExchangeResult {
@@ -1103,8 +1125,8 @@ fn eth_nuke_on_a_second_connection_does_not_cancel_btc_during_stop() {
     with_paper_node(async |ctx, quote| {
         let dir = tempfile::tempdir()?;
         std::fs::create_dir(dir.path().join("strategies"))?;
-        std::fs::write(
-            dir.path().join("strategies/scoped.ts"),
+        velo_command::test_project::write_test_strategy_project(
+            dir.path().join("strategies/scoped"),
             r#"
             let placed = false;
             export default {
@@ -1146,7 +1168,10 @@ fn eth_nuke_on_a_second_connection_does_not_cancel_btc_during_stop() {
             let IpcRequest::Command(mut launch) = request("strat start scoped -s BTC") else {
                 unreachable!()
             };
-            launch.workdir = Some(dir.path().to_owned());
+            velo_command::test_project::bind_start(
+                &mut launch.command,
+                &dir.path().join("strategies"),
+            );
             exchange(&mut a, &IpcRequest::Command(launch)).await;
             while status(&mut b).await.state == StrategyState::Starting {}
             publish_quote(get_quotes_topic(quote.instrument_id), &quote);
@@ -1248,8 +1273,8 @@ async fn two_queued_stops(
     interrupt: impl AsyncFnOnce(),
 ) -> Result<StrategyStatus, CommandError> {
     let cmd = StratCmd::Stop { target };
-    let mut first = std::pin::pin!(supervisor.handle(&cmd, None, None));
-    let mut second = std::pin::pin!(supervisor.handle(&cmd, None, None));
+    let mut first = std::pin::pin!(supervisor.handle(&cmd, None, false));
+    let mut second = std::pin::pin!(supervisor.handle(&cmd, None, false));
     assert!(futures_util::poll!(&mut first).is_pending());
     assert!(futures_util::poll!(&mut second).is_pending());
     assert_eq!(supervisor.runs.borrow().entries[0].commands.capacity(), 6);
@@ -1265,10 +1290,14 @@ async fn both_stops_queued_before_startup_get_the_same_terminal_status() {
         .run_until(async {
             let dir = tempfile::tempdir().unwrap();
             std::fs::create_dir(dir.path().join("strategies")).unwrap();
-            std::fs::write(dir.path().join("strategies/early.ts"), "while (true) {}").unwrap();
+            velo_command::test_project::write_test_strategy_project(
+                dir.path().join("strategies/early"),
+                "while (true) {}",
+            )
+            .unwrap();
             let supervisor = VeloStrategySupervisor::new(SupervisorBackend::OfflinePaperFixture);
             let initial = supervisor
-                .handle(&start("early"), None, Some(dir.path()))
+                .handle(&start(&dir, "early"), None, false)
                 .await
                 .unwrap()
                 .remove(0);

@@ -9,7 +9,7 @@
 ```powershell
 python -B scripts/test_record_hyperliquid.py -v
 python -B scripts/record_hyperliquid.py --input scripts/fixtures/hyperliquid_btc.jsonl --coin BTC --sz-decimals 5 --out target/btc-sample
-velo bt run --data-dir target/btc-sample --symbols BTC --strategy scripts/fixtures/hyperliquid_observe.ts --verify-hash --funding disabled --json
+velo strat bt run --data-dir target/btc-sample --symbols BTC --strategy scripts/fixtures/hyperliquid-observe --verify-hash --funding disabled --json
 ```
 
 示例策略只读取报价、盘口和成交。示例用 `--funding disabled` 明确关闭资金费结算，适合检查行情回放。回测持仓收益时请按 [小时资金费文档](../doc/implementation/hourly-funding.md) 提供独立结算证据。

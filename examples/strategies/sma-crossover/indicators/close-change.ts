@@ -1,4 +1,4 @@
-import { VeloIndicator } from "@velo/strategy-sdk";
+import { VeloIndicator, type Bar } from "@velo/strategy-sdk";
 
 /** Percentage change from the previous valid closing price. */
 export default VeloIndicator({
@@ -7,7 +7,7 @@ export default VeloIndicator({
     let previousClose: number | undefined;
 
     return {
-      update(bar) {
+      update(bar: Bar) {
         const close = Number(bar.close);
         if (!Number.isFinite(close) || close <= 0) return undefined;
 

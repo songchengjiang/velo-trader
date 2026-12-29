@@ -2,7 +2,6 @@ mod aliases;
 mod backtest;
 mod daemon;
 mod data;
-mod indicators;
 mod output;
 mod strat;
 mod strategy_watch;
@@ -12,7 +11,6 @@ use std::{
     error::Error,
     ffi::OsString,
     io::{self, BufRead, IsTerminal, Write},
-    path::{Path, PathBuf},
     process::ExitCode,
     sync::mpsc,
     thread,
@@ -25,7 +23,6 @@ use velo_command::{
     command::{Command, StratCmd, split_repl_args},
     protocol::{CommandError, Environment, ExchangeResult, NukeTaskState, Reply, Request},
     strategy::STRATEGY_STOP_TIMEOUT,
-    strategy_workspace::{resolve_workdir, strategy_names},
 };
 
 use daemon::SessionClient;
@@ -44,15 +41,13 @@ const NUKE_CLI_TIMEOUT: Duration =
     name = "velo",
     version,
     about = "Velo HFT command-line interface and interactive REPL",
-    after_help = "Lifecycle Commands:\n  start     Start or attach to velod and open an interactive REPL (velo start [OPTIONS])\n  stop      Gracefully stop the local velod daemon (velo stop [--environment <ENV>])\n  status    Show the local velod daemon status (velo status [--environment <ENV>])\n  backtest  Run headless backtest or optimizer (alias: bt; velo bt <run|opt> [OPTIONS])\n  data      List and pull historical market data from a velo-collector endpoint (velo data <ls|pull>)\n  help      Show typed trading command grammar (velo help [COMMAND])"
+    after_help = "Lifecycle Commands:\n  start     Start or attach to velod and open an interactive REPL (velo start [OPTIONS])\n  stop      Gracefully stop the local velod daemon (velo stop [--environment <ENV>])\n  status    Show the local velod daemon status (velo status [--environment <ENV>])\n  strat bt  Run historical jobs (velo strat bt <run|opt> [OPTIONS])\n  data      List and pull historical market data from a velo-collector endpoint (velo data <ls|pull>)\n  help      Show typed trading command grammar (velo help [COMMAND])"
 )]
 pub(crate) struct Options {
     #[arg(long)]
     pub(crate) environment: Option<Environment>,
     #[arg(long, value_name = "SYMBOL")]
     pub(crate) instrument: Option<String>,
-    #[arg(long, value_name = "PATH")]
-    pub(crate) workdir: Option<PathBuf>,
     #[arg(long, conflicts_with = "command")]
     pub(crate) stdin: bool,
     /// Send a single command to an existing velod without launching a replacement.
@@ -81,17 +76,11 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
-    match try_backtest_passthrough(env::args_os().skip(1)) {
-        Ok(Some(code)) => {
-            let _ = io::stdout().flush();
-            let _ = io::stderr().flush();
-            std::process::exit(code);
-        }
-        Ok(None) => {}
-        Err(error) => {
-            eprintln!("velo: {error}");
-            return ExitCode::FAILURE;
-        }
+    if env::args_os().any(|s| s == "--workdir" || s.to_string_lossy().starts_with("--workdir=")) {
+        eprintln!(
+            "velo: --workdir was removed. Use velo strat start <project-dir> or run inside the project."
+        );
+        return ExitCode::from(2);
     }
     let options = match Options::try_parse() {
         Ok(o) => o,
@@ -114,12 +103,32 @@ fn main() -> ExitCode {
             err.exit();
         }
     };
+    if let Err(e) = strat::reject_retired(&options.command) {
+        eprintln!("velo: {e}");
+        return ExitCode::from(2);
+    }
+    if let [prefix, cmd, args @ ..] = options.command.as_slice()
+        && prefix == "strat"
+        && cmd == "bt"
+    {
+        let mut args = args.to_vec();
+        if options.json && !args.iter().any(|s| s == "--json") {
+            args.push("--json".into())
+        }
+        return match backtest::run(args) {
+            Ok(code) => ExitCode::from(code as u8),
+            Err(e) => {
+                eprintln!("velo: {e}");
+                ExitCode::from(2)
+            }
+        };
+    }
     if let Some(result) = strat::try_strat_passthrough(&options.command, options.json) {
         return match result {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("velo: {error}");
-                ExitCode::FAILURE
+                ExitCode::from(2)
             }
         };
     }
@@ -133,11 +142,24 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let strategy_command = options
+        .command
+        .first()
+        .and_then(|arg| arg.split_whitespace().next())
+        .is_some_and(|word| matches!(word, "strat" | "indicator" | "bt" | "backtest"));
     match runtime.block_on(run(options)) {
         Ok(status) => status,
         Err(error) => {
             eprintln!("velo: {error}");
-            ExitCode::FAILURE
+            if strategy_command
+                && error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|e| e.kind() == io::ErrorKind::InvalidInput)
+            {
+                ExitCode::from(2)
+            } else {
+                ExitCode::FAILURE
+            }
         }
     }
 }
@@ -154,53 +176,10 @@ fn try_data_passthrough(
     Ok(Some(data::run(args)?))
 }
 
-fn try_backtest_passthrough(
-    mut args: impl Iterator<Item = OsString>,
-) -> Result<Option<i32>, Box<dyn Error>> {
-    let Some(first) = args.next() else {
-        return Ok(None);
-    };
-    if first != "backtest" && first != "bt" {
-        return Ok(None);
-    }
-    match args.next() {
-        Some(sub) if sub == "run" || sub == "opt" => {
-            Ok(Some(backtest::run(std::iter::once(sub).chain(args))?))
-        }
-        Some(sub) if sub == "-h" || sub == "--help" => {
-            println!(
-                "Run a headless backtest or parallel parameter optimization via the backtest service.
-
-Usage
-  velo bt run --data-dir <dir> --strategy <file.ts> --symbols BTC,ETH [OPTIONS]
-  velo bt opt --data-dir <dir> --strategy <file.ts> --symbols BTC --from <ms> --to <ms> --param <k=spec> [OPTIONS]
-  velo bt run --manifest run.json [--json]
-  velo bt opt --manifest run.json --param <k=spec> [OPTIONS]
-  velo backtest run --parquet <path> --from <ms> --to <ms> --strategy <file.ts> [OPTIONS]
-  velo backtest opt --parquet <path> --from <ms> --to <ms> --strategy <file.ts> --param <k=spec> [OPTIONS]
-
-Market data for run and opt
-  --data <streams>                     Select l2, quotes, trades or bar:1m from --data-dir (all by default)
-  --bars 1m,5m:mid,15m:last            Request intervals with optional last, mid, bid or ask prices
-  --bar-source auto|external|internal   Auto prefers matching external bars, then aggregates ticks
-
-Use --bars 1m:mid with a single L2 --parquet file. In a manifest, use market_data, bars and bar_source."
-            );
-            Ok(Some(0))
-        }
-        _ => {
-            eprintln!(
-                "velo: interactive backtest mode has been removed; use `velo backtest run ...` or `velo backtest opt ...` (or `velo bt run ...` / `velo bt opt ...`)."
-            );
-            Ok(Some(1))
-        }
-    }
-}
-
 async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
     match daemon::parse_control_command(
         options.environment,
-        options.instrument.is_some() || options.workdir.is_some(),
+        options.instrument.is_some(),
         &options.command,
     ) {
         Ok(Some(daemon::ControlCommand::Start(args))) => {
@@ -224,25 +203,13 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
     let environment = options.environment.unwrap_or_default();
     if environment == Environment::Backtest {
         return Err(io::Error::other(
-            "Use velo backtest run or velo backtest opt for historical jobs",
+            "Use velo strat bt run or velo strat bt opt for historical jobs",
         )
         .into());
     }
-    let workdir = options
-        .workdir
-        .as_deref()
-        .map(resolve_workdir)
-        .transpose()?;
     if options.stdin {
         daemon::ensure_daemon_running(environment).await?;
-        return run_session(
-            environment,
-            options.instrument,
-            workdir,
-            false,
-            options.json,
-        )
-        .await;
+        return run_session(environment, options.instrument, false, options.json).await;
     }
     if options.command.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("No command specified. Run `velo start --environment {environment}` to open a session, or `velo help` for commands.")).into());
@@ -260,10 +227,12 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
         join_argv_expression(&options.command)
     };
     let expanded_local = aliases::expand(&joined)?.unwrap_or_else(|| joined.clone());
-    if handle_local_command(&expanded_local, workdir.as_deref(), options.json)? {
+    if handle_local_command(&expanded_local, options.json)? {
         return Ok(ExitCode::SUCCESS);
     }
-    let cmd = parse_user_tokens(&options.command)?;
+    let mut cmd = parse_user_tokens(&options.command)?;
+    let project_scoped =
+        strat::resolve(&mut cmd).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     if !options.no_autostart {
         daemon::ensure_daemon_running(environment).await?;
     }
@@ -274,7 +243,7 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
             &mut client,
             environment,
             options.instrument.as_deref(),
-            workdir.as_deref(),
+            project_scoped,
             poll_cmd,
             &label,
             &mut interrupt,
@@ -289,7 +258,7 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
         environment,
         &cmd,
         &mut selected,
-        workdir.as_deref(),
+        project_scoped,
         options.json,
     )
     .await?;
@@ -311,14 +280,12 @@ async fn run_start(args: daemon::StartArgs, json: bool) -> Result<ExitCode, Box<
     if args.detach || environment == Environment::Backtest || !io::stdin().is_terminal() {
         return Ok(ExitCode::SUCCESS);
     }
-    let workdir = args.workdir.as_deref().map(resolve_workdir).transpose()?;
-    run_session(environment, args.instrument, workdir, true, json).await
+    run_session(environment, args.instrument, true, json).await
 }
 
 async fn run_session(
     environment: Environment,
     initial_instrument: Option<String>,
-    workdir: Option<PathBuf>,
     interactive: bool,
     json: bool,
 ) -> Result<ExitCode, Box<dyn Error>> {
@@ -360,10 +327,16 @@ async fn run_session(
                 continue;
             }
         };
-        if handle_local_command(&expanded_local, workdir.as_deref(), json)? {
-            continue;
+        match handle_local_command(&expanded_local, json) {
+            Ok(true) => continue,
+            Ok(false) => (),
+            Err(error) => {
+                eprintln!("velo: {error}");
+                had_error = true;
+                continue;
+            }
         }
-        let parsed = match Command::parse_repl(&expanded_local)
+        let mut parsed = match Command::parse_repl(&expanded_local)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.message))
         {
             Ok(cmd) => cmd,
@@ -373,12 +346,20 @@ async fn run_session(
                 continue;
             }
         };
+        let project_scoped = match strat::resolve(&mut parsed) {
+            Ok(scope) => scope,
+            Err(e) => {
+                eprintln!("velo: {e}");
+                had_error = true;
+                continue;
+            }
+        };
         if let Some((poll_cmd, label)) = strategy_watch::extract_watch_command(&parsed) {
             if let Err(err) = strategy_watch::run(
                 &mut client,
                 environment,
                 selected.as_deref(),
-                workdir.as_deref(),
+                project_scoped,
                 poll_cmd,
                 &label,
                 &mut interrupt,
@@ -396,7 +377,7 @@ async fn run_session(
             environment,
             &parsed,
             &mut selected,
-            workdir.as_deref(),
+            project_scoped,
             json,
         )
         .await
@@ -417,13 +398,13 @@ async fn execute_one_command(
     environment: Environment,
     cmd: &Command,
     selected: &mut Option<String>,
-    workdir: Option<&Path>,
+    project_scoped: bool,
     json: bool,
 ) -> Result<(), Box<dyn Error>> {
     let req = Request {
         command: cmd.clone(),
         instrument: selected.clone(),
-        workdir: workdir.map(Path::to_path_buf),
+        project_scoped,
     };
     match client
         .send_command(&req, command_timeout(environment, cmd), is_idempotent(cmd))
@@ -484,6 +465,19 @@ async fn execute_one_command(
                 };
                 writeln!(out, "velo: {status}")?;
                 output::write_result(&mut out, &result)?;
+                if project_scoped
+                    && matches!(
+                        cmd,
+                        Command::Strat {
+                            cmd: StratCmd::Status { .. }
+                        }
+                    )
+                {
+                    writeln!(
+                        out,
+                        "Showing this project. Use strat status --all for all strategies."
+                    )?;
+                }
             }
             out.flush()?;
             if let Some(msg) = incomplete_error {
@@ -500,14 +494,17 @@ async fn execute_one_command(
     }
 }
 
-fn handle_local_command(line: &str, workdir: Option<&Path>, json: bool) -> io::Result<bool> {
+fn handle_local_command(line: &str, json: bool) -> io::Result<bool> {
     let mut out = io::stdout().lock();
-    if aliases::execute_local(line, &mut out)?
-        || indicators::execute_local(line, workdir, &mut out)?
-    {
+    if aliases::execute_local(line, &mut out)? {
         return Ok(true);
     }
     let tokens = split_repl_args(line).unwrap_or_default();
+    strat::reject_retired(&tokens)?;
+    if let Some(result) = strat::try_strat_passthrough(&tokens, json) {
+        result?;
+        return Ok(true);
+    }
     let help = match tokens.as_slice() {
         [first, path @ ..] if first == "help" => Some(path),
         [path @ .., last] if matches!(last.as_str(), "-h" | "--help") => Some(path),
@@ -521,7 +518,7 @@ fn handle_local_command(line: &str, workdir: Option<&Path>, json: bool) -> io::R
         if topic.is_none() || topic.as_deref() == Some("strat") {
             writeln!(
                 out,
-                "Local strategy commands:\n  strat init <dir>                Create a strategy project\n  strat sdk sync [dir]            Refresh the offline SDK\n  strat build [dir]               Build the strategy locally"
+                "Local strategy commands:\n  strat init <dir>                Create a strategy project\n  strat sdk sync [dir]            Refresh the offline SDK\n  strat build [dir]               Build the strategy locally\n  strat test [dir|file]           Run local strategy tests\n  strat bt run|opt                Run a backtest or optimization"
             )?;
         }
         if topic.is_none() {
@@ -529,37 +526,10 @@ fn handle_local_command(line: &str, workdir: Option<&Path>, json: bool) -> io::R
                 out,
                 "Local helpers:\n  alias [list|<name> <cmd>]       Manage command aliases\n  unalias <name>                  Remove a saved alias"
             )?;
-            indicators::write_help(&mut out)?;
             writeln!(
                 out,
-                "  strat list                      List workspace strategies"
+                "  strat list                      List strategy projects"
             )?;
-        }
-        out.flush()?;
-        return Ok(true);
-    }
-    if matches!(
-        tokens
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-            .as_slice(),
-        ["strat", "list"]
-    ) {
-        let names = strategy_names(workdir)?;
-        if json {
-            let list: Vec<&str> = names.iter().map(|(n, _)| n.as_str()).collect();
-            writeln!(
-                out,
-                "{}",
-                serde_json::to_string(&list).map_err(io::Error::other)?
-            )?;
-        } else if names.is_empty() {
-            writeln!(out, "No strategies found.")?;
-        } else {
-            for (n, _) in names {
-                writeln!(out, "{n}")?;
-            }
         }
         out.flush()?;
         return Ok(true);
