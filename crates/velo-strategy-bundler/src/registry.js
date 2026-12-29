@@ -3,8 +3,8 @@ const __velo_registry = (() => {
   const records = new Map();
   function record(id, ns = Object.create(null)) {
     const m = {
-      id, ns, stars: [], named: new Map(), requested: new Set(),
-      starSources: [], explicit: new Map(), locals: new Map(), bindings: new Map(),
+      id, ns, requests: [], imports: [], views: [], stars: [], users: [],
+      forwards: new Map(), locals: new Map(), cells: new Map(),
       // A cycle can expose a namespace before its importing factory resumes.
       // Cache only a complete, sealed view. Named reads use ns directly.
       get view() {
@@ -21,7 +21,7 @@ const __velo_registry = (() => {
     m.init = init;
     m.external = !init;
     if (cjs) m.cjs = {exports: {}};
-    if (!init) for (const key of Object.keys(ns)) m.bindings.set(key, () => ns[key]);
+    if (!init) for (const key of Object.keys(ns)) m.cells.set(key, () => ns[key]);
   }
   // Attributed JSON imports share the parsed value with require(), but
   // expose only default. A synthetic module's cell starts as undefined.
@@ -33,55 +33,107 @@ const __velo_registry = (() => {
     }
     return m.json;
   }
+  // A cell is the original getter, never a snapshot. Both ResolveExport
+  // and FetchStarExports consult and populate the same module export table.
+  function bind(m, key, get) {
+    m.cells.set(key, get);
+    Object.defineProperty(m.ns, key, {get});
+  }
   function local(ns, key, name, get) {
     const m = records.get(ns);
     if (!m.locals.has(name)) m.locals.set(name, get);
-    m.explicit.set(key, null);
-    m.bindings.set(key, m.locals.get(name));
+    bind(m, key, m.locals.get(name));
   }
-  // V8 collects only the surviving exports of each immediate star source.
-  // An ambiguous key disappears at that level. Named linking below must
-  // still reject a request that reaches the conflict. Visit in depth-first
-  // order, exposing only already resolved cells along back edges.
-  function collect(root) {
-    const seen = new Set(), stack = [[root, false]];
+  function forward(ns, key, dep, name) {
+    const m = records.get(ns), source = records.get(dep);
+    m.forwards.set(key, [source, name]);
+    source.users.push(m);
+  }
+  // Resolve one named request. A repeated (module, name) contributes
+  // nothing through a star, but is an error through an explicit alias.
+  // Cache successful subpaths before visiting the next sibling.
+  function resolve(root, name) {
+    if (root.cells.has(name)) return;
+    const seen = new Map(), stack = [];
+    function visit(m, key, required) {
+      const get = m.cells.get(key);
+      const frame = {m, key, required, get, next: 0};
+      stack.push(frame);
+      if (get) return;
+      if (m.cjs && !m.cells.has("default")) {
+        frame.pending = m;
+        return;
+      }
+      if (!seen.has(m)) seen.set(m, new Set());
+      if (seen.get(m).has(key)) return;
+      seen.get(m).add(key);
+      const alias = m.forwards.get(key);
+      if (alias) frame.alias = alias;
+      else if (key !== "default") frame.stars = m.stars;
+    }
+    visit(root, name, true);
     while (stack.length) {
-      const [m, finish] = stack.pop();
-      if (finish) {
-        const stars = new Map();
-        for (const dep of m.starSources) for (const [key, get] of dep.cells) {
-          if (key === "default" || m.cells.has(key) || m.explicit.has(key)) continue;
-          stars.set(key, stars.has(key) && stars.get(key) !== get ? null : get);
-        }
-        // Preserve cells resolved on earlier visits through other namespace
-        // imports. A back edge can see them, but not this pending merge.
-        for (const [key, get] of stars) if (get) m.cells.set(key, get);
+      const frame = stack.at(-1);
+      const {m, key, alias, stars, get, pending} = frame;
+      if (alias && !frame.next) {
+        frame.next++;
+        visit(alias[0], alias[1], true);
         continue;
       }
-      if (seen.has(m) || m.complete) continue;
+      if (stars && frame.next < stars.length) {
+        visit(stars[frame.next++], key, false);
+        continue;
+      }
+      if (!pending) {
+        if (!get && frame.required) throw new SyntaxError("Missing export " + key + " in " + m.id);
+        if (get && !m.cells.has(key)) bind(m, key, get);
+      }
+      stack.pop();
+      if (!stack.length) return pending;
+      const parent = stack.at(-1);
+      if (pending) parent.pending ??= pending;
+      if (get) {
+        if (parent.get && parent.get !== get) throw new SyntaxError("Ambiguous export " + key);
+        parent.get = get;
+      }
+    }
+  }
+  // Only an unresolved path to a dynamic CJS export can delay a check.
+  function check(m, key) {
+    const pending = resolve(m, key);
+    if (pending) (pending.waiting ??= []).push([m, key]);
+  }
+  // Namespace enumeration drops conflicts at each immediate star source.
+  // Keep the merge private until every child has returned. Back edges can
+  // observe earlier resolutions but cannot observe this pending merge.
+  function collect(root) {
+    const seen = new Set(), stack = [];
+    function visit(m) {
+      if (seen.has(m) || m.complete) return;
       seen.add(m);
-      if (!m.cells) {
-        // A cyclic early read may precede the CJS factory that supplies keys.
-        if (m.cjs) evaluate(m.id);
-        for (const key of m.explicit.keys()) {
-          if (!m.bindings.has(key)) {
-            for (const source of cjsSources(m, key)) evaluate(source.id);
-          }
-        }
-        if (m.complete) continue;
-        if (!m.starSources.length) {
-          m.cells = m.bindings;
-          continue;
-        }
-        m.cells = new Map();
-        for (const key of m.explicit.keys()) {
-          const get = m.bindings.get(key);
-          if (get) m.cells.set(key, get);
+      if (m.cjs) evaluate(m.id);
+      for (const key of m.forwards.keys()) {
+        // An early namespace read may need the keys before normal CJS
+        // evaluation. Its factory may itself re-enter this namespace.
+        let pending;
+        while ((pending = resolve(m, key))) evaluate(pending.id);
+      }
+      if (!m.complete && m.stars.length) stack.push({m, next: 0, merge: new Map()});
+    }
+    visit(root);
+    while (stack.length) {
+      const frame = stack.at(-1);
+      const {m, merge, next} = frame;
+      if (next) {
+        for (const [key, get] of m.stars[next - 1].cells) {
+          if (key === "default" || m.cells.has(key)) continue;
+          merge.set(key, merge.has(key) && merge.get(key) !== get ? null : get);
         }
       }
-      stack.push([m, true]);
-      for (let i = m.starSources.length - 1; i >= 0; i--) {
-        stack.push([m.starSources[i], false]);
+      if (next < m.stars.length) visit(m.stars[frame.next++]);
+      else {
+        for (const [key, get] of merge) if (get && !m.cells.has(key)) bind(m, key, get);
+        stack.pop();
       }
     }
     return root.cells;
@@ -119,57 +171,6 @@ const __velo_registry = (() => {
     m.complete = true;
     return view;
   }
-  function forward(ns, key, dep, name) {
-    const m = records.get(ns), source = records.get(dep);
-    m.explicit.set(key, [source, name]);
-    if (!source.named.has(name)) source.named.set(name, []);
-    source.named.get(name).push([m, key]);
-    source.requested.add(name);
-  }
-  // Only defer a missing name if this exact request can reach CJS. A
-  // different CJS export cannot supply a shadowed name or a star default.
-  function* cjsSources(module, name) {
-    const seen = new Map(), stack = [[module, name]];
-    while (stack.length) {
-      const [m, key] = stack.pop();
-      if (m.cjs) { yield m; continue; }
-      if (!seen.has(m)) seen.set(m, new Set());
-      if (seen.get(m).has(key)) continue;
-      seen.get(m).add(key);
-      if (m.explicit.has(key)) {
-        const source = m.explicit.get(key);
-        if (source) stack.push(source);
-      } else if (key !== "default") {
-        for (const source of m.starSources) stack.push([source, key]);
-      }
-    }
-  }
-  // Propagate the original getter, never its value. A binding changes at
-  // most twice (absent -> unique -> ambiguous), even around a cycle.
-  function link(sources) {
-    const queue = [];
-    function bind(m, key, get) {
-      const previous = m.bindings.get(key);
-      if (previous === get || previous === null) return;
-      if ((previous || !get) && m.requested.has(key)) {
-        throw new SyntaxError("Ambiguous export " + key);
-      }
-      m.bindings.set(key, previous ? null : get);
-      queue.push([m, key]);
-    }
-    for (const m of sources) for (const key of m.bindings.keys()) queue.push([m, key]);
-    for (const [m, key] of queue) {
-      const get = m.bindings.get(key);
-      if (!m.external) {
-        if (get) Object.defineProperty(m.ns, key, {configurable: true, get});
-        else delete m.ns[key];
-      }
-      if (key !== "default") for (const dest of m.stars) {
-        if (!dest.explicit.has(key)) bind(dest, key, get);
-      }
-      for (const [dest, alias] of m.named.get(key) ?? []) bind(dest, alias, get);
-    }
-  }
   function load(id) {
     const m = modules[id];
     execute(m);
@@ -186,56 +187,88 @@ const __velo_registry = (() => {
   function evaluate(id) {
     const m = modules[id];
     execute(m);
-    if (m.cjs && !m.bindings.has("default")) {
+    if (m.cjs && !m.cells.has("default")) {
       local(m.ns, "default", "default", () => m.cjs.exports?.__esModule ? m.cjs.exports.default : m.cjs.exports);
       if (m.cjs.exports != null) for (const key of Object.keys(m.cjs.exports)) {
         if (key !== "default") local(m.ns, key, key, () => m.cjs.exports[key]);
       }
-      link([m]);
+      for (const [source, key] of m.waiting ?? []) check(source, key);
     }
     return m.ns;
   }
+  // FinishInstantiate resolves imports on DFS return. Namespace requests
+  // run only when the entire strongly connected component is linked, in
+  // reverse discovery order. Registration order is not a substitute.
+  function link(entry, late) {
+    let index = 0;
+    const active = [], stack = [];
+    function visit(m) {
+      m.low = m.index = index++;
+      m.active = true;
+      active.push(m);
+      stack.push({m, next: 0});
+    }
+    for (const root of [entry, ...records.values()]) {
+      // require() can also reach ESM outside the entry's static graph.
+      if (root.index !== undefined) continue;
+      visit(root);
+      while (stack.length) {
+        const frame = stack.at(-1), m = frame.m;
+        if (frame.next < m.requests.length) {
+          const dep = m.requests[frame.next++];
+          if (dep.index === undefined) visit(dep);
+          else if (dep.active) m.low = Math.min(m.low, dep.low);
+          continue;
+        }
+        for (const [source, name] of m.imports) check(source, name);
+        for (const key of m.forwards.keys()) check(m, key);
+        stack.pop();
+        if (m.low === m.index) {
+          let member;
+          do {
+            member = active.pop();
+            member.active = false;
+            for (const source of member.views) if (!late.has(source)) void source.view;
+          } while (member !== m);
+        } else {
+          const parent = stack.at(-1).m;
+          parent.low = Math.min(parent.low, m.low);
+        }
+      }
+    }
+  }
   function start(id) {
-    const views = new Set();
     const api = {modules, local, json, forward, evaluate,
-      record(ns) {
-        const m = records.get(ns);
-        views.add(m);
-        return m;
+      request(ns, dep) {
+        records.get(ns).requests.push(records.get(dep));
+        return dep;
+      },
+      record(ns, dep) {
+        const source = records.get(dep);
+        records.get(ns).views.push(source);
+        return source;
       },
       defaultName(fn) { Object.defineProperty(fn, "name", {value: "default", configurable: true}); },
       star(ns, dep) {
         const m = records.get(ns), source = records.get(dep);
-        source.stars.push(m);
-        m.starSources.push(source);
+        m.stars.push(source);
+        source.users.push(m);
       },
-      check(dep, name) { records.get(dep).requested.add(name); }
+      check(ns, dep, name) { records.get(ns).imports.push([records.get(dep), name]); }
     };
-    // Suspend each ESM factory after declaration instantiation. All getters
-    // now close over real function/var bindings and uninitialized lexicals.
+    // Suspend factories after declaration instantiation. No module body
+    // may run until even unused imports and indirect exports are checked.
+    const late = new Set();
     for (const m of records.values()) {
-      if (m.cjs || !m.init) continue;
-      const factory = m.init;
-      m.init = factory(api, m.ns, load);
-      m.init.next();
-    }
-    link(records.values());
-    // An absent binding (including a forwarding cycle with no origin)
-    // never entered the propagation queue. Validate before running bodies.
-    for (const m of records.values()) for (const key of m.requested) {
-      if (!m.bindings.has(key) && cjsSources(m, key).next().done) {
-        throw new SyntaxError("Missing export " + key + " in " + m.id);
+      if (m.cjs) late.add(m);
+      else if (m.init) {
+        const factory = m.init;
+        m.init = factory(api, m.ns, load);
+        m.init.next();
       }
     }
-    // V8 initializes ESM namespaces in import order, even when later code
-    // reads them in reverse. Only CJS-dependent shapes need to wait.
-    const late = new Set();
-    for (const m of records.values()) if (m.cjs) late.add(m);
-    for (const m of late) {
-      for (const dest of m.stars) late.add(dest);
-      for (const edges of m.named.values()) for (const [dest] of edges) late.add(dest);
-    }
-    for (const m of views) if (!late.has(m)) void m.view;
+    for (const m of late) for (const dest of m.users) late.add(dest);
+    link(modules[id], late);
     return evaluate(id);
   }
   return {register, start};

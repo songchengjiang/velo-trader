@@ -453,6 +453,146 @@ async fn namespace_stars_drop_ambiguity_at_each_level_but_named_links_reject_it(
     }
 }
 
+// The same graph can expose a different cell if a namespace request runs
+// before its component has finished linking. Compare the top-level snapshot,
+// keys and descriptor with a second read from the strategy callback.
+async fn cycle_view(files: &[(&str, &str)], expected: &str) {
+    check(
+        files,
+        r#"import * as a from './a.mjs';
+           const inspect=()=>JSON.stringify([a.n??42,'n' in a,Object.keys(a),
+               Object.getOwnPropertyDescriptor(a,'n')?.value]);
+           const before=inspect()"#,
+        "before===inspect()?before:'changed'",
+        Ok(expected),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn namespace_requests_follow_component_pop_order_before_parent_links() {
+    const PICK: &str = "import * as a from './a.mjs'; const before=a.n??42";
+    const NAMED: &str = "import {n} from './a.mjs'";
+    const TWO: &str = r#"[2,true,["n","readu","readv"],2]"#;
+    const OVERRIDE: &str = "export {n} from './y.mjs'";
+    let y = ("y", "export const n=2");
+    let z = ("z", "export const n=40");
+
+    // select, orig, loss-named, over. f requests b before d requests e.
+    let mut loss = [
+        ("a", "export * from './b.mjs'; export * from './y.mjs';"),
+        ("b", "export * from './e.mjs'; export * from './f.mjs'"),
+        ("e", "export * from './d.mjs'; export * from './a.mjs'"),
+        (
+            "d",
+            "import * as u from './e.mjs'; export function readu(){return u.n}",
+        ),
+        (
+            "f",
+            "import * as v from './b.mjs'; export function readv(){return v.n}
+               export * from './z.mjs'",
+        ),
+        y,
+        z,
+    ];
+    check(&loss, PICK, "before", Ok("2")).await;
+    cycle_view(&loss, TWO).await;
+    check(&loss, NAMED, "n", Ok("2")).await;
+    let over = format!("{}{OVERRIDE}", loss[0].1);
+    loss[0].1 = &over;
+    cycle_view(&loss, TWO).await;
+
+    // gain, gain-named, gain-reverse, gain-over. Swapping c's requests
+    // changes which namespace is initialized first, before any value read.
+    let mut gain = [
+        ("a", "export * from './c.mjs'; export * from './y.mjs';"),
+        ("c", "export * from './b.mjs'; export * from './d.mjs'"),
+        (
+            "b",
+            "import * as u from './c.mjs'; export function readu(){return u.n}
+               export * from './a.mjs'",
+        ),
+        (
+            "d",
+            "import * as v from './b.mjs'; export function readv(){return v.n}
+               export * from './z.mjs'",
+        ),
+        y,
+        z,
+    ];
+    cycle_view(&gain, r#"[42,false,["readu","readv"],null]"#).await;
+    check(&gain, NAMED, "n", SYNTAX).await;
+    let mut reverse = gain;
+    reverse[1].1 = "export * from './d.mjs'; export * from './b.mjs'";
+    cycle_view(&reverse, TWO).await;
+    let over = format!("{}{OVERRIDE}", gain[0].1);
+    gain[0].1 = &over;
+    cycle_view(&gain, TWO).await;
+
+    // flip, flip-pick, flip-named. The cell chosen through the back edge
+    // must also win when the parent links an indirect export under an alias.
+    let flip = [
+        (
+            "a",
+            "import * as a0 from './a.mjs'; export function reada0(){return a0.n}
+               export * from './b.mjs'; export * from './c.mjs'; export * from './d.mjs'",
+        ),
+        (
+            "b",
+            "import * as b0 from './b.mjs'; export function readb0(){return b0.n}
+               export * from './d.mjs'",
+        ),
+        (
+            "c",
+            "import * as c0 from './a.mjs'; export function readc0(){return c0.n}
+               export * from './y.mjs'; export * from './b.mjs'",
+        ),
+        (
+            "d",
+            "import * as d0 from './d.mjs'; export function readd0(){return d0.n}
+               export * from './a.mjs'; export * from './z.mjs'; export * from './b.mjs'",
+        ),
+        y,
+        z,
+    ];
+    cycle_view(
+        &flip,
+        r#"[40,true,["n","reada0","readb0","readc0","readd0"],40]"#,
+    )
+    .await;
+    check(&flip, PICK, "before", Ok("40")).await;
+    check(&flip, NAMED, "n", Ok("40")).await;
+    let mut aliased = flip.to_vec();
+    aliased.push(("relay", "export {n as value} from './a.mjs'"));
+    check(
+        &aliased,
+        "import {value} from './relay.mjs'; import * as a from './a.mjs'",
+        "a.reada0()===value ? value : 0",
+        Ok("40"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn named_links_inside_cycle_precede_namespace_initialization() {
+    let mut files = [
+        ("a", "export * from './b.mjs'; export * from './y.mjs'"),
+        (
+            "b",
+            "import * as ns from './a.mjs'; import {n as own} from './a.mjs';
+               export function read(){return [own,ns.n].join(',')}
+               export * from './y.mjs'",
+        ),
+        ("y", "export let n=2; export function bump(){n++}"),
+        ("z", "export const n=40"),
+    ];
+    check(&files, NS, "(ns.bump(),ns.read())", Ok("3,3")).await;
+    files[1].1 = "import * as ns from './a.mjs'; import {n as own} from './a.mjs';
+                  export function read(){return own+ns.n}
+                  export * from './y.mjs'; export * from './z.mjs'";
+    check(&files, NS, "ns.read()", SYNTAX).await;
+}
+
 // Inspect the same object during top-level evaluation and in on_start.
 // An extensible proxy target or a stale descriptor must fail either check.
 const INSPECT: &str = r#"

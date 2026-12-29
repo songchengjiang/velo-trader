@@ -106,7 +106,7 @@ module.exports = (v) => x + v;"#,
     // their checkout paths and line endings differ.
     assert_eq!(
         digest,
-        "ce348b617b6154d654980ee7d968d634e75b7d084c9a2214179508fad8aacfdc"
+        "37e2955edf4c16b18618ab01ca2af961a507925fa7b405bf33e38364b0d9e532"
     );
     verify_bundle(a.code.as_bytes(), Some(digest), "0.1.99").unwrap();
     assert!(verify_bundle(a.code.as_bytes(), None, "0.2.0").is_err());

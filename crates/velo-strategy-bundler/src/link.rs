@@ -264,6 +264,7 @@ pub fn compile(
     }
     let mut prefix = String::new();
     let mut imports = HashMap::new();
+    let mut checks = Vec::new();
     let mut evaluate = String::new();
     let mut names = HashMap::new();
     let mut esm = false;
@@ -293,7 +294,9 @@ pub fn compile(
         {
             source = format!("{p}api.json({source})");
         }
-        prefix.push_str(&format!("const {ns} = {source};\n"));
+        prefix.push_str(&format!(
+            "const {ns} = {p}api.request({p}exports, {source});\n"
+        ));
         evaluate.push_str(&format!("{p}api.evaluate({});\n", json!(dep)));
         if let Statement::ImportDeclaration(d) = stmt
             && let Some(specs) = &d.specifiers
@@ -310,12 +313,15 @@ pub fn compile(
                 };
                 let local = spec.local();
                 let (binding, value) = if let Some(name) = &key {
-                    prefix.push_str(&format!("{p}api.check({ns}, {});\n", json!(name)));
+                    checks.push((
+                        local.name.to_string(),
+                        format!("{p}api.check({p}exports, {ns}, {});\n", json!(name)),
+                    ));
                     ((ns.clone(), name.clone()), ns.clone())
                 } else {
-                    // Keep the record across instantiation. Access its cached
-                    // namespace only when the import is actually read.
-                    prefix.push_str(&format!("const {ns}View = {p}api.record({ns});\n"));
+                    prefix.push_str(&format!(
+                        "const {ns}View = {p}api.record({p}exports, {ns});\n"
+                    ));
                     (
                         (format!("{ns}View"), "view".into()),
                         format!("{ns}View.view"),
@@ -328,7 +334,19 @@ pub fn compile(
                 );
             }
         }
+        // Namespace re-exports are namespace requests too. Interleave them
+        // with imports in source order, including inside a cycle.
+        if matches!(stmt, Statement::ExportAllDeclaration(d) if d.exported.is_some()) {
+            prefix.push_str(&format!(
+                "const {ns}View = {p}api.record({p}exports, {ns});\n"
+            ));
+        }
         imports.insert(index, ns);
+    }
+    // V8 visits regular imports in order of their local binding names.
+    checks.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
+    for (_, check) in checks {
+        prefix.push_str(&check);
     }
     let cjs = !esm && (report.cjs || id.ends_with(".cjs"));
     let params = if cjs {
@@ -368,7 +386,6 @@ pub fn compile(
                 if let Some(key) = &d.exported {
                     // Each namespace declaration has its own binding, even
                     // when another declaration points at the same object.
-                    instantiate.push_str(&format!("const {ns}View = {p}api.record({ns});\n"));
                     export(&key.name(), &format!("{ns}View.view"), None);
                 } else {
                     instantiate.push_str(&format!("{p}api.star({p}exports, {ns});\n"))
