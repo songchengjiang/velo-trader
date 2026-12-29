@@ -142,13 +142,19 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let strategy_command = options
+        .command
+        .first()
+        .and_then(|arg| arg.split_whitespace().next())
+        .is_some_and(|word| matches!(word, "strat" | "indicator" | "bt" | "backtest"));
     match runtime.block_on(run(options)) {
         Ok(status) => status,
         Err(error) => {
             eprintln!("velo: {error}");
-            if error
-                .downcast_ref::<io::Error>()
-                .is_some_and(|e| e.kind() == io::ErrorKind::InvalidInput)
+            if strategy_command
+                && error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|e| e.kind() == io::ErrorKind::InvalidInput)
             {
                 ExitCode::from(2)
             } else {

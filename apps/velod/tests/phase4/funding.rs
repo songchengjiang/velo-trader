@@ -6,7 +6,7 @@ const T: i64 = H + 6;
 
 fn write_json(path: &Path, value: &Value) -> String {
     let bytes = serde_json::to_vec(value).unwrap();
-    velo_command::test_project::write_test_strategy_project(path, &bytes).unwrap();
+    fs::write(path, &bytes).unwrap();
     format!("{:x}", Sha256::digest(bytes))
 }
 
@@ -291,7 +291,7 @@ fn visible_mark_cancels_before_the_first_later_book() {
     }
     // The same buffered order must actually fill on that L2 frame without the cancellation.
     let path = root.join("pair");
-    let control = fs::read_to_string(&path)
+    let control = fs::read_to_string(path.join("src/index.ts"))
         .unwrap()
         .replace("ctx.trade.cancelAll({all_owned:true});", "");
     velo_command::test_project::write_test_strategy_project(path, control).unwrap();
@@ -1089,6 +1089,8 @@ fn parquet_funding_is_explicit_and_matches_the_same_market_in_the_catalog() {
 
 #[test]
 fn parquet_funding_catalog_cannot_select_the_input_mode() {
+    let temp = tempfile::tempdir().unwrap();
+    dataset(temp.path(), &["BTC"]);
     for optimize in [false, true] {
         let command = || {
             if optimize {
@@ -1109,7 +1111,12 @@ fn parquet_funding_catalog_cannot_select_the_input_mode() {
             &["--parquet", "BTC.parquet", "--manifest", "run.json"],
             &["--parquet", "BTC.parquet", "--data-dir", "."],
         ] {
-            let out = command()
+            let mut cmd = command();
+            if !args.contains(&"--manifest") {
+                cmd.args(["--strategy", "alpha"]);
+            }
+            let out = cmd
+                .current_dir(temp.path())
                 .args(["--funding-catalog", "."])
                 .args(args)
                 .output()

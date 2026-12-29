@@ -344,12 +344,24 @@ impl<S: BacktestDataSource> BacktestDataSource for ManifestSource<S> {
     }
 }
 
-pub(crate) fn record_simulation_inputs(
+pub(crate) fn record_simulation_inputs<'a>(
     manifest: &mut Option<serde_json::Value>,
     seed: u64,
     source: Option<MarkPriceSource>,
+    bundles: impl Iterator<Item = (&'a str, &'a str, bool)>,
 ) {
     if let Some(m) = manifest {
+        m["bundles"] = serde_json::Value::Array(
+            bundles
+                .map(|(name, hash, extended)| {
+                    serde_json::json!({
+                        "name": name,
+                        "bundle_sha256": hash,
+                        "tier": if extended { "extended" } else { "standard" }
+                    })
+                })
+                .collect(),
+        );
         m["seed"] = serde_json::json!(seed);
         if let Some(source) = source {
             m["mark_price_source"] = serde_json::json!(source);
@@ -599,7 +611,7 @@ fn execute_run(
             args.market
                 .single_file_plan(&instrument, args.funding, from, to)?;
         single_file = single_file.with_market_streams(streams);
-        single_file_manifest = Some(manifest.unwrap_or_else(|| serde_json::json!({"version":1})));
+        single_file_manifest = manifest;
     }
     let mut funding_manifest = None;
     if let Some(dir) = &args.funding_catalog
@@ -857,10 +869,14 @@ fn execute_run(
             &mut single_file_manifest,
             &mut funding_manifest,
         ] {
-            if let Some(m) = details {
-                m["bundles"]=serde_json::json!(bundles.iter().map(|b|serde_json::json!({"name":b.name,"bundle_sha256":b.expected_sha256,"tier":if b.extended{"extended"}else{"standard"}})).collect::<Vec<_>>());
-            }
-            record_simulation_inputs(details, args.seed, mark_source.get().copied());
+            record_simulation_inputs(
+                details,
+                args.seed,
+                mark_source.get().copied(),
+                bundles
+                    .iter()
+                    .map(|b| (b.name.as_str(), b.expected_sha256.as_str(), b.extended)),
+            );
         }
         let mk_acc = |m| AccountingOutput {
             manifest: m,

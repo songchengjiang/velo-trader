@@ -1321,6 +1321,11 @@ fn run_in_memory_window(
             .funding
             .as_ref()
             .and_then(FundingPlan::mark_price_source),
+        std::iter::once((
+            ctx.strategy_name.as_str(),
+            ctx.strategy_hash.as_str(),
+            ctx.staged.extended,
+        )),
     );
     if decoded.source.record_ledger {
         metrics.ledger = Some(snapshot.ledger);
