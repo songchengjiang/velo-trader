@@ -155,7 +155,7 @@ fn service_state(workers: Arc<velo_backtest::WorkerBudget>, drain_timeout: Durat
     Rc::new(State {
         info: DaemonInfo {
             server_instance_id: Some(nautilus_core::UUID4::new().to_string()),
-            capabilities: vec![CAPABILITY.into()],
+            capabilities: vec![CAPABILITY.into(), CAPABILITY_V2.into()],
             pid: std::process::id(),
             environment: Environment::Backtest,
             execute_enabled: false,
@@ -374,9 +374,12 @@ async fn session(mut stream: LocalConnection, state: Rc<State>) -> io::Result<()
                 &mut diagnostics,
             );
             if !job_stop.load(Ordering::Acquire) {
-                if let Some(mut logs) = diagnostics.logs.take() {
-                    let mut writer = ChunkWriter::new(&tx, job_id, StreamKind::Logs, &job_stop);
-                    io::copy(&mut logs, &mut writer)
+                if let Some(logs) = diagnostics.logs.take() {
+                    diagnostics.exports.push((StreamKind::Logs, logs));
+                }
+                for (kind, mut file) in diagnostics.exports.drain(..) {
+                    let mut writer = ChunkWriter::new(&tx, job_id, kind, &job_stop);
+                    io::copy(&mut file, &mut writer)
                         .and_then(|_| writer.finish())
                         .map_err(|e| e.to_string())?;
                 }

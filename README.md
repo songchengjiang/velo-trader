@@ -85,6 +85,14 @@ velo strat logs <run-id> --offline
 
 在 PowerShell 中运行时，去掉行末的 `\` 并将命令合为一行。参数寻优选项见 `./target/debug/velo strat bt opt --help`。
 
+### 分析与离线报告
+
+在上面的回测命令末尾添加 `--report-dir ./report --json`。回测成功、全部流的 SHA-256 校验通过后，客户端在新目录或空目录中发布 `summary.json`、`equity.csv`、`trades.csv`、`positions.csv` 和 `report.html`。直接用现代浏览器打开 HTML 可离线缩放、筛选与打印。可同时传 `--export-logs ./report/run.jsonl`。单独选文件时省略 `--report-dir`，按需组合 `--export-json`、`--export-equity`、`--export-trades`、`--export-positions`、`--export-html`，每项指定不同的文件路径。目录外传工程根目录，目录内可省略 `--strategy`，均支持 `--prebuilt`。
+
+`--json` 的 `analytics.schema_version` 为 1。独立 JSON 包包含 `analytics_version: 1`、摘要、指标、资金曲线、闭合周期和溯源。金额和精确比率使用十进制字符串，时间戳为 UTC 毫秒。胜率按已扣手续费的闭合持仓周期计算，平手中断连盈连亏。持仓收益基点按净盈亏除以开仓均价与峰值数量的乘积计算。滑点相对于提交时对手一档，成交或 K 线单一行情分别用最新成交价或收盘价。未取得基准时不推算。
+
+收益默认按 1 小时分桶，`--return-bucket-ms` 可修改。年化按全年 365 天计算，短于一天时报告会提示。导出曲线的采样间隔可用 `--equity-sample-ms` 设置，最多 100,000 点，超限时自动合并采样并保留最大回撤峰谷。HTML 使用 M4 降采样，每张表最多内嵌前 5,000 行，文件体积达到 500 KiB 上限时优先保留峰谷与溯源。完整序列见 CSV 和 JSON。
+
 ### 拉取主网行情（`velo data`）
 
 公开只读行情源 `https://data.velod.ai/v1` 无需 Token。服务端滚动保留 30 天的 Hyperliquid 主网永续行情，覆盖 `BTC`、`ETH`、`SOL`、`HYPE`。

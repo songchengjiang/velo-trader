@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:;">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Velo · 回测研究报告</title>
+<style>
+:root{color-scheme:light;--bg:#f0f3f6;--card:white;--ink:#132837;--muted:#546878;--line:#dce4eb;--up:#007b69;--down:#bf473e;--accent:#265ec6}
+:root.dark{color-scheme:dark;--bg:#101921;--card:#18252f;--ink:#e3ecf3;--muted:#9db4c7;--line:#334755;--up:#44ccb1;--down:#ff9280;--accent:#8bb4ff}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.55 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1290px;margin:auto;padding:28px 3vw 60px}header,nav,.bar{display:flex;align-items:center;gap:12px;flex-wrap:wrap}header{justify-content:space-between}nav{gap:8px}
+b{color:var(--up);letter-spacing:2px}h1{font-size:30px;margin:14px 0 2px;overflow-wrap:anywhere}h2{font-size:17px;margin:0 0 8px}p{margin:4px 0 12px;color:var(--muted)}
+button,input,select{border:1px solid var(--line);background:var(--card);color:var(--ink);border-radius:5px;padding:7px 11px;max-width:100%}button,summary,th{cursor:pointer}button:hover,summary:hover{color:var(--accent)}button:disabled{opacity:.4;cursor:default}
+section,.kpi{border:1px solid var(--line);background:var(--card);border-radius:9px;padding:18px;min-width:0}
+section{margin:14px 0}.grid,#kpis{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr))}
+#kpis{grid-template-columns:repeat(auto-fit,minmax(170px,1fr))}.grid section{margin:0}.kpi{color:var(--muted);padding:14px 16px}.kpi strong{display:block;font-size:21px;color:var(--ink);overflow-wrap:anywhere}
+.warn{background:#ffedbf;color:#754509;padding:10px;border-left:4px solid #e09900;border-radius:4px;margin-top:10px}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px}canvas{width:100%;height:230px;display:block;touch-action:none;cursor:crosshair}
+#equity{height:300px}output{display:block;min-height:22px;color:var(--accent);font-size:12px}.scroll{overflow:auto;max-height:460px}table{border-collapse:collapse;width:100%;font:12px/1.6 ui-monospace,monospace}
+th,td{text-align:left;white-space:nowrap;border-bottom:1px solid var(--line);padding:7px 10px}th{position:sticky;top:0;color:var(--muted);background:var(--card)}tr:hover{background:var(--bg)}
+@media(min-width:1100px){#kpis{grid-template-columns:repeat(5,1fr)}}
+@media print{nav,button,input,select{display:none}main{padding:0}:root.dark,:root{--bg:white;--card:white;--ink:black;--muted:#465360;--line:#ccc;color-scheme:light}section,.kpi{break-inside:avoid}.scroll{overflow:visible;max-height:none}table{font-size:8px}th,td{padding:2px;white-space:normal;overflow-wrap:anywhere}canvas{max-height:200px}}
+</style></head>
+<body><main>
+<header><b>VELO　/　BACKTEST　01</b><nav><button id="theme">明暗切换</button><button id="print">打印报告</button></nav></header>
+<h1 id="name"></h1><p id="context"></p><div id="warnings"></div>
+<section><div class="bar"><strong>策略版本</strong><code id="hash"></code><button id="copy">复制 SHA-256</button></div>
+<details><summary>运行参数、绑定与数据溯源</summary><pre id="source"></pre></details></section>
+<div id="kpis"></div>
+<section><header><h2>净值 · USDC</h2><button id="reset">重置视图</button></header><p>虚线为历史高点　▲ 买入　▼ 卖出　拖动选区同步缩放净值与回撤</p>
+<canvas id="equity"></canvas><output></output><h2>水下回撤 · %</h2><p>阴影标记最大回撤的峰值至恢复区间，未恢复时延至期末。</p><canvas id="dd"></canvas><output></output></section>
+<div class="grid">
+<section><h2>闭合持仓净盈亏分布 · USDC</h2><canvas id="hist"></canvas><output></output></section>
+<section><h2>收益与执行成本 · USDC</h2><canvas id="cost"></canvas><output></output><p>滑点已计入成交价，单列观察，不重复扣除。</p></section>
+<section><h2 id="period"></h2><canvas id="returns"></canvas><output></output></section>
+</div>
+<section><h2>指标与口径</h2><p>365d 24×7 线性年化，空桶收益补零。Sharpe 使用样本标准差，Sortino 使用全部周期的下行均方根，MAR=0。Calmar 使用最大百分比回撤。闭合周期按净盈亏判定，持仓分位数取最近秩。滑点以提交时对手一档为基准，正数表示成本，退化口径见 slippage_basis。费用比的分母为盈利周期毛利之和。</p><div class="scroll" id="metrics"></div></section>
+<div id="tables"></div>
+<section><h2>策略诊断与错误摘要</h2><pre id="diag"></pre></section>
+</main>
+<script type="application/json" id="velo-report-data">@VELO_DATA@</script>
+<script>
+'use strict';
+const $=id=>document.getElementById(id), data=JSON.parse($('velo-report-data').textContent);
+const {provenance:p,analytics:a,summary:s}=data,{performance:r,trading:t,drawdown:d,costs:c}=a;
+const el=(parent,tag,text,cls)=>{const e=document.createElement(tag);if(text!=null)e.textContent=text;if(cls)e.className=cls;parent.append(e);return e};
+const fmt=(v,digits=3)=>v==null?'—':Number(v).toLocaleString('en-US',{maximumFractionDigits:digits});
+const utc=ms=>new Date(ms).toISOString().replace('T',' ').slice(0,19);
+$('name').textContent=p.strategy||'回测报告';
+$('context').textContent=[p.status,p.instrument,utc(p.from_ms)+' – '+utc(p.to_ms)+' UTC',fmt(s.frames)+' 帧'].join('　·　');
+$('hash').textContent=(p.bundle_sha256||'').slice(0,14);
+$('copy').onclick=async()=>{try{await navigator.clipboard.writeText(p.bundle_sha256);$('copy').textContent='已复制'}catch{prompt('复制完整哈希',p.bundle_sha256)}};
+$('source').textContent=JSON.stringify(p,null,2);
+$('diag').textContent=JSON.stringify(data.diagnostics,null,2);
+if(p.funding_disabled)el($('warnings'),'div','资金费已停用，本次实验未计入资金费。','warn');
+if(r.annualized_unreliable)el($('warnings'),'div','回测不足 24 小时，年化指标仅供参考。','warn');
+if(c.slippage_unavailable_reason)el($('warnings'),'div','部分成交缺少提交时行情，对应滑点不可用。','warn');
+for(const [label,value,unit] of [
+ ['净盈亏',r.net_pnl,' USDC'],['总收益',r.total_return_pct,'%'],['年化收益',r.annualized_return_pct,'%'],
+ ['Sharpe',r.sharpe],['Sortino',r.sortino],['Calmar',r.calmar],['最大回撤',d.max_drawdown_pct,'%'],['最大回撤额',d.max_drawdown_abs,' USDC'],
+ ['最长水下时长',d.max_drawdown_duration_ms,' ms'],['回撤恢复',+d.max_drawdown_pct===0?'无回撤':d.max_drawdown_recovered?'已恢复':'未恢复'],
+ ['胜率',t.win_rate==null?null:100*t.win_rate,'%'],['盈亏比',t.payoff_ratio],['Profit Factor',t.profit_factor],['单笔期望',t.expectancy,' USDC'],['总成本拖累',c.total_cost_drag_usdc,' USDC']]){
+ const box=el($('kpis'),'div',label,'kpi');el(box,'strong',value!=null&&isNaN(+value)?value:fmt(value)+(value==null?'':unit||''))
+}
+const metrics=el($('metrics'),'table');
+for(const [group,obj] of Object.entries({summary:s,...a})){
+ if(typeof obj!=='object')continue;
+ for(const [k,v] of Object.entries(obj)){
+ const tr=el(metrics,'tr');for(const cell of [group,k,v??'—'])el(tr,'td',cell)
+ }}
+const points=data.equity_curve;
+let start=0,end=points.length-1;
+const palette=k=>getComputedStyle(document.documentElement).getPropertyValue('--'+k).trim();
+const plots=[];
+function chart(id,rows,line,negative){
+ const canvas=$(id),ctx=canvas.getContext('2d'),output=canvas.nextElementSibling;
+ let drag=null;
+ function draw(mouse){
+ const w=canvas.clientWidth,h=canvas.clientHeight,ratio=window.devicePixelRatio||1;
+ canvas.width=w*ratio;canvas.height=h*ratio;ctx.scale(ratio,ratio);
+ const lo=line?start:0,hi=line?end:rows.length-1;
+ if(hi<lo){output.textContent='暂无数据';return}
+ let min=line&&!negative?Infinity:0,max=line&&!negative?-Infinity:0;
+ for(let i=lo;i<=hi;i++){const v=rows[i][1];if(v!=null){min=Math.min(min,v);max=Math.max(max,v,rows[i][2]??v)}}
+ if(min===max){max+=1;min-=1}
+ const left=72,right=w-14,bottom=h-28;
+ const time=ts=>left+(right-left)*(ts-rows[lo][0])/Math.max(1,rows[hi][0]-rows[lo][0]);
+ const x=i=>line?time(rows[i][0]):left+(right-left)*(i+.5)/(hi+1);
+ const y=v=>bottom-(bottom-15)*(v-min)/(max-min);
+ const stroke=(x1,y1,x2,y2,color)=>{ctx.strokeStyle=palette(color);ctx.beginPath();ctx.moveTo(x1,y1);ctx.lineTo(x2,y2);ctx.stroke()};
+ ctx.font='11px system-ui';ctx.fillStyle=palette('muted');ctx.textAlign='right';
+ for(let i=0;i<=4;i++){const v=min+(max-min)*i/4;stroke(left,y(v),right,y(v),'line');ctx.fillText(fmt(v),left-6,y(v)+3,65)}
+ if(line&&negative&&d.max_drawdown_peak_ts_ms!=null){
+ const a=Math.max(left,time(d.max_drawdown_peak_ts_ms)),b=Math.min(right,time(d.max_drawdown_recovery_ts_ms??rows[hi][0]));
+ ctx.fillStyle=palette('down');ctx.globalAlpha=.12;ctx.fillRect(a,15,Math.max(0,b-a),bottom-15);ctx.globalAlpha=1;
+ for(const ts of [d.max_drawdown_peak_ts_ms,d.max_drawdown_trough_ts_ms,d.max_drawdown_recovery_ts_ms])if(ts!=null&&time(ts)>=left&&time(ts)<=right)stroke(time(ts),15,time(ts),bottom,'down')
+ }
+ ctx.fillStyle=palette('muted');ctx.textAlign='left';
+ if(line){
+ ctx.fillText(utc(rows[lo][0]),left,h-6);ctx.textAlign='right';ctx.fillText(utc(rows[hi][0]),right,h-6);
+ for(const k of negative?[1]:[2,1]){
+ ctx.strokeStyle=palette(k===2?'muted':negative?'down':'up');ctx.lineWidth=k===2?1:1.8;ctx.setLineDash(k===2?[5,4]:[]);ctx.beginPath();
+ for(let i=lo;i<=hi;i++)ctx.lineTo(x(i),y(rows[i][k]));
+ ctx.stroke();ctx.setLineDash([])
+ }
+ if(!negative)for(let i=lo;i<=hi;i++){
+ const b=points[i][3],s=points[i][4];ctx.textAlign='center';
+ if(b){ctx.fillStyle=palette('up');ctx.fillText('▲',x(i),y(rows[i][1])+12)}
+ if(s){ctx.fillStyle=palette('down');ctx.fillText('▼',x(i),y(rows[i][1])-4)}
+ }
+ }else{
+ const bw=(right-left)/(hi+1);
+ for(let i=0;i<=hi;i++){
+ const [label,v]=rows[i];ctx.fillStyle=palette(v<0?'down':'up');ctx.fillRect(x(i)-bw*.4,y(0),Math.max(1,bw*.8),y(v)-y(0));
+ if(i%Math.max(1,Math.ceil(60/bw))===0){ctx.textAlign='center';ctx.fillStyle=palette('muted');ctx.fillText(label,x(i),h-7,62)}
+ }}
+ if(mouse){
+ let n=lo;for(let i=lo+1;i<=hi;i++)if(Math.abs(x(i)-mouse.x)<Math.abs(x(n)-mouse.x))n=i;
+ stroke(x(n),15,x(n),bottom,'accent');stroke(left,mouse.y,right,mouse.y,'accent');
+ output.textContent=(line?utc(rows[n][0])+' UTC':rows[n][0])+'　'+fmt(rows[n][1],7)+(line&&!negative?'　买 '+points[n][3]+'　卖 '+points[n][4]:'');
+ if(drag!=null){ctx.fillStyle=palette('accent');ctx.globalAlpha=.15;ctx.fillRect(x(drag),15,x(n)-x(drag),bottom-15);ctx.globalAlpha=1}
+ return n
+ }}
+ canvas.onpointermove=e=>draw({x:e.offsetX,y:e.offsetY});
+ canvas.onpointerleave=()=>{if(drag==null)draw()};
+ if(line){
+ canvas.onpointerdown=e=>{canvas.setPointerCapture(e.pointerId);drag=draw({x:e.offsetX,y:e.offsetY})};
+ canvas.onpointercancel=()=>{drag=null;draw()};
+ canvas.onpointerup=e=>{const n=draw({x:e.offsetX,y:e.offsetY});if(drag!=null&&n!==drag){start=Math.min(n,drag);end=Math.max(n,drag)}drag=null;redraw()}
+ }
+ plots.push(draw)
+}
+let high=-Infinity;
+chart('equity',points.map(([ms,v])=>[ms,+v,high=Math.max(high,+v)]),true,false);
+chart('dd',points.map(([ms,,dd])=>[ms,-dd]),true,true);
+chart('hist',data.histogram.map((v,i)=>[fmt((i-10)*data.extent/10),v]));
+chart('cost',[['毛利',+s.gross_pnl],['费用',-c.total_fees],['滑点',c.taker_slippage_usdc==null?null:-c.taker_slippage_usdc],['资金费',+c.funding_cashflow],['浮盈',+s.unrealized_pnl],['净利',+r.net_pnl]]);
+$('period').textContent=(data.periodic.period_ms===3600000?'小时':'每日')+'收益 · % UTC';
+chart('returns',data.periodic.returns.map(([ms,v])=>[utc(ms).slice(5,13),v]));
+function redraw(){plots.forEach(draw=>draw())}
+$('theme').onclick=()=>{document.documentElement.classList.toggle('dark');redraw()};
+$('reset').onclick=()=>{start=0;end=points.length-1;redraw()};
+$('print').onclick=()=>window.print();
+window.onresize=window.onbeforeprint=window.onafterprint=redraw;redraw();
+function table(rows,index){
+ const section=el($('tables'),'section');
+ el(section,'h2',index?'成交明细':'闭合持仓周期');
+ el(section,'p','共 '+data.counts[index]+' 条'+(data.counts[index]>rows.length?'，内嵌前 '+rows.length+' 条，完整明细请导出 '+(index?'trades.csv':'positions.csv'):''));
+ if(!rows.length)return;
+ const controls=el(section,'nav'),filter=el(controls,'input'),prev=el(controls,'button','上一页'),label=el(controls,'span'),next=el(controls,'button','下一页');
+ filter.placeholder='筛选任意字段';
+ const table=el(el(section,'div',null,'scroll'),'table'),head=el(table,'thead'),tr=el(head,'tr'),body=el(table,'tbody'),keys=Object.keys(rows[0]);
+ let page=0,asc=true,current;
+ function render(){
+ const match=rows.filter(row=>Object.values(row).join(' ').toLowerCase().includes(filter.value.toLowerCase()));
+ body.replaceChildren();
+ for(const row of match.slice(page*20,page*20+20)){const tr=el(body,'tr');for(const k of keys)el(tr,'td',row[k]??'—')}
+ prev.disabled=!page;next.disabled=page*20+20>=match.length;label.textContent=(page+1)+' / '+Math.max(1,Math.ceil(match.length/20))
+ }
+ for(const k of keys)el(tr,'th',k+' ↕').onclick=()=>{asc=current!==k||!asc;current=k;rows.sort((a,b)=>(asc?1:-1)*((+a[k]-b[k])||String(a[k]).localeCompare(String(b[k]))));page=0;render()};
+ filter.oninput=()=>{page=0;render()};prev.onclick=()=>{page--;render()};next.onclick=()=>{page++;render()};render()
+}
+async function loadTables(){
+ const bytes=Uint8Array.from(atob(data.tables_gzip),s=>s.charCodeAt(0));
+ const stream=new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+ JSON.parse(await new Response(stream).text()).forEach(table)
+}
+loadTables().catch(()=>el($('tables'),'p','此浏览器无法解压明细，请使用新版浏览器或导出 CSV。'));
+</script></body></html>

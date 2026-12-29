@@ -1,6 +1,7 @@
 //! Dedicated single-job IPC session, negotiated using DaemonInfo over IPC v8.
 use serde::{Deserialize, Serialize};
 pub const CAPABILITY: &str = "backtest_jobs_v1";
+pub const CAPABILITY_V2: &str = "backtest_jobs_v2";
 pub const CHUNK_BYTES: usize = 64 * 1024;
 pub const HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(2);
 pub const FRAME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
@@ -22,14 +23,26 @@ pub enum JobControl {
     Heartbeat,
     Cancel { job_id: u64 },
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StreamKind {
     Report,
     Trades,
     /// Optional JSONL stream, sent only for an explicit --export-logs.
     Logs,
+    Equity,
+    Positions,
+    AnalyticsJson,
+    HtmlReport,
 }
+
+pub const REPORT_FILES: [(StreamKind, &str, &str); 5] = [
+    (StreamKind::Trades, "--export-trades", "trades.csv"),
+    (StreamKind::Equity, "--export-equity", "equity.csv"),
+    (StreamKind::Positions, "--export-positions", "positions.csv"),
+    (StreamKind::AnalyticsJson, "--export-json", "summary.json"),
+    (StreamKind::HtmlReport, "--export-html", "report.html"),
+];
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum JobEvent {

@@ -2,6 +2,8 @@
 //! No native order is submitted here. The bridge checks the lease and halt
 //! epoch again for every released command at the native send boundary.
 use super::*;
+use crate::analytics::{ArrivalRef, Arrivals};
+use nautilus_model::identifiers::ClientOrderId;
 use nautilus_model::{enums::BookType, orders::Order};
 use velo_engine_core::{execution::AdmittedCommand, risk_guard::OrderBookFreshness};
 
@@ -34,7 +36,15 @@ pub(super) struct CancelRun {
     first_sequence: u64,
 }
 
+// Hold prices on the pending command itself so withdrawal and admission
+// failure release them too. The native Submitted event follows dispatch.
+struct Decision {
+    submitted: Rc<RefCell<Arrivals>>,
+    legs: Vec<(ClientOrderId, ArrivalRef)>,
+}
+
 pub(super) struct ScheduledCommand {
+    decision: Option<Box<Decision>>,
     instrument_id: InstrumentId,
     batch: u64,
     sequence: u64,
@@ -46,6 +56,9 @@ pub(super) struct ScheduledCommand {
 
 impl ScheduledCommand {
     pub(super) fn ready(self, visible_ns: u64) -> ReadyCommand {
+        if let Some(d) = self.decision {
+            d.submitted.borrow_mut().extend(d.legs);
+        }
         self.admission.ready(visible_ns)
     }
 }
@@ -383,6 +396,34 @@ impl ReplayDriver {
                 }
                 AdmissionTime::Step => None,
             };
+            // Capture before the replay latency queue. At native dispatch
+            // the next frame may already contain a different touch.
+            let decision = self.arrivals.as_ref().and_then(|submitted| {
+                let orders = match command {
+                    BufferedStrategyCommand::SubmitOrder { order, .. } => {
+                        std::slice::from_ref(order)
+                    }
+                    BufferedStrategyCommand::SubmitOrderList { orders, .. } => orders.as_slice(),
+                    _ => return None,
+                };
+                let cache = ctx.core.cache_rc();
+                let cache = cache.borrow();
+                let ts = startup_visible.map_or(frame_ts_ns, |(ts, _)| ts) / 1_000_000;
+                let legs = orders
+                    .iter()
+                    .filter_map(|order| {
+                        let id = order.instrument_id();
+                        let feed = self.source(id).and_then(HistoricalInputs::execution);
+                        let reference =
+                            ArrivalRef::capture(&cache, id, order.order_side(), ts, feed)?;
+                        Some((order.client_order_id(), reference))
+                    })
+                    .collect();
+                Some(Box::new(Decision {
+                    submitted: submitted.clone(),
+                    legs,
+                }))
+            });
             let (admission, early_withdrawn) = if let Some(cancel) = &origin.early_cancel {
                 cancel
                     .admitted
@@ -425,7 +466,7 @@ impl ReplayDriver {
                 };
                 if let Some(id) = target {
                     if (!withdrawn || native(&id))
-                        && !self.schedule(ctx, id, frame_ts_ns, admission, false)
+                        && !self.schedule(ctx, id, frame_ts_ns, admission, false, None)
                     {
                         return;
                     }
@@ -438,14 +479,14 @@ impl ReplayDriver {
                         .filter(native)
                     {
                         if let Some(cancel) = admission.cancel_for(id)
-                            && !self.schedule(ctx, id, frame_ts_ns, cancel, false)
+                            && !self.schedule(ctx, id, frame_ts_ns, cancel, false, None)
                         {
                             return;
                         }
                     }
                 }
             } else if let Some(id) = target
-                && !self.schedule(ctx, id, frame_ts_ns, admission, owned_submit)
+                && !self.schedule(ctx, id, frame_ts_ns, admission, owned_submit, decision)
             {
                 return;
             }
@@ -541,9 +582,11 @@ impl ReplayDriver {
         frame_ts_ns: u64,
         admission: AdmittedCommand,
         owned_submit: bool,
+        decision: Option<Box<Decision>>,
     ) -> bool {
         let eligible_ts_ns = self.delays.eligible(frame_ts_ns, admission.is_submit());
         let pending = ScheduledCommand {
+            decision,
             instrument_id: id,
             batch: self.reservation_batch,
             sequence: self.schedule_sequence,

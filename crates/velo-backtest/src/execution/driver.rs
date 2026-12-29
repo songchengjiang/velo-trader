@@ -135,6 +135,7 @@ impl ReceiptFrames {
 }
 
 pub struct ReplayDriver {
+    pub(crate) arrivals: Option<Rc<RefCell<crate::analytics::Arrivals>>>,
     receipt_steps: bool,
     receipts: Rc<RefCell<ReceiptContext>>,
     reservation_batch: u64,
@@ -171,6 +172,7 @@ impl ReplayDriver {
     pub fn new(handler: Box<dyn BacktestStepHandler>, delays: DispatchDelays) -> Self {
         let mut receipts = Rc::default();
         Self {
+            arrivals: None,
             receipt_steps: handler.step_on_execution(&mut receipts),
             receipts,
             reservation_batch: 0,

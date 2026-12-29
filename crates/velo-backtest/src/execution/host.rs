@@ -42,6 +42,7 @@ use rust_decimal::{Decimal, prelude::ToPrimitive};
 use tokio::sync::watch;
 use velo_command::protocol::{BacktestState, BacktestSummary, CommandError};
 
+use crate::analytics::{self, ArrivalRef, Arrivals, Curve, Cycle, Drawdown, Point};
 mod arrival;
 pub use arrival::build_backtest_venue_config;
 use velo_venues_core::funding::{self, FundingClock};
@@ -129,6 +130,8 @@ pub struct ReturnBucketAccumulator {
     sample_count: u64,
     mean: f64,
     m2: f64,
+    downside_sum_sq: f64,
+    non_positive_sample: bool,
     non_positive_equity: bool,
     non_finite_return: bool,
 }
@@ -147,6 +150,8 @@ impl ReturnBucketAccumulator {
             sample_count: 0,
             mean: 0.0,
             m2: 0.0,
+            downside_sum_sq: 0.0,
+            non_positive_sample: init <= 0.0,
             non_positive_equity: !(init.is_finite() && init > 0.0),
             non_finite_return: false,
         }
@@ -201,6 +206,7 @@ impl ReturnBucketAccumulator {
     }
 
     pub fn record_equity(&mut self, ts_ms: u64, equity: Decimal) {
+        self.non_positive_sample |= equity <= Decimal::ZERO;
         let bucket = ts_ms / self.bucket_ms;
         let eq = equity.to_f64().unwrap_or(f64::NAN);
         self.update_peak_drawdown(equity);
@@ -239,6 +245,7 @@ impl ReturnBucketAccumulator {
             self.non_finite_return = true;
             return;
         }
+        self.downside_sum_sq += ret.min(0.0).powi(2);
         self.sample_count += 1;
         let delta = ret - self.mean;
         self.mean += delta / (self.sample_count as f64);
@@ -314,6 +321,9 @@ pub struct BacktestSnapshot {
     pub positions: Vec<PositionStatusReport>,
     pub summary: BacktestSummary,
     pub return_stats: Option<BacktestReturnStats>,
+    pub analytics: serde_json::Value,
+    pub equity_curve: Vec<Point>,
+    pub closed_positions: Vec<Cycle>,
 }
 
 const NO_TIME_MS: u64 = u64::MAX;
@@ -405,6 +415,26 @@ impl BacktestHostHandle {
         return_bucket_ms: Option<u64>,
         meter: Option<HistoryMeter>,
     ) -> anyhow::Result<Self> {
+        Self::spawn_configured(
+            venue_cfg,
+            source,
+            cfg,
+            stop_flag,
+            return_bucket_ms,
+            meter,
+            None,
+        )
+    }
+
+    pub(crate) fn spawn_configured<S: BacktestDataSource>(
+        venue_cfg: SimulatedVenueSpec,
+        source: S,
+        cfg: BacktestRunConfig,
+        stop_flag: Arc<AtomicBool>,
+        return_bucket_ms: Option<u64>,
+        meter: Option<HistoryMeter>,
+        analysis: Option<Analysis>,
+    ) -> anyhow::Result<Self> {
         anyhow::ensure!(
             return_bucket_ms != Some(0),
             "return_bucket_ms must be greater than zero"
@@ -455,6 +485,7 @@ impl BacktestHostHandle {
                         &stop_c,
                         return_bucket_ms,
                         meter,
+                        analysis,
                     )
                 }));
                 if let Err(err) = outcome.unwrap_or_else(|panic| {
@@ -726,6 +757,7 @@ fn run_engine_thread(
     stop_flag: &Arc<AtomicBool>,
     return_bucket_ms: Option<u64>,
     mut meter: Option<HistoryMeter>,
+    analysis: Option<Analysis>,
 ) -> anyhow::Result<()> {
     let streams = source.market_streams()?.map(Arc::new);
     if let Some(feeds) = streams.as_deref() {
@@ -801,12 +833,57 @@ fn run_engine_thread(
         &engine,
         venue,
         cfg.initial_balance.as_decimal(),
-        return_bucket_ms,
+        return_bucket_ms.or(analysis.map(|_| 3_600_000)),
         cfg.from_ms,
         funding,
         &cfg,
     );
     sampler.streams = streams.clone();
+    let arrivals = Rc::new(RefCell::new(Arrivals::new()));
+    if let Some(options) = analysis {
+        let initial = cfg.initial_balance.as_decimal();
+        let curve = options.sample_ms.map(|ms| {
+            Curve::new(
+                ms,
+                Point {
+                    ts_ms: cfg.from_ms,
+                    equity: initial,
+                    balance: initial,
+                    ..Point::default()
+                },
+            )
+        });
+        let cache = engine.kernel().cache.clone();
+        let portfolio = engine.kernel().portfolio.clone();
+        sampler.analysis = Some(RefCell::new(Sampling {
+            dd: Drawdown::new(initial),
+            curve,
+            fees: Decimal::ZERO,
+            details: Box::new(move |mut p| {
+                let cache = cache.borrow();
+                if let Some(balance) = cache
+                    .account_for_venue(&venue)
+                    .and_then(|a| a.balance_total(Some(Currency::USDC())))
+                {
+                    p.balance = balance.as_decimal();
+                    p.unrealized_pnl = p.equity - p.balance;
+                    p.realized_pnl = p.balance - initial - p.cum_funding;
+                }
+                for pos in cache.positions_open_refs(None, None, None, None, None) {
+                    p.open_positions += 1;
+                    if let Some(value) = portfolio.borrow().net_exposure(
+                        &pos.instrument_id,
+                        None,
+                        Some(&pos.account_id),
+                        None,
+                    ) {
+                        p.gross_exposure += value.as_decimal().abs();
+                    }
+                }
+                p
+            }),
+        }));
+    }
     let equity = Rc::new(sampler);
     engine.add_venue(build_backtest_venue_config(
         &sim_cfg,
@@ -874,6 +951,9 @@ fn run_engine_thread(
                 let attaching = session.upgrade().expect("new replay binding");
                 attaching.borrow_mut().paired_mark = equity.funding.paired_mark();
                 attaching.borrow_mut().first_error = first_error.clone();
+                if analysis.is_some() {
+                    attaching.borrow_mut().arrivals = Some(arrivals.clone());
+                }
                 match engine.add_strategy(bridge) {
                     Ok(()) => {
                         telemetries.push(strat.telemetry);
@@ -909,7 +989,10 @@ fn run_engine_thread(
     let chunk_size = cfg.chunk_frames.max(1);
     let new_orders = Rc::new(Cell::new(0usize));
     let record = source.record_ledger();
-    if record || meter.is_some() {
+    if record || meter.is_some() || analysis.is_some() {
+        let cache = engine.kernel().cache.clone();
+        let refs = arrivals.clone();
+        let sampling = equity.clone();
         let count = new_orders.clone();
         let events = ledger.clone();
         let (mut order_ids, mut next) = (HashMap::new(), 0u64);
@@ -923,6 +1006,37 @@ fn run_engine_thread(
             "events.order.*".into(),
             TypedHandler::from(move |e: &OrderEventAny| {
                 count.set(count.get().saturating_add(1));
+                if let Some(state) = &sampling.analysis {
+                    match e {
+                        OrderEventAny::Submitted(_)
+                            if !refs.borrow().contains_key(&e.client_order_id()) =>
+                        {
+                            let cache = cache.borrow();
+                            let id = e.instrument_id();
+                            let feed = sampling
+                                .streams
+                                .as_ref()
+                                .and_then(|s| s.get(&id))
+                                .and_then(HistoricalInputs::execution);
+                            if let Some(order) = cache.order(&e.client_order_id())
+                                && let Some(reference) = ArrivalRef::capture(
+                                    &cache,
+                                    id,
+                                    order.order_side(),
+                                    e.ts_event().as_millis(),
+                                    feed,
+                                )
+                            {
+                                refs.borrow_mut().insert(e.client_order_id(), reference);
+                            }
+                        }
+                        OrderEventAny::Filled(f) => {
+                            state.borrow_mut().fees +=
+                                f.commission.map_or(Decimal::ZERO, |m| m.as_decimal())
+                        }
+                        _ => {}
+                    }
+                }
                 if !record {
                     return;
                 }
@@ -1152,19 +1266,40 @@ fn run_engine_thread(
         total_frames,
         equity.max_drawdown.get(),
         &telemetries,
+        analysis.is_some(),
     );
     if let (Some(ts), Some(closing)) = (equity.pending_ts.take(), final_snap.summary.final_equity) {
         equity.record(ts, closing.as_decimal());
         final_snap.summary.max_drawdown = equity.max_drawdown.get().normalize();
     }
     final_snap.bar_subscriptions = bar_subscriptions;
-    final_snap.return_stats = equity.returns.take().map(|mut t| t.finalize(None));
+    let mut returns = equity.returns.take();
+    final_snap.return_stats = returns.as_mut().map(|t| t.finalize(None));
     let funding_total = equity.funding.total.get().normalize();
     final_snap.summary.funding_cashflow = funding_total;
     final_snap.summary.total_funding = funding_total;
     final_snap.summary.funding_disabled = equity.funding.disabled;
     final_snap.ledger = std::mem::take(&mut ledger.borrow_mut().events);
     final_snap.attribution = std::mem::take(&mut ledger.borrow_mut().attribution);
+    if let (Some(state), Some(t), Some(stats)) =
+        (&equity.analysis, returns, &final_snap.return_stats)
+    {
+        let mut sampling = state.borrow_mut();
+        let s = &final_snap.summary;
+        let end = s.end_time_ms.unwrap_or_default();
+        sampling.dd.finish(s.start_time_ms.unwrap_or(end), end);
+        let cycles = &final_snap.closed_positions;
+        final_snap.analytics = serde_json::json!({
+            "schema_version": 1,
+            "trading": analytics::trading(cycles,final_snap.positions.len(),s.unrealized_pnl),
+            "performance": analytics::performance(s,stats,t.downside_sum_sq,t.non_positive_sample,sampling.dd.max_drawdown_pct),
+            "drawdown": sampling.dd,
+            "costs": analytics::costs(s,&final_snap.fills,&arrivals.borrow(),&final_snap.ledger,cycles)
+        });
+        if let Some(curve) = sampling.curve.take() {
+            final_snap.equity_curve = curve.finish()
+        }
+    }
     engine.dispose();
     // If cancellation raced a normal end(), its settlement cannot be
     // represented as a pre-cancel partial. Discard that snapshot entirely.
@@ -1253,7 +1388,18 @@ fn stage_quote_frames(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Analysis {
+    pub sample_ms: Option<u64>,
+}
+struct Sampling {
+    dd: Drawdown,
+    curve: Option<Curve>,
+    fees: Decimal,
+    details: Box<dyn Fn(Point) -> Point>,
+}
 struct PortfolioSampler {
+    analysis: Option<RefCell<Sampling>>,
     streams: Option<Arc<MarketStreams>>,
     funding: FundingClock,
     from_ms: u64,
@@ -1297,6 +1443,7 @@ impl PortfolioSampler {
             Some(balance + unreal)
         };
         Self {
+            analysis: None,
             streams: None,
             funding,
             from_ms,
@@ -1313,6 +1460,27 @@ impl PortfolioSampler {
     }
 
     fn record(&self, ts: UnixNanos, equity: Decimal) {
+        if let Some(state) = &self.analysis {
+            let Sampling {
+                dd,
+                curve,
+                fees,
+                details,
+            } = &mut *state.borrow_mut();
+            let ts_ms = ts.as_millis();
+            let (drawdown_abs, drawdown_pct) = dd.record(ts_ms, equity);
+            if let Some(curve) = curve {
+                curve.record(details(Point {
+                    ts_ms,
+                    equity,
+                    cum_fees: *fees,
+                    cum_funding: self.funding.total.get(),
+                    drawdown_abs,
+                    drawdown_pct,
+                    ..Point::default()
+                }));
+            }
+        }
         let peak = self.peak_equity.get().max(equity);
         self.peak_equity.set(peak);
         self.max_drawdown
@@ -1443,7 +1611,8 @@ fn fill_to_report(f: &OrderFilled) -> FillReport {
     )
 }
 
-fn average_hold_ms(cache: &Cache) -> u64 {
+fn closed_cycles(cache: &Cache, collect: bool) -> (u64, Vec<Cycle>) {
+    let mut cycles = Vec::new();
     let mut seen = HashSet::new();
     let mut total_ms = 0_u128;
     // NETTING reuses the current ID even when the latest cycle is still open.
@@ -1467,10 +1636,28 @@ fn average_hold_ms(cache: &Cache) -> u64 {
                 last_fill.is_none().then_some(position.opening_order_id),
             )) {
                 total_ms += u128::from(position.duration_ns.as_u64() / 1_000_000);
+                if collect {
+                    cycles.push((
+                        position.ts_closed,
+                        position.opening_order_id,
+                        Cycle::new(position),
+                    ))
+                }
             }
         }
     }
-    total_ms.checked_div(seen.len() as u128).unwrap_or_default() as u64
+    cycles.sort_unstable_by_key(|(ts, order, _)| (*ts, *order));
+    (
+        total_ms.checked_div(seen.len() as u128).unwrap_or_default() as u64,
+        cycles
+            .into_iter()
+            .enumerate()
+            .map(|(i, (_, _, mut cycle))| {
+                cycle.cycle_id = i + 1;
+                cycle
+            })
+            .collect(),
+    )
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -1484,6 +1671,7 @@ fn capture_snapshot(
     frames: u64,
     max_drawdown: Decimal,
     telemetries: &[BridgeTelemetry],
+    collect: bool,
 ) -> BacktestSnapshot {
     let kernel = engine.kernel();
     let cache = kernel.cache.borrow();
@@ -1543,7 +1731,7 @@ fn capture_snapshot(
     orders.sort_by_key(|o| (o.ts_accepted, o.client_order_id));
     fills.sort_by_key(|f| (f.ts_event, f.trade_id));
 
-    let avg_hold_ms = average_hold_ms(&cache);
+    let (avg_hold_ms, closed_positions) = closed_cycles(&cache, collect);
     let (order_count, fill_count) = (orders.len() as u64, fills.len() as u64);
     let maker_volume_ratio = if turnover_notional > Decimal::ZERO {
         (maker_notional / turnover_notional).round_dp(6).normalize()
@@ -1633,6 +1821,9 @@ fn capture_snapshot(
         positions,
         summary,
         return_stats: None,
+        closed_positions,
+        analytics: Default::default(),
+        equity_curve: Vec::new(),
     }
 }
 
@@ -1673,6 +1864,59 @@ mod return_stats_tests {
     use velo_venues_core::funding::FundingPlan;
 
     mod batch;
+    #[test]
+    fn annualized_ratios_use_all_periods_and_carry_forward_gaps() {
+        let mut acc = ReturnBucketAccumulator::new(3_600_000, Decimal::from(100));
+        // Hourly changes: +20%, 0% (gap), -10%, +0%.
+        for (hour, value) in [(0, 120), (2, 108), (3, 108)] {
+            acc.record_equity(hour * 3_600_000, Decimal::from(value));
+        }
+        let stats = acc.finalize(None);
+        let summary = BacktestSummary {
+            start_time_ms: Some(0),
+            end_time_ms: Some(10_800_000),
+            initial_balance: Some(Money::from("100 USDC")),
+            final_equity: Some(Money::from("108 USDC")),
+            ..Default::default()
+        };
+        let a = analytics::performance(
+            &summary,
+            &stats,
+            acc.downside_sum_sq,
+            acc.non_positive_sample,
+            Decimal::TEN,
+        );
+        assert_eq!(stats.sample_count, 4);
+        let factor = 8760_f64.sqrt();
+        assert!(
+            (a["sharpe"].as_f64().unwrap() - 0.025 * factor / (0.0475_f64 / 3.).sqrt()).abs()
+                < 1e-10
+        );
+        assert!((a["sortino"].as_f64().unwrap() - 0.5 * factor).abs() < 1e-10);
+        assert_eq!(a["calmar"], "2336");
+        assert_eq!(a["annualized_unreliable"], true);
+        for (value, count, reason) in [
+            (120, 1, "insufficient_return_samples"),
+            (120, 2, "zero_downside_deviation"),
+            (0, 2, "non_positive_equity"),
+        ] {
+            let mut acc = ReturnBucketAccumulator::new(100, Decimal::ONE_HUNDRED);
+            for i in 0..count {
+                acc.record_equity(i * 100, value.into());
+            }
+            let stats = acc.finalize(None);
+            let a = analytics::performance(
+                &summary,
+                &stats,
+                acc.downside_sum_sq,
+                acc.non_positive_sample,
+                Decimal::ZERO,
+            );
+            assert_eq!(a["sortino_unavailable_reason"], reason);
+            assert!(a["sortino"].is_null() && a["calmar"].is_null());
+            assert!(!a.to_string().contains("NaN") && !a.to_string().contains("Infinity"));
+        }
+    }
 
     #[test]
     fn avg_hold_ms_counts_each_closed_netting_cycle_once() -> anyhow::Result<()> {
@@ -1737,6 +1981,7 @@ mod return_stats_tests {
                 0,
                 Decimal::ZERO,
                 &[],
+                true,
             )
         };
 
