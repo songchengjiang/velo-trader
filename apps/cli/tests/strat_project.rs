@@ -441,6 +441,61 @@ fn refuses_symlinked_manifest_entry_sdk_and_output_parents() {
 }
 
 #[test]
+fn build_and_loader_agree_on_global_chains_and_compiled_probes() {
+    let dir = tempdir().unwrap();
+    ok(dir.path(), &["strat", "init", "demo"]);
+    let root = dir.path().join("demo");
+    let entry = root.join("src/index.ts");
+    for (expr, kind) in [
+        ("globalThis.globalThis.Date.now()", "NONDETERMINISTIC_CLOCK"),
+        ("new globalThis.globalThis.Date()", "NONDETERMINISTIC_CLOCK"),
+        (
+            "(globalThis['globalThis'].Date)()",
+            "NONDETERMINISTIC_CLOCK",
+        ),
+        (
+            "globalThis?.globalThis?.performance.now()",
+            "NONDETERMINISTIC_CLOCK",
+        ),
+        (
+            "globalThis.globalThis.Intl.DateTimeFormat().resolvedOptions()",
+            "NONDETERMINISTIC_CLOCK",
+        ),
+        ("globalThis.globalThis.globalThis.eval('1')", "DYNAMIC_CODE"),
+        (
+            "globalThis['globalThis'].globalThis.Function('')",
+            "DYNAMIC_CODE",
+        ),
+        (
+            "(globalThis?.globalThis).globalThis.globalThis.process",
+            "FORBIDDEN_GLOBAL",
+        ),
+    ] {
+        let code = format!("export default {expr};");
+        let expected = format!("ERR_SANDBOX_{kind}");
+        fs::write(&entry, &code).unwrap();
+        reject(&root, &["strat", "build"], &expected);
+        let err = velo_strategy_bundler::audit_bundle(code.as_bytes()).unwrap_err();
+        assert!(err.starts_with(&expected), "{expr}: {err}");
+    }
+    fs::write(
+        &entry,
+        r#"
+        if (typeof process !== "undefined") process.exit();
+        if (typeof Atomics !== "undefined") Atomics.load();
+        function local(process) { return typeof process; }
+        export default { on_start(ctx) { ctx.log(local(42)); } };
+    "#,
+    )
+    .unwrap();
+    ok(&root, &["strat", "build"]);
+    let bytes = fs::read(root.join("dist/demo.velo.mjs")).unwrap();
+    let meta = read_json(&root, "dist/demo.velo.meta.json");
+    velo_strategy_bundler::verify_bundle(&bytes, meta["bundle_sha256"].as_str(), SDK_VERSION)
+        .unwrap();
+}
+
+#[test]
 fn local_build_discovers_overrides_and_checks_artifacts() {
     let dir = tempdir().unwrap();
     let root = dir.path();

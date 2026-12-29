@@ -12,6 +12,7 @@
   delete globalThis.__bootstrap;
   delete globalThis.console;
   delete globalThis.__infra;
+  delete globalThis.queueMicrotask;
 
   // Page-backed buffers bypass ArrayBuffer::Allocator. No shared/Wasm
   // objects enter this realm via the loader or ops. Remove the constructors
@@ -20,6 +21,7 @@
   delete globalThis.WebAssembly?.Memory;
   delete globalThis.WebAssembly;
   delete globalThis.SharedArrayBuffer;
+  delete globalThis.Atomics;
   delete globalThis.ShadowRealm;
   const NativeBuffer = globalThis.ArrayBuffer;
   const construct = Reflect.construct;

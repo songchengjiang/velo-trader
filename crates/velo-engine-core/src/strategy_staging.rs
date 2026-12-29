@@ -302,3 +302,26 @@ export default {};"#;
     assert!(stage_bundle(&path, &digest, Some(&map)).is_err());
     assert_eq!(fs::read(staged.sourcemap.unwrap().path()).unwrap(), b"{}");
 }
+
+#[test]
+fn staging_rejects_unfolded_probes_even_with_a_matching_digest() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("demo.velo.mjs");
+    let header = r#"// @velo-bundle {"schema":1,"sdk_version":"0.1.0","tier":"standard","name":"demo","source_tree_sha256":"test","sourcemap":null}"#;
+    for (setup, name, code) in [
+        ("", "Atomics", "NATIVE_OR_WASM"),
+        ("", "queueMicrotask", "ASYNC_OR_IO"),
+        ("globalThis['pro'+'cess']=1;", "process", "FORBIDDEN_GLOBAL"),
+    ] {
+        let source = format!(
+            "{header}\n{setup} if (typeof {name} !== 'undefined') {{ Date.now(); }} export default {{}};"
+        );
+        fs::write(&path, &source).unwrap();
+        let digest = velo_strategy_bundler::sha256(source.as_bytes());
+        let err = stage_bundle(&path, &digest, None).err().unwrap();
+        assert!(
+            err.to_string().contains(&format!("ERR_SANDBOX_{code}")),
+            "{err}"
+        );
+    }
+}

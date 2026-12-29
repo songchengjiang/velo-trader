@@ -169,6 +169,9 @@ fn static_policy_on_source_and_untrusted_output() {
             &[
                 "eval('1')",
                 "new Function('')",
+                "globalThis.globalThis.globalThis.eval('1')",
+                "new (globalThis['globalThis'].globalThis['Function'])('')",
+                "(globalThis?.globalThis)?.globalThis.Function('')",
                 "import('./ok')",
                 "require(key)",
                 "import.meta.resolve('x')",
@@ -193,6 +196,8 @@ fn static_policy_on_source_and_untrusted_output() {
                 "Buffer.from('')",
                 "console.log(1)",
                 "globalThis.console.log(1)",
+                "globalThis.globalThis.globalThis.process",
+                "typeof (globalThis?.['globalThis'])?.globalThis?.['process']",
             ],
         ),
         (
@@ -204,6 +209,17 @@ fn static_policy_on_source_and_untrusted_output() {
                 "performance.now()",
                 "Intl.DateTimeFormat().resolvedOptions()",
                 "globalThis.Date['now']()",
+                "globalThis.globalThis.Date.now()",
+                "new globalThis.globalThis.Date()",
+                "globalThis.globalThis.Date()",
+                "globalThis.globalThis.performance.now()",
+                "globalThis.globalThis.Intl.DateTimeFormat().resolvedOptions()",
+                "globalThis['globalThis']['Date']['now']()",
+                "new ((globalThis).globalThis.Date)()",
+                "(globalThis?.globalThis)?.Date?.()",
+                "((globalThis?.globalThis)?.Intl.DateTimeFormat()).resolvedOptions()",
+                "globalThis[('globalThis')].globalThis?.[('Date')][('now')]()",
+                "globalThis.globalThis.globalThis.globalThis.globalThis.performance.now()",
             ],
         ),
         ("TEST_ONLY_IMPORT", &["import '@velo/strategy-sdk/testing'"]),
@@ -231,6 +247,7 @@ export default {on_start(){Math.random();new Date(ok).getHours();new Date(ok).ge
     assert_eq!(a.warnings.len(), 2);
     assert!(a.code.contains("process.env"));
     assert!(!a.code.contains("Date.now"));
+    verify_bundle(a.code.as_bytes(), None, p.sdk_version).unwrap();
     put(
         p.root,
         p.entry,

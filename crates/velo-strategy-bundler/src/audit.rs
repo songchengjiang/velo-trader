@@ -161,6 +161,7 @@ impl<'a> VisitMut<'a> for Fold<'_, 'a> {
         walk_mut::walk_expression(self, e);
         match e {
             Expression::UnaryExpression(u) if u.operator.as_str() == "typeof" => {
+                // Only fold bare, unbound names. Reading a member can invoke a getter.
                 if let Expression::Identifier(id) = u.argument.get_inner_expression()
                     && id.is_global_reference(self.scope)
                     && blocked(&id.name).is_some()
@@ -239,13 +240,33 @@ pub fn location(source: &str, span: Span) -> usize {
         .count()
 }
 
-fn global(e: &Expression, name: &str, scope: &Scoping) -> bool {
-    let e = e.get_inner_expression();
-    e.is_global_reference_name(name, scope)
-        || e.get_member_expr().is_some_and(|m| {
-            m.object().is_global_reference_name("globalThis", scope)
-                && m.static_property_name() == Some(name)
-        })
+fn computed_key<'a>(member: &ComputedMemberExpression<'a>) -> Option<&'a str> {
+    match member.expression.get_inner_expression() {
+        Expression::StringLiteral(s) => Some(s.value.as_str()),
+        Expression::TemplateLiteral(t) => t.single_quasi().map(|s| s.as_str()),
+        _ => None,
+    }
+}
+
+fn member_key<'a>(member: &MemberExpression<'a>) -> Option<&'a str> {
+    match member {
+        MemberExpression::ComputedMemberExpression(m) => computed_key(m),
+        _ => member.static_property_name(),
+    }
+}
+
+fn global(mut e: &Expression, mut name: &str, scope: &Scoping) -> bool {
+    // get_member_expr also unwraps parentheses and optional member chains.
+    // Every qualifier must be globalThis, rooted at an unshadowed binding.
+    while let Some(m) = e.get_member_expr() {
+        if member_key(m) != Some(name) {
+            return false;
+        }
+        e = m.object();
+        name = "globalThis";
+    }
+    e.get_inner_expression()
+        .is_global_reference_name(name, scope)
 }
 
 fn async_function(expr: &Expression, sem: &Semantic) -> bool {
@@ -277,8 +298,10 @@ fn is_async_literal(expr: &Expression) -> bool {
 }
 
 fn member(object: &Expression, name: &str, scope: &Scoping) -> Option<&'static str> {
-    if global(object, "globalThis", scope) {
-        return blocked(name);
+    if let Some(code) = blocked(name)
+        && global(object, "globalThis", scope)
+    {
+        return Some(code);
     }
     if name == "now" && (global(object, "Date", scope) || global(object, "performance", scope)) {
         return Some(CLOCK);
@@ -290,11 +313,15 @@ fn member(object: &Expression, name: &str, scope: &Scoping) -> Option<&'static s
         let callee = match object.get_inner_expression() {
             Expression::CallExpression(c) => &c.callee,
             Expression::NewExpression(c) => &c.callee,
+            Expression::ChainExpression(chain) => match &chain.expression {
+                ChainElement::CallExpression(c) => &c.callee,
+                _ => return None,
+            },
             _ => return None,
         };
         if let Some(m) = callee.get_member_expr()
             && global(m.object(), "Intl", scope)
-            && m.static_property_name() == Some("DateTimeFormat")
+            && member_key(m) == Some("DateTimeFormat")
         {
             return Some(CLOCK);
         }
@@ -382,12 +409,12 @@ pub fn inspect(
                 }
             }
             AstKind::StaticMemberExpression(m) => member(&m.object, &m.property.name, scope),
-            AstKind::ComputedMemberExpression(m) => m
-                .static_property_name()
-                .and_then(|p| member(&m.object, &p, scope)),
+            AstKind::ComputedMemberExpression(m) => {
+                computed_key(m).and_then(|p| member(&m.object, p, scope))
+            }
             AstKind::CallExpression(c) => {
                 if let Some(m) = c.callee.get_member_expr()
-                    && let Some(key) = m.static_property_name()
+                    && let Some(key) = member_key(m)
                 {
                     let warning = match key {
                         "random" if global(m.object(), "Math", scope) => {
@@ -437,16 +464,11 @@ pub fn bundle(source: &str) -> Result<Vec<String>, String> {
     if let Some(err) = parsed.errors.first() {
         return Err(format!("invalid bundle: {err}"));
     }
-    let mut program = parsed.program;
-    let analysis = SemanticBuilder::new().build(&program);
-    fold(
-        AstBuilder::new(&alloc),
-        &analysis.semantic.into_scoping(),
-        &mut program,
-    );
+    // Only the builder emits folded code. V8 loads these bytes verbatim,
+    // so no part of the input may be discarded during verification.
     let analysis = SemanticBuilder::new()
         .with_check_syntax_error(true)
-        .build(&program);
+        .build(&parsed.program);
     let report = inspect(&analysis.semantic, source, "bundle", true, false)?;
     if let Some(err) = analysis.errors.first() {
         return Err(format!("invalid bundle: {err}"));

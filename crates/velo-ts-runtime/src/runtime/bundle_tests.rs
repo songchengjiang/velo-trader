@@ -481,3 +481,106 @@ fn verify_before_isolate() {
     map.as_file().set_len((8 << 20) + 1).unwrap();
     assert!(LazyMap::new(map.path().to_owned()).is_err());
 }
+
+#[tokio::test]
+async fn untrusted_probes_are_rejected_before_either_mode_loads() {
+    let dir = tempfile::tempdir().unwrap();
+    put(dir.path(), "src/index.ts", "export default {};");
+    let artifact = compile_bundle(dir.path(), Tier::Standard);
+    for (body, expected) in [
+        (
+            r#"if (typeof Atomics !== "undefined") { Date.now(); eval("20+22"); }"#,
+            "ERR_SANDBOX_NATIVE_OR_WASM",
+        ),
+        (
+            r#"if (typeof queueMicrotask !== "undefined") { Date.now(); eval("42"); }"#,
+            "ERR_SANDBOX_ASYNC_OR_IO",
+        ),
+        (
+            r#"globalThis["pro" + "cess"] = 1;
+               if (typeof process !== "undefined") { Date.now(); eval("20+22"); new Function("return 99")(); }"#,
+            "ERR_SANDBOX_FORBIDDEN_GLOBAL",
+        ),
+    ] {
+        let source = format!("{}\n{body}", artifact.code);
+        let bytes = source.as_bytes();
+        let hash = velo_strategy_bundler::sha256(bytes);
+        let err = PreparedStrategy::from_bundle(bytes, Some(&hash), None)
+            .err()
+            .unwrap();
+        assert!(err.starts_with(expected), "{err}");
+        for historical_seed in [None, Some(123)] {
+            let config = RuntimeGuardConfig {
+                historical_seed,
+                ..Default::default()
+            };
+            let err = TsStrategyCore::new_with_guard(
+                Path::new("demo.velo.mjs"),
+                &source,
+                None,
+                None,
+                Some(config),
+            )
+            .await
+            .err()
+            .unwrap();
+            assert!(err.starts_with(expected), "{err}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn built_probes_and_shadowed_names_work_in_both_sandboxes() {
+    let dir = tempfile::tempdir().unwrap();
+    let prepared = prepare(
+        dir.path(),
+        r#"
+        if (typeof process !== "undefined") process.exit();
+        if (typeof Atomics !== "undefined") Atomics.load();
+        function local(process, Atomics, globalThis) {
+            return [typeof process, typeof Atomics, globalThis.globalThis.Date.now()];
+        }
+        export default { on_start(ctx) {
+            const denied = [
+                "Deno", "process", "Buffer", "__dirname", "__filename", "global", "console",
+                "WebAssembly", "SharedArrayBuffer", "Atomics", "ShadowRealm", "Worker",
+                "setTimeout", "setInterval", "setImmediate", "queueMicrotask", "fetch",
+                "XMLHttpRequest", "WebSocket", "EventSource", "window", "document", "Bun"
+            ];
+            for (const name of denied) if (name in globalThis) throw Error(name);
+            const time = new globalThis.globalThis.Date(42).getTime();
+            ctx.log(local(1, true, {globalThis: {Date: {now: () => time}}}).join(","));
+        }}
+    "#,
+        Tier::Standard,
+    );
+    for historical_seed in [None, Some(123)] {
+        let config = RuntimeGuardConfig {
+            historical_seed,
+            ..Default::default()
+        };
+        let (mut rt, _, _) = TsStrategyCore::from_prepared(&prepared, None, None, Some(config))
+            .await
+            .unwrap();
+        let allowed = rt
+            .runtime
+            .run(false, async |js| {
+                deno_core::scope!(scope, js);
+                Ok(scope
+                    .get_current_context()
+                    .is_code_generation_from_strings_allowed())
+            })
+            .await
+            .unwrap();
+        assert!(!allowed);
+        let logs = rt
+            .start(
+                InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+                None,
+                BTreeMap::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(logs, ["number,boolean,42"]);
+    }
+}

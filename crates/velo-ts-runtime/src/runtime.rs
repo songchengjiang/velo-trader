@@ -722,6 +722,11 @@ impl TsStrategyCore {
                     .execute_script("velo:bootstrap", BOOTSTRAP)
                     .map_err(|e| e.to_string())?;
                 let bootstrap = as_function(js, bootstrap)?;
+                // Disable string compilation before any strategy module runs.
+                {
+                    deno_core::scope!(scope, js);
+                    scope.get_current_context().set_allow_generation_from_strings(false);
+                }
 
                 let specifier =
                     ModuleSpecifier::parse(STRATEGY_MODULE).map_err(|e| e.to_string())?;
