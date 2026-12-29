@@ -71,18 +71,56 @@ fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
+// Retention may unlink an entry between enumeration, validation and open.
+// On Windows a pending deletion can briefly deny access. On Unix opening
+// just before unlink can also trip read_private_file's link-count check.
+fn if_present<T>(path: &Path, result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            // While deletion is pending, Windows can still return metadata
+            // for a name it refuses to open or delete. Only NotFound confirms
+            // removal. Never repeat a delete or suppress persistent denial.
+            for delay in [0, 1, 2, 4, 8, 16] {
+                if delay > 0 {
+                    thread::sleep(Duration::from_millis(delay));
+                }
+                if matches!(fs::symlink_metadata(path), Err(m) if m.kind() == io::ErrorKind::NotFound)
+                {
+                    return Ok(None);
+                }
+                if !cfg!(windows) || e.raw_os_error() != Some(5) {
+                    break;
+                }
+            }
+            Err(e)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn open_log(path: &Path) -> io::Result<Option<File>> {
+    if_present(path, read_private_file(path))
+}
+
 fn files(dir: &Path) -> io::Result<Vec<PathBuf>> {
     check_dir(dir, false)?;
     let mut files = Vec::new();
     for item in fs::read_dir(dir)? {
-        let path = item?.path();
+        let path = match item {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            other => other?.path(),
+        };
         if path.extension().is_some_and(|e| e == "jsonl")
             && path
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .is_some_and(valid_id)
         {
-            let m = fs::symlink_metadata(&path)?;
+            let Some(m) = if_present(&path, fs::symlink_metadata(&path))? else {
+                continue;
+            };
             if is_link(&m) || !m.is_file() {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
@@ -100,11 +138,10 @@ fn prune(dir: &Path, active: &HashSet<PathBuf>) -> io::Result<()> {
         .skip(MAX_FINISHED_RUNS)
     {
         let backup = rotated_log_path(&p);
-        if backup.try_exists()? {
-            drop(read_private_file(&backup)?);
-            fs::remove_file(backup)?;
+        if open_log(&backup)?.is_some() {
+            if_present(&backup, fs::remove_file(&backup))?;
         }
-        fs::remove_file(p)?;
+        if_present(&p, fs::remove_file(&p))?;
     }
     Ok(())
 }
@@ -208,16 +245,14 @@ pub struct Snapshot {
     pub rows: Vec<Row>,
 }
 
-fn scan(path: &Path, mut visit: impl FnMut(Entry)) -> io::Result<()> {
+fn scan(path: &Path, required: bool, mut visit: impl FnMut(Entry)) -> io::Result<()> {
     check_dir(path.parent().unwrap(), false)?;
     // Open current first: if rotation races us we can deduplicate the overlap.
-    let open = |p: &Path| match read_private_file(p) {
-        Ok(file) => Ok(Some(file)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
-    };
-    let current = open(path)?;
-    let previous = open(&rotated_log_path(path))?;
+    let current = open_log(path)?;
+    let previous = open_log(&rotated_log_path(path))?;
+    if required && current.is_none() && previous.is_none() {
+        return Err(io::ErrorKind::NotFound.into());
+    }
     for f in [previous, current].into_iter().flatten() {
         if f.metadata()?.len() > DEFAULT_LOG_ROTATE_BYTES {
             return Err(io::ErrorKind::InvalidData.into());
@@ -248,9 +283,8 @@ fn scan(path: &Path, mut visit: impl FnMut(Entry)) -> io::Result<()> {
 
 // Only inspect the last complete record for instance selection. A writer
 // may be flushing the next line. A valid row plus LF is at most 1025 bytes.
-fn latest(path: &Path) -> io::Result<Option<Entry>> {
+fn latest(mut file: File, run_id: &str) -> io::Result<Option<Entry>> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut file = read_private_file(path)?;
     let offset = file.metadata()?.len().saturating_sub(2050);
     file.seek(SeekFrom::Start(offset))?;
     let mut tail = Vec::with_capacity(2050);
@@ -258,7 +292,43 @@ fn latest(path: &Path) -> io::Result<Option<Entry>> {
     Ok(tail.rsplit(|b| *b == b'\n').skip(1).find_map(|buf| {
         serde_json::from_slice::<Entry>(buf)
             .ok()
-            .filter(|r| r.v == 1 && path.file_stem() == Some(r.run_id.as_ref()))
+            .filter(|r| r.v == 1 && r.run_id == run_id)
+    }))
+}
+
+fn stored_run(path: PathBuf, name: Option<&str>) -> io::Result<Option<Snapshot>> {
+    let run_id = path.file_stem().unwrap().to_string_lossy().into_owned();
+    let mut state = None;
+    if name != Some("*") {
+        let file = match open_log(&path)? {
+            Some(file) => Some(file),
+            // A direct lookup can land between rotation and reopening.
+            None if name.is_none() => open_log(&rotated_log_path(&path))?,
+            None => None,
+        };
+        let Some(file) = file else { return Ok(None) };
+        let last = latest(file, &run_id)?;
+        if let Some(name) = name
+            && last.as_ref().is_none_or(|e| e.strategy != name)
+        {
+            return Ok(None);
+        }
+        if let Some(row) = last
+            && row.source == LogSource::Runtime
+        {
+            state = match row.line.msg.as_str() {
+                "stopped" => Some(StrategyState::Stopped),
+                "faulted" => Some(StrategyState::Faulted),
+                _ => None,
+            };
+        }
+    }
+    Ok(Some(Snapshot {
+        path: Some(path),
+        run_id,
+        state,
+        evicted: u64::MAX,
+        ..Default::default()
     }))
 }
 
@@ -266,42 +336,23 @@ pub fn offline(dir: &Path, cmd: &StratCmd, scoped: bool) -> io::Result<StrategyL
     let StratCmd::Logs { target, .. } = cmd else {
         return Err(io::ErrorKind::InvalidInput.into());
     };
-    let paths = files(dir).map_err(|e| {
+    let directory_error = |e: io::Error| {
         io::Error::new(
             e.kind(),
             format!("cannot read stored strategy logs in {}: {e}", dir.display()),
         )
-    })?;
-    let exact = !scoped && paths.iter().any(|p| p.file_stem() == Some(target.as_ref()));
+    };
+    if !scoped && valid_id(target) {
+        check_dir(dir, false).map_err(directory_error)?;
+        if let Some(run) = stored_run(dir.join(format!("{target}.jsonl")), None)? {
+            return page(cmd, vec![run]);
+        }
+    }
     let mut runs = Vec::new();
-    for path in paths {
-        let run_id = path.file_stem().unwrap().to_string_lossy().into_owned();
-        let mut state = None;
-        if exact && target != &run_id {
-            continue;
+    for path in files(dir).map_err(directory_error)? {
+        if let Some(run) = stored_run(path, Some(target))? {
+            runs.push(run);
         }
-        if target != "*" {
-            let last = latest(&path)?;
-            if !exact && last.as_ref().is_none_or(|e| e.strategy != *target) {
-                continue;
-            }
-            if let Some(row) = last
-                && row.source == LogSource::Runtime
-            {
-                state = match row.line.msg.as_str() {
-                    "stopped" => Some(StrategyState::Stopped),
-                    "faulted" => Some(StrategyState::Faulted),
-                    _ => None,
-                };
-            }
-        }
-        runs.push(Snapshot {
-            path: Some(path),
-            run_id,
-            state,
-            evicted: u64::MAX,
-            ..Default::default()
-        });
     }
     if target != "*" {
         if runs.is_empty() {
@@ -394,7 +445,8 @@ pub fn page(cmd: &StratCmd, runs: Vec<Snapshot>) -> io::Result<StrategyLogPage> 
                 || run.evicted == u64::MAX
                 || run.rows.iter().filter(|r| matches(r)).take(tail).count() < tail)
         {
-            scan(&path, |r| {
+            let required = target != "*" && run.evicted == u64::MAX;
+            scan(&path, required, |r| {
                 if r.seq <= run.evicted {
                     add(Arc::new(r))
                 }
@@ -447,6 +499,119 @@ mod tests {
         };
         cmd
     }
+
+    fn write_row(path: &Path, entry: &Entry) {
+        let mut bytes = serde_json::to_vec(entry).unwrap();
+        bytes.push(b'\n');
+        fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn exact_lookup_checks_only_its_own_files_and_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("logs/strategies/paper");
+        check_dir(&dir, true).unwrap();
+        let path = dir.join("1-1.jsonl");
+        let backup = rotated_log_path(&path);
+        let cmd = query("strat logs 1-1 --offline");
+        // This entry would fail any directory scan, even a race-free one.
+        fs::create_dir(dir.join("bad.jsonl")).unwrap();
+        write_row(&backup, &row(1));
+        assert_eq!(offline(&dir, &cmd, false).unwrap().entries[0].seq, 1);
+        write_row(&path, &row(2));
+        let page = offline(&dir, &cmd, false).unwrap();
+        assert_eq!(
+            page.entries.iter().map(|r| r.seq).collect::<Vec<_>>(),
+            [1, 2]
+        );
+        for target in ["bad", "demo", "*"] {
+            assert!(offline(&dir, &query(&format!("strat logs {target}")), false).is_err());
+        }
+        assert!(offline(&dir, &cmd, true).is_err());
+        write_row(&temp.path().join("1-1.jsonl"), &row(3));
+        assert!(offline(temp.path(), &cmd, false).is_err());
+        fs::remove_file(&backup).unwrap();
+        fs::create_dir(&backup).unwrap();
+        assert!(offline(&dir, &cmd, false).is_err());
+    }
+
+    #[test]
+    fn offline_reports_unreadable_logs() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("logs/strategies/paper");
+        check_dir(&dir, true).unwrap();
+        let path = dir.join("1-1.jsonl");
+        write_row(&path, &row(1));
+        #[cfg(windows)]
+        let _lock = {
+            use std::os::windows::fs::OpenOptionsExt;
+            File::options()
+                .read(true)
+                .share_mode(0)
+                .open(&path)
+                .unwrap()
+        };
+        #[cfg(unix)]
+        fs::hard_link(&path, dir.join("linked")).unwrap();
+        for target in ["1-1", "demo", "*"] {
+            let cmd = query(&format!("strat logs {target} --offline"));
+            let err = offline(&dir, &cmd, false).unwrap_err();
+            assert_ne!(err.kind(), io::ErrorKind::NotFound);
+        }
+    }
+
+    #[test]
+    fn concurrent_pruning_preserves_id_name_and_wildcard_reads() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("logs/strategies/paper");
+        check_dir(&dir, true).unwrap();
+        let path = dir.join("1-1.jsonl");
+        write_row(&path, &row(10_000));
+        let active = HashSet::from([path]);
+        let finish = |n: usize| {
+            let id = format!("other-{n}");
+            let path = dir.join(format!("{id}.jsonl"));
+            let entry = Entry {
+                run_id: id,
+                strategy: "other".into(),
+                ..row(n as u64)
+            };
+            write_row(&rotated_log_path(&path), &entry);
+            write_row(&path, &entry);
+        };
+        for n in 0..MAX_FINISHED_RUNS {
+            finish(n);
+        }
+        let start = std::sync::Barrier::new(5);
+        thread::scope(|s| {
+            for target in ["1-1", "demo", "*"] {
+                let (dir, start) = (&dir, &start);
+                s.spawn(move || {
+                    let cmd = query(&format!("strat logs {target} --offline --tail 1"));
+                    start.wait();
+                    for _ in 0..32 {
+                        let page = offline(dir, &cmd, false).unwrap();
+                        assert_eq!(page.entries.len(), 1);
+                        assert_eq!(page.entries[0].run_id, "1-1");
+                    }
+                });
+            }
+            // Two independent pruners can enumerate the same expired files.
+            s.spawn(|| {
+                start.wait();
+                for _ in 0..64 {
+                    prune(&dir, &active).unwrap();
+                }
+            });
+            start.wait();
+            for n in MAX_FINISHED_RUNS..MAX_FINISHED_RUNS + 64 {
+                finish(n);
+                prune(&dir, &active).unwrap();
+            }
+        });
+        assert_eq!(files(&dir).unwrap().len(), MAX_FINISHED_RUNS + 1);
+    }
+
     #[test]
     fn rotation_bounds_tail_and_retention_preserves_active() {
         let temp = tempfile::tempdir().unwrap();
