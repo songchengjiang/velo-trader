@@ -1,6 +1,5 @@
 use std::{
     error::Error,
-    future::pending,
     io::{self, Write},
     time::Duration,
 };
@@ -74,7 +73,7 @@ pub(crate) async fn run(
     poll_cmd: Command,
     label: &str,
     interrupt: &mut Interrupt,
-    input: Option<&mut SessionInput>,
+    input: &mut SessionInput,
 ) -> Result<(), Box<dyn Error>> {
     let watch = async {
         if let Some(mut screen) = screen::WatchScreen::enter()? {
@@ -87,11 +86,7 @@ pub(crate) async fn run(
                 }) => result,
             };
         }
-        let exit_hint = if input.is_some() {
-            "Refreshing every second. Press Ctrl+C or type q and Enter to exit.\n"
-        } else {
-            "Refreshing every second. Press Ctrl+C to exit.\n"
-        };
+        let exit_hint = "Refreshing every second. Press Ctrl+C or type q and Enter to exit.\n";
         tokio::select! {
             result = quit_from_line_input(input) => Ok(result?),
             result = refresh(client, environment, instrument, project_scoped, poll_cmd, label, |frame| {
@@ -109,10 +104,7 @@ pub(crate) async fn run(
     }
 }
 
-pub(crate) async fn quit_from_line_input(input: Option<&mut SessionInput>) -> io::Result<()> {
-    let Some(input) = input else {
-        return pending().await;
-    };
+pub(crate) async fn quit_from_line_input(input: &mut SessionInput) -> io::Result<()> {
     loop {
         let line = input.read_line().await?;
         if line.is_empty() || line.trim().eq_ignore_ascii_case("q") {

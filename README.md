@@ -26,7 +26,7 @@ limit buy 0.01 50000 --post-only
 
 ## 运行 TypeScript 策略
 
-在同一会话中启动 [observe-btc](examples/strategies/observe-btc)。它只记录行情，不下单。
+策略运行和控制命令只在 `velo start` 交互会话或 `velo --stdin` 管道会话里使用。在同一会话中启动 [observe-btc](examples/strategies/observe-btc)。它只记录行情，不下单。
 
 ```text
 strat list examples/strategies
@@ -34,7 +34,13 @@ strat start examples/strategies/observe-btc --symbol BTC
 strat status
 ```
 
-将 `strat status` 显示的运行 ID 填入 `strat stop <run-id>` 即可停止策略。
+`strat list [目录]` 列出本地工程，`strat status [--watch]` 查看运行实例。等实例进入 `running` 后，用运行 ID 执行 `strat pause <run-id>`、`strat resume <run-id>` 或 `strat stop <run-id>`。支持热改参的策略可用 `strat set <run-id> -p key=value` 更新参数。
+
+脚本也可向同一 Paper 服务逐行发送命令。以下示例在系统终端中执行。
+
+```sh
+echo "strat status --all" | ./target/debug/velo --environment paper --stdin
+```
 
 `exit` 只退出会话。要停止后台服务，在系统终端执行 `./target/debug/velo stop --environment paper`。
 
@@ -44,13 +50,18 @@ strat status
 
 ## 独立策略工程
 
-每个工程用 `velo.strategy.json` 指定唯一入口。以下命令在终端中执行。测试用一次性 `velod` 进程运行，不需要启动服务或安装 Node。
+每个工程用 `velo.strategy.json` 指定唯一入口。系统终端的 `velo strat` 只提供 `init`、`test`、`build`、`bt run` 和 `bt opt`。初始化和构建时会按需同步 `.velo/sdk`，缺失或过期的文件会自动修复。测试用一次性 `velod` 进程和内置 SDK 运行，无需启动服务或安装 Node。
 
 ```sh
 ./target/debug/velo strat init my-strategy
 ./target/debug/velo strat test my-strategy --json
 ./target/debug/velo strat build my-strategy
-./target/debug/velo strat start my-strategy --prebuilt -s BTC
+```
+
+在 `velo start` 打开的会话里运行刚构建的策略。
+
+```text
+strat start my-strategy --prebuilt -s BTC
 ```
 
 在工程根目录和子目录内可省略工程路径及回测的 `--strategy`。默认按源码构建并缓存，`--prebuilt` 只加载通过校验的 dist 产物。自定义指标放在工程内的 `indicators/`。用 `strat status --all` 查看全部实例，同一工程有多个活跃实例时请按运行 ID 操作。
@@ -59,14 +70,16 @@ strat status
 
 策略可调用 `ctx.log("signal", {price, side})`，或使用 `ctx.log.debug`、`info`、`warn`、`error`。默认记录 info 及以上级别。每次回调最多 16 条，每条最多 8 个简单字段。避免在日志中记录凭证或私密参数。
 
-```sh
-velo strat start -s BTC --log-level debug
-velo strat logs -f --level warn --since 5m
-velo strat logs '*' --tail 50 --source strategy --grep signal --json
-velo strat logs <run-id> --offline
+在策略工程目录下打开会话，输入以下命令。跟踪时输入 `q` 并回车即可返回会话。
+
+```text
+strat start -s BTC --log-level debug
+strat logs -f --level warn --since 5m
+strat logs '*' --tail 50 --source strategy --grep signal --json
+strat logs <run-id> --offline
 ```
 
-在工程内可省略目标，目录外需指定运行 ID、策略名或 `*`。默认显示最近 100 条，单次查询可用 `--tail` 指定 0 到 10,000 条，`--json` 每行输出一个 JSON 对象。`--offline` 只读本地日志，可在守护进程退出后使用。日志按环境和 IPC 命名空间存放在数据目录的 `logs/strategies/`，每次运行保留两个各 10 MiB 的文件，最多保留 32 个已结束实例。
+在工程内可省略目标，目录外需指定运行 ID、策略名或 `*`。默认显示最近 100 条，单次查询可用 `--tail` 指定 0 到 10,000 条，`--json` 每行输出一个 JSON 对象。`--offline` 只读本地日志。守护进程退出后，可在工程目录下执行 `echo "strat logs --offline" | velo --environment paper --stdin`，不会重启守护进程。日志按环境和 IPC 命名空间存放在数据目录的 `logs/strategies/`，每次运行保留两个各 10 MiB 的文件，最多保留 32 个已结束实例。
 
 回测 `velo strat bt run` 支持 `--log-level debug --export-logs run.jsonl`，可与 `--export-trades` 同用。传 `--log-level off` 关闭策略日志。参数寻优默认关闭日志。
 

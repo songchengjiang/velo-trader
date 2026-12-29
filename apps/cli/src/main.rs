@@ -42,7 +42,7 @@ const NUKE_CLI_TIMEOUT: Duration =
     name = "velo",
     version,
     about = "Velo HFT command-line interface and interactive REPL",
-    after_help = "Lifecycle Commands:\n  start     Start or attach to velod and open an interactive REPL (velo start [OPTIONS])\n  stop      Gracefully stop the local velod daemon (velo stop [--environment <ENV>])\n  status    Show the local velod daemon status (velo status [--environment <ENV>])\n  strat bt  Run historical jobs (velo strat bt <run|opt> [OPTIONS])\n  data      List and pull historical market data from a velo-collector endpoint (velo data <ls|pull>)\n  help      Show typed trading command grammar (velo help [COMMAND])"
+    after_help = format!("Lifecycle Commands:\n  start     Start or attach to velod and open an interactive REPL (velo start [OPTIONS])\n  stop      Gracefully stop the local velod daemon (velo stop [--environment <ENV>])\n  status    Show the local velod daemon status (velo status [--environment <ENV>])\n  data      List and pull historical market data from a velo-collector endpoint (velo data <ls|pull>)\n  help      Show typed trading command grammar (velo help [COMMAND])\n\n{}", strat::HELP)
 )]
 pub(crate) struct Options {
     #[arg(long)]
@@ -79,7 +79,7 @@ fn main() -> ExitCode {
     }
     if env::args_os().any(|s| s == "--workdir" || s.to_string_lossy().starts_with("--workdir=")) {
         eprintln!(
-            "velo: --workdir was removed. Use velo strat start <project-dir> or run inside the project."
+            "velo: --workdir was removed. Run velo start, then enter 'strat start <project-dir>' or run inside the project."
         );
         return ExitCode::from(2);
     }
@@ -104,33 +104,35 @@ fn main() -> ExitCode {
             err.exit();
         }
     };
-    if let Err(e) = strat::reject_retired(&options.command) {
+    // Expand once. The same tokens must pass the top-level gate and reach
+    // the command parser, even if the alias file changes during execution.
+    let line = match options.command.as_slice() {
+        [line] => line.clone(),
+        args => join_argv_expression(args),
+    };
+    let tokens = match aliases::expand(&line) {
+        Ok(Some(expanded)) => split_repl_args(&expanded),
+        Ok(None) if options.command.len() == 1 => split_repl_args(&line),
+        Ok(None) => Ok(options.command.clone()),
+        Err(error) => {
+            eprintln!("velo: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let tokens = match tokens {
+        Ok(tokens) => tokens,
+        Err(error) => {
+            eprintln!("velo: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    if let Err(e) = strat::reject_retired(&tokens) {
         eprintln!("velo: {e}");
         return ExitCode::from(2);
     }
-    if let [prefix, cmd, args @ ..] = options.command.as_slice()
-        && prefix == "strat"
-        && cmd == "bt"
-    {
-        let mut args = args.to_vec();
-        if options.json && !args.iter().any(|s| s == "--json") {
-            args.push("--json".into())
-        }
-        return match backtest::run(args) {
+    if let Some((args, help)) = strat::invocation(&tokens) {
+        return match strat::top_level(args, help, options.json) {
             Ok(code) => ExitCode::from(code as u8),
-            Err(e) => {
-                eprintln!("velo: {e}");
-                ExitCode::from(2)
-            }
-        };
-    }
-    if let Some(result) = strat::try_strat_passthrough(
-        &options.command,
-        options.json,
-        options.environment.unwrap_or_default(),
-    ) {
-        return match result {
-            Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("velo: {error}");
                 ExitCode::from(2)
@@ -147,24 +149,11 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let strategy_command = options
-        .command
-        .first()
-        .and_then(|arg| arg.split_whitespace().next())
-        .is_some_and(|word| matches!(word, "strat" | "indicator" | "bt" | "backtest"));
-    match runtime.block_on(run(options)) {
+    match runtime.block_on(run(options, &line, &tokens)) {
         Ok(status) => status,
         Err(error) => {
             eprintln!("velo: {error}");
-            if strategy_command
-                && error
-                    .downcast_ref::<io::Error>()
-                    .is_some_and(|e| e.kind() == io::ErrorKind::InvalidInput)
-            {
-                ExitCode::from(2)
-            } else {
-                ExitCode::FAILURE
-            }
+            ExitCode::FAILURE
         }
     }
 }
@@ -181,7 +170,7 @@ fn try_data_passthrough(
     Ok(Some(data::run(args)?))
 }
 
-async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
+async fn run(options: Options, line: &str, tokens: &[String]) -> Result<ExitCode, Box<dyn Error>> {
     match daemon::parse_control_command(
         options.environment,
         options.instrument.is_some(),
@@ -213,7 +202,6 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
         .into());
     }
     if options.stdin {
-        daemon::ensure_daemon_running(environment).await?;
         return run_session(environment, options.instrument, false, options.json).await;
     }
     if options.command.is_empty() {
@@ -226,62 +214,27 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
         )
         .into());
     }
-    let joined = if options.command.len() == 1 {
-        options.command[0].clone()
-    } else {
-        join_argv_expression(&options.command)
-    };
-    let expanded_local = aliases::expand(&joined)?.unwrap_or_else(|| joined.clone());
-    if handle_local_command(&expanded_local, options.json, environment)? {
+    if aliases::execute_local(line, &mut io::stdout().lock())? || handle_help(tokens)? {
         return Ok(ExitCode::SUCCESS);
     }
-    let mut cmd = parse_user_tokens(&options.command)?;
-    let project_scoped =
-        strat::resolve(&mut cmd).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    if matches!(
-        cmd,
-        Command::Strat {
-            cmd: StratCmd::Logs { .. }
-        }
-    ) {
-        let mut interrupt = strategy_watch::interrupt()?;
-        strategy_logs::run(
-            environment,
-            cmd,
-            project_scoped,
-            options.json,
-            &mut interrupt,
-            None,
-        )
-        .await?;
-        return Ok(ExitCode::SUCCESS);
+    let cmd = Command::parse_tokens(tokens)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.message))?;
+    // Also fail closed if the typed grammar gains a synonym for strat.
+    if matches!(cmd, Command::Strat { .. }) {
+        eprintln!("velo: Run velo start, then enter 'strat ...' in the session.");
+        return Ok(ExitCode::from(2));
     }
     if !options.no_autostart {
         daemon::ensure_daemon_running(environment).await?;
     }
     let mut client = SessionClient::for_environment(environment)?;
-    if let Some((poll_cmd, label)) = strategy_watch::extract_watch_command(&cmd) {
-        let mut interrupt = strategy_watch::interrupt()?;
-        strategy_watch::run(
-            &mut client,
-            environment,
-            options.instrument.as_deref(),
-            project_scoped,
-            poll_cmd,
-            &label,
-            &mut interrupt,
-            None,
-        )
-        .await?;
-        return Ok(ExitCode::SUCCESS);
-    }
     let mut selected = options.instrument;
     execute_one_command(
         &mut client,
         environment,
         &cmd,
         &mut selected,
-        project_scoped,
+        false,
         options.json,
     )
     .await?;
@@ -313,6 +266,9 @@ async fn run_session(
     json: bool,
 ) -> Result<ExitCode, Box<dyn Error>> {
     let mut client = SessionClient::for_environment(environment)?;
+    // A piped session can read local logs or list projects with velod stopped.
+    // Start or attach only when its first online command needs IPC.
+    let mut daemon_ready = interactive;
     let mut selected = initial_instrument;
     let mut input = SessionInput::start()?;
     let mut interrupt = strategy_watch::interrupt()?;
@@ -350,19 +306,9 @@ async fn run_session(
                 continue;
             }
         };
-        match handle_local_command(&expanded_local, json, environment) {
-            Ok(true) => continue,
-            Ok(false) => (),
-            Err(error) => {
-                eprintln!("velo: {error}");
-                had_error = true;
-                continue;
-            }
-        }
-        let mut parsed = match Command::parse_repl(&expanded_local)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.message))
-        {
-            Ok(cmd) => cmd,
+        let mut parsed = match session_command(&expanded_local, json) {
+            Ok(None) => continue,
+            Ok(Some(cmd)) => cmd,
             Err(err) => {
                 eprintln!("velo: {err}");
                 had_error = true;
@@ -377,6 +323,17 @@ async fn run_session(
                 continue;
             }
         };
+        if !daemon_ready
+            && !matches!(
+                parsed,
+                Command::Strat {
+                    cmd: StratCmd::Logs { offline: true, .. }
+                }
+            )
+        {
+            daemon::ensure_daemon_running(environment).await?;
+            daemon_ready = true;
+        }
         if matches!(
             parsed,
             Command::Strat {
@@ -389,7 +346,7 @@ async fn run_session(
                 project_scoped,
                 json,
                 &mut interrupt,
-                Some(&mut input),
+                &mut input,
             )
             .await
             {
@@ -407,7 +364,7 @@ async fn run_session(
                 poll_cmd,
                 &label,
                 &mut interrupt,
-                Some(&mut input),
+                &mut input,
             )
             .await
             {
@@ -538,18 +495,27 @@ async fn execute_one_command(
     }
 }
 
-fn handle_local_command(line: &str, json: bool, environment: Environment) -> io::Result<bool> {
-    let mut out = io::stdout().lock();
-    if aliases::execute_local(line, &mut out)? {
-        return Ok(true);
+fn session_command(line: &str, json: bool) -> io::Result<Option<Command>> {
+    if aliases::execute_local(line, &mut io::stdout().lock())? {
+        return Ok(None);
     }
-    let tokens = split_repl_args(line).unwrap_or_default();
+    let tokens =
+        split_repl_args(line).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     strat::reject_retired(&tokens)?;
-    if let Some(result) = strat::try_strat_passthrough(&tokens, json, environment) {
-        result?;
-        return Ok(true);
+    if let Some((args, help)) = strat::invocation(&tokens) {
+        return strat::session_command(args, help, json);
     }
-    let help = match tokens.as_slice() {
+    if handle_help(&tokens)? {
+        return Ok(None);
+    }
+    Command::parse_tokens(&tokens)
+        .map(Some)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.message))
+}
+
+fn handle_help(tokens: &[String]) -> io::Result<bool> {
+    let mut out = io::stdout().lock();
+    let help = match tokens {
         [first, path @ ..] if first == "help" => Some(path),
         [path @ .., last] if matches!(last.as_str(), "-h" | "--help") => Some(path),
         _ => None,
@@ -559,44 +525,17 @@ fn handle_local_command(line: &str, json: bool, environment: Environment) -> io:
         let text = Command::render_help(topic.as_deref())
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.message))?;
         writeln!(out, "{text}")?;
-        if topic.is_none() || topic.as_deref() == Some("strat") {
-            writeln!(
-                out,
-                "Local strategy commands:\n  strat init <dir>                Create a strategy project\n  strat sdk sync [dir]            Refresh the offline SDK\n  strat build [dir]               Build the strategy locally\n  strat test [dir|file]           Run local strategy tests\n  strat bt run|opt                Run a backtest or optimization"
-            )?;
-        }
         if topic.is_none() {
+            writeln!(out, "{}", strat::HELP)?;
             writeln!(
                 out,
                 "Local helpers:\n  alias [list|<name> <cmd>]       Manage command aliases\n  unalias <name>                  Remove a saved alias"
-            )?;
-            writeln!(
-                out,
-                "  strat list                      List strategy projects"
             )?;
         }
         out.flush()?;
         return Ok(true);
     }
     Ok(false)
-}
-
-fn parse_user_line(line: &str) -> Result<Command, io::Error> {
-    let expanded = aliases::expand(line)?;
-    Command::parse_repl(expanded.as_deref().unwrap_or(line))
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.message))
-}
-
-fn parse_user_tokens(tokens: &[String]) -> Result<Command, io::Error> {
-    if tokens.len() == 1 {
-        return parse_user_line(&tokens[0]);
-    }
-    if let Some(expanded) = aliases::expand(&join_argv_expression(tokens))? {
-        return Command::parse_repl(&expanded)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.message));
-    }
-    Command::parse_tokens(tokens)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.message))
 }
 
 fn join_argv_expression(tokens: &[String]) -> String {
@@ -653,6 +592,7 @@ pub(crate) fn terminal_command_error(environment: Environment, error: CommandErr
 
 pub(crate) struct SessionInput {
     requests: mpsc::SyncSender<oneshot::Sender<io::Result<String>>>,
+    pending: Option<oneshot::Receiver<io::Result<String>>>,
 }
 
 impl SessionInput {
@@ -667,15 +607,24 @@ impl SessionInput {
                     let _ = reply.send(stdin.read_line(&mut line).map(|_| line));
                 }
             })?;
-        Ok(Self { requests: tx })
+        Ok(Self {
+            requests: tx,
+            pending: None,
+        })
     }
 
     pub(crate) async fn read_line(&mut self) -> io::Result<String> {
-        let (tx, rx) = oneshot::channel();
-        self.requests
-            .send(tx)
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "stdin reader stopped"))?;
-        rx.await
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "stdin reader closed"))?
+        // A watch or follow can finish while its next read is in flight.
+        // Keep that read for the session instead of losing the next command.
+        if self.pending.is_none() {
+            let (tx, rx) = oneshot::channel();
+            self.requests
+                .send(tx)
+                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "stdin reader stopped"))?;
+            self.pending = Some(rx);
+        }
+        let result = self.pending.as_mut().unwrap().await;
+        self.pending = None;
+        result.map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "stdin reader closed"))?
     }
 }

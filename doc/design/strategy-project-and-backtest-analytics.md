@@ -7,8 +7,8 @@
 > 2. **确定性时钟红线**：静态严格拒绝 `Date.now()` / 零参 `new Date()`（含 `node_modules` 可达路径），放行有参 `new Date(ts)` 确定性构造，不设静默放行开关  
 > 3. **回测分析输出形态**：`metrics_csv_html`（投研指标 + 版本化 CSV/JSON 导出 + 零外网离线单文件 HTML 报告）  
 > 4. **本期范围边界**：`strategy_and_bt_only`（聚焦策略工程与回测分析；不含公网资金费回测闭环、Walk-Forward 寻优）  
-> 5. **全链路 `velo strat` 前缀统一**：策略初始化（`init`）、SDK 同步（`sdk sync`）、单测（`test`）、构建（`build`）、回测与寻优（`bt run` / `bt opt`）、启动运行（`start`）、状态与控停（`status` / `set` / `pause` / `resume` / `stop`）及日志排查（`logs`）**全部以 `velo strat` 开头**  
-> 6. **单工程单策略 + 根目录唯一入口**：每次 `velo strat init` 仅生成单个策略工程，同工程不支持多策略；`velo strat bt run/opt --strategy` 与 `velo strat start` **只接受策略工程根目录**，严禁直传 `.velo.mjs` 产物文件或工程子文件  
+> 5. **区分系统终端与策略会话**。顶层仅保留 `velo strat init`、`test`、`build`、`bt run`、`bt opt`。先用 `velo start` 或 `velo --stdin` 进入会话，再输入 `strat` 运行控制、查看日志或列出工程。
+> 6. **单工程单策略 + 根目录唯一入口**：每次 `velo strat init` 仅生成单个策略工程，同工程不支持多策略；`velo strat bt run/opt --strategy` 与 `strat start` **只接受策略工程根目录**，严禁直传 `.velo.mjs` 产物文件或工程子文件
 > 7. **区分目录内与目录外操作**：目录内（含子目录）向上探测 `velo.strategy.json` 免路径/免策略名；目录外显式指定工程根目录/目标，多活跃实例强制消歧防误操作  
 > 8. **方案 A · 彻底切新版（零双轨包袱）**：全面移除非工程单 `.ts` 文件、旧工作区纯策略名、全局 `indicator list/register` 与顶层 `velo bt`/`velo backtest`；退役 4 个旧加载模块，同步迁移仓内 5 个样例、2 个 Fixture、24 个集成测试、`README.md` 与辅助脚本  
 > **源码基线**：`origin/main` @ `daac12153e203cf3cbdf070c6d0b35aa421814b6`（9 成员工作区、双二进制 `velo` / `velod`，锁定 `NautilusTrader =0.69.0`、`oxc =0.101.0`、`oxc_sourcemap =6.1.1`、`deno_core =0.371.0`）
@@ -148,7 +148,7 @@ my-strategy/
      }
      ```
    - **效果**：用户即使完全不执行 `npm install`（纯多文件 TS 策略），打开 VS Code / 运行 `tsc --noEmit` 立即获得完整类型提示；一旦用户执行 `npm install decimal.js` 等安装第三方包，`file:./.velo/sdk` 会自动将 `node_modules/@velo/strategy-sdk` 链接到 `.velo/sdk`，Vitest / `node --test` / `tsc` 全部无缝工作。
-   - 升级 `velo` 二进制后，若构建检测到 `.velo/sdk/.sdk-meta.json` 与当前二进制 `SDK_SHA256` 不一致，输出提示并支持一键 `velo strat sdk sync` 刷新本地类型。
+   - `velo strat build` 与允许的 `init --force` 会比对内置 SDK、版本和 `.velo/sdk/.sdk-meta.json` 中的 `sdk_sha256`。即使元数据仍然一致，也会检查各文件内容。先校验全部目标并拒绝符号链接、目录联接及硬链接，再通过同目录临时文件原子替换缺失或变化的文件。单测使用内置 SDK，无需本地镜像。
 3. **未来发布公网 npm 后的平滑迁移**：
    - 未来发布 `@velo/strategy-sdk` 到 npm 后，用户仅需将 `package.json` 中的 `"file:./.velo/sdk"` 改为 `"^0.2.0"`（并可选移除 `tsconfig.json` 中的 `.velo/sdk` 路径映射），**策略业务代码零修改**。
    - **关键安全不变量**：无论用户使用 `.velo/sdk` 还是公网 npm 包，在构建与运行期 `@velo/strategy-sdk` **始终作为运行期虚拟外部模块（`velo:strategy-sdk`）保留**——打包器绝不把用户 `node_modules/@velo/strategy-sdk` 的 JS 代码打进产物，而是记录 `sdk_version` 并在 `velo-ts-runtime` 加载时绑定宿主权威 SDK 并校核主次版本兼容性（防篡改、零体积浪费、运行期行为完全一致）。
@@ -168,11 +168,11 @@ my-strategy/
 | 5 | 第三方 npm 裸模块名 | `import Decimal from "decimal.js"`、`import { quantile } from "simple-statistics"` | 按 Node/Bundler 规范沿 `node_modules` 解析（支持 pnpm 符号链接与 scoped `@org/pkg`），`package.json` `exports` 条件严格限定为 **`["velo", "import", "module", "default"]`**（**显式排除 `"node"` 与 `"browser"`**，优先命中最纯净的 ESM 入口），回退 `module` → `main`；经沙箱静态校验后内联打入单产物 |
 | 禁止 | Node 内置模块 / 协议导入 / 非 JS 资产 | `fs`、`node:crypto`、`http://`、`./a.wasm`、`./x.node` | **构建期直接硬拒绝**（详见 §3.3 黑名单） |
 
-### 2.4 统一 `velo strat` 命令规范、单工程单策略根目录契约与目录内/外上下文规则
+### 2.4 终端与会话命令、工程根目录及上下文规则
 
-遵循用户确定的四项核心交互铁律（`#987`、`#995`、`#1001`、`#1007`、`#1019`）：
-1. **统一前缀全收口（零历史别名）**：所有策略工程（`init` / `sdk sync` / `build` / `test`）、策略回测与寻优（`bt run` / `bt opt`）及策略运行运维（`start` / `status` / `set` / `pause` / `resume` / `stop` / `logs` / `list`）命令一律以 `velo strat` 开头；**彻底移除**顶层 `velo init`、顶层 `velo bt`/`velo backtest`、全局 `indicator list/register` 及冗余 `deploy`/`run` 命名。
-2. **严格「单工程单策略」+ 根目录唯一入口**：每次 `velo strat init` 只生成单个策略工程，同一工程内不支持创建多个策略；`velo strat bt run/opt --strategy` 与 `velo strat start` **只接受策略工程根目录**，**不支持直接指定 `.velo.mjs` 产物文件、不支持裸单 `.ts` 文件、不支持旧工作区纯策略名**。构建产物的定位、复用、增量重打与 SHA-256 校验全部由命令基于工程根目录在内部自动完成。
+策略命令遵循以下规则。
+1. **入口限制**。终端中的 `velo strat` 只接受 `init`、`test`、`build`、`bt run`、`bt opt` 及相应帮助。下表以 `strat` 开头的运行控制、日志和工程列表命令均在 `velo start` 或 `velo --stdin` 会话中输入。
+2. **严格「单工程单策略」+ 根目录唯一入口**：每次 `velo strat init` 只生成单个策略工程，同一工程内不支持创建多个策略；`velo strat bt run/opt --strategy` 与 `strat start` **只接受策略工程根目录**，**不支持直接指定 `.velo.mjs` 产物文件、不支持裸单 `.ts` 文件、不支持旧工作区纯策略名**。构建产物的定位、复用、增量重打与 SHA-256 校验全部由命令基于工程根目录在内部自动完成。
 3. **明确区分「目录内操作」与「目录外操作」**：在策略工程目录内（含 `src/`、`tests/` 等子目录）自动感知当前工程上下文，**无需重复指定工程根目录或策略名**；在目录外则必须显式指定**策略工程根目录**或运行目标，并对多运行实例施加严格消歧护栏防止误操作。
 4. **退役 4 个旧加载模块（方案 A 减负）**：在 PR 3 一次性退役 `crates/velo-command/src/strategy_workspace.rs`（80 LOC）、`crates/velo-command/src/indicator_registry.rs`（76 LOC）、`apps/cli/src/indicators.rs`（126 LOC）及 `crates/velo-engine-core/src/strategy_staging.rs` 的单 `.ts` 双分支（收口为单一的 Bundle 校验暂存），并同步升级仓内 5 个样例、2 个 Fixture、24 个测试文件（+ 采集器 1 处可选跨程序用例）、`README.md` 与辅助脚本。
 
@@ -195,28 +195,28 @@ my-strategy/
 | 命令 | 目录内操作（`cwd` 或父目录含 `velo.strategy.json`，`name = <N>`） | 目录外操作（无 `velo.strategy.json`） | 显式覆盖、消歧与安全护栏 |
 | --- | --- | --- | --- |
 | **`velo strat init`** | **硬拒绝**（`ERR_ALREADY_IN_PROJECT`）：严禁在已有工程及其子目录内再次初始化或嵌套创建第二个策略 | **`velo strat init <dir>`**（必填 `<dir>`，支持 `.` 初始化当前空目录；每次只生成单个策略） | `--force` 仅允许重生成已有模板文件，绝不静默清空非空 `src/` |
-| **`velo strat sdk sync`** | **`velo strat sdk sync`**（免路径，自动刷新 `project_root/.velo/sdk/`） | **`velo strat sdk sync <project-dir>`**（必填工程根目录，缺省报 `ERR_NOT_IN_STRATEGY_PROJECT`） | 显式传 `<project-dir>` 覆盖 `cwd` |
 | **`velo strat build`** | **`velo strat build`**（免路径，在 `project_root` 或 `src/` 子目录内均自动构建输出至 `project_root/<out_dir>/`） | **`velo strat build <project-dir>`**（必填工程根目录） | 显式传 `<project-dir>` 覆盖 `cwd` |
 | **`velo strat test`** | **`velo strat test`**（免路径，自动发现 `project_root/tests/**/*.test.ts`）；也可指定单测文件 `velo strat test tests/risk.test.ts` | **`velo strat test <project-dir\|test-file>`**（必填工程根目录或工程内单测文件） | 指定单个 `.test.ts` 时自动向上解析其所属唯一 `project_root` |
 | **`velo strat bt run` / `velo strat bt opt`** | **免写 `--strategy`**：`velo strat bt run --data-dir ~/velo-data --symbols BTC [--prebuilt] --report-dir ./reports/run-01`<br>`velo strat bt opt --data-dir ~/velo-data --symbols BTC --param fast=3:10:1`（未传 `--strategy` 且未传 `--manifest` 时自动定位 `project_root`） | **`velo strat bt run --strategy <project-dir> [--prebuilt] ...`**<br>**`velo strat bt opt --strategy <project-dir> [--prebuilt] ...`**（或 `--manifest <file>`，必填） | **唯一回测/寻优入口**（已移除顶层 `velo bt`/`velo backtest`）；只认策略工程根目录，严禁传 `.velo.mjs`、单 `.ts` 或子目录；`--json` stdout 纯净 |
-| **`velo strat start`** | **`velo strat start -s BTC`**（免路径，自动定位 `project_root` 并复用/增量构建产物启动）<br>严谨实盘：**`velo strat start --prebuilt -s BTC`**（免路径，严格复用 `project_root/dist/<N>.velo.mjs` + `.velo.meta.json` 并校验 SHA-256，**拒绝隐式重打包**） | **`velo strat start <project-dir> [--prebuilt] -s BTC`**（必填**策略工程根目录**） | **只认工程根目录**（拒绝 `.velo.mjs`、裸单 `.ts` 与旧纯策略名）；显式 `<project-dir>` 必须直接包含 `velo.strategy.json` |
-| **`velo strat status`** | **`velo strat status [--watch]`**（免目标，自动聚焦当前工程 `<N>` 的运行实例，提示可用 `--all` 或 `*` 看全环境） | **`velo strat status [<target>] [--watch]`**（省略时展示全环境全部运行实例） | 传 `*` 或 `--all` 查看全环境所有运行实例 |
-| **`velo strat logs`** | **`velo strat logs [-f]`**（免目标，自动匹配当前工程 `<N>` 实例） | **`velo strat logs <target> [-f]`**（必填 `<target>`：`run_id` / 策略名 / `*`） | 若当前工程同时存在 **≥2 个活跃实例**，拒绝猜测，返回 `ambiguous_strategy_target` 并列出候选 `run_id` + 品种 |
-| **`velo strat set`** | **`velo strat set -p spread_bps=8`**（免目标，自动作用于当前工程 `<N>` 唯一活跃实例） | **`velo strat set <target> -p spread_bps=8`**（必填 `<target>`） | **实盘防误改护栏**：仅当匹配到恰好 1 个本工程活跃（Running/Paused）实例时生效；≥2 个实例强报 `ambiguous_strategy_target` 并列候选 `run_id` |
-| **`velo strat pause` / `resume` / `stop`** | **`velo strat pause` / `resume` / `stop`**（免目标，自动作用于当前工程 `<N>` 唯一符合状态的实例） | **`velo strat pause\|resume\|stop <target>`**（必填 `<target>`：`run_id` / 策略名 / `*`） | **实盘防误停护栏**：仅当匹配到恰好 1 个处于合法前置状态的本工程实例时执行；**≥2 个实例严禁猜测或群停**，强报 `ambiguous_strategy_target` 要求指定 `run_id` 或显式 `*` |
-| **`velo strat list`** | 展示当前工程清单摘要（`name` / `version` / `entry` / `tier` / `dist` 状态） | `velo strat list [<parent-dir>]`（扫描目录下直接包含 `velo.strategy.json` 的独立策略工程列表） | 彻底退役旧 `examples/strategies/*.ts` 单文件扫描 |
+| **`strat start`** | **`strat start -s BTC`**（免路径，自动定位 `project_root` 并复用/增量构建产物启动）<br>严谨实盘：**`strat start --prebuilt -s BTC`**（免路径，严格复用 `project_root/dist/<N>.velo.mjs` + `.velo.meta.json` 并校验 SHA-256，**拒绝隐式重打包**） | **`strat start <project-dir> [--prebuilt] -s BTC`**（必填**策略工程根目录**） | **只认工程根目录**（拒绝 `.velo.mjs`、裸单 `.ts` 与旧纯策略名）；显式 `<project-dir>` 必须直接包含 `velo.strategy.json` |
+| **`strat status`** | **`strat status [--watch]`**（免目标，自动聚焦当前工程 `<N>` 的运行实例，提示可用 `--all` 或 `*` 看全环境） | **`strat status [<target>] [--watch]`**（省略时展示全环境全部运行实例） | 传 `*` 或 `--all` 查看全环境所有运行实例 |
+| **`strat logs`** | **`strat logs [-f]`**（免目标，自动匹配当前工程 `<N>` 实例） | **`strat logs <target> [-f]`**（必填 `<target>`：`run_id` / 策略名 / `*`） | 若当前工程同时存在 **≥2 个活跃实例**，拒绝猜测，返回 `ambiguous_strategy_target` 并列出候选 `run_id` + 品种 |
+| **`strat set`** | **`strat set -p spread_bps=8`**（免目标，自动作用于当前工程 `<N>` 唯一活跃实例） | **`strat set <target> -p spread_bps=8`**（必填 `<target>`） | **实盘防误改护栏**：仅当匹配到恰好 1 个本工程活跃（Running/Paused）实例时生效；≥2 个实例强报 `ambiguous_strategy_target` 并列候选 `run_id` |
+| **`strat pause` / `resume` / `stop`** | **`strat pause` / `resume` / `stop`**（免目标，自动作用于当前工程 `<N>` 唯一符合状态的实例） | **`strat pause\|resume\|stop <target>`**（必填 `<target>`：`run_id` / 策略名 / `*`） | **实盘防误停护栏**：仅当匹配到恰好 1 个处于合法前置状态的本工程实例时执行；**≥2 个实例严禁猜测或群停**，强报 `ambiguous_strategy_target` 要求指定 `run_id` 或显式 `*` |
+| **`strat list`** | 展示当前工程清单摘要（`name` / `version` / `entry` / `tier` / `dist` 状态） | `strat list [<parent-dir>]`（扫描目录下直接包含 `velo.strategy.json` 的独立策略工程列表） | 彻底退役旧 `examples/strategies/*.ts` 单文件扫描 |
 
-#### C. CLI 本地直通路由规则（`apps/cli/src/main.rs`）
-- 在连接或自动拉起 Paper/Live `velod` 之前，统一新增 `try_strat_passthrough` 路由分发（与既有 `try_data_passthrough` 对齐，并**移除**旧 `try_backtest_passthrough` 与 `indicators.rs`）：
-  - `velo strat init`、`velo strat sdk sync`、`velo strat build`、`velo strat test`、`velo strat list`、`velo strat logs --offline` 全部在本地直接完成并退出，**绝不触发 `ensure_daemon_running()`**；
+#### C. CLI 分发规则（`apps/cli/src/main.rs`）
+- 顶层解析全局选项、展开一次用户别名，并对单参数命令按会话语法分词。白名单和命令解析使用同一组参数。其他顶层策略命令在任何守护进程探测或启动前以退出码 2 拒绝。运行控制提示进入会话，旧 SDK 命令提示使用 `velo strat build`。
+  - `velo strat init`、`velo strat build` 在本地执行。`velo strat test` 调用一次性测试进程，不启动常驻服务。
+  - `run_session` 支持交互及逐行管道输入。`strat list [dir]` 在本地列出工程，`strat status` 查询运行实例。`strat logs --offline` 从本地文件读取。纯本地的 `--stdin` 会话不会启动守护进程。
   - `velo strat bt <run|opt>` 在 CLI 预处理阶段识别工程根目录（目录内自动省略 `--strategy`，目录外校验 `--strategy <project-dir>` 根清单），内部完成产物复用/增量构建（或 `--prebuilt` 验真）与哈希固化后提交至独立回测服务（`velod --environment backtest`），**绝不拉起 Paper/Live `velod`**；
-  - `velo strat start` 在本地解析工程根目录并在内部自动定位/校验/复用产物（默认走 `.velo/cache/` 增量构建，传 `--prebuilt` 时严格核验 `dist/<name>.velo.mjs` + `.velo.meta.json` 哈希），再通过内部 IPC 仅传递已暂存/校验的产物路径与 `expected_sha256` 交由 `velod` 复核加载（用户全程只面对工程根目录，不接触产物路径）；
-  - `velo strat pause/resume/stop/set/status/logs`（在线模式）在目录内省略 `<target>` 时，由 CLI 解析 `manifest.name` 并标记为 `project_scoped: true` 发往 `velod`，由 `velod` 执行精确匹配与多实例消歧；
+  - `strat start` 在本地解析工程根目录并在内部自动定位/校验/复用产物（默认走 `.velo/cache/` 增量构建，传 `--prebuilt` 时严格核验 `dist/<name>.velo.mjs` + `.velo.meta.json` 哈希），再通过内部 IPC 仅传递已暂存/校验的产物路径与 `expected_sha256` 交由 `velod` 复核加载（用户全程只面对工程根目录，不接触产物路径）；
+  - `strat pause/resume/stop/set/status/logs`（在线模式）在目录内省略 `<target>` 时，由 CLI 解析 `manifest.name` 并标记为 `project_scoped: true` 发往 `velod`，由 `velod` 执行精确匹配与多实例消歧；
   - 若用户输入已退役的顶层 `velo bt ...` / `velo backtest ...` / `indicator ...`，返回明确迁移错误提示（例如 `Command 'velo bt' has been replaced by 'velo strat bt'`，退出码 2），不保留旧执行分支。
 
 #### D. 显式目标唯一校验规则（方案 A · 单轨无歧义）
 
-当用户显式传入策略目标（`velo strat start <TARGET>`、`velo strat bt run/opt --strategy <TARGET>`、`RunFile.strategy`）时，仅接受**策略工程根目录**：
+当用户显式传入策略目标（`strat start <TARGET>`、`velo strat bt run/opt --strategy <TARGET>`、`RunFile.strategy`）时，仅接受**策略工程根目录**：
 1. **命中策略工程根目录**（`<TARGET>` 为目录且直接包含常规文件 `velo.strategy.json`）→ **合法通过**：基于根目录内部自动复用/增量构建产物（或 `--prebuilt` 锁死 `dist/` 产物）并执行哈希校验；
 2. **误传产物文件**（`<TARGET>` 为 `.velo.mjs` / `.velo.meta.json` / `.velo.mjs.map`）→ **硬拒绝**（`ERR_BUNDLE_FILE_NOT_ACCEPTED`），明确提示传入策略工程根目录（锁死已构建版本时附加 `--prebuilt`）；
 3. **误传裸单 `.ts` 文件、旧纯策略名或工程子目录**（例如 `foo.ts`、`sma_crossover`、`~/my-mm-strategy/src`、`~/my-mm-strategy/src/index.ts`）→ **硬拒绝**（`ERR_EXPECTED_PROJECT_ROOT`），明确提示传入包含 `velo.strategy.json` 的策略工程根目录（或使用 `velo strat init <dir>` 创建新策略工程）。
@@ -225,7 +225,7 @@ my-strategy/
 
 #### E. 端到端研发体验流对比（目录内 vs 目录外）
 
-**场景一：策略工程目录内日常研发与实盘（全链路 `velo strat`，免重复工程根目录与策略名）**
+**场景一：在工程内开发与运行，省略工程根目录和策略名**
 
 ```bash
 # 在目录外创建单个策略工程，随后进入工程目录
@@ -239,31 +239,42 @@ velo strat build
 velo strat bt run --data-dir ~/velo-data --symbols BTC --report-dir ./reports/run-01
 velo strat bt opt --data-dir ~/velo-data --symbols BTC --param fast=3:10:1
 
-# 研发调试自动增量构建启动，或严谨实盘通过 --prebuilt 锁定 dist 已构建产物
-velo strat start -s BTC
-# 严谨实盘：velo strat start --prebuilt -s BTC
-
-# 运行态观测、热改参、追踪日志与停机均免写策略名（多实例时强消歧防误操作）
-velo strat status --watch
-velo strat set -p spread_bps=8
-velo strat logs -f --level info
-velo strat stop
+velo start --environment paper --offline
 ```
 
-**场景二：目录外操作（全链路 `velo strat`，只指定策略工程根目录，不指定产物文件）**
+在交互会话里输入以下命令。等待状态变为 `running` 后再控制实例。仅对已声明对应参数的策略使用 `set`。
+
+```text
+strat start -s BTC
+# 严谨实盘：strat start --prebuilt -s BTC
+
+# 运行态观测、热改参、追踪日志与停机均免写策略名（多实例时强消歧防误操作）
+strat status --watch
+strat set -p spread_bps=8
+strat logs -f --level info
+strat stop
+```
+
+**场景二：在目录外指定工程根目录**
 
 ```bash
-velo strat init ~/my-mm-strategy
-velo strat test ~/my-mm-strategy
-velo strat build ~/my-mm-strategy
-velo strat bt run --data-dir ~/velo-data --symbols BTC --strategy ~/my-mm-strategy --report-dir ./reports/run-01
-velo strat bt opt --data-dir ~/velo-data --symbols BTC --strategy ~/my-mm-strategy --param fast=3:10:1
-velo strat start ~/my-mm-strategy -s BTC
+velo strat init ./my-mm-strategy
+velo strat test ./my-mm-strategy
+velo strat build ./my-mm-strategy
+velo strat bt run --data-dir ~/velo-data --symbols BTC --strategy ./my-mm-strategy --report-dir ./reports/run-01
+velo strat bt opt --data-dir ~/velo-data --symbols BTC --strategy ./my-mm-strategy --param fast=3:10:1
+velo start --environment paper --offline
+```
+
+在会话中使用相对路径或绝对路径。以下两种启动方式任选其一。
+
+```text
+strat start ./my-mm-strategy -s BTC
 # 严谨实盘（锁死已 build 产物，依然只传工程根目录）：
-velo strat start ~/my-mm-strategy --prebuilt -s BTC
-velo strat status my-mm-strategy --watch
-velo strat logs my-mm-strategy -f --level info
-velo strat stop my-mm-strategy
+# strat start ./my-mm-strategy --prebuilt -s BTC
+strat status my-mm-strategy --watch
+strat logs my-mm-strategy -f --level info
+strat stop my-mm-strategy
 ```
 
 ---
@@ -318,7 +329,7 @@ flowchart LR
 | --- | --- | --- |
 | **显式构建** | 目录内：`velo strat build`<br>目录外：`velo strat build <project-dir>` | 面向单个策略工程根目录，完整执行打包与沙箱校验，原子写出 `dist/<name>.velo.mjs`、`.velo.mjs.map`、`.velo.meta.json`（先写临时文件再 `sync_all` + rename）。 |
 | **自动打包回测** | 目录内：`velo strat bt run/opt --data-dir ... [--prebuilt]`<br>目录外：`velo strat bt run/opt --strategy <project-dir> [--prebuilt] ...` | **只接受策略工程根目录**（拒绝 `.velo.mjs`、裸单 `.ts` 与工程子目录）。默认基于 `project_root` 源码树与依赖指纹自动命中/增量构建 `<project>/.velo/cache/<fp>.velo.mjs`；传 `--prebuilt` 时强制复用并校验 `dist/<name>.velo.mjs` + `.velo.meta.json`（拒绝隐式重打包），随后以内部产物路径与 `expected_sha256` 提交至 `velod --environment backtest`。 |
-| **自动打包启动 / 预构建运行** | 目录内：`velo strat start [--prebuilt] -s BTC ...`<br>目录外：`velo strat start <project-dir> [--prebuilt] -s BTC ...` | **只接受策略工程根目录**（拒绝直接传 `.velo.mjs` 产物文件）。目录内省略路径自动定位 `project_root`；默认增量打包至 `.velo/cache/<fp>.velo.mjs`，传 `--prebuilt` 时强制校验复用 `dist/<name>.velo.mjs` + `.velo.meta.json`。CLI 内部通过 IPC v8 `StratCmd::Start` 传递内部产物路径、`expected_sha256` 与 `sourcemap_path`（避免突破 IPC 64 KiB 帧上限）。 |
+| **自动打包启动 / 预构建运行** | 目录内：`strat start [--prebuilt] -s BTC ...`<br>目录外：`strat start <project-dir> [--prebuilt] -s BTC ...` | **只接受策略工程根目录**（拒绝直接传 `.velo.mjs` 产物文件）。目录内省略路径自动定位 `project_root`；默认增量打包至 `.velo/cache/<fp>.velo.mjs`，传 `--prebuilt` 时强制校验复用 `dist/<name>.velo.mjs` + `.velo.meta.json`。CLI 内部通过 IPC v8 `StratCmd::Start` 传递内部产物路径、`expected_sha256` 与 `sourcemap_path`（避免突破 IPC 64 KiB 帧上限）。 |
 | **运行期防 `node_modules` 漂移** | `velod` / `velo-backtest` 加载阶段 | 1. 仅读取单个 `.velo.mjs` 字节并暂存至私有 `NamedTempFile`（**永不访问 `node_modules`**）；<br>2. 实时计算 `SHA-256(bundle_bytes)` 并强校验 `== expected_sha256`（篡改即拒 `bundle_hash_mismatch`）；<br>3. 对产物字节再跑一遍快速 `oxc` 静态沙箱复核（纵深防御）；<br>4. `StrategyStatus.version`、`RunHistory.source_sha256`、回测 JSON `manifest` 与 HTML 报告全部固化记录该 `bundle_sha256`。 |
 
 #### B. 单产物格式（`.velo.mjs` + `.velo.meta.json`）
@@ -461,7 +472,7 @@ flowchart TB
    - 目录内：`velo strat test [<test-file>] [--filter <pattern>] [--timeout-ms <ms>] [--bail] [--json]`（省略路径时自动发现 `project_root/tests/**/*.test.ts`）
    - 目录外：`velo strat test <dir|test-file> [--filter <pattern>] [--timeout-ms <ms>] [--bail] [--json]`（必填路径；按 POSIX 路径排序执行，每个测试文件独立 V8 Isolate 强隔离，避免用例间全局状态污染）。
 
-### 4.2 沙箱可控结构化日志与 `velo strat logs` 实时追踪
+### 4.2 沙箱可控结构化日志与 `strat logs` 实时追踪
 
 #### A. 沙箱内可控结构化日志接口（严禁放开 `console`）
 
@@ -499,17 +510,17 @@ export interface StrategyLogger {
 {"v":1,"seq":42,"ts_ms":1766900000123,"run_id":"1234-1766900000000","strategy":"my-strategy","source":"strategy","level":"info","hook":"on_quote","msg":"quote skewed","fields":{"skew_bps":2.5,"inv":0.12}}
 ```
 
-#### D. `velo strat logs` CLI 与增量游标 IPC 契约
+#### D. `strat logs` CLI 与增量游标 IPC 契约
 
 - **CLI 语法**：
   ```text
   # 目录内（自动锁定当前工程策略；多活跃实例时要求显式指定 run_id 或 *）
-  velo strat logs [--follow | -f] [--level <debug|info|warn|error>]
+  strat logs [--follow | -f] [--level <debug|info|warn|error>]
                   [--source <all|strategy|runtime>] [--since <duration|ts_ms>]
                   [--grep <text>] [--tail <N>] [--offline] [--json]
 
   # 目录外（必填 <target>：run_id / 策略名 / *）
-  velo strat logs <target> [--follow | -f] [--level <debug|info|warn|error>]
+  strat logs <target> [--follow | -f] [--level <debug|info|warn|error>]
                            [--source <all|strategy|runtime>] [--since <duration|ts_ms>]
                            [--grep <text>] [--tail <N>] [--offline] [--json]
   ```
@@ -519,7 +530,7 @@ export interface StrategyLogger {
   - 扩展 `StratCmd::Logs { target, after_seq, tail, limit, min_level, source, since_ms, grep }` 与 `ExchangeResult::StrategyLogs(StrategyLogPage)`（`entries`、`next_seq`、`dropped_total`、`has_more`、`run_state`、`log_path`），复用既有 IPC v8 请求-响应模型，**无需占用长连接信号量或改写 `local.rs` 帧状态机**。
   - `velod` 在每个 `ManagedRun` 内维护轻量 512 条内存环形缓冲（服务实时增量追踪，零磁盘读）；查询更早历史时经 `spawn_blocking` 读取对应 `.jsonl` 文件。
   - `-f` / `--follow` 模式复用 `apps/cli/src/strategy_watch.rs` 的中断处理与自适应轮询（活跃 200 ms、空闲退避至 500 ms），以单调 `after_seq` 精确去重；目标单策略进入 `Stopped`/`Faulted` 且尾帧排空后优雅退出。
-  - `--offline`（或守护进程未运行时自动提示）可直接只读解析 `<velo_data_dir>/logs/strategies/<env>/<run_id>.jsonl` 排查崩溃后遗留日志。
+  - 守护进程退出后仍可通过管道会话回查，例如 `echo "strat logs my-mm-strategy --offline" | velo --environment paper --stdin`。日志按环境和 IPC 命名空间隔离。
 
 ---
 
@@ -640,10 +651,10 @@ CSV Schema v1 列定义：
 
 | PR | 主题与目标模块 | 核心交付物 | 预估净增量 | 依赖关系 |
 | --- | --- | --- | --- | --- |
-| **PR 1** | 独立策略工程清单（单工程单策略）、上下文发现、嵌入式 SDK 统一源与脚手架<br>`crates/velo-command`、`packages/strategy-sdk`、`apps/cli` | `velo.strategy.json` v1 schema（严格单策略单 `entry`）；`discover_project_root`（目录内向上探测 + 目录外根目录强校验 + 防嵌套校验）；SDK 单一真相源（含 `testing.ts` 类型桩）；`velo strat init`（`basic` + `multi-role` 模板，每次仅单策略）；`velo strat sdk sync`；CLI 本地 `velo strat` 直通路由（不设顶层 `velo init`） | ~750 LOC | 无（基线 `origin/main`） |
+| **PR 1** | 独立策略工程清单（单工程单策略）、上下文发现、嵌入式 SDK 统一源与脚手架<br>`crates/velo-command`、`packages/strategy-sdk`、`apps/cli` | `velo.strategy.json` v1 schema（严格单策略单 `entry`）；`discover_project_root`（目录内向上探测 + 目录外根目录强校验 + 防嵌套校验）；SDK 单一真相源（含 `testing.ts` 类型桩）；`velo strat init`（`basic` + `multi-role` 模板，每次仅单策略）；初始化和构建自动同步 SDK；CLI 本地 `velo strat` 直通路由（不设顶层 `velo init`） | ~750 LOC | 无（基线 `origin/main`） |
 | **PR 2** | 纯 Rust 打包器、沙箱静态校验、哈希固化与 SourceMap 还原<br>`crates/velo-strategy-bundler`（新）、`crates/velo-ts-runtime`、`crates/velo-engine-core`、`apps/cli`、`.github/scripts/check-production-dependencies.sh` | ESM/静态 CJS/JSON 打包器；`typeof` 折叠 + DCE；黑/白名单静态审计；`.velo.mjs`/`.map`/`.meta.json` 确定性构建；`velo strat build`（目录内免路径 / 目录外工程根目录）；`velo-ts-runtime` 载入复核 + 挂钟运行期兜底 + Rust 侧懒加载 `oxc_sourcemap` 堆栈还原 + `standard`/`extended` 两级配额 | ~1,750 LOC | 依赖 PR 1 |
-| **PR 3** | **方案 A 全面切新版**：`velo strat bt run/opt` 主入口、工程根目录运行、旧模块退役、全量样例/测试/文档迁移与脱离守护进程单测<br>`apps/cli`、`apps/velod`、`crates/velo-backtest`、`crates/velo-engine-core`、`crates/velo-ts-runtime`、`crates/velo-command`、`examples/`、`scripts/`、`README.md`、`tools/velo-collector/tests/resilience.rs` | ① 确立 `velo strat bt run/opt` 为唯一回测/寻优入口并移除顶层 `velo bt`/`velo backtest`；② `velo strat bt run/opt` & `velo strat start`（含 `--prebuilt`）只接受工程根目录（目录内免路径/免 `--strategy`，拒绝 `.velo.mjs`、裸 `.ts`、纯策略名与工程子文件）；③ `velo strat pause/resume/stop/set/status` 目录内自动聚焦 + 多实例强消歧护栏 + REPL 继承；④ **退役 4 个旧模块**（`strategy_workspace.rs`、`indicator_registry.rs`、`apps/cli/src/indicators.rs`、`strategy_staging.rs` 单文件双分支）并精简 `StrategyLoader`（移除运行期 `@velo/indicators/*` 读盘，净减 ~500–700 LOC）；⑤ **全量迁移**：5 个 `examples/strategies/*` 工程化、2 个 Fixture 工程化、提供 10 行 `write_test_strategy_project` 辅助函数批量迁移 24 个集成测试文件（219 测试）+ `tools/velo-collector/tests/resilience.rs` 1 处跨程序调用（采集器生产代码 0 改动）、同步 `README.md` 与 4 个脚本；⑥ `bt opt` `lane_bytes` 联动 `extended` 档；⑦ 无状态一次性 `velod --run-strategy-tests` + `velo strat test` + 完整 `@velo/strategy-sdk/testing` | ~900 LOC（净增，已抵扣旧模块删减） | 依赖 PR 2 |
-| **PR 4** | 沙箱可控结构化日志与 `velo strat logs` 实时追踪<br>`packages/strategy-sdk`、`crates/velo-ts-runtime`、`crates/velo-storage`、`crates/velo-command`、`apps/velod`、`apps/cli` | `ctx.log.{debug,info,warn,error}(msg, fields?)`（零分配级别短接 + 懒分配 + 8 键原始值限制）；`strategy_log.rs` 非阻塞轮转/限流落盘；`StratCmd::Logs` 增量游标 IPC；`velo strat logs [-f] [--level] [--grep] [--since] [--offline]`（支持目录内免目标与多实例消歧）；`velo strat bt run --log-level/--export-logs` | ~1,000 LOC | 依赖 PR 2（可与 PR 3 并行） |
+| **PR 3** | **方案 A 全面切新版**：`velo strat bt run/opt` 主入口、工程根目录运行、旧模块退役、全量样例/测试/文档迁移与脱离守护进程单测<br>`apps/cli`、`apps/velod`、`crates/velo-backtest`、`crates/velo-engine-core`、`crates/velo-ts-runtime`、`crates/velo-command`、`examples/`、`scripts/`、`README.md`、`tools/velo-collector/tests/resilience.rs` | ① 确立 `velo strat bt run/opt` 为唯一回测/寻优入口并移除顶层 `velo bt`/`velo backtest`；② `velo strat bt run/opt` & `strat start`（含 `--prebuilt`）只接受工程根目录（目录内免路径/免 `--strategy`，拒绝 `.velo.mjs`、裸 `.ts`、纯策略名与工程子文件）；③ `strat pause/resume/stop/set/status` 目录内自动聚焦 + 多实例强消歧护栏 + REPL 继承；④ **退役 4 个旧模块**（`strategy_workspace.rs`、`indicator_registry.rs`、`apps/cli/src/indicators.rs`、`strategy_staging.rs` 单文件双分支）并精简 `StrategyLoader`（移除运行期 `@velo/indicators/*` 读盘，净减 ~500–700 LOC）；⑤ **全量迁移**：5 个 `examples/strategies/*` 工程化、2 个 Fixture 工程化、提供 10 行 `write_test_strategy_project` 辅助函数批量迁移 24 个集成测试文件（219 测试）+ `tools/velo-collector/tests/resilience.rs` 1 处跨程序调用（采集器生产代码 0 改动）、同步 `README.md` 与 4 个脚本；⑥ `bt opt` `lane_bytes` 联动 `extended` 档；⑦ 无状态一次性 `velod --run-strategy-tests` + `velo strat test` + 完整 `@velo/strategy-sdk/testing` | ~900 LOC（净增，已抵扣旧模块删减） | 依赖 PR 2 |
+| **PR 4** | 沙箱可控结构化日志与 `strat logs` 实时追踪<br>`packages/strategy-sdk`、`crates/velo-ts-runtime`、`crates/velo-storage`、`crates/velo-command`、`apps/velod`、`apps/cli` | `ctx.log.{debug,info,warn,error}(msg, fields?)`（零分配级别短接 + 懒分配 + 8 键原始值限制）；`strategy_log.rs` 非阻塞轮转/限流落盘；`StratCmd::Logs` 增量游标 IPC；`strat logs [-f] [--level] [--grep] [--since] [--offline]`（支持目录内免目标与多实例消歧）；`velo strat bt run --log-level/--export-logs` | ~1,000 LOC | 依赖 PR 2（可与 PR 3 并行） |
 | **PR 5** | 回测投研指标体系、版本化序列导出与离线单文件 HTML 报告<br>`crates/velo-backtest`、`crates/velo-command`、`apps/velod`、`apps/cli` | `analytics.rs`（闭合周期统计 + O(1) Sortino/回撤时长 + 到达基准价滑点与费用拆解 + 保峰谷资金曲线采样）；`backtest_jobs_v2` 多流分块校验传输；`--export-equity`/`--export-positions`/`--export-json`/`--export-html`/`--report-dir`；`report_html.rs`（严格 CSP、零 CDN、M4 降采样、XSS 转义） | ~1,400 LOC | 依赖 PR 3 |
 
 ---
@@ -656,17 +667,17 @@ CSV Schema v1 列定义：
 | --- | --- | --- |
 | **AC-S01** | 单工程单策略脚手架与离线 SDK 补全 | 在仓库外临时目录执行 `velo strat init /tmp/demo-strat`（及 `--template multi-role`）：生成合法单入口 `velo.strategy.json`、`package.json`（含 `"@velo/strategy-sdk": "file:./.velo/sdk"`）、`tsconfig.json`、`.velo/sdk/{index.ts,testing.ts,package.json,.sdk-meta.json}`、`src/`、`tests/`；`.velo/sdk/index.ts` SHA-256 与二进制内嵌 SDK 严格一致；验证零守护进程触发、不存在顶层 `velo init`；验证在已有工程根目录或其 `src/` 子目录内再次执行 `velo strat init`（无论无参或传子目录）均报 `ERR_ALREADY_IN_PROJECT` 拒绝同工程创建多策略；零网络下进入工程目录即可免参通过 `velo strat build` 与 `velo strat test`。 |
 | **AC-S02** | 多文件 + 自定义指标 + 纯 JS 第三方包共存打包 | 构造含多级相对导入（`./signals/*.ts`）、本地自定义指标（`@velo/indicators/my-ind`）、40 原生 Rust 指标（`Indicators.ema`）、本地 JSON 导入以及真实纯 JS **ESM 包**与**静态 CJS 包**（含 `typeof process !== "undefined"` 防御判断）的独立工程：`velo strat build` 成功产出 `dist/<name>.velo.mjs` + `.map` + `.meta.json`，打包后删掉 `node_modules/`，通过 `--prebuilt` 指向工程根目录运行回测仍成功并得到一致结果。 |
-| **AC-S03** | 跨平台构建确定性、SHA-256 防漂移/防篡改与拒绝非法目标直传 | ① 同一策略工程在不同绝对路径、不同时间构建两次（含 Windows/Unix 路径分隔符归一化单测）：两次产出的 `.velo.mjs` **逐字节完全一致**、`bundle_sha256` 相同；② `velo strat build` 后修改或删除 `node_modules/`，通过工程根目录 + `--prebuilt` 运行不受影响；③ 手动篡改 `project_root/dist/<name>.velo.mjs` 任意 1 字节后执行 `--prebuilt` 启动/回测，必须以 `bundle_hash_mismatch` 拒绝加载；④ 在 `velo strat bt run --strategy` 或 `velo strat start` 直接传入 `.velo.mjs` 产物路径报 `ERR_BUNDLE_FILE_NOT_ACCEPTED`，传入裸单 `.ts`、旧纯策略名、工程内 `src/index.ts` 或 `src/` 子目录均报 `ERR_EXPECTED_PROJECT_ROOT` 拒绝。 |
+| **AC-S03** | 跨平台构建确定性、SHA-256 防漂移/防篡改与拒绝非法目标直传 | ① 同一策略工程在不同绝对路径、不同时间构建两次（含 Windows/Unix 路径分隔符归一化单测）：两次产出的 `.velo.mjs` **逐字节完全一致**、`bundle_sha256` 相同；② `velo strat build` 后修改或删除 `node_modules/`，通过工程根目录 + `--prebuilt` 运行不受影响；③ 手动篡改 `project_root/dist/<name>.velo.mjs` 任意 1 字节后执行 `--prebuilt` 启动/回测，必须以 `bundle_hash_mismatch` 拒绝加载；④ 在 `velo strat bt run --strategy` 或 `strat start` 直接传入 `.velo.mjs` 产物路径报 `ERR_BUNDLE_FILE_NOT_ACCEPTED`，传入裸单 `.ts`、旧纯策略名、工程内 `src/index.ts` 或 `src/` 子目录均报 `ERR_EXPECTED_PROJECT_ROOT` 拒绝。 |
 | **AC-S04** | 沙箱静态拦截全覆盖（构建期 + 加载期纵深防御） | 逐一构造恶意/违规样本并在**构建期**（`velo strat build`）与**加载期**（`velo-ts-runtime` 直接载入恶意产物字节单测）双重验证均硬拒绝且返回对应错误码：① `fs`/`node:http`/`child_process` 导入；② `.wasm`/`.node` 及 `WebAssembly`/`SharedArrayBuffer`；③ `eval`/`new Function`/动态 `import()`/非字面量 `require(x)`；④ 顶层 `await` 与 `async on_quote`；⑤ 可达 `process.env`/`Buffer.from`/`console.log`/`fetch`/`setTimeout`；⑥ `Date.now()` 与零参 `new Date()`（同时验证有参 `new Date(bar.ts_event).getUTCHours()` 与 `typeof process === "undefined"` 合法放行）；⑦ 生产构建导入 `@velo/strategy-sdk/testing`。 |
 | **AC-S05** | 两级体积与内存配额联动 | 验证：① `standard`（默认）工程产物 512 KiB~1 MiB 发出告警并构建成功、> 1 MiB 拒绝；② `extended` 工程支持 1~4 MiB 产物且运行时享有 128 MiB 堆 / 32 MiB Buffer、> 4 MiB 硬拒绝；③ `velo strat bt opt` 运行 `extended` 工程时 `budget.rs` 按 176 MiB/isolate 预占并相应收敛并发 lane 数。 |
-| **AC-S06** | SourceMap 运行时错误堆栈精确还原 | 构造多文件策略（`src/index.ts` → `src/signals/deep.ts:17` 抛错，以及 CJS 第三方包内部抛错），分别在 `velo strat bt run`、`velo strat start`（Paper）与 `velo strat test` 下触发异常：错误输出与日志中的堆栈**精确指向原始相对路径、行号与列号**（而非 `velo:strategy.ts` 打包行号），且正常执行期间零 SourceMap 解析、V8 堆内存无 `.map` 占用。 |
+| **AC-S06** | SourceMap 运行时错误堆栈精确还原 | 构造多文件策略（`src/index.ts` → `src/signals/deep.ts:17` 抛错，以及 CJS 第三方包内部抛错），分别在 `velo strat bt run`、`strat start`（Paper）与 `velo strat test` 下触发异常：错误输出与日志中的堆栈**精确指向原始相对路径、行号与列号**（而非 `velo:strategy.ts` 打包行号），且正常执行期间零 SourceMap 解析、V8 堆内存无 `.map` 占用。 |
 | **AC-S07** | 全量新版迁移、旧轨退役与回归验证（方案 A） | ① 仓内 5 个样例工程（`examples/strategies/{observe-btc,sma-crossover,multi-mm,inspect-market,order-preview}/`）与 2 个 Fixture 全部通过 `velo strat build` / `velo strat test` / `velo strat bt run`；② 全部 24 个迁移后的集成测试文件（219 项）与 1,300+ 底层单测全绿；③ 验证旧顶层 `velo bt` / `velo backtest`、`indicator list/register` 与旧单 `.ts` / 纯策略名入口已彻底移除并给出清晰迁移提示；④ `StrategyLoader` 运行期已移除 `@velo/indicators/*` 读盘逻辑；⑤ `BacktestSummary` 既有 24 字段与 `trades.csv` 10 列格式保持不变。 |
 | **AC-S08** | 脱离 `velod` 的独立策略单测 | 在**未启动任何 `velod` 守护进程**（验证无 IPC 端点监听、无进程残留）下，对多文件策略工程运行 `velo strat test`：验证真实 40 原生 Rust 指标计算结果、自定义指标、Form B 角色越权拦截、`on_param_change` 只读与回滚、`OomGuard`/超时故障断言、失败用例退出码非零且附还原堆栈；同时验证 `--json` 输出结构合规。 |
 | **AC-S09** | 结构化日志与防日志风暴 | 验证：① `ctx.log("plain")` 与 `ctx.log.{debug,info,warn,error}(msg, {k: v})` 均可正常工作；② `fields` 超 8 键或传入嵌套对象被安全截断/拒绝，`globalThis.console` 仍为 `undefined`；③ `info` 级别下高频 `ctx.log.debug` 零输出且微秒热路径基准无显著退化；④ 策略每回调狂打 16 条日志持续压测（模拟日志风暴），令牌桶准确丢弃并输出 `log_rate_limited` 摘要、交易通道零阻塞、单运行日志文件严格遵守 10 MiB 轮转与 32 份保留上限、`RunHistory` 仍不含任何日志/错误明文。 |
-| **AC-S10** | `velo strat logs` 实时追踪与过滤 | 在 Paper 模式下启动多策略，验证 `velo strat logs <name|run_id|*>` 的 `--tail`、`--level`、`--source`、`--grep`、`--since`、`--json` 及 `-f` 实时增量追踪（无重复行、Ctrl-C 优雅退出）；守护进程停止后使用 `--offline` 仍可回查持久化 `.jsonl` 日志。 |
+| **AC-S10** | `strat logs` 实时追踪与过滤 | 在 Paper 模式下启动多策略，验证 `strat logs <name|run_id|*>` 的 `--tail`、`--level`、`--source`、`--grep`、`--since`、`--json` 及 `-f` 实时增量追踪（无重复行、Ctrl-C 优雅退出）；守护进程停止后使用 `--offline` 仍可回查持久化 `.jsonl` 日志。 |
 | **AC-S11** | 回测指标数学精度与边界黄金值测试 | 构造确定性微合成行情数据集覆盖 6 类场景：① 正常多笔盈亏混合（手工精确核算 Win Rate、Payoff Ratio、Profit Factor、Expectancy、连盈/连亏、中位/P95 持仓时长、Sharpe、Sortino MAR=0、Calmar、MaxDD % 与时长/恢复、Maker 返佣与 Taker 费用、到达一档 Taker 滑点）；② 零成交；③ 全胜零亏损；④ 全亏零盈利；⑤ 含精确盈亏为 0 的平手周期；⑥ 回测结束仍有未平持仓且未恢复回撤。断言所有字段精确匹配公式、边界场景准确返回 `null` 与 `unavailable_reason`、JSON 中零 `NaN`/`Infinity`。 |
 | **AC-S12** | 版本化序列导出与多流原子落盘 | 运行 `velo strat bt run --report-dir <DIR>`（及分别使用 `--export-equity`/`--export-positions`/`--export-trades`/`--export-json`/`--export-html`）：校验所有 CSV 列头符合 Schema v1 且可被标准 CSV 解析器无错解析；校验 `equity.csv` 峰值与最大回撤谷值与 `summary.max_drawdown` / `analytics.drawdown.max_drawdown_pct` 完全一致；模拟取消/中断时目标目录不残留半截损坏文件。 |
 | **AC-S13** | 离线单文件 HTML 报告与大样本 M4 保峰谷 | 构造 ≥ 100,000 帧含瞬时尖刺回撤的合成回测并导出 HTML：① 自动化扫描 HTML 源码确认严格 CSP 存在、**零 `http://`/`https://` 外部资源引用**；② 构造含 `</script><img onerror=alert(1)>` 的策略参数/名称验证完整 XSS 转义；③ 验证嵌入 JSON 含完整 `bundle_sha256`/`source_tree_sha256`/`params`/`funding_disabled` 溯源信息；④ 验证 M4 降采样后绘图点数 ≤ 2,000 桶且精确保留全局最高净值与瞬时最大回撤谷值，文件体积 ≤ 500 KiB。 |
 | **AC-S14** | 依赖边界门禁与零回流检查 | 执行 `bash .github/scripts/test-production-dependencies.sh` 与 `bash .github/scripts/check-production-dependencies.sh` 全绿（含新增 `velo-strategy-bundler` 隔离规则）；`cargo test --locked --offline -p velo-backtest --no-default-features` 全绿；`tools/velo-collector/src/` 生产代码零改动且其离线全量测试（含更新后 `resilience.rs` 1 处 `velo strat bt run` 跨程序调用）全绿。 |
 | **AC-S15** | 三平台离线全量质量门禁 | Windows / macOS / Linux 下 `cargo fmt --all -- --check`、`cargo clippy --locked --workspace --all-targets -- -D warnings`、`cargo test --locked --offline --workspace` 全绿，且无需任何网络访问或外部 Node/esbuild 预装。 |
-| **AC-S16** | 目录内 vs 目录外上下文解析、根目录唯一入口与多实例消歧护栏 | ① 在工程根目录及其 `src/` 子目录内分别免参执行 `velo strat sdk sync` / `build` / `test` / `bt run` / `bt opt` / `start -s BTC` / `start --prebuilt -s BTC` / `status` / `set -p ...` / `logs` / `pause` / `resume` / `stop`（验证 `velo strat bt run --json` 模式下 stdout 纯净），均准确命中该工程；② 目录外仅接受策略工程根目录（`velo strat bt run/opt --strategy <project-dir>`、`velo strat start <project-dir> [--prebuilt]`），传入 `.velo.mjs` 报 `ERR_BUNDLE_FILE_NOT_ACCEPTED`，传入裸单 `.ts`、旧纯策略名、工程内 `src/` 或 `src/index.ts` 均报 `ERR_EXPECTED_PROJECT_ROOT`；③ 验证 `--prebuilt` 在未先执行 `build` 或产物被篡改时拒绝隐式重打包并报错；④ 同一工程同时启动 2 个活跃实例（BTC 与 ETH）后，在目录内免目标执行 `pause`/`stop`/`set`/`logs` 必须返回 `ambiguous_strategy_target` 并列出候选 `run_id`，严禁静默猜测或误停；⑤ 在目录外对上述命令省略 `<project-dir>`/`<target>`/`--strategy` 均明确报错（`strat status` 保持目录外全量列示），显式传参始终覆盖目录上下文。 |
+| **AC-S16** | 目录内 vs 目录外上下文解析、根目录唯一入口与多实例消歧护栏 | ① 在工程根目录及其 `src/` 子目录内分别免参执行 `velo strat build` / `test` / `bt run` / `bt opt`，在会话中执行 `strat start -s BTC` / `start --prebuilt -s BTC` / `status` / `set -p ...` / `logs` / `pause` / `resume` / `stop`（验证 `velo strat bt run --json` 模式下 stdout 纯净），均准确命中该工程；② 目录外仅接受策略工程根目录（`velo strat bt run/opt --strategy <project-dir>`、`strat start <project-dir> [--prebuilt]`），传入 `.velo.mjs` 报 `ERR_BUNDLE_FILE_NOT_ACCEPTED`，传入裸单 `.ts`、旧纯策略名、工程内 `src/` 或 `src/index.ts` 均报 `ERR_EXPECTED_PROJECT_ROOT`；③ 验证 `--prebuilt` 在未先执行 `build` 或产物被篡改时拒绝隐式重打包并报错；④ 同一工程同时启动 2 个活跃实例（BTC 与 ETH）后，在目录内免目标执行 `pause`/`stop`/`set`/`logs` 必须返回 `ambiguous_strategy_target` 并列出候选 `run_id`，严禁静默猜测或误停；⑤ 在目录外对上述命令省略 `<project-dir>`/`<target>`/`--strategy` 均明确报错（`strat status` 保持目录外全量列示），显式传参始终覆盖目录上下文。 |

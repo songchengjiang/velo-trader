@@ -154,8 +154,8 @@ flowchart TB
 ### 3.3 与独立 TS 策略宿主（V8 / Rayon）的三向联动
 
 1. **CLI 操控策略与零重启热调参（Command → V8）：**
-   * 生命周期管理：`velo strat start hl_grid`、`velo strat pause *`、`velo strat status`。
-   * 参数热更新以版本化快照为单位。执行 `velo strat set hl_grid @skew=0.35 @max_inv=20000$` 时，内核一次校验整批参数的类型、单位、边界和预期版本，持久化成功后在两个事件之间整体切换并调用 `onParamChange()`。交易金额沿用 NautilusTrader 的精确十进制字符串表示，策略与 UI 都通过受限接口提交修改。
+   * 通过 `velo start` 或 `velo --stdin` 进入会话后，输入 `strat start ./hl_grid -s BTC`、`strat pause *`、`strat status` 管理实例。
+   * 参数热更新以版本化快照为单位。执行 `strat set hl_grid -p skew=0.35 -p max_inv=20000` 时，内核一次校验整批参数的类型、单位、边界和预期版本，持久化成功后在两个事件之间整体切换并调用 `onParamChange()`。交易金额沿用 NautilusTrader 的精确十进制字符串表示，策略与 UI 都通过受限接口提交修改。
    * `velo handover BTC-USDC to trailing_atr_exit` 由当前 `velod` 暂停旧策略，核对已有保护单及剩余持仓，再把合约管理权连同新版本号交给目标策略。状态未核清时保持暂停，拒绝旧版本提交的子单。阶段 16 使用云端执行域时，策略交接仍由该域的 `velod` 控制。
 2. **策略反向注册原生 CLI 指令（V8 → Command）：**
    开发者通过 `@velo/strategy-sdk` 扩展终端指令。Oxc 转译后，在独立低权限策略进程中加载脚本，由宿主进程通过协议注册命令声明。名称冲突和内置保留字直接拒绝。修改脚本重新生成版本并先在纸面验证，实盘授权绑定具体版本与账户。宿主向脚本提供行情、持仓、参数和提交意图接口，禁止脚本访问任意模块、网络、文件、子进程及密钥。宿主负责管理与 `velod` 的连接和重连，脚本只接收经授权交付的状态。限制进程内存、回调时长和待处理事件数，超限时终止策略、锁住后续意图并报告现存订单。

@@ -49,28 +49,6 @@ pub fn print(out: &mut impl Write, page: &StrategyLogPage, json: bool) -> io::Re
     out.flush()
 }
 
-pub fn offline(env: Environment, args: &[String], json_output: bool) -> io::Result<()> {
-    let mut command = Command::parse_tokens(args)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.message))?;
-    let mut scoped = crate::strat::resolve(&mut command)?;
-    let Command::Strat { mut cmd } = command else {
-        unreachable!()
-    };
-    let StratCmd::Logs { json, .. } = cmd else {
-        unreachable!()
-    };
-    let dir = directory(env)?;
-    loop {
-        let page = read(&dir, &cmd, scoped)?;
-        scoped = false;
-        print(&mut io::stdout().lock(), &page, json || json_output)?;
-        if !page.has_more {
-            return Ok(());
-        }
-        advance(&mut cmd, &page);
-    }
-}
-
 fn advance(cmd: &mut StratCmd, page: &StrategyLogPage) {
     if let StratCmd::Logs {
         target, after_seq, ..
@@ -89,7 +67,7 @@ pub async fn run(
     mut scoped: bool,
     json_output: bool,
     interrupt: &mut Interrupt,
-    input: Option<&mut SessionInput>,
+    input: &mut SessionInput,
 ) -> io::Result<()> {
     let timeout = command_timeout(env, &command);
     let Command::Strat { mut cmd } = command else {
@@ -119,7 +97,7 @@ pub async fn run(
                     .await
                     .map_err(|e| {
                         io::Error::other(format!(
-                            "velod unavailable: {e}; try velo strat logs --offline"
+                            "velod unavailable: {e}; try strat logs --offline in this session"
                         ))
                     })? {
                     Reply::CommandResult { result, .. } => match result.exchange {

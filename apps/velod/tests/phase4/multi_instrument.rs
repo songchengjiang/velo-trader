@@ -2,6 +2,7 @@ use super::*;
 use arrow_array::{BooleanArray, StringArray};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use std::io::Write;
 
 #[path = "multi_instrument/aggregation.rs"]
 mod aggregation;
@@ -337,11 +338,10 @@ fn btc_eth_paper_two_runs_one_account() {
         (&project, "-s BTC"),
         (&project.join("src"), "--prebuilt -s ETH"),
     ] {
-        let output = daemon
-            .cli_command(&[&format!("strat start {binding} -p qty=0.02")])
-            .current_dir(cwd)
-            .output()
-            .unwrap();
+        let output = cli_session::run(
+            daemon.cli_command(&[]).current_dir(cwd),
+            &format!("strat start {binding} -p qty=0.02"),
+        );
         assert!(output.status.success(), "{output:?}");
         let ev = daemon.event("command_result");
         let id = ev["result"]["exchange"]["data"][0]["run_id"]
@@ -374,11 +374,12 @@ fn btc_eth_paper_two_runs_one_account() {
     assert_eq!(rows.len(), 2);
     assert!(rows[0]["seq"].as_u64() < rows[1]["seq"].as_u64());
     for op in ["pause", "resume", "stop", "set -p qty=0.01", "logs"] {
-        let output = daemon
-            .cli_command(&[&format!("strat {op}")])
-            .current_dir(dir.path().join("alpha/src"))
-            .output()
-            .unwrap();
+        let output = cli_session::run(
+            daemon
+                .cli_command(&[])
+                .current_dir(dir.path().join("alpha/src")),
+            &format!("strat {op}"),
+        );
         assert!(!output.status.success());
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
@@ -862,6 +863,102 @@ fn opt_resolves_the_project_from_its_root_and_src() {
 }
 
 #[test]
+fn stdin_controls_one_strategy_through_its_lifecycle() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("sample");
+    velo_command::test_project::write_test_strategy_project(
+        &project,
+        r#"
+        export default {
+            params: { qty: {type: "decimal", default:"0.01", min:"0.001", max:"0.05"} },
+            on_start(ctx){ ctx.log("session-ready"); }
+        }"#,
+    )
+    .unwrap();
+    let daemon = E2eDaemon::spawn(
+        Environment::Paper,
+        &["--offline"],
+        Some(&project),
+        &[("VELO_PAPER_SIM", "1")],
+    );
+    let mut child = daemon
+        .cli_command(&["--json", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lines = spawn_reader(child.stdout.take().unwrap());
+    let mut input = child.stdin.take().unwrap();
+    let mut send = |cmd: &str| {
+        writeln!(input, "{cmd}").unwrap();
+        let line = lines
+            .recv_timeout(WAIT)
+            .unwrap_or_else(|e| panic!("{cmd}: {e}"));
+        serde_json::from_str::<Value>(&line).unwrap_or_else(|e| panic!("{cmd}: {e}: {line}"))
+    };
+    assert_eq!(send("strat list")[0]["name"], "sample");
+    let started = send("strat start -s BTC");
+    let id = &started["exchange"]["data"][0]["run_id"];
+    assert!(id.is_string(), "{started}");
+    // Startup is asynchronous. Wait for this run to accept control commands.
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let status = send("strat status");
+        let run = &status["exchange"]["data"][0];
+        assert_eq!(&run["run_id"], id);
+        if run["state"] == "running" {
+            break;
+        }
+        assert!(
+            run["state"] == "starting" && Instant::now() < deadline,
+            "{run}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let updated = send("strat set -p qty=0.02");
+    assert_eq!(
+        updated["exchange"]["data"][0]["params"]["qty"], "0.02",
+        "{updated}"
+    );
+    for (op, state) in [("pause", "paused"), ("resume", "running")] {
+        let reply = send(&format!("strat {op}"));
+        assert_eq!(reply["exchange"]["data"][0]["state"], state, "{reply}");
+    }
+    let online = send("strat logs --source strategy --grep session-ready");
+    assert_eq!(&online["run_id"], id);
+    assert_eq!(online["msg"], "session-ready");
+    let stopped = send("strat stop");
+    assert_eq!(
+        stopped["exchange"]["data"][0]["state"], "stopped",
+        "{stopped}"
+    );
+    let offline = send(&format!(
+        "strat logs {} --offline --source strategy --grep session-ready",
+        id.as_str().unwrap()
+    ));
+    assert_eq!(offline, online);
+    writeln!(input, "strat status --all --watch").unwrap();
+    let mut watched = false;
+    for _ in 0..8 {
+        let line = lines.recv_timeout(WAIT).unwrap();
+        if line.contains("--watch") {
+            watched = true;
+            break;
+        }
+    }
+    assert!(watched);
+    writeln!(input, "q\nstrat list").unwrap();
+    drop(input);
+    assert!(child.wait().unwrap().success());
+    assert!(
+        lines
+            .into_iter()
+            .any(|line| line.contains("sample") && line.contains("dist"))
+    );
+    daemon.stop();
+}
+
+#[test]
 fn structured_follow_drains_on_stop_and_offline_reads_without_daemon() {
     let dir = tempfile::tempdir().unwrap();
     let project = dir.path().join("sample");
@@ -884,11 +981,10 @@ fn structured_follow_drains_on_stop_and_offline_reads_without_daemon() {
         .unwrap();
     daemon.strategy_until(id, |s| s["state"] == "running");
     let read = |args: &str| {
-        let output = daemon
-            .cli_command(&[args])
-            .current_dir(project.join("src"))
-            .output()
-            .unwrap();
+        let output = cli_session::run(
+            daemon.cli_command(&[]).current_dir(project.join("src")),
+            args,
+        );
         assert!(output.status.success(), "{output:?}");
         String::from_utf8(output.stdout).unwrap()
     };
@@ -898,14 +994,25 @@ fn structured_follow_drains_on_stop_and_offline_reads_without_daemon() {
     assert_eq!(row["fields"]["position"], 1);
     assert_eq!(row["run_id"], id);
     let mut follow = daemon
-        .cli_command(&["strat", "logs", id, "-f", "--source", "strategy", "--json"])
+        .cli_command(&["--stdin"])
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
+    writeln!(
+        follow.stdin.as_mut().unwrap(),
+        "strat logs {id} -f --source strategy --json"
+    )
+    .unwrap();
     let lines = spawn_reader(follow.stdout.take().unwrap());
     let first = lines.recv_timeout(WAIT).expect("no initial follow frame");
     let (_, ev) = daemon.cli(&format!("strat stop {id}"));
     assert!(ev["result"].is_object());
+    let mut collected = vec![first];
+    while collected.len() < 4 {
+        collected.push(lines.recv_timeout(WAIT).expect("missing follow frame"));
+    }
+    drop(follow.stdin.take());
     let until = Instant::now() + WAIT;
     while follow.try_wait().unwrap().is_none() {
         if Instant::now() > until {
@@ -916,7 +1023,8 @@ fn structured_follow_drains_on_stop_and_offline_reads_without_daemon() {
     }
     let result = follow.wait_with_output().unwrap();
     assert!(result.status.success(), "{result:?}");
-    let text = std::iter::once(first)
+    let text = collected
+        .into_iter()
         .chain(lines)
         .map(|s| s + "\n")
         .collect::<String>();
@@ -933,19 +1041,13 @@ fn structured_follow_drains_on_stop_and_offline_reads_without_daemon() {
     drop(daemon.child.stdin.take());
     daemon.event("process_stopped");
     assert!(daemon.child.wait().unwrap().success());
-    let output = daemon
-        .cli_command(&[
-            "strat",
-            "logs",
-            "--offline",
-            "--source",
-            "strategy",
-            "--json",
-        ])
-        .current_dir(&project)
-        .env("VELO_DAEMON_BIN", "missing")
-        .output()
-        .unwrap();
+    let output = cli_session::run(
+        daemon
+            .cli_command(&[])
+            .current_dir(&project)
+            .env("VELO_DAEMON_BIN", "missing"),
+        "strat logs --offline --source strategy --json",
+    );
     assert!(output.status.success(), "{output:?}");
     let offline_text = String::from_utf8(output.stdout).unwrap();
     assert!(offline_text.lines().eq(text.lines()));

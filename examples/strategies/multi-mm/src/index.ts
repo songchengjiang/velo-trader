@@ -6,8 +6,8 @@ import { defineStrategy, type OrderEvent } from "@velo/strategy-sdk";
  * - Quotes two-sided post-only (ALO) orders on `maker` (e.g. ETH)
  * - Uses deterministic `on_timer`, zero-latency `ctx.book()`, `batchModify`, and Fire-and-Forget.
  *
- * Usage (Paper / Replay / Backtest):
- *   velo strat start examples/strategies/multi-mm --bind leader=BTC,maker=ETH -p half_spread_bps=5 -p size=0.01
+ * In a Paper session opened with velo start --environment paper:
+ *   strat start examples/strategies/multi-mm --bind leader=BTC,maker=ETH -p half_spread_bps=5 -p size=0.01
  */
 type Params = {
   readonly half_spread_bps: number;
