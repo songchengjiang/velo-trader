@@ -52,7 +52,8 @@ export const assert = {
 };
 
 export function createTestHarness<P extends Record<string, unknown>>(strategy: StrategyModule<P>, options: Options<P>) {
-  const roles = strategy.roles ?? [];
+  // RolePlan assigns session indices in role-name order, independent of declaration order.
+  const roles = [...(strategy.roles ?? [])].sort((a,b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
   const ids = "instrument" in options ? [options.instrument] : roles.map(r => options.roles[r.name]);
   if (!ids.length || ids.some(id => !id) || new Set(ids).size !== ids.length ||
       Boolean(roles.length) !== ("roles" in options)) throw new Error("invalid instrument bindings");
@@ -60,50 +61,96 @@ export function createTestHarness<P extends Record<string, unknown>>(strategy: S
     session_id: 1, instrument_table: ids,
     roles: roles.map((r,i) => [r.name,i]),
     tradable_indices: roles.length ? roles.flatMap((r,i) => r.permission === "trade" ? [i] : []) : [0],
-    subscriptions: ids.map(() => ({ quote:true, trade:true, book_deltas:true, bar:true, mark_funding:true, timer_ms:null })),
+    subscriptions: ids.map((_,i) => {
+      const role = roles[i];
+      return {
+        quote: !role || role.permission === "trade" || role.inputs.includes("quote"),
+        trade: !role || role.inputs.includes("trade"),
+        book_deltas: !role || role.inputs.includes("book_deltas"),
+        bar: !role || role.inputs.some(input => input.startsWith("bar:")),
+        mark_funding: true, timer_ms: null,
+      };
+    }),
   };
   const bindings = Object.fromEntries(roles.map((r,i) => [r.name, ids[i]]));
   const trades: Row[] = [], logs: string[] = [];
   const fixtures: Row = { positions:[], orders:[], ...options.fixtures };
+  const quotes = new Map<string, Row>();
   const books = new Map<string, Row>();
-  const resolve = (s?: string) => s ? bindings[s] ?? s : ids[0];
+  function resolve(selector?: string) {
+    const id = selector === undefined && !roles.length ? ids[0] :
+      selector && (Object.hasOwn(bindings, selector) ? bindings[selector] : selector);
+    if (!id || !ids.includes(id)) throw new Error("unknown_instrument");
+    return id;
+  }
   const interval = options.barInterval ?? "1m";
   function barType(id: string, tf: string) {
-    const match = /^(\d+)([smhd])$/.exec(tf);
+    const match = /^(\d+)([smhdw])$/.exec(tf);
     if (!match) throw new Error("invalid barInterval");
-    const unit = ({s:"SECOND",m:"MINUTE",h:"HOUR",d:"DAY"} as Row)[match[2]];
+    const unit = ({s:"SECOND",m:"MINUTE",h:"HOUR",d:"DAY",w:"WEEK"} as Row)[match[2]];
     return [id,match[1],unit,"LAST","EXTERNAL"].join("-");
   }
-  const bars: Row = {};
-  for (const decl of Object.values(strategy.indicators ?? {}) as Row[]) {
-    for (const input of [decl, ...Object.values(decl.inputs ?? {})] as Row[]) {
-      if (input.timeframe) {
-        const id = resolve(input.instrument);
-        bars[id + "/" + input.timeframe] = barType(id, input.timeframe);
+  const bars: Record<string,string> = {};
+  const roleBars = new Map<string,string>();
+  if (roles.length) {
+    for (const role of roles) {
+      const id = bindings[role.name];
+      for (const input of role.inputs) {
+        if (!input.startsWith("bar:")) continue;
+        const tf = input.slice(4);
+        const type = barType(id, tf);
+        bars[id + "/" + tf] = type;
+        roleBars.set(type,id);
+      }
+    }
+  } else {
+    for (const decl of Object.values(strategy.indicators ?? {}) as Row[]) {
+      for (const input of [decl, ...Object.values(decl.inputs ?? {})] as Row[]) {
+        if (input.timeframe) {
+          const id = resolve(input.instrument);
+          bars[id + "/" + input.timeframe] = barType(id, input.timeframe);
+        }
       }
     }
   }
-  const startup = { session, bar_type:barType(ids[0],interval), indicator_bars:bars };
+  const startup = { session, bar_type:roles.length ? null : barType(ids[0],interval), indicator_bars:bars };
   let params: Row = {...Object.fromEntries(Object.entries(strategy.params ?? {}).map(([k,v]) => [k,v.default])), ...options.params};
   let version = 1;
-  const query = (key:string, id?:string) => key === "book" ? books.get(resolve(id)) : fixtures[key];
+  function book(selector?:string, depth=20) {
+    if (!Number.isSafeInteger(depth) || depth < 1 || depth > 100) throw new Error("invalid book depth");
+    const b = books.get(resolve(selector));
+    return b ? {...b, bids:b.bids.slice(0,depth), asks:b.asks.slice(0,depth)} : null;
+  }
+  function query(key:string, selector?:string, depth?:number) {
+    if (key === "book") return book(selector,depth);
+    const fixture = fixtures[key];
+    if (!["quote","instrument","funding","leverage"].includes(key)) return fixture;
+    const id = resolve(selector);
+    if (key === "quote" && quotes.has(id)) return quotes.get(id);
+    // Funding fixtures are payment history, independent of mark/rate callbacks.
+    const matches = (row:Row) => {
+      const target = row.instrument_id ?? row.instrument;
+      return target === undefined ? !roles.length : resolve(target) === id;
+    };
+    if (Array.isArray(fixture)) {
+      return key === "funding" ? fixture.filter(matches) : fixture.find(matches);
+    }
+    return fixture && matches(fixture) ? fixture : undefined;
+  }
   let invoke: (name:string, event?:any, details?:any)=>any;
   let slot: number;
   if (host) {
     const prepare = host.dispatcher({
       op_strategy_query: (raw:string) => {
         const q=JSON.parse(raw);
-        return { status:"ok", data:query(q.kind,q.instrument_id) };
+        return { status:"ok", data:query(q.kind,q.instrument_id,q.depth) };
       },
-      op_strategy_book:(i:number,depth:number) => {
-        const b=books.get(ids[i]);
-        return b ? {...b,bids:b.bids.slice(0,depth),asks:b.asks.slice(0,depth)} : null;
-      },
+      op_strategy_book:(i:number,depth:number) => book(ids[i],depth),
       op_strategy_indicator_read:(alias:string) => host.read(slot,alias),
       op_strategy_trade_bin:(bytes:Uint8Array) => trades.push(host.trade(slot,bytes)),
     });
-    const [dispatch,,,native,,schema] = prepare({default:strategy},128);
-    slot=host.init(JSON.stringify(startup),native,schema);
+    const [dispatch,,declaration,native,,schema] = prepare({default:strategy},128);
+    slot=host.init(JSON.stringify({...startup,declaration}),native,schema);
     invoke=(name,event,details)=>{
       const lines=dispatch(name,event,details);
       for (let i=0;i<lines.length;i++) { logs.push(lines[i]); host.log(lines[i]); }
@@ -118,32 +165,38 @@ export function createTestHarness<P extends Record<string, unknown>>(strategy: S
       const mock=options.mocks?.[key];
       if (!custom && !mock) throw new Error("missing native indicator mock for " + key);
       updates.push((kind,e)=>{
-        if (mock && d.input===kind) latest=mock(e);
+        const matches = (input:Row) => resolve(input.instrument)===e.instrument_id &&
+          (kind!=="bar" || barType(e.instrument_id,input.timeframe ?? interval)===e.bar_type);
+        if (mock && d.input===kind && matches(d)) latest=mock(e);
         for (const [k,input] of Object.entries(d.inputs ?? {}) as [string,Row][]) {
-          if (input.type===kind && resolve(input.instrument)===e.instrument_id) latest=custom.update(k,e) ?? latest;
+          if (input.type===kind && matches(input)) latest=custom.update(k,e) ?? latest;
         }
       });
     }
     invoke=(name,event,details)=>{
       const ctx={roles:bindings,params:Object.freeze(params),paramVersion:version,indicators:reads,
-        log:(s:string)=>logs.push(s),book:(id?:string)=>books.get(resolve(id)),
-        query:new Proxy({}, {get:(_,k:string)=>(id?:string)=>query(k,id)}),
+        log:(s:string)=>logs.push(s),book,
+        query:new Proxy({}, {get:(_,k:string)=>(id?:string | Row,depth?:number)=>
+          query(k,typeof id==="object" ? id.instrument : id,depth)}),
         trade:new Proxy({}, {get:(_,kind:string)=>(o:Row={})=>{
           if(name==="__update_params") throw new Error("read-only on_param_change");
           if(!session.tradable_indices.includes(ids.indexOf(resolve(o.instrument)))) throw new Error("unauthorized_instrument");
           trades.push({...o,kind}); return "order-"+trades.length;
         }})};
       if (name.startsWith("on_") && event) for(const f of updates) f(name.slice(3),event);
+      if (name==="on_bar" && startup.bar_type && event.bar_type!==startup.bar_type) return;
       (strategy as Row)[name==="__update_params"?"on_param_change":name]?.(ctx,event,details);
     };
   }
-  const emit = (kind:string, event:Row) => {
+  const emit = (kind:"quote" | "trade" | "bar" | "book_deltas", event:Row) => {
     const instrument_id=resolve(event.instrument_id ?? event.instrument);
-    if (!ids.includes(instrument_id)) throw new Error("unknown_instrument");
+    const sub = session.subscriptions[ids.indexOf(instrument_id)];
+    if (!sub[kind]) return;
+    if (roles.length && kind==="bar" && roleBars.get(event.bar_type)!==instrument_id) return;
     const ts=event.ts_ms ?? event.ts_event ?? 0;
-    const data={instrument_id,ts_event:ts,ts_init:ts,...event};
+    const data={ts_event:ts,ts_init:ts,...event,instrument_id};
     if (host) host.market(slot,kind,JSON.stringify(data));
-    if (kind==="quote") fixtures.quote=data;
+    if (kind==="quote") quotes.set(instrument_id,data);
     invoke("on_"+kind,data);
   };
   return {
@@ -159,7 +212,7 @@ export function createTestHarness<P extends Record<string, unknown>>(strategy: S
     emitBookDeltas:(e:Row)=>emit("book_deltas",e),
     emitBar:(e:Row)=>emit("bar",{bar_type:barType(resolve(e.instrument_id ?? e.instrument),e.timeframe ?? interval),...e}),
     emitTimer:(ms:number)=>invoke("on_timer",ms),
-    emitMarkFunding:(e:Row)=>invoke("on_mark_funding",e),
+    emitMarkFunding:(e:Row)=>invoke("on_mark_funding",{...e,instrument_id:resolve(e.instrument_id ?? e.instrument)}),
     emitOrderEvent:(e:Row)=>invoke("on_order_event",e),
     emitPositionEvent:(e:Row)=>invoke("on_position_event",e),
     updateParams(patch:Partial<P>){

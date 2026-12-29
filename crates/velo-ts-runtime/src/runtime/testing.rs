@@ -8,7 +8,8 @@ use velo_command::sdk_assets::{SDK_TESTING, SDK_VERSION};
 #[derive(Deserialize)]
 struct Startup {
     session: Session,
-    bar_type: BarType,
+    declaration: StrategyIndicatorSubscriptions,
+    bar_type: Option<BarType>,
     indicator_bars: BTreeMap<String, BarType>,
 }
 struct Harness {
@@ -40,15 +41,17 @@ fn op_test_init(
     }
     let Startup {
         session,
+        declaration,
         bar_type,
         indicator_bars,
     } = parse(startup)?;
+    let table = build_bar_type_table(bar_type, &indicator_bars);
     session
-        .validate(&[])
-        .map_err(|e| JsErrorBox::type_error(e.to_string()))?;
+        .validate_start(&declaration, bar_type, &indicator_bars, &table)
+        .map_err(JsErrorBox::type_error)?;
     let declarations = parse(native)?;
     IndicatorRegistry::validate_declarations(&declarations).map_err(JsErrorBox::type_error)?;
-    let native = bind_native(&session, declarations, Some(bar_type), &indicator_bars)
+    let native = bind_native(&session, declarations, bar_type, &indicator_bars)
         .map_err(JsErrorBox::type_error)?;
     let (schema, defaults) =
         validate_param_schema(parse(params)?).map_err(JsErrorBox::type_error)?;

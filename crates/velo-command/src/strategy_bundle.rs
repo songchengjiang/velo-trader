@@ -70,6 +70,16 @@ impl ProjectContext {
             })?;
             return self.verified(&base, &serde_json::from_slice(&bytes)?);
         }
+        // Keep a stable lock file across runs. The OS releases the lock on exit,
+        // even on a crash. Recheck inputs *after* waiting for a concurrent build.
+        fs::create_dir_all(project_path(&self.root, ".velo/cache")?)?;
+        let lock = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(project_path(&self.root, ".velo/cache/build.lock")?)?;
+        lock.lock()?;
         let index = project_path(&self.root, ".velo/cache/inputs.json")?;
         if let Ok(bytes) = bounded_read(&index, MAX_MAP_BYTES)
             && let Ok((inputs, meta)) =
@@ -162,11 +172,26 @@ fn cache(path: &Path, bytes: &[u8]) -> io::Result<()> {
         return Ok(());
     }
     let dir = path.parent().unwrap();
-    fs::create_dir_all(dir)?;
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     file.write_all(bytes)?;
-    file.persist(path)?;
-    Ok(())
+    file.as_file().sync_all()?;
+    // Windows readers outside the build lock can briefly deny a replacement.
+    // Retry the same atomic rename, never unlink the destination or ignore errors.
+    let mut delays = [5, 10, 20, 40, 80].into_iter();
+    loop {
+        match file.persist(path) {
+            Ok(_) => return Ok(()),
+            Err(err)
+                if cfg!(windows)
+                    && matches!(err.error.raw_os_error(), Some(5 | 32 | 33))
+                    && let Some(ms) = delays.next() =>
+            {
+                file = err.file;
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
+            Err(err) => return Err(err.error),
+        }
+    }
 }
 
 /// Bind every strategy argument, including a relative v1 manifest entry, before connecting.

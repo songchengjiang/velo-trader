@@ -722,8 +722,13 @@ test("bail sentinel",()=>assert.ok(false));
         include_str!("fixtures/native.test.ts"),
     )
     .unwrap();
+    fs::write(
+        tests.join("market.test.ts"),
+        include_str!("fixtures/market.test.ts"),
+    )
+    .unwrap();
     let report = run(&root.join("src"), &["--timeout-ms", "300"], false);
-    assert_eq!(report["passed"], 4, "{report}");
+    assert_eq!(report["passed"], 10, "{report}");
     assert_eq!(report["failed"], 4, "{report}");
     let rows = report["tests"].as_array().unwrap();
     for (name, reason) in [

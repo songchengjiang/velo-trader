@@ -34,7 +34,7 @@ enum LocalCommand {
     Build {
         dir: Option<PathBuf>,
     },
-    /// Run strategy tests offline in isolated, short-lived V8 processes.
+    /// Run strategy tests offline with a fresh V8 isolate per file.
     Test {
         path: Option<PathBuf>,
         #[arg(long, default_value = "")]
@@ -423,6 +423,50 @@ fn collect_tests(dir: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
     Ok(())
 }
 
+// Send one file at a time. An isolate fault is a normal reply. If V8 aborts
+// the process, only the outstanding file fails and the next file starts fresh.
+fn run_test_file(
+    runner: &mut Option<std::process::Child>,
+    binary: &Path,
+    input: serde_json::Value,
+) -> io::Result<Vec<serde_json::Value>> {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    let mut request = input.to_string();
+    request.push('\n');
+    if request.len() > 32 << 20 {
+        return Err(io::Error::other("strategy test input exceeds 32 MiB"));
+    }
+    let child = match runner {
+        Some(child) => child,
+        None => runner.insert(
+            Command::new(binary)
+                .args(["--run-strategy-tests", "--jsonl"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()?,
+        ),
+    };
+    let reply = (|| -> io::Result<Result<_, String>> {
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(request.as_bytes())?;
+        let mut line = String::new();
+        BufReader::new(child.stdout.as_mut().unwrap()).read_line(&mut line)?;
+        Ok(serde_json::from_str(&line)?)
+    })();
+    match reply {
+        Ok(result) => result.map_err(io::Error::other),
+        Err(err) => {
+            let status = runner.take().unwrap().wait()?;
+            Err(io::Error::other(format!("test runner {status}: {err}")))
+        }
+    }
+}
+
 fn tests_run(
     cwd: &Path,
     path: Option<PathBuf>,
@@ -431,7 +475,6 @@ fn tests_run(
     bail: bool,
     json_output: bool,
 ) -> io::Result<()> {
-    use std::process::{Command, Stdio};
     let mut files = Vec::new();
     let project = if let Some(path) = &path
         && path.to_string_lossy().ends_with(".test.ts")
@@ -459,9 +502,10 @@ fn tests_run(
             .replace('\\', "/")
     };
     files.sort_by_key(|p| relative(p));
+    let mut runner = None;
     for path in files {
         let entry = relative(&path);
-        let run = || -> io::Result<Vec<serde_json::Value>> {
+        let mut run = || -> io::Result<Vec<serde_json::Value>> {
             let built = velo_strategy_bundler::build(&velo_strategy_bundler::Project {
                 test_mode: true,
                 sourcemap: true,
@@ -473,27 +517,7 @@ fn tests_run(
                 "code": built.code, "sha256": built.meta["bundle_sha256"], "map": built.map,
                 "filter": filter, "timeout_ms": timeout_ms, "bail": bail
             });
-            let mut child = Command::new(&binary)
-                .arg("--run-strategy-tests")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()?;
-            let sent = child
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(input.to_string().as_bytes());
-            let output = child.wait_with_output()?;
-            if !output.status.success() {
-                return Err(io::Error::other(format!(
-                    "{} {}",
-                    output.status,
-                    String::from_utf8_lossy(&output.stderr)
-                )));
-            }
-            sent?;
-            Ok(serde_json::from_slice(&output.stdout)?)
+            run_test_file(&mut runner, &binary, input)
         };
         let results = run().unwrap_or_else(|err| {
             vec![json!({
@@ -526,6 +550,12 @@ fn tests_run(
         }
         if bail && report.iter().any(|r| r["passed"] != true) {
             break;
+        }
+    }
+    if let Some(mut child) = runner {
+        let status = child.wait()?; // closes stdin, including on --bail
+        if !status.success() {
+            return Err(io::Error::other(format!("test runner {status}")));
         }
     }
     let passed = report.iter().filter(|r| r["passed"] == true).count();
