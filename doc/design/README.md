@@ -9,11 +9,13 @@ Velo 采用面向 Hyperliquid 高频量化与回测强一致的**双二进制纯
 
 [多源行情与 Bar 聚合](market-data-and-execution.md) 说明原始流选择、策略订阅、聚合时钟和撮合来源。
 
+[CLI JSON 契约与官方 Agent Skill](cli-json-and-agent-skill.md) 规定 `--json` 单行信封、会话逐行响应和回测导出边界。使用 [skills/velo-quant/](../../skills/velo-quant/) 下的 [SKILL.md](../../skills/velo-quant/SKILL.md) 查阅四种模式的工作流与实盘核验步骤。
+
 ## 进程拓扑与依赖边界
 
 ```mermaid
 flowchart LR
-    CLI["apps/cli (velo · 纯客户端 · 零 V8 · 零引擎)\nclap 强类型命令 · REPL · --watch · backtest|bt run/opt"] <-->|"CLI IPC v8.0\n(持久连接 · 同用户 NamedPipe/UDS)"| SERVE["velod --environment paper|testnet|mainnet [--live]\n单线程 Tokio LocalSet (实时服务端)"]
+    CLI["apps/cli (velo · 纯客户端 · 零 V8 · 零引擎)\nclap 强类型命令 · REPL · --watch · strat bt run/opt"] <-->|"CLI IPC v8.0\n(持久连接 · 同用户 NamedPipe/UDS)"| SERVE["velod --environment paper|testnet|mainnet [--live]\n单线程 Tokio LocalSet (实时服务端)"]
     CLI <-->|"CLI IPC v8.0 (DaemonInfo能力探测 · 单作业专用双向会话)\n最小白名单自动托管独立回测服务端"| BT_SRV["velod --environment backtest\n独立回测服务端 (零实盘凭据 · 零 LiveNode)"]
 
     subgraph LivePath["Live / Paper (实时 velod 进程 · Nautilus LiveNode)"]
@@ -41,7 +43,7 @@ flowchart LR
 
 | Crate / App | 职责与核心特性 | 严格边界约束 |
 | --- | --- | --- |
-| `apps/cli` (`velo`) | 100% 纯客户端：自动托管 4 环境单例 `velod`（`mainnet`/`testnet`/`paper`/`backtest`）、持久 IPC v8.0、REPL、`--watch`、`backtest`/`bt` 流式作业与原子分块导出 | 零 V8、零 Parquet、零引擎、零交易所 SDK |
+| `apps/cli` (`velo`) | 100% 纯客户端：自动托管 4 环境单例 `velod`（`mainnet`/`testnet`/`paper`/`backtest`）、持久 IPC v8.0、REPL、`--watch`、`strat bt run/opt` 流式作业与原子分块导出 | 零 V8、零 Parquet、零引擎、零交易所 SDK |
 | `apps/velod` (`velod`) | 全仓唯一服务端与唯一链接 V8 的二进制：实时模式（Live/Paper + `VeloManualDesk` + 账户 `nuke` + 组装独立线程 TS 驱动）与物理独立的 `backtest` 回测服务端模式 | 实时与回测按进程、端点与最小环境变量白名单硬隔离；零交互式 Replay 状态机 |
 | `crates/velo-command` | 类型化 `clap` `Command`（无 Replay）、CLI IPC v8.0（`DaemonInfo` 能力协商与回测作业/流式/分块/取消消息）、`RolePlan`、`data_dir` 与工作区策略发现 | 零引擎、零 V8、零 `strategy_wire`、零直接 `rmp-serde` 依赖 |
 | `crates/velo-storage` | 原子覆写操作员配置和限制性 `RiskCheckpoint`，异步有界（8,192 槽非阻塞丢弃计数）`audit-<env>-YYYYMMDD.jsonl`（UTC 零点轮转） | 零 `rusqlite`、热路径零阻塞磁盘 I/O |
