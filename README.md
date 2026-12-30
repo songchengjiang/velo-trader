@@ -24,6 +24,19 @@ use BTC
 limit buy 0.01 50000 --post-only
 ```
 
+## 脚本与 Agent
+
+[官方 velo-quant Skill](skills/velo-quant/SKILL.md) 覆盖离线研发与回测、Paper、Testnet 和 Mainnet。使用时保留整个 [skills/velo-quant/](skills/velo-quant/) 目录。实盘变更前按[运行手册](skills/velo-quant/references/paper-testnet-mainnet-ops.md)只读核验并取得人类显式确认。
+
+```sh
+./target/debug/velo --json status --environment paper
+echo "strat status --all" | ./target/debug/velo --environment paper --no-autostart --stdin --json
+```
+
+`--json` 可前置或后置。每条命令在 stdout 返回一行 `CliEnvelope`。检查 `schema_version: 1`、`command` 和 `ok`，成功读 `data`，失败读 `error` 和可能共存的 `data`。退出码为 0（成功）、1（执行或部分失败）、2（用法错误）、130（中断）。帮助和版本标志仍输出文本。
+
+`--stdin --json` 每条命令对应一个信封，跳过空行和注释行，`exit`、`quit` 结束且无输出。`--no-autostart` 只附着已有服务。详见 [JSON 契约](skills/velo-quant/references/cli-json-contract.md)和[设计说明](doc/design/cli-json-and-agent-skill.md)。
+
 ## 运行 TypeScript 策略
 
 策略运行和控制命令只在 `velo start` 交互会话或 `velo --stdin` 管道会话里使用。在同一会话中启动 [observe-btc](examples/strategies/observe-btc)。它只记录行情，不下单。
@@ -79,7 +92,9 @@ strat logs '*' --tail 50 --source strategy --grep signal --json
 strat logs <run-id> --offline
 ```
 
-在工程内可省略目标，目录外需指定运行 ID、策略名或 `*`。默认显示最近 100 条，单次查询可用 `--tail` 指定 0 到 10,000 条，`--json` 每行输出一个 JSON 对象。`--offline` 只读本地日志。守护进程退出后，可在工程目录下执行 `echo "strat logs --offline" | velo --environment paper --stdin`，不会重启守护进程。日志按环境和 IPC 命名空间存放在数据目录的 `logs/strategies/`，每次运行保留两个各 10 MiB 的文件，最多保留 32 个已结束实例。
+在工程内可省略目标，目录外需指定运行 ID、策略名或 `*`。默认显示最近 100 条，单次查询可用 `--tail` 指定 0 到 10,000 条。JSON 模式每次查询只输出一个 `strat.logs` 信封，日志在 `data.entries`，即使为空也返回游标。保持目标与过滤条件不变，将 `data.next_seq` 原样传给 `--after-seq` 续读，按 `data.has_more` 判断后页。`-f` 和状态监看的 `--watch` 仅限文本会话。
+
+`--offline` 只读本地日志。守护进程退出后，可在工程目录下执行 `echo "strat logs --offline" | velo --environment paper --stdin`，不会重启守护进程。日志按环境和 IPC 命名空间存放在数据目录的 `logs/strategies/`，每次运行保留两个各 10 MiB 的文件，最多保留 32 个已结束实例。
 
 回测 `velo strat bt run` 支持 `--log-level debug --export-logs run.jsonl`，可与 `--export-trades` 同用。传 `--log-level off` 关闭策略日志。参数寻优默认关闭日志。
 
@@ -102,7 +117,7 @@ strat logs <run-id> --offline
 
 在上面的回测命令末尾添加 `--report-dir ./report --json`。回测成功、全部流的 SHA-256 校验通过后，客户端在新目录或空目录中发布 `summary.json`、`equity.csv`、`trades.csv`、`positions.csv` 和 `report.html`。直接用现代浏览器打开 HTML 可离线缩放、筛选与打印。可同时传 `--export-logs ./report/run.jsonl`。单独选文件时省略 `--report-dir`，按需组合 `--export-json`、`--export-equity`、`--export-trades`、`--export-positions`、`--export-html`，每项指定不同的文件路径。目录外传工程根目录，目录内可省略 `--strategy`，均支持 `--prebuilt`。
 
-`--json` 的 `analytics.schema_version` 为 1。独立 JSON 包包含 `analytics_version: 1`、摘要、指标、资金曲线、闭合周期和溯源。金额和精确比率使用十进制字符串，时间戳为 UTC 毫秒。胜率按已扣手续费的闭合持仓周期计算，平手中断连盈连亏。持仓收益基点按净盈亏除以开仓均价与峰值数量的乘积计算。滑点相对于提交时对手一档，成交或 K 线单一行情分别用最新成交价或收盘价。未取得基准时不推算。
+`--json` 成功时从 `data.summary` 和 `data.analytics` 读取回测结果，`data.analytics.schema_version` 为 1。`summary.json` 与 `--export-json` 的独立 JSON 包不带 CLI 信封，包含 `analytics_version: 1`、摘要、指标、资金曲线、闭合周期和溯源。金额和精确比率使用十进制字符串，时间戳为 UTC 毫秒。胜率按已扣手续费的闭合持仓周期计算，平手中断连盈连亏。持仓收益基点按净盈亏除以开仓均价与峰值数量的乘积计算。滑点相对于提交时对手一档，成交或 K 线单一行情分别用最新成交价或收盘价。未取得基准时不推算。
 
 收益默认按 1 小时分桶，`--return-bucket-ms` 可修改。年化按全年 365 天计算，短于一天时报告会提示。导出曲线的采样间隔可用 `--equity-sample-ms` 设置，最多 100,000 点，超限时自动合并采样并保留最大回撤峰谷。HTML 使用 M4 降采样，每张表最多内嵌前 5,000 行，文件体积达到 500 KiB 上限时优先保留峰谷与溯源。完整序列见 CSV 和 JSON。
 
