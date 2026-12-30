@@ -143,7 +143,7 @@ fn write_exchange(out: &mut impl Write, ex: &ExchangeResult) -> io::Result<()> {
         ExchangeResult::RecoveryStatus(r) => write_recovery_status(out, r),
         ExchangeResult::RiskStatus(r) => write_risk_status(out, r),
         ExchangeResult::Nuke(r) => write_nuke_report(out, r),
-        ExchangeResult::StrategyLogs(p) => crate::strategy_logs::print(out, p, false),
+        ExchangeResult::StrategyLogs(p) => crate::strategy_logs::print(out, p),
         ExchangeResult::StrategyRuns(r) => write_strategy_runs(out, r),
     }
 }

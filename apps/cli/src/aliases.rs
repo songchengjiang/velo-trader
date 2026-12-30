@@ -43,12 +43,17 @@ const RESERVED_NAMES: &[&str] = &[
     "nuke",
 ];
 
-pub fn execute_local(expression: &str, output: &mut impl Write) -> io::Result<bool> {
+pub fn execute_local(expression: &str, out: &crate::response::Output) -> io::Result<bool> {
     let (verb, args) = split_head(expression);
     if !matches!(verb, "alias" | "unalias") {
         return Ok(false);
     }
-    AliasStore::user()?.execute(verb, args, output)?;
+    let store = AliasStore::user()?;
+    if out.json {
+        out.success(store.execute(verb, args, &mut io::sink())?)?;
+    } else {
+        store.execute(verb, args, &mut io::stdout().lock())?;
+    }
     Ok(true)
 }
 
@@ -74,9 +79,14 @@ impl AliasStore {
         })
     }
 
-    fn execute(&self, verb: &str, args: &str, output: &mut impl Write) -> io::Result<()> {
+    fn execute(
+        &self,
+        verb: &str,
+        args: &str,
+        output: &mut impl Write,
+    ) -> io::Result<serde_json::Value> {
         let (name, rest) = split_head(args);
-        match verb {
+        let result = match verb {
             "alias"
                 if name.is_empty() || (name.eq_ignore_ascii_case("list") && rest.is_empty()) =>
             {
@@ -84,9 +94,10 @@ impl AliasStore {
                 if aliases.is_empty() {
                     writeln!(output, "No aliases configured.")?;
                 }
-                for (name, command) in aliases {
+                for (name, command) in &aliases {
                     writeln!(output, "{name} = {command}")?;
                 }
+                serde_json::json!({"aliases": aliases})
             }
             "alias" => {
                 if rest.is_empty() {
@@ -103,6 +114,7 @@ impl AliasStore {
                     Ok(())
                 })?;
                 writeln!(output, "velo: ok | alias {name} = {command}")?;
+                serde_json::json!({"name":name,"command":command})
             }
             _ => {
                 if name.is_empty() || !rest.is_empty() {
@@ -116,9 +128,11 @@ impl AliasStore {
                         .ok_or_else(|| invalid(format!("Unknown alias '{name}'")))
                 })?;
                 writeln!(output, "velo: ok | unalias {name}")?;
+                serde_json::json!({"name": name})
             }
-        }
-        output.flush()
+        };
+        output.flush()?;
+        Ok(result)
     }
 
     fn expand(&self, name: &str, args: &str) -> io::Result<Option<String>> {

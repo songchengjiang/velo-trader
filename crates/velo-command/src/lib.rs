@@ -5,6 +5,7 @@ pub mod command;
 pub mod data_dir;
 pub mod ipc;
 pub mod jobs;
+pub mod json_envelope;
 pub mod manifest;
 pub mod protocol;
 pub mod sdk_assets;

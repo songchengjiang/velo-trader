@@ -428,7 +428,8 @@ pub enum StratCmd {
     Logs {
         #[arg(default_value = "")]
         target: String,
-        #[arg(skip)]
+        /// Resume after the sequence returned by the previous page.
+        #[arg(long, value_name = "SEQ")]
         after_seq: Option<u64>,
         #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(0..=10000))]
         tail: u32,
@@ -730,6 +731,10 @@ struct CommandCli {
 }
 
 impl Command {
+    pub fn canonical_name(&self) -> &'static str {
+        crate::json_envelope::canonical_command_name(self)
+    }
+
     /// Canonicalizes shorthand variants (`Buy`/`Sell`) into `Market`.
     #[must_use]
     pub fn canonicalize(self) -> Self {

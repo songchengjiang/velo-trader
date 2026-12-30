@@ -3,13 +3,13 @@ mod backtest;
 mod daemon;
 mod data;
 mod output;
+mod response;
 mod strat;
 mod strategy_logs;
 mod strategy_watch;
 
 use std::{
     env,
-    error::Error,
     ffi::OsString,
     io::{self, BufRead, IsTerminal, Write},
     process::ExitCode,
@@ -18,7 +18,7 @@ use std::{
     time::Duration,
 };
 
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use tokio::sync::oneshot;
 use velo_command::{
     command::{Command, StratCmd, split_repl_args},
@@ -27,6 +27,8 @@ use velo_command::{
 };
 
 use daemon::SessionClient;
+use response::{CliResult, Failure, Output};
+use strategy_watch::Interrupt;
 
 const PAPER_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 const EXCHANGE_COMMAND_TIMEOUT: Duration = Duration::from_secs(25);
@@ -51,8 +53,8 @@ pub(crate) struct Options {
     pub(crate) instrument: Option<String>,
     #[arg(long, conflicts_with = "command")]
     pub(crate) stdin: bool,
-    /// Send a single command to an existing velod without launching a replacement.
-    #[arg(long, conflicts_with = "stdin")]
+    /// Only connect to an existing velod, including in piped sessions.
+    #[arg(long)]
     pub(crate) no_autostart: bool,
     #[arg(long)]
     pub(crate) json: bool,
@@ -64,199 +66,416 @@ pub(crate) struct Options {
     pub(crate) command: Vec<String>,
 }
 
+// Remove only CLI switches. Everything after the first separator is literal.
+fn extract_json<T: AsRef<std::ffi::OsStr>>(args: &mut Vec<T>) -> bool {
+    let mut switches = true;
+    let mut found = false;
+    args.retain(|arg| {
+        let arg = arg.as_ref();
+        switches &= arg != "--";
+        let take = switches && arg == "--json";
+        found |= take;
+        !take
+    });
+    found
+}
+
 fn main() -> ExitCode {
-    match try_data_passthrough(env::args_os().skip(1)) {
-        Ok(Some(code)) => {
-            let _ = io::stdout().flush();
-            let _ = io::stderr().flush();
-            std::process::exit(code);
-        }
-        Ok(None) => {}
-        Err(error) => {
-            eprintln!("velo: {error}");
-            return ExitCode::FAILURE;
-        }
-    }
-    if env::args_os().any(|s| s == "--workdir" || s.to_string_lossy().starts_with("--workdir=")) {
-        eprintln!(
-            "velo: --workdir was removed. Run velo start, then enter 'strat start <project-dir>' or run inside the project."
-        );
-        return ExitCode::from(2);
-    }
-    let options = match Options::try_parse() {
-        Ok(o) => o,
-        Err(err) => {
-            if matches!(
-                err.kind(),
-                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
-            ) {
-                err.exit();
-            }
-            let raw: Vec<String> = env::args_os()
-                .skip(1)
-                .map(|a| a.to_string_lossy().into_owned())
-                .collect();
-            if let Some(flag) = daemon::has_removed_flag(raw.iter().map(String::as_str)) {
-                let env_opt = daemon::infer_environment_from_args(raw.iter().map(String::as_str));
-                eprintln!("velo: {}", daemon::removed_flag_message(flag, env_opt));
-                return ExitCode::from(2);
-            }
-            err.exit();
-        }
-    };
-    // Expand once. The same tokens must pass the top-level gate and reach
-    // the command parser, even if the alias file changes during execution.
-    let line = match options.command.as_slice() {
-        [line] => line.clone(),
-        args => join_argv_expression(args),
-    };
-    let tokens = match aliases::expand(&line) {
-        Ok(Some(expanded)) => split_repl_args(&expanded),
-        Ok(None) if options.command.len() == 1 => split_repl_args(&line),
-        Ok(None) => Ok(options.command.clone()),
-        Err(error) => {
-            eprintln!("velo: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let tokens = match tokens {
-        Ok(tokens) => tokens,
-        Err(error) => {
-            eprintln!("velo: {error}");
-            return ExitCode::from(2);
-        }
-    };
-    if let Err(e) = strat::reject_retired(&tokens) {
-        eprintln!("velo: {e}");
-        return ExitCode::from(2);
-    }
-    if let Some((args, help)) = strat::invocation(&tokens) {
-        return match strat::top_level(args, help, options.json) {
-            Ok(code) => ExitCode::from(code as u8),
-            Err(error) => {
-                eprintln!("velo: {error}");
-                ExitCode::from(2)
-            }
-        };
-    }
-    let runtime = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(error) => {
-            eprintln!("velo: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    match runtime.block_on(run(options, &line, &tokens)) {
+    let mut argv: Vec<_> = env::args_os().skip(1).collect();
+    let json = extract_json(&mut argv);
+    let mut output = Output::new(json, None);
+    let mut invocation = Invocation::default();
+    match dispatch(argv, &mut output, &mut invocation) {
         Ok(status) => status,
-        Err(error) => {
-            eprintln!("velo: {error}");
-            ExitCode::FAILURE
+        // Even a malformed topic must not turn a help request into a JSON error.
+        Err(err) if invocation.json_help && err.status == 2 => {
+            println!("{}", Options::command().render_long_help());
+            ExitCode::SUCCESS
         }
+        Err(err) => output.report(err),
     }
 }
 
-fn try_data_passthrough(
-    mut args: impl Iterator<Item = OsString>,
-) -> Result<Option<i32>, Box<dyn Error>> {
-    let Some(first) = args.next() else {
-        return Ok(None);
-    };
-    if first != "data" {
-        return Ok(None);
-    }
-    Ok(Some(data::run(args)?))
+// Keep the Windows listener alive through the last stdout flush, even on a
+// second Ctrl-C. Only subscribe when entering a non-backtest runtime.
+#[derive(Default)]
+struct Invocation {
+    json_help: bool,
+    interrupt: Option<Interrupt>,
 }
 
-async fn run(options: Options, line: &str, tokens: &[String]) -> Result<ExitCode, Box<dyn Error>> {
-    match daemon::parse_control_command(
-        options.environment,
-        options.instrument.is_some(),
-        &options.command,
-    ) {
-        Ok(Some(daemon::ControlCommand::Start(args))) => {
-            if options.no_autostart {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "--no-autostart conflicts with start",
-                )
-                .into());
-            }
-            return run_start(*args, options.json).await;
-        }
-        Ok(Some(daemon::ControlCommand::Stop(args))) => return daemon::run_stop(args).await,
-        Ok(Some(daemon::ControlCommand::Status(args))) => {
-            return daemon::run_status(args, options.json).await;
-        }
-        Ok(None) => {}
-        Err(daemon::ControlParseOutcome::DisplayedHelp) => return Ok(ExitCode::SUCCESS),
-        Err(daemon::ControlParseOutcome::Error(err)) => return Err(err.into()),
+impl Invocation {
+    fn run<T>(&mut self, task: impl AsyncFnOnce(&mut Interrupt) -> CliResult<T>) -> CliResult<T> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                let interrupt = self.interrupt.insert(strategy_watch::interrupt()?);
+                task(interrupt).await
+            })
     }
-    let environment = options.environment.unwrap_or_default();
-    if environment == Environment::Backtest {
-        return Err(io::Error::other(
-            "Use velo strat bt run or velo strat bt opt for historical jobs",
-        )
-        .into());
+
+    fn cancellable<T>(&mut self, work: impl Future<Output = CliResult<T>>) -> CliResult<T> {
+        self.run(async |interrupt| cancellable(interrupt, work).await?)
     }
-    if options.stdin {
-        return run_session(environment, options.instrument, false, options.json).await;
-    }
-    if options.command.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("No command specified. Run `velo start --environment {environment}` to open a session, or `velo help` for commands.")).into());
-    }
-    if let Some(flag) = daemon::has_removed_flag(options.command.iter().map(String::as_str)) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            daemon::removed_flag_message(flag, options.environment),
-        )
-        .into());
-    }
-    if aliases::execute_local(line, &mut io::stdout().lock())? || handle_help(tokens)? {
+}
+
+fn dispatch(
+    argv: Vec<OsString>,
+    output: &mut Output,
+    invocation: &mut Invocation,
+) -> CliResult<ExitCode> {
+    let flags = argv
+        .iter()
+        .take_while(|s| *s != "--")
+        .filter_map(|s| s.to_str());
+    output.environment = daemon::infer_environment_from_args(flags.clone());
+    let version = flags.clone().any(|s| matches!(s, "-V" | "--version"));
+    let help = flags.clone().any(|s| matches!(s, "-h" | "--help"));
+    invocation.json_help = output.json && help;
+    if version {
+        println!("velo {}", env!("CARGO_PKG_VERSION"));
         return Ok(ExitCode::SUCCESS);
     }
-    let cmd = Command::parse_tokens(tokens)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.message))?;
-    // Also fail closed if the typed grammar gains a synonym for strat.
+    if !help
+        && flags
+            .clone()
+            .any(|s| s == "--workdir" || s.starts_with("--workdir="))
+    {
+        return Err(Failure::usage(
+            "retired_command",
+            "--workdir was removed. Run velo start, then enter 'strat start <project-dir>' or run inside the project.",
+        ));
+    }
+    // Keep non-UTF8 output paths intact for data transfers.
+    if argv.first().is_some_and(|s| s == "data") {
+        output.json &= !help;
+        return invocation.cancellable(data::run(argv.into_iter().skip(1), output));
+    }
+    let options = match Options::try_parse_from(
+        std::iter::once(OsString::from("velo")).chain(argv.iter().cloned()),
+    ) {
+        Ok(o) => o,
+        Err(err) if !err.use_stderr() => {
+            err.print()?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        Err(err) => {
+            if let Some(flag) = daemon::has_removed_flag(flags) {
+                return Err(Failure::usage(
+                    "retired_command",
+                    daemon::removed_flag_message(flag, output.environment),
+                ));
+            }
+            return Err(Failure::usage("invalid_input", err));
+        }
+    };
+    let environment = options.environment.unwrap_or_default();
+    if options.stdin {
+        output.command = "stdin".into();
+        output.environment = Some(environment);
+        return invocation.run(async |interrupt| {
+            run_session(
+                environment,
+                options.instrument,
+                false,
+                output.json,
+                options.no_autostart,
+                interrupt,
+            )
+            .await
+        });
+    }
+    let mut tokens = options.command;
+    // clap can consume a leading separator. Count it even if another literal
+    // "--" remains in the trailing arguments.
+    if !tokens.is_empty()
+        && tokens.iter().filter(|s| s.as_str() == "--").count()
+            < argv.iter().filter(|s| *s == "--").count()
+    {
+        tokens.insert(0, "--".into());
+    } else if let [line] = tokens.as_slice() {
+        let mut split = split_repl_args(line).map_err(|e| Failure::usage("invalid_command", e))?;
+        output.json |= extract_json(&mut split);
+        tokens = split;
+    }
+    // Expand once. The same tokens must pass the top-level gate and reach
+    // the command parser, even if the alias file changes during execution.
+    output.identify(&tokens);
+    if let Some(expanded) = aliases::expand(&join_argv_expression(&tokens))? {
+        tokens = split_repl_args(&expanded).map_err(|e| Failure::usage("invalid_command", e))?;
+        output.json |= extract_json(&mut tokens);
+        output.identify(&tokens);
+    }
+    let mut switches = tokens.iter().map(String::as_str).take_while(|s| *s != "--");
+    if switches.clone().any(|s| matches!(s, "-V" | "--version")) {
+        println!("velo {}", env!("CARGO_PKG_VERSION"));
+        return Ok(ExitCode::SUCCESS);
+    }
+    if switches.clone().any(|s| matches!(s, "-h" | "--help")) {
+        invocation.json_help = std::mem::take(&mut output.json);
+        if invocation.json_help
+            && let Some((args, _)) = strat::invocation(&tokens)
+            && !matches!(
+                args.get(1).map(String::as_str),
+                Some("init" | "build" | "test" | "bt")
+            )
+        {
+            println!("{}", strat::HELP);
+            return Ok(ExitCode::SUCCESS);
+        }
+    }
+    if let Some(flag) = daemon::has_removed_flag(switches.clone()) {
+        let env = daemon::infer_environment_from_args(switches.clone()).or(options.environment);
+        return Err(Failure::usage(
+            "retired_command",
+            daemon::removed_flag_message(flag, env),
+        ));
+    }
+    if switches.any(|s| s == "--workdir" || s.starts_with("--workdir=")) {
+        return Err(Failure::usage(
+            "retired_command",
+            "--workdir was removed. Run velo start.",
+        ));
+    }
+    strat::reject_retired(&tokens).map_err(|e| Failure::usage("retired_command", e))?;
+    if tokens.first().is_some_and(|s| s == "data") {
+        return invocation.cancellable(data::run(
+            tokens.into_iter().skip(1).map(OsString::from),
+            output,
+        ));
+    }
+    if let Some((args, help)) = strat::invocation(&tokens) {
+        return strat::top_level(args, help, output, invocation);
+    }
+    output.environment = daemon::infer_environment_from_args(tokens.iter().map(String::as_str))
+        .or(Some(environment));
+    let control = match daemon::parse_control_command(
+        options.environment,
+        options.instrument.is_some(),
+        &tokens,
+    ) {
+        Ok(cmd) => cmd,
+        Err(daemon::ControlParseOutcome::DisplayedHelp) => return Ok(ExitCode::SUCCESS),
+        Err(daemon::ControlParseOutcome::Error(err)) => {
+            return Err(Failure::usage("invalid_input", err));
+        }
+    };
+    if let Some(control) = control {
+        // A lifecycle command can override the global environment.
+        output.environment = Some(match &control {
+            daemon::ControlCommand::Start(args) => args.environment,
+            daemon::ControlCommand::Status(args) => args.environment,
+            daemon::ControlCommand::Stop(args) => args.environment,
+        });
+        return invocation.run(async |interrupt| {
+            match control {
+                daemon::ControlCommand::Start(args) => {
+                    if options.no_autostart {
+                        return Err(Failure::usage(
+                            "invalid_input",
+                            "--no-autostart conflicts with start",
+                        ));
+                    }
+                    let info = cancellable(interrupt, daemon::ensure_daemon_started(&args))
+                        .await?
+                        .map_err(|e| Failure::new("daemon_unavailable", e))?;
+                    daemon::show_info(&info, output)?;
+                    if !output.json
+                        && !args.detach
+                        && args.environment != Environment::Backtest
+                        && io::stdin().is_terminal()
+                    {
+                        return run_session(
+                            args.environment,
+                            args.instrument,
+                            true,
+                            false,
+                            false,
+                            interrupt,
+                        )
+                        .await;
+                    }
+                }
+                daemon::ControlCommand::Stop(args) => {
+                    cancellable(interrupt, daemon::run_stop(args, output))
+                        .await?
+                        .map_err(Failure::ipc)?;
+                }
+                daemon::ControlCommand::Status(args) => {
+                    cancellable(interrupt, daemon::run_status(args, output))
+                        .await?
+                        .map_err(Failure::ipc)?;
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        });
+    }
+    if tokens.is_empty() {
+        return Err(Failure::usage(
+            "invalid_command",
+            format!(
+                "No command specified. Run `velo start --environment {environment}` to open a session, or `velo help` for commands."
+            ),
+        ));
+    }
+    if aliases::execute_local(&join_argv_expression(&tokens), output)?
+        || handle_help(&tokens, output)?
+    {
+        return Ok(ExitCode::SUCCESS);
+    }
+    let cmd = parse_command(&tokens, output)?;
     if matches!(cmd, Command::Strat { .. }) {
-        eprintln!("velo: Run velo start, then enter 'strat ...' in the session.");
-        return Ok(ExitCode::from(2));
+        return Err(Failure::usage(
+            "session_only_command",
+            "Run velo start, then enter 'strat ...' in the session.",
+        ));
     }
-    if !options.no_autostart {
-        daemon::ensure_daemon_running(environment).await?;
-    }
-    let mut client = SessionClient::for_environment(environment)?;
-    let mut selected = options.instrument;
-    execute_one_command(
-        &mut client,
-        environment,
-        &cmd,
-        &mut selected,
-        false,
-        options.json,
-    )
-    .await?;
+    let mut session = Session::new(environment, options.instrument, options.no_autostart);
+    invocation.cancellable(session.execute(cmd, output, None))?;
     Ok(ExitCode::SUCCESS)
 }
 
-async fn run_start(args: daemon::StartArgs, json: bool) -> Result<ExitCode, Box<dyn Error>> {
-    let environment = args.environment;
-    let info = daemon::ensure_daemon_started(&args).await?;
-    {
-        let mut out = io::stdout().lock();
-        if json {
-            writeln!(out, "{}", serde_json::to_string(&info)?)?;
-        } else {
-            output::write_daemon_status(&mut out, &info)?;
+async fn cancellable<T>(interrupt: &mut Interrupt, work: impl Future<Output = T>) -> CliResult<T> {
+    tokio::select! {
+        biased;
+        _ = interrupt.recv() => Err(Failure::new("canceled", "Interrupted")),
+        result = work => Ok(result),
+    }
+}
+
+fn parse_command(tokens: &[String], output: &mut Output) -> CliResult<Command> {
+    let cmd = Command::parse_tokens(tokens).map_err(|e| Failure::usage(&e.code, e.message))?;
+    output.command = cmd.canonical_name().into();
+    Ok(cmd)
+}
+
+struct Session {
+    environment: Environment,
+    selected: Option<String>,
+    needs_start: bool,
+    client: Option<SessionClient>,
+}
+
+impl Session {
+    fn new(environment: Environment, selected: Option<String>, attach_only: bool) -> Self {
+        Self {
+            environment,
+            selected,
+            needs_start: !attach_only,
+            client: None,
         }
-        out.flush()?;
     }
-    if args.detach || environment == Environment::Backtest || !io::stdin().is_terminal() {
-        return Ok(ExitCode::SUCCESS);
+
+    async fn line(
+        &mut self,
+        line: &str,
+        out: &mut Output,
+        input: &mut SessionInput,
+        interrupt: &mut Interrupt,
+    ) -> CliResult {
+        let mut tokens = split_repl_args(line).map_err(|e| Failure::usage("invalid_command", e))?;
+        out.json |= extract_json(&mut tokens);
+        out.identify(&tokens);
+        let expression = join_argv_expression(&tokens);
+        if aliases::execute_local(&expression, out)? {
+            return Ok(());
+        }
+        if let Some(expanded) = aliases::expand(&expression)? {
+            tokens =
+                split_repl_args(&expanded).map_err(|e| Failure::usage("invalid_command", e))?;
+            out.json |= extract_json(&mut tokens);
+            out.identify(&tokens);
+        }
+        strat::reject_retired(&tokens).map_err(|e| Failure::usage("retired_command", e))?;
+        let cmd = if let Some((args, help)) = strat::invocation(&tokens) {
+            let Some(cmd) =
+                cancellable(interrupt, strat::session_command(args, help, out)).await??
+            else {
+                return Ok(());
+            };
+            cmd
+        } else {
+            if handle_help(&tokens, out)? {
+                return Ok(());
+            }
+            parse_command(&tokens, out)?
+        };
+        if matches!(
+            cmd,
+            Command::Strat {
+                cmd: StratCmd::Logs { follow: true, .. } | StratCmd::Status { watch: true, .. }
+            }
+        ) {
+            if out.json {
+                return Err(Failure::usage(
+                    "interactive_only",
+                    "Follow and watch require a text session. Use --after-seq to poll logs.",
+                ));
+            }
+            // Text watch/follow own Ctrl-C so they can return to the prompt.
+            return self.execute(cmd, out, Some((input, interrupt))).await;
+        }
+        cancellable(interrupt, self.execute(cmd, out, None)).await?
     }
-    run_session(environment, args.instrument, true, json).await
+
+    async fn execute(
+        &mut self,
+        mut cmd: Command,
+        out: &mut Output,
+        terminal: Option<(&mut SessionInput, &mut Interrupt)>,
+    ) -> CliResult {
+        let env = self.environment;
+        out.command = cmd.canonical_name().into();
+        let offline = matches!(
+            cmd,
+            Command::Strat {
+                cmd: StratCmd::Logs { offline: true, .. }
+            }
+        );
+        if env == Environment::Backtest && !offline {
+            return Err(Failure::usage(
+                "wrong_environment",
+                "Use velo strat bt run or velo strat bt opt for historical jobs",
+            ));
+        }
+        let scoped = strat::resolve(&mut cmd, out).map_err(Failure::strategy)?;
+        if !offline && self.needs_start {
+            daemon::ensure_daemon_running(env)
+                .await
+                .map_err(|e| Failure::new("daemon_unavailable", e))?;
+            self.needs_start = false;
+        }
+        if let Command::Strat {
+            cmd: logs @ StratCmd::Logs { .. },
+        } = cmd
+        {
+            return strategy_logs::run(env, logs, scoped, out, terminal).await;
+        }
+        let client = match &mut self.client {
+            Some(client) => client,
+            None => self
+                .client
+                .insert(SessionClient::for_environment(env).map_err(Failure::ipc)?),
+        };
+        if let Some((input, interrupt)) = terminal
+            && let Some((poll_cmd, label)) = strategy_watch::extract_watch_command(&cmd)
+        {
+            return strategy_watch::run(
+                client,
+                env,
+                self.selected.as_deref(),
+                scoped,
+                poll_cmd,
+                &label,
+                interrupt,
+                input,
+            )
+            .await
+            .map_err(|e| Failure::new("strategy_error", e));
+        }
+        execute_one_command(client, env, &cmd, &mut self.selected, scoped, out).await
+    }
 }
 
 async fn run_session(
@@ -264,19 +483,16 @@ async fn run_session(
     initial_instrument: Option<String>,
     interactive: bool,
     json: bool,
-) -> Result<ExitCode, Box<dyn Error>> {
-    let mut client = SessionClient::for_environment(environment)?;
-    // A piped session can read local logs or list projects with velod stopped.
-    // Start or attach only when its first online command needs IPC.
-    let mut daemon_ready = interactive;
-    let mut selected = initial_instrument;
+    no_autostart: bool,
+    interrupt: &mut Interrupt,
+) -> CliResult<ExitCode> {
+    let mut session = Session::new(environment, initial_instrument, interactive || no_autostart);
     let mut input = SessionInput::start()?;
-    let mut interrupt = strategy_watch::interrupt()?;
     let mut had_error = false;
     loop {
         if interactive {
             let mut out = io::stdout().lock();
-            match &selected {
+            match &session.selected {
                 Some(sym) => write!(out, "velo[{environment}:{sym}]> ")?,
                 None => write!(out, "velo[{environment}]> ")?,
             }
@@ -284,12 +500,27 @@ async fn run_session(
         }
         let line = tokio::select! {
             biased;
-            _ = interrupt.recv() => { if interactive { println!(); continue; } break; }
+            _ = interrupt.recv() => {
+                if interactive { println!(); continue; }
+                // There is no outstanding command to acknowledge.
+                return Ok(ExitCode::from(130));
+            }
             line = input.read_line() => line?,
         };
-        if line.is_empty() {
-            break;
-        }
+        let line = match line {
+            SessionLine::Eof => break,
+            SessionLine::InvalidUtf8 => {
+                let mut out = Output::new(json, Some(environment));
+                out.command = "stdin".into();
+                let _ = out.report(Failure::usage(
+                    "invalid_input",
+                    "Expected a UTF-8 command line",
+                ));
+                had_error = true;
+                continue;
+            }
+            SessionLine::Text(line) => line,
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
@@ -297,93 +528,17 @@ async fn run_session(
         if matches!(trimmed, "exit" | "quit") {
             break;
         }
-        let expanded_local = match aliases::expand(trimmed) {
-            Ok(Some(e)) => e,
-            Ok(None) => trimmed.to_owned(),
-            Err(err) => {
-                eprintln!("velo: {err}");
-                had_error = true;
-                continue;
-            }
-        };
-        let mut parsed = match session_command(&expanded_local, json) {
-            Ok(None) => continue,
-            Ok(Some(cmd)) => cmd,
-            Err(err) => {
-                eprintln!("velo: {err}");
-                had_error = true;
-                continue;
-            }
-        };
-        let project_scoped = match strat::resolve(&mut parsed) {
-            Ok(scope) => scope,
-            Err(e) => {
-                eprintln!("velo: {e}");
-                had_error = true;
-                continue;
-            }
-        };
-        if !daemon_ready
-            && !matches!(
-                parsed,
-                Command::Strat {
-                    cmd: StratCmd::Logs { offline: true, .. }
+        let mut out = Output::new(json, Some(environment));
+        if let Err(err) = session.line(trimmed, &mut out, &mut input, interrupt).await {
+            let canceled = err.status == 130;
+            let code = out.report(err);
+            if canceled {
+                if !interactive {
+                    return Ok(code);
                 }
-            )
-        {
-            daemon::ensure_daemon_running(environment).await?;
-            daemon_ready = true;
-        }
-        if matches!(
-            parsed,
-            Command::Strat {
-                cmd: StratCmd::Logs { .. }
+                // A canceled IPC exchange can still have an unread reply.
+                session.client = None;
             }
-        ) {
-            if let Err(e) = strategy_logs::run(
-                environment,
-                parsed,
-                project_scoped,
-                json,
-                &mut interrupt,
-                &mut input,
-            )
-            .await
-            {
-                eprintln!("velo: {e}");
-                had_error = true;
-            }
-            continue;
-        }
-        if let Some((poll_cmd, label)) = strategy_watch::extract_watch_command(&parsed) {
-            if let Err(err) = strategy_watch::run(
-                &mut client,
-                environment,
-                selected.as_deref(),
-                project_scoped,
-                poll_cmd,
-                &label,
-                &mut interrupt,
-                &mut input,
-            )
-            .await
-            {
-                eprintln!("velo: {err}");
-                had_error = true;
-            }
-            continue;
-        }
-        if let Err(err) = execute_one_command(
-            &mut client,
-            environment,
-            &parsed,
-            &mut selected,
-            project_scoped,
-            json,
-        )
-        .await
-        {
-            eprintln!("velo: {err}");
             had_error = true;
         }
     }
@@ -400,8 +555,8 @@ async fn execute_one_command(
     cmd: &Command,
     selected: &mut Option<String>,
     project_scoped: bool,
-    json: bool,
-) -> Result<(), Box<dyn Error>> {
+    output: &Output,
+) -> CliResult {
     let req = Request {
         command: cmd.clone(),
         instrument: selected.clone(),
@@ -409,21 +564,16 @@ async fn execute_one_command(
     };
     match client
         .send_command(&req, command_timeout(environment, cmd), is_idempotent(cmd))
-        .await?
+        .await
+        .map_err(Failure::ipc)?
     {
         Reply::CommandResult { .. } if matches!(cmd, Command::Use { clear: true, .. }) => {
             *selected = None;
-            let mut out = io::stdout().lock();
-            if json {
-                writeln!(
-                    out,
-                    "{}",
-                    serde_json::json!({ "command": cmd, "cleared": true })
-                )?;
+            if output.json {
+                output.success(serde_json::json!({ "command": cmd, "cleared": true }))?;
             } else {
-                writeln!(out, "velo: ok | instrument cleared")?;
+                println!("velo: ok | instrument cleared");
             }
-            out.flush()?;
             Ok(())
         }
         Reply::CommandResult { simulated, result } => {
@@ -455,30 +605,35 @@ async fn execute_one_command(
                 }
                 _ => None,
             };
-            let mut out = io::stdout().lock();
-            if json {
-                writeln!(out, "{}", serde_json::to_string(&result)?)?;
-            } else {
-                let status = if incomplete_error.is_some() {
-                    "incomplete"
-                } else {
-                    command_status(environment, simulated)
-                };
-                writeln!(out, "velo: {status}")?;
-                output::write_result(&mut out, &result)?;
-                if project_scoped
-                    && matches!(
-                        cmd,
-                        Command::Strat {
-                            cmd: StratCmd::Status { .. }
-                        }
-                    )
-                {
-                    writeln!(
-                        out,
-                        "Showing this project. Use strat status --all for all strategies."
-                    )?;
+            if output.json {
+                let mut data = serde_json::to_value(&result).map_err(io::Error::other)?;
+                data["simulated"] = simulated.into();
+                if let Some(msg) = incomplete_error {
+                    return Err(Failure::new("execution_incomplete", msg).partial(data));
                 }
+                output.success(data)?;
+                return Ok(());
+            }
+            let mut out = io::stdout().lock();
+            let status = if incomplete_error.is_some() {
+                "incomplete"
+            } else {
+                command_status(environment, simulated)
+            };
+            writeln!(out, "velo: {status}")?;
+            output::write_result(&mut out, &result)?;
+            if project_scoped
+                && matches!(
+                    cmd,
+                    Command::Strat {
+                        cmd: StratCmd::Status { .. }
+                    }
+                )
+            {
+                writeln!(
+                    out,
+                    "Showing this project. Use strat status --all for all strategies."
+                )?;
             }
             out.flush()?;
             if let Some(msg) = incomplete_error {
@@ -486,56 +641,37 @@ async fn execute_one_command(
             }
             Ok(())
         }
+        Reply::CommandError { error } if output.json => Err(error.into()),
         Reply::CommandError { error } => Err(terminal_command_error(environment, error).into()),
-        Reply::DaemonInfo { .. } | Reply::ShutdownAck => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
+        Reply::DaemonInfo { .. } | Reply::ShutdownAck => Err(Failure::new(
+            "ipc_error",
             "velod returned an unexpected control reply",
-        )
-        .into()),
+        )),
     }
 }
 
-fn session_command(line: &str, json: bool) -> io::Result<Option<Command>> {
-    if aliases::execute_local(line, &mut io::stdout().lock())? {
-        return Ok(None);
-    }
-    let tokens =
-        split_repl_args(line).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    strat::reject_retired(&tokens)?;
-    if let Some((args, help)) = strat::invocation(&tokens) {
-        return strat::session_command(args, help, json);
-    }
-    if handle_help(&tokens)? {
-        return Ok(None);
-    }
-    Command::parse_tokens(&tokens)
-        .map(Some)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.message))
-}
-
-fn handle_help(tokens: &[String]) -> io::Result<bool> {
-    let mut out = io::stdout().lock();
-    let help = match tokens {
-        [first, path @ ..] if first == "help" => Some(path),
-        [path @ .., last] if matches!(last.as_str(), "-h" | "--help") => Some(path),
-        _ => None,
-    };
-    if let Some(path) = help {
-        let topic = (!path.is_empty()).then(|| path.join(" "));
-        let text = Command::render_help(topic.as_deref())
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.message))?;
-        writeln!(out, "{text}")?;
-        if topic.is_none() {
-            writeln!(out, "{}", strat::HELP)?;
-            writeln!(
-                out,
-                "Local helpers:\n  alias [list|<name> <cmd>]       Manage command aliases\n  unalias <name>                  Remove a saved alias"
-            )?;
+fn handle_help(tokens: &[String], output: &Output) -> io::Result<bool> {
+    let path = match tokens {
+        [first, path @ ..] if first == "help" => path,
+        _ => {
+            let Some(end) = tokens
+                .iter()
+                .take_while(|s| *s != "--")
+                .position(|s| matches!(s.as_str(), "-h" | "--help"))
+            else {
+                return Ok(false);
+            };
+            &tokens[..end]
         }
-        out.flush()?;
-        return Ok(true);
+    };
+    let topic = (!path.is_empty()).then(|| path.join(" "));
+    let mut text = Command::render_help(topic.as_deref())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.message))?;
+    if topic.is_none() {
+        text.push_str(&format!("\n{}\nLocal helpers:\n  alias [list|<name> <cmd>]       Manage command aliases\n  unalias <name>                  Remove a saved alias", strat::HELP));
     }
-    Ok(false)
+    output.help(text)?;
+    Ok(true)
 }
 
 fn join_argv_expression(tokens: &[String]) -> String {
@@ -590,21 +726,35 @@ pub(crate) fn terminal_command_error(environment: Environment, error: CommandErr
     io::Error::other(format!("[{environment}:{}] {}", error.code, error.message))
 }
 
+enum SessionLine {
+    Eof,
+    InvalidUtf8,
+    Text(String),
+}
+
 pub(crate) struct SessionInput {
-    requests: mpsc::SyncSender<oneshot::Sender<io::Result<String>>>,
-    pending: Option<oneshot::Receiver<io::Result<String>>>,
+    requests: mpsc::SyncSender<oneshot::Sender<io::Result<SessionLine>>>,
+    pending: Option<oneshot::Receiver<io::Result<SessionLine>>>,
 }
 
 impl SessionInput {
     fn start() -> io::Result<Self> {
-        let (tx, rx) = mpsc::sync_channel::<oneshot::Sender<io::Result<String>>>(1);
+        let (tx, rx) = mpsc::sync_channel::<oneshot::Sender<io::Result<SessionLine>>>(1);
         thread::Builder::new()
             .name("velo-stdin".into())
             .spawn(move || {
                 let mut stdin = io::stdin().lock();
                 while let Ok(reply) = rx.recv() {
-                    let mut line = String::new();
-                    let _ = reply.send(stdin.read_line(&mut line).map(|_| line));
+                    let mut bytes = Vec::new();
+                    let line = stdin.read_until(b'\n', &mut bytes).map(|n| {
+                        if n == 0 {
+                            SessionLine::Eof
+                        } else {
+                            String::from_utf8(bytes)
+                                .map_or(SessionLine::InvalidUtf8, SessionLine::Text)
+                        }
+                    });
+                    let _ = reply.send(line);
                 }
             })?;
         Ok(Self {
@@ -613,7 +763,7 @@ impl SessionInput {
         })
     }
 
-    pub(crate) async fn read_line(&mut self) -> io::Result<String> {
+    async fn read_line(&mut self) -> io::Result<SessionLine> {
         // A watch or follow can finish while its next read is in flight.
         // Keep that read for the session instead of losing the next command.
         if self.pending.is_none() {

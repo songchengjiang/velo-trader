@@ -366,11 +366,9 @@ fn btc_eth_paper_two_runs_one_account() {
     }
     let combined = daemon.run_cli("strat logs * --source strategy --grep own: --json");
     assert!(combined.status.success(), "{combined:?}");
-    let rows = String::from_utf8(combined.stdout)
-        .unwrap()
-        .lines()
-        .map(|s| serde_json::from_str::<Value>(s).unwrap())
-        .collect::<Vec<_>>();
+    let combined: Value = serde_json::from_slice(&combined.stdout).unwrap();
+    assert_eq!(combined["command"], "strat.logs");
+    let rows = combined["data"]["entries"].as_array().unwrap();
     assert_eq!(rows.len(), 2);
     assert!(rows[0]["seq"].as_u64() < rows[1]["seq"].as_u64());
     for op in ["pause", "resume", "stop", "set -p qty=0.01", "logs"] {
@@ -799,7 +797,13 @@ fn shipped_projects_build_test_and_run_prebuilt_from_src() {
                 .output()
                 .unwrap();
             assert!(output.status.success(), "{relative} {args:?}: {output:?}");
-            serde_json::from_slice::<Value>(&output.stdout).unwrap()
+            let mut value = serde_json::from_slice::<Value>(&output.stdout).unwrap();
+            if args[0] == "bt" {
+                value
+            } else {
+                assert_eq!(value["ok"], true);
+                value["data"].take()
+            }
         };
         let meta = invoke(&["build"]);
         assert_eq!(invoke(&["test"])["failed"], 0);
@@ -894,7 +898,10 @@ fn stdin_controls_one_strategy_through_its_lifecycle() {
         let line = lines
             .recv_timeout(WAIT)
             .unwrap_or_else(|e| panic!("{cmd}: {e}"));
-        serde_json::from_str::<Value>(&line).unwrap_or_else(|e| panic!("{cmd}: {e}: {line}"))
+        let mut envelope =
+            serde_json::from_str::<Value>(&line).unwrap_or_else(|e| panic!("{cmd}: {e}: {line}"));
+        assert_eq!(envelope["ok"], true, "{line}");
+        envelope["data"].take()
     };
     assert_eq!(send("strat list")[0]["name"], "sample");
     let started = send("strat start -s BTC");
@@ -926,7 +933,7 @@ fn stdin_controls_one_strategy_through_its_lifecycle() {
     }
     let online = send("strat logs --source strategy --grep session-ready");
     assert_eq!(&online["run_id"], id);
-    assert_eq!(online["msg"], "session-ready");
+    assert_eq!(online["entries"][0]["msg"], "session-ready");
     let stopped = send("strat stop");
     assert_eq!(
         stopped["exchange"]["data"][0]["state"], "stopped",
@@ -936,7 +943,18 @@ fn stdin_controls_one_strategy_through_its_lifecycle() {
         "strat logs {} --offline --source strategy --grep session-ready",
         id.as_str().unwrap()
     ));
-    assert_eq!(offline, online);
+    assert_eq!(offline["entries"], online["entries"]);
+    drop(input);
+    assert!(child.wait().unwrap().success());
+    // Watching remains interactive in a text session.
+    let mut child = daemon
+        .cli_command(&["--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lines = spawn_reader(child.stdout.take().unwrap());
+    let mut input = child.stdin.take().unwrap();
     writeln!(input, "strat status --all --watch").unwrap();
     let mut watched = false;
     for _ in 0..8 {
@@ -990,7 +1008,8 @@ fn structured_follow_drains_on_stop_and_offline_reads_without_daemon() {
     };
     let filtered =
         read("strat logs --tail 1 --level warn --since 2m --source strategy --grep signal --json");
-    let row: Value = serde_json::from_str(&filtered).unwrap();
+    let page: Value = serde_json::from_str(&filtered).unwrap();
+    let row = &page["data"]["entries"][0];
     assert_eq!(row["fields"]["position"], 1);
     assert_eq!(row["run_id"], id);
     let mut follow = daemon
@@ -1001,7 +1020,7 @@ fn structured_follow_drains_on_stop_and_offline_reads_without_daemon() {
         .unwrap();
     writeln!(
         follow.stdin.as_mut().unwrap(),
-        "strat logs {id} -f --source strategy --json"
+        "strat logs {id} -f --source strategy"
     )
     .unwrap();
     let lines = spawn_reader(follow.stdout.take().unwrap());
@@ -1028,16 +1047,11 @@ fn structured_follow_drains_on_stop_and_offline_reads_without_daemon() {
         .chain(lines)
         .map(|s| s + "\n")
         .collect::<String>();
-    let messages = text
-        .lines()
-        .map(|s| {
-            serde_json::from_str::<Value>(s).unwrap()["msg"]
-                .as_str()
-                .unwrap()
-                .to_owned()
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(messages, ["start-debug", "plain", "signal", "close"]);
+    let expected = ["start-debug", "plain", "signal", "close"];
+    assert_eq!(text.lines().count(), expected.len());
+    for (line, msg) in text.lines().zip(expected) {
+        assert!(line.contains(msg), "{line}");
+    }
     drop(daemon.child.stdin.take());
     daemon.event("process_stopped");
     assert!(daemon.child.wait().unwrap().success());
@@ -1049,6 +1063,11 @@ fn structured_follow_drains_on_stop_and_offline_reads_without_daemon() {
         "strat logs --offline --source strategy --json",
     );
     assert!(output.status.success(), "{output:?}");
-    let offline_text = String::from_utf8(output.stdout).unwrap();
-    assert!(offline_text.lines().eq(text.lines()));
+    let page: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let rows = page["data"]["entries"].as_array().unwrap();
+    assert_eq!(rows.len(), expected.len());
+    for (row, msg) in rows.iter().zip(expected) {
+        assert_eq!(row["msg"], msg);
+        assert_eq!(row["run_id"], id);
+    }
 }

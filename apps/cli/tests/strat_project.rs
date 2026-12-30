@@ -71,6 +71,18 @@ fn only_development_and_backtests_reach_top_level_strat() {
     let rejected = |args: &[&str], hint: &str| {
         let output = cli(cwd, args);
         assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        if args.contains(&"--json") {
+            assert!(output.stderr.is_empty());
+            let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(envelope["ok"], false);
+            assert!(
+                envelope["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(hint)
+            );
+            return;
+        }
         assert!(
             String::from_utf8_lossy(&output.stderr).contains(hint),
             "{args:?}: {output:?}"
@@ -742,7 +754,7 @@ fn local_build_discovers_overrides_and_checks_artifacts() {
     assert!(!second.join("artifacts/second.velo.mjs.map").exists());
     let output = cli(root, &["--json", "strat", "build", "first"]);
     assert_eq!(
-        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()["data"],
         meta
     );
     fs::write(first.join("src/index.ts"), "export default Date.now();").unwrap();
@@ -906,7 +918,14 @@ test("bail sentinel",()=>assert.ok(false));
             .unwrap();
         assert!(!data.exists());
         assert_eq!(output.status.success(), success, "{output:?}");
-        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+        assert!(output.stderr.is_empty(), "{output:?}");
+        assert_eq!(output.status.code(), Some(if success { 0 } else { 1 }));
+        let mut envelope = serde_json::from_slice::<Value>(&output.stdout).unwrap();
+        assert_eq!(envelope["ok"], success);
+        if !success {
+            assert_eq!(envelope["error"]["code"], "strategy_test_failed");
+        }
+        envelope["data"].take()
     };
     fs::write(
         tests.join("native.test.ts"),
