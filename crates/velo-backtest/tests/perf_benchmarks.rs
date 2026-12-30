@@ -748,13 +748,24 @@ export default VeloStrategy({
             "baseline subprocess trial {trial} failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        outputs.push(out.stdout);
+        outputs.push(out);
     }
     let baseline_ms = base_t0.elapsed().as_secs_f64() * 1000.0;
     drop(serial);
     // Verify equal work outside the timed section, including external runners.
     for out in outputs {
-        let row: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        let row = if baseline.is_some() {
+            // An archived pre-envelope binary is a valid serial reference.
+            let mut legacy: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            if legacy.get("ok").is_some() {
+                assert_eq!(legacy["ok"], true);
+                legacy["data"].take()
+            } else {
+                legacy
+            }
+        } else {
+            velo_command::test_project::bt_report(&out)
+        };
         assert_eq!(row["status"], "completed");
         assert_eq!(row["summary"]["frames"], FRAMES);
         assert_eq!(row["summary"]["fill_count"], 1);
@@ -795,7 +806,8 @@ export default VeloStrategy({
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
-        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let mut envelope = velo_command::test_project::bt_envelope(&out);
+        let report = envelope["data"].take();
         assert_eq!(report["completed_trials"], TRIALS);
         assert_eq!(report["profile"]["isolates"], TRIALS);
         let trials = report["trials"].as_array().unwrap();
@@ -804,8 +816,11 @@ export default VeloStrategy({
             assert_eq!(trial["train"]["frames"], FRAMES);
             assert_eq!(trial["train"]["trades"], 1);
         }
-        let ipc = String::from_utf8_lossy(&out.stderr)
-            .lines()
+        let ipc = envelope["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|w| w.as_str())
             .find_map(|line| line.strip_prefix("bench_ipc_submit_ns="))
             .expect("missing IPC timing, rebuild velo")
             .parse::<u64>()
@@ -904,8 +919,8 @@ export default VeloStrategy({
     let b = run();
     assert!(!b.status.success());
     assert!(
-        String::from_utf8_lossy(&b.stderr).contains("history.parquet"),
+        velo_command::test_project::bt_error(&b).contains("history.parquet"),
         "{}",
-        String::from_utf8_lossy(&b.stderr)
+        velo_command::test_project::bt_error(&b)
     );
 }

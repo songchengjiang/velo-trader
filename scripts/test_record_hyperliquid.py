@@ -60,9 +60,21 @@ export default {
                 "--strategy", str(strategy), "--funding", "disabled", "--verify-hash", "--json"]
         try:
             for queued in [False, True]:
-                raw = subprocess.check_output(args + (["--queue-position"] if queued else []),
-                                              env=env, timeout=60)
-                report = json.loads(raw)
+                export = self.out.parent / "analytics.json"
+                result = subprocess.run(args + ["--export-json", str(export)]
+                                        + (["--queue-position"] if queued else []),
+                                        env=env, timeout=60, capture_output=True, check=True)
+                self.assertEqual(result.stderr, b"")
+                raw = result.stdout
+                self.assertTrue(raw.endswith(b"\n") and raw.count(b"\n") == 1)
+                envelope = json.loads(raw)
+                self.assertIs(envelope["ok"], True)
+                self.assertEqual(envelope["command"], "strat.bt.run")
+                report = envelope["data"]
+                native = json.loads(export.read_bytes())
+                self.assertNotIn("data", native)
+                self.assertEqual(native["summary"], report["summary"])
+                read_backtest(export, None, "BTC-USD-PERP.HYPERLIQUID")
                 self.assertEqual(report["status"], "completed")
                 self.assertEqual(report["manifest"]["queue_position"], queued)
                 self.assertIn("OrderAccepted", report["strategies"][0]["recent_logs"])

@@ -98,7 +98,13 @@ impl Output {
     pub fn identify(&mut self, tokens: &[String]) {
         let Some(head) = tokens.first() else { return };
         let count = match head.as_str() {
-            "strat" if tokens.get(1).is_some_and(|t| t == "bt") => 3,
+            "strat" if tokens.get(1).is_some_and(|t| t == "bt") => {
+                self.environment = Some(Environment::Backtest);
+                match tokens.get(2).map(String::as_str) {
+                    Some("run" | "opt") => 3,
+                    _ => 2,
+                }
+            }
             "strat" | "data" | "query" | "risk" | "twap" => 2,
             _ => 1,
         };
@@ -130,6 +136,39 @@ impl Output {
         let mut stdout = io::stdout().lock();
         stdout.write_all(&bytes)?;
         stdout.flush()
+    }
+
+    /// Only the small envelope metadata is serialized here. The validated
+    /// report is already JSON and may exceed both the IPC and memory budgets.
+    pub fn write_report(
+        &self,
+        mut writer: impl Write,
+        mut report: impl io::Read,
+        error: Option<CliError>,
+    ) -> io::Result<()> {
+        let mut header = serde_json::to_vec(&CliEnvelope::<()> {
+            schema_version: CLI_JSON_SCHEMA_VERSION,
+            ok: error.is_none(),
+            command: self.command.clone(),
+            environment: self.environment,
+            data: None,
+            error: None,
+            warnings: Vec::new(),
+        })?;
+        header.pop(); // Replace the closing brace with the streamed data field.
+        header.extend_from_slice(br#","data":"#);
+        writer.write_all(&header)?;
+        io::copy(&mut report, &mut writer)?;
+        if let Some(error) = error {
+            writer.write_all(br#","error":"#)?;
+            serde_json::to_writer(&mut writer, &error)?;
+        }
+        if !self.warnings.is_empty() {
+            writer.write_all(br#","warnings":"#)?;
+            serde_json::to_writer(&mut writer, &self.warnings)?;
+        }
+        writer.write_all(b"}\n")?;
+        writer.flush()
     }
 
     pub fn success(&self, data: impl Serialize) -> io::Result<()> {

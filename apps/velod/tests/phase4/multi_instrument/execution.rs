@@ -94,7 +94,7 @@ fn seeded_run_and_opt_replay_the_same_fills_and_reports() {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let opt: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let opt: Value = velo_command::test_project::bt_report(&out);
         assert_eq!(opt["completed_trials"], 1);
         (run, opt)
     };

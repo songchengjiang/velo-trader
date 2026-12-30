@@ -96,7 +96,7 @@ pub(super) fn opt(args: &[&str], jobs: &str) -> Value {
         String::from_utf8_lossy(&out.stderr),
         String::from_utf8_lossy(&out.stdout)
     );
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report: Value = velo_command::test_project::bt_report(&out);
     assert_eq!(report["completed_trials"], 2, "{report}");
     report["trials"].clone()
 }

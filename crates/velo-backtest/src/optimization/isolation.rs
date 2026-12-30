@@ -69,6 +69,7 @@ export default VeloStrategy({
         .unwrap();
         let json = String::from_utf8(out).unwrap();
         assert_eq!(code, 0, "{json}");
+        assert!(json.ends_with('\n') && json.lines().count() == 1);
         json
     };
     // Compare the wire bytes, including all float digits, rankings and ledger entries.
@@ -76,7 +77,7 @@ export default VeloStrategy({
     let grid = "bias=1..20:1";
     let parallel = run("opt", grid, &["--jobs", "2"]);
     let serial = run("opt", grid, &["--jobs", "1"]);
-    assert_eq!(parallel.replacen("\"jobs\": 2", "\"jobs\": 1", 1), serial);
+    assert_eq!(parallel.replacen("\"jobs\":2", "\"jobs\":1", 1), serial);
     assert_eq!(parallel, run("opt", grid, &["--jobs", "2"]));
 
     let report: Value = serde_json::from_str(&parallel).unwrap();

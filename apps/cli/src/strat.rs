@@ -140,14 +140,12 @@ pub fn top_level(
             }
             match job.first().map(String::as_str) {
                 Some("run" | "opt") => {
-                    // PR 1 preserves the raw historical report and its exit codes.
-                    if out.json {
-                        let end = job.iter().position(|s| s == "--").unwrap_or(job.len());
-                        job.insert(end, "--json".into());
-                        out.json = false;
-                    }
+                    return invocation
+                        .run(async |interrupt| crate::backtest::run(job, out, interrupt).await);
                 }
-                Some("-h" | "--help") if job.len() == 1 => (),
+                Some("-h" | "--help") => println!(
+                    "velo strat bt <run|opt> [--strategy <project-dir>] [--prebuilt] [--manifest <file>] [OPTIONS]"
+                ),
                 _ => {
                     return Err(Failure::usage(
                         "invalid_command",
@@ -155,9 +153,6 @@ pub fn top_level(
                     ));
                 }
             }
-            return crate::backtest::run(job)
-                .map(|status| ExitCode::from(status as u8))
-                .map_err(|e| Failure::usage("invalid_input", e));
         }
         Some("sdk") => return Err(Failure::usage("retired_command", sdk_removed())),
         Some(

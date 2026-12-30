@@ -34,3 +34,69 @@ pub fn bind_start(command: &mut Command, parent: &Path) {
         *slot = Some(Box::new(bundle(parent.join(name))));
     }
 }
+
+/// Check the shell contract before inspecting the engine's report.
+#[track_caller]
+pub fn bt_envelope(out: &std::process::Output) -> serde_json::Value {
+    let line = out
+        .stdout
+        .strip_suffix(b"\n")
+        .expect("missing final newline");
+    assert!(!line.contains(&b'\n') && !line.contains(&b'\r'));
+    assert!(
+        out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(line).unwrap();
+    assert_eq!(value["schema_version"], 1);
+    assert_eq!(value["environment"], "backtest");
+    assert!(matches!(
+        value["command"].as_str(),
+        Some("strat.bt" | "strat.bt.run" | "strat.bt.opt")
+    ));
+    assert_eq!(value["ok"], out.status.success(), "{value}");
+    if out.status.success() {
+        assert!(value.get("error").is_none());
+        assert!(value["data"].is_object());
+    } else {
+        let error = &value["error"];
+        assert!(error["message"].is_string(), "{value}");
+        match out.status.code() {
+            Some(130) => {
+                assert_eq!(error["code"], "canceled");
+                assert_eq!(error["category"], "canceled");
+                assert_eq!(error["retryable"], true);
+            }
+            Some(2) => {
+                assert_eq!(error["category"], "invalid_input");
+                assert_eq!(error["retryable"], false);
+                assert!(value.get("data").is_none());
+            }
+            Some(1) => {
+                assert_ne!(error["category"], "invalid_input");
+                if value.get("data").is_some() {
+                    assert_eq!(error["category"], "strategy_error");
+                    assert_eq!(error["retryable"], false);
+                }
+            }
+            status => panic!("unexpected status {status:?}: {value}"),
+        }
+    }
+    value
+}
+
+#[track_caller]
+pub fn bt_report(out: &std::process::Output) -> serde_json::Value {
+    let mut value = bt_envelope(out);
+    assert!(value["data"].is_object(), "{value}");
+    value["data"].take()
+}
+
+#[track_caller]
+pub fn bt_error(out: &std::process::Output) -> String {
+    bt_envelope(out)["error"]["message"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}

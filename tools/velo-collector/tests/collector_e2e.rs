@@ -907,7 +907,10 @@ async fn cross_binary_velo_cli_pulls_real_nautilus_shards_from_collector_http() 
         String::from_utf8_lossy(&out.stderr)
     );
     let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(report["downloaded_shards"], 2);
+    assert!(out.stderr.is_empty());
+    assert_eq!(report["command"], "data.pull");
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["data"]["downloaded_shards"], 2);
     assert!(pulled.path().join("catalog.json").is_file());
 
     // Optionally persist pulled dir path if caller wants downstream `velo-backtest` to load it.

@@ -182,7 +182,7 @@ fn e2e_backtest_charges_hourly_funding_once() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let report: serde_json::Value = velo_command::test_project::bt_report(&output);
     assert_eq!(report["summary"]["fill_count"], 1, "{report}");
     let amount = &report["summary"]["funding_cashflow"];
     assert_eq!(
@@ -498,7 +498,7 @@ export default VeloStrategy({
         String::from_utf8_lossy(&bt_out.stderr),
         String::from_utf8_lossy(&bt_out.stdout)
     );
-    let bt_json: serde_json::Value = serde_json::from_slice(&bt_out.stdout).unwrap();
+    let bt_json: serde_json::Value = velo_command::test_project::bt_report(&bt_out);
     let bt_logs: Vec<String> = bt_json["strategies"][0]["recent_logs"]
         .as_array()
         .unwrap()

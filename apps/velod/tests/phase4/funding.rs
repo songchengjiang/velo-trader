@@ -115,7 +115,7 @@ fn held_pair_cannot_skip_a_missing_hour() {
         "missing hourly evidence succeeded: {}",
         String::from_utf8_lossy(&result.stdout)
     );
-    assert!(String::from_utf8_lossy(&result.stderr).contains("funding"));
+    assert!(velo_command::test_project::bt_error(&result).contains("funding"));
 }
 
 fn strategy_logs(report: &Value) -> Vec<&str> {
@@ -661,7 +661,7 @@ fn flat_windows_report_mixed_marks_and_refresh_both_prices_before_the_rate() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let trials: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let trials: Value = velo_command::test_project::bt_report(&output);
     assert_eq!(trials["completed_trials"], 2);
     for trial in trials["trials"].as_array().unwrap() {
         assert_eq!(trial["train"]["manifest"]["mark_price_source"], "mixed");
@@ -693,7 +693,7 @@ fn reject(root: &Path, expected: &str) {
         .arg("--json")
         .output()
         .unwrap();
-    let err = String::from_utf8_lossy(&out.stderr);
+    let err = velo_command::test_project::bt_error(&out);
     assert!(
         !out.status.success() && err.contains(expected),
         "expected {expected}, got {err}"
@@ -953,13 +953,17 @@ fn present_invalid_marks_fail_before_ranking_in_all_four_entry_points() {
                         .output()
                         .unwrap()
                 };
-                let err = String::from_utf8_lossy(&out.stderr);
+                let err = velo_command::test_project::bt_error(&out);
                 assert!(
                     !out.status.success() && err.contains(expected),
                     "single={single} opt={optimize}: {err}"
                 );
-                if optimize && !out.stdout.is_empty() {
-                    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+                if optimize
+                    && velo_command::test_project::bt_envelope(&out)
+                        .get("data")
+                        .is_some()
+                {
+                    let report: Value = velo_command::test_project::bt_report(&out);
                     assert_eq!(report["completed_trials"], 0);
                     assert_eq!(report["top_trials"], json!([]));
                 }
@@ -988,7 +992,7 @@ fn single_file_with_bars_reports_explicit_seed_and_independent_equal_mark() {
                 "{}",
                 String::from_utf8_lossy(&out.stderr)
             );
-            let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+            let report: Value = velo_command::test_project::bt_report(&out);
             let check = |manifest: &Value| {
                 assert_eq!(manifest["seed"], seed);
                 assert_eq!(manifest["mark_price_source"], "independent");
@@ -1024,12 +1028,14 @@ fn parquet_funding_is_explicit_and_matches_the_same_market_in_the_catalog() {
         // A neighboring catalog must never be discovered implicitly.
         let out = command(optimize).output().unwrap();
         assert!(!out.status.success());
-        let rejected: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let rejected: Value = velo_command::test_project::bt_report(&out);
         if optimize {
             assert_eq!(rejected["completed_trials"], 0);
             assert_eq!(rejected["top_trials"], json!([]));
         } else {
-            assert!(String::from_utf8_lossy(&out.stderr).contains("missing funding event time"));
+            assert!(
+                velo_command::test_project::bt_error(&out).contains("missing funding event time")
+            );
             assert_eq!(rejected["summary"]["fill_count"], 1);
         }
         let out = command(optimize)
@@ -1042,7 +1048,7 @@ fn parquet_funding_is_explicit_and_matches_the_same_market_in_the_catalog() {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let mut report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let mut report: Value = velo_command::test_project::bt_report(&out);
         let window = if optimize {
             assert_eq!(report["completed_trials"], 2);
             assert_eq!(report["trials"][0]["params"]["qty"], "0.01");
@@ -1084,7 +1090,7 @@ fn parquet_funding_is_explicit_and_matches_the_same_market_in_the_catalog() {
         .output()
         .unwrap();
     assert!(!bad.status.success());
-    assert!(String::from_utf8_lossy(&bad.stderr).contains("hash mismatch"));
+    assert!(velo_command::test_project::bt_error(&bad).contains("hash mismatch"));
 }
 
 #[test]
@@ -1165,7 +1171,7 @@ fn parquet_opt_checks_only_the_selected_holdout_receipt() {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let report: Value = velo_command::test_project::bt_report(&out);
         assert_eq!(report["completed_trials"], 2);
         let winner = &report["trials"][0];
         assert_eq!(winner["params"]["qty"], "0.02");
@@ -1194,7 +1200,7 @@ fn funding_changes_winner_and_disabled_or_unpriced_cannot_rank() {
             String::from_utf8_lossy(&out.stderr),
             String::from_utf8_lossy(&out.stdout)
         );
-        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let report: Value = velo_command::test_project::bt_report(&out);
         assert_eq!(report["completed_trials"], 2);
         let winner = &report["trials"][0];
         assert_eq!(winner["params"]["qty"], "0.02");
@@ -1213,7 +1219,7 @@ fn funding_changes_winner_and_disabled_or_unpriced_cannot_rank() {
     revise_btc(dir, "settlement_oracle", |v| *v = json!([]));
     let failed = opt(dir, "2", &[]);
     assert!(!failed.status.success());
-    let report: Value = serde_json::from_slice(&failed.stdout).unwrap();
+    let report: Value = velo_command::test_project::bt_report(&failed);
     assert_eq!(report["completed_trials"], 0);
     assert_eq!(report["top_trials"], json!([]));
     revise(&dir.join("run.json"), |v| v["funding"] = json!("disabled"));
@@ -1222,7 +1228,8 @@ fn funding_changes_winner_and_disabled_or_unpriced_cannot_rank() {
     assert_eq!(disabled["summary"]["funding_cashflow"], "0");
     let blocked = opt(dir, "1", &[]);
     assert!(
-        !blocked.status.success() && String::from_utf8_lossy(&blocked.stderr).contains("unranked")
+        !blocked.status.success()
+            && velo_command::test_project::bt_error(&blocked).contains("unranked")
     );
 }
 
@@ -1250,7 +1257,7 @@ fn only_selected_trial_sees_holdout_costs_and_they_cannot_rerank() {
             String::from_utf8_lossy(&result.stderr),
             String::from_utf8_lossy(&result.stdout)
         );
-        let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+        let report: Value = velo_command::test_project::bt_report(&result);
         assert_eq!(report["holdout_completed_trials"], 1);
         assert_eq!(report["trials"][0]["params"]["qty"], "0.02");
         assert_eq!(report["trials"][0]["train"]["funding_cashflow"], "0");
@@ -1281,7 +1288,7 @@ fn only_selected_trial_sees_holdout_costs_and_they_cannot_rerank() {
     fs::write(dir.join(format!("BTC-{}.json", T + 2 * H)), b"{}").unwrap();
     let failed = opt(dir, "1", &["--top", "1", "--split", "25/25/50"]);
     assert!(!failed.status.success());
-    let report: Value = serde_json::from_slice(&failed.stdout).unwrap();
+    let report: Value = velo_command::test_project::bt_report(&failed);
     assert_eq!(report["completed_trials"], 2);
     assert_eq!(report["holdout_failed_trials"], 1);
     assert_eq!(report["trials"][0]["params"], a["params"]);
@@ -1365,8 +1372,8 @@ fn missing_second_leg_is_atomic_and_an_identical_shard_replay_is_harmless() {
         .output()
         .unwrap();
     assert!(!result.status.success());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("ETH-USD-PERP"));
-    let failed: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert!(velo_command::test_project::bt_error(&result).contains("ETH-USD-PERP"));
+    let failed: Value = velo_command::test_project::bt_report(&result);
     assert_eq!(failed["summary"]["funding_cashflow"], "0");
     assert_eq!(
         amount(&failed["summary"]["final_balance"]),
@@ -1421,7 +1428,7 @@ fn remove_btc_inputs(dir: &Path) {
 fn assert_unranked(dir: &Path) {
     let out = opt(dir, "2", &[]);
     assert!(!out.status.success());
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report: Value = velo_command::test_project::bt_report(&out);
     assert_eq!(report["completed_trials"], 0, "{report}");
     assert_eq!(report["top_trials"], json!([]));
 }
@@ -1477,7 +1484,7 @@ fn opening_mid_hour_requires_proof_for_runner_and_opt_even_at_cash_only_eof() {
             "{}",
             String::from_utf8_lossy(&ranked.stderr)
         );
-        let ranked: Value = serde_json::from_slice(&ranked.stdout).unwrap();
+        let ranked: Value = velo_command::test_project::bt_report(&ranked);
         assert_eq!(ranked["completed_trials"], 2);
         assert_eq!(ranked["top_trials"].as_array().unwrap().len(), 2);
         assert_eq!(ranked["trials"][0]["train"]["funding_cashflow"], expected);
@@ -1492,8 +1499,8 @@ fn opening_mid_hour_requires_proof_for_runner_and_opt_even_at_cash_only_eof() {
         .output()
         .unwrap();
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("missing funding event time"));
-    let failed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(velo_command::test_project::bt_error(&out).contains("missing funding event time"));
+    let failed: Value = velo_command::test_project::bt_report(&out);
     assert_eq!(failed["summary"]["fill_count"], 2);
     assert_eq!(failed["summary"]["funding_cashflow"], "0");
     assert_eq!(failed["summary"]["total_fees"], "0.265");
@@ -1564,7 +1571,7 @@ fn delayed_eof_requires_every_open_leg_and_never_ranks_a_missing_cost() {
     assert_eq!(full["summary"], run(dir, "128")["summary"]);
     let ranked = opt(dir, "1", &[]);
     assert!(ranked.status.success());
-    let ranked: Value = serde_json::from_slice(&ranked.stdout).unwrap();
+    let ranked: Value = velo_command::test_project::bt_report(&ranked);
     assert_eq!(ranked["completed_trials"], 2);
     assert_eq!(ranked["trials"][0]["train"]["funding_cashflow"], "-0.448");
     assert_eq!(ranked["trials"][0]["train"]["net_pnl"], "-0.753");
@@ -1750,7 +1757,7 @@ fn event_shard_start_does_not_change_cutoff_or_adjacent_window_results() {
                 "{}",
                 String::from_utf8_lossy(&ranked.stderr)
             );
-            let mut ranked: Value = serde_json::from_slice(&ranked.stdout).unwrap();
+            let mut ranked: Value = velo_command::test_project::bt_report(&ranked);
             assert_eq!(ranked["completed_trials"], 2);
             assert_eq!(ranked["trials"][0]["train"]["funding_cashflow"], "0");
             // Different shard metadata must give different catalog digests.

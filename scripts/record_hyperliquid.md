@@ -14,6 +14,8 @@ velo strat bt run --data-dir target/btc-sample --symbols BTC --strategy scripts/
 
 示例策略只读取报价、盘口和成交。示例用 `--funding disabled` 明确关闭资金费结算，适合检查行情回放。回测持仓收益时请按 [小时资金费文档](../doc/implementation/hourly-funding.md) 提供独立结算证据。
 
+回测命令的 `--json` 标准输出是单行信封。先检查 `ok`，成功后从 `data.summary` 读取成交统计，从 `data.manifest` 检查回放配置。失败时查看 `error.message`，此时 `data` 可能包含部分结果。用 `--export-json` 或 `--report-dir` 保存的独立报告仍使用 analytics v1 格式。
+
 ## 录制公开行情
 
 ```powershell

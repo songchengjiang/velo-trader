@@ -145,10 +145,28 @@ def read_audit(path, instrument):
 def read_backtest(path, fills_path, instrument):
     # json.loads detects both UTF-8 and Windows PowerShell's UTF-16 redirection.
     payload = json.loads(path.read_bytes())
-    if payload["status"] != "completed":
+    if "ok" in payload or "command" in payload:
+        if payload.get("ok") is not True:
+            raise ValueError(f"unsuccessful backtest {path}: {payload.get('error')}")
+        if (payload.get("schema_version") != 1 or payload.get("command") != "strat.bt.run"
+                or payload.get("environment") != "backtest" or not isinstance(payload.get("data"), dict)):
+            raise ValueError(f"invalid backtest envelope {path}")
+        payload = payload["data"]
+
+    # Native analytics exports keep status and instrument identity in provenance.
+    if "analytics_version" in payload:
+        if payload["analytics_version"] != 1:
+            raise ValueError(f"unsupported analytics version in {path}")
+        manifest = payload["provenance"]
+        status = manifest.get("status")
+    else:
+        manifest = payload.get("manifest", {})
+        status = payload.get("status")
+    if status != "completed":
         raise ValueError(f"incomplete backtest {path}")
-    bindings = payload.get("manifest", {}).get("bindings", [])
-    if any(b["instrument"] != instrument for b in bindings):
+    bindings = manifest.get("bindings", [])
+    if any(b["instrument"] != instrument or
+           any(i != instrument for i in (b.get("roles") or {}).values()) for b in bindings):
         raise ValueError("backtest must have a single matching instrument")
     s = payload["summary"]
     sample = Sample("bt", s["order_count"], s["fill_count"], maker_fills=s["maker_fills"])

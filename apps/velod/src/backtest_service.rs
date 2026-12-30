@@ -424,7 +424,7 @@ async fn session(mut stream: LocalConnection, state: Rc<State>) -> io::Result<()
                     send(&mut writer, &JobEvent::Heartbeat).await?;
                 }
                 done = &mut worker, if result.is_none() => {
-                    result = Some(done.unwrap_or_else(|e| Err(e.to_string())));
+                    result = Some(done.unwrap_or_else(|e| Err(velo_backtest::JobError::Runtime(e.to_string()))));
                 }
                 data = events.recv(), if !drained => match data {
                     Some(frame) if until.is_none() => send(&mut writer, &frame).await?,
@@ -444,7 +444,11 @@ async fn session(mut stream: LocalConnection, state: Rc<State>) -> io::Result<()
                 code,
                 error: diagnostics.error,
             },
-            Err(error) => reject(&error.chars().take(8192).collect::<String>()),
+            Err(error) => JobEvent::Finished {
+                job_id,
+                code: error.exit_code(),
+                error: Some(error.to_string().chars().take(8192).collect()),
+            },
         };
         send(&mut writer, &terminal).await
     };

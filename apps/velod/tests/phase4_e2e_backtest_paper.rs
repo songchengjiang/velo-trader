@@ -128,7 +128,7 @@ fn run_headless_backtest_json(args: &[&str]) -> Value {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
     );
-    serde_json::from_slice(&out.stdout).expect("valid JSON output from velo strat bt run --json")
+    velo_command::test_project::bt_report(&out)
 }
 
 fn run_cli_bt_json(args: &[&str]) -> Value {
@@ -144,7 +144,7 @@ fn run_cli_bt_json(args: &[&str]) -> Value {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
     );
-    serde_json::from_slice(&out.stdout).expect("valid JSON output from velo strat bt run --json")
+    velo_command::test_project::bt_report(&out)
 }
 
 struct E2eDaemon {

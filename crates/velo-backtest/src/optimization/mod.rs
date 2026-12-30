@@ -44,10 +44,11 @@ use velo_engine_core::{
 };
 use velo_ts_runtime::RuntimeGuardConfig;
 use velo_venues_core::funding::FundingPlan;
-use velo_venues_core::{SimExecutionParams, default_decoder_for_venue};
+use velo_venues_core::{SimulatedVenueConfig, default_decoder_for_venue};
 
 use crate::{
-    backtest_cli::{MarketArgs, SimArgs, positive_decimal},
+    JobError::{self, InvalidInput},
+    backtest_cli::{MarketArgs, SimArgs, positive_decimal, risk_config},
     budget::{HostMemory, JobHistory, MemoryLease, lane_bytes},
     in_process_ts::SyncDirectDriverFactory,
 };
@@ -492,7 +493,7 @@ fn expand_decimal_range(
     step: Decimal,
     max_trials: usize,
     memory: &mut MemoryLease,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<String>, JobError> {
     let (start, end, step) = (norm_decimal(start), norm_decimal(end), norm_decimal(step));
     if start == end || exact_span_lt_step(start, end, step) {
         memory.grow(64)?;
@@ -511,19 +512,21 @@ fn expand_decimal_range(
             .ok_or_else(|| format!("Invalid range for '{key}': {lbl} overflow"))
     };
     let (mut cur, end_i, step_i) = (
-        scale_i(start, "start")?,
-        scale_i(end, "end")?,
-        scale_i(step, "step")?,
+        scale_i(start, "start").map_err(InvalidInput)?,
+        scale_i(end, "end").map_err(InvalidInput)?,
+        scale_i(step, "step").map_err(InvalidInput)?,
     );
     if step_i <= 0 {
-        return Err(format!("Invalid range for '{key}': step must be positive"));
+        return Err(InvalidInput(format!(
+            "Invalid range for '{key}': step must be positive"
+        )));
     }
     let step_u = u128::try_from(step_i).expect("positive step_i");
     let count = (end_i.abs_diff(cur) / step_u).saturating_add(1);
     if count > max_trials as u128 {
-        return Err(format!(
+        return Err(InvalidInput(format!(
             "Parameter grid for '{key}' exceeds --max-trials ({max_trials})"
-        ));
+        )));
     }
     let count = count as usize;
     memory.grow(count.saturating_mul(64))?;
@@ -536,14 +539,14 @@ fn expand_decimal_range(
         }
         let dec = Decimal::try_from_i128_with_scale(m, sc)
             .map(norm_decimal)
-            .map_err(|_| format!("Invalid range for '{key}': precision loss"))?;
+            .map_err(|_| InvalidInput(format!("Invalid range for '{key}': precision loss")))?;
         values.push(dec.to_string());
         if end_i.abs_diff(cur) < step_u {
             break;
         }
         cur = cur
             .checked_add(step_i)
-            .ok_or_else(|| format!("Range arithmetic overflow for '{key}'"))?;
+            .ok_or_else(|| InvalidInput(format!("Range arithmetic overflow for '{key}'")))?;
     }
     Ok(values)
 }
@@ -552,30 +555,36 @@ fn expand_param_grid(
     entries: &[String],
     max_trials: usize,
     memory: &mut MemoryLease,
-) -> Result<Vec<BTreeMap<String, String>>, String> {
+) -> Result<Vec<BTreeMap<String, String>>, JobError> {
     if entries.is_empty() {
-        return Err("At least one --param KEY=SPEC argument is required".to_owned());
+        return Err(InvalidInput(
+            "At least one --param KEY=SPEC argument is required".to_owned(),
+        ));
     }
     if max_trials == 0 {
-        return Err("--max-trials must be at least 1".to_owned());
+        return Err(InvalidInput("--max-trials must be at least 1".to_owned()));
     }
     let mut axes: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for entry in entries {
         let Some((key, spec)) = entry.split_once('=') else {
-            return Err(format!("Invalid --param {entry:?}: expected KEY=SPEC"));
+            return Err(InvalidInput(format!(
+                "Invalid --param {entry:?}: expected KEY=SPEC"
+            )));
         };
         if key.is_empty() || spec.is_empty() {
-            return Err(format!("Invalid --param {entry:?}: empty key or spec"));
+            return Err(InvalidInput(format!(
+                "Invalid --param {entry:?}: empty key or spec"
+            )));
         }
         if axes.contains_key(key) {
-            return Err(format!("Duplicate --param key '{key}'"));
+            return Err(InvalidInput(format!("Duplicate --param key '{key}'")));
         }
         let values = if spec.contains(',') {
             let count = spec.split(',').count();
             if count > max_trials {
-                return Err(format!(
+                return Err(InvalidInput(format!(
                     "Parameter '{key}' exceeds --max-trials ({max_trials})"
-                ));
+                )));
             }
             memory.grow(
                 count
@@ -585,34 +594,38 @@ fn expand_param_grid(
             let mut items = Vec::with_capacity(count);
             for item in spec.split(',') {
                 if item.is_empty() {
-                    return Err(format!("Invalid --param '{key}={spec}': empty enum item"));
+                    return Err(InvalidInput(format!(
+                        "Invalid --param '{key}={spec}': empty enum item"
+                    )));
                 }
                 items.push(item.to_owned());
             }
             items
         } else if let Some((s, rest)) = spec.split_once("..") {
             let Some((e, st)) = rest.split_once(':') else {
-                return Err(format!(
+                return Err(InvalidInput(format!(
                     "Invalid range --param '{key}={spec}': expected START..END:STEP"
-                ));
+                )));
             };
             if rest.contains("..") || st.contains(':') {
-                return Err(format!(
+                return Err(InvalidInput(format!(
                     "Invalid range --param '{key}={spec}': expected START..END:STEP"
-                ));
+                )));
             }
             let (start, end, step) = (
-                parse_exact_decimal(s)?,
-                parse_exact_decimal(e)?,
-                parse_exact_decimal(st)?,
+                parse_exact_decimal(s).map_err(InvalidInput)?,
+                parse_exact_decimal(e).map_err(InvalidInput)?,
+                parse_exact_decimal(st).map_err(InvalidInput)?,
             );
             if step <= Decimal::ZERO {
-                return Err(format!("Invalid range for '{key}': step must be positive"));
+                return Err(InvalidInput(format!(
+                    "Invalid range for '{key}': step must be positive"
+                )));
             }
             if start > end {
-                return Err(format!(
+                return Err(InvalidInput(format!(
                     "Invalid range for '{key}': start ({start}) must be <= end ({end})"
-                ));
+                )));
             }
             expand_decimal_range(key, start, end, step, max_trials, memory)?
         } else {
@@ -624,12 +637,14 @@ fn expand_param_grid(
     let mut total = 1usize;
     for (k, v) in &axes {
         total = total.checked_mul(v.len()).ok_or_else(|| {
-            format!("Parameter grid overflows at '{k}' (exceeds --max-trials {max_trials})")
+            InvalidInput(format!(
+                "Parameter grid overflows at '{k}' (exceeds --max-trials {max_trials})"
+            ))
         })?;
         if total > max_trials {
-            return Err(format!(
+            return Err(InvalidInput(format!(
                 "Parameter grid has {total} trials, exceeding --max-trials ({max_trials})"
-            ));
+            )));
         }
     }
     // Account before expanding the Cartesian product: the transient generation,
@@ -881,10 +896,9 @@ struct OptContext {
     warmup_ms: u64,
     seed: u64,
     chunk_frames: usize,
-    max_order_notional: Option<Decimal>,
-    max_market_exposure: Option<Decimal>,
+    risk: velo_engine_core::PersistedRiskConfig,
     return_bucket_ms: u64,
-    sim_params: SimExecutionParams,
+    sim_venue: SimulatedVenueConfig,
     verify_hash: bool,
     stop_flag: Arc<AtomicBool>,
 }
@@ -908,7 +922,7 @@ fn decode_first_window(
     window: TimeWindow,
     workers: &WorkerBudget,
     parallel: bool,
-) -> Result<DecodedWindow, String> {
+) -> Result<DecodedWindow, JobError> {
     static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     let decode = || decode_window(ctx, window, workers);
     if !parallel || workers.auto_ceiling < 2 || STARTED.get().is_some() {
@@ -952,7 +966,7 @@ fn decode_window(
     ctx: &OptContext,
     window: TimeWindow,
     workers: &WorkerBudget,
-) -> Result<DecodedWindow, String> {
+) -> Result<DecodedWindow, JobError> {
     let start = Instant::now();
     let result = load_window(ctx, window, workers);
     if let Some(p) = &ctx.profile {
@@ -965,9 +979,9 @@ fn load_window(
     ctx: &OptContext,
     window: TimeWindow,
     workers: &WorkerBudget,
-) -> Result<DecodedWindow, String> {
+) -> Result<DecodedWindow, JobError> {
     if ctx.stop_flag.load(AtomicOrdering::Acquire) {
-        return Err("cancelled".into());
+        return Err(JobError::Runtime("cancelled".into()));
     }
     let control = ctx
         .history
@@ -987,16 +1001,15 @@ fn load_window(
             to: Some(window.to_ms),
             warmup_ms: ctx.warmup_ms,
             latency_ms: ctx.latency_ms,
-            queue_position: ctx.sim_params.queue_position,
+            queue_position: ctx.sim_venue.queue_position,
             seed: ctx.seed,
             balance: Some(ctx.balance),
-            max_order_notional: ctx.max_order_notional,
-            max_market_exposure: ctx.max_market_exposure,
+            max_order_notional: ctx.risk.max_order_notional,
+            max_market_exposure: ctx.risk.max_market_exposure,
             indicators: None,
             params: Vec::new(),
         };
-        let ds = Dataset::load_controlled(dir, Some(&run), ctx.verify_hash, control)
-            .map_err(|e| e.to_string())?;
+        let ds = Dataset::load_controlled(dir, Some(&run), ctx.verify_hash, control)?;
         let _decoder = workers
             .memory
             .decoder(ctx.chunk_frames, ds.source_count())?;
@@ -1028,24 +1041,26 @@ fn load_window(
             total_frames,
         })
     } else {
-        let parquet = ctx.parquet.as_ref().ok_or("missing --parquet")?;
-        let sim_venue = hyperliquid_simulated_venue_spec_with_params(
-            ctx.initial_balance,
-            ctx.sim_params.clone(),
-        )
-        .map_err(|e| format!("Failed to configure simulated venue: {e}"))?;
-        let decoder = default_decoder_for_venue(sim_venue.venue)
+        let parquet = ctx
+            .parquet
+            .as_ref()
+            .ok_or_else(|| InvalidInput("missing --parquet".into()))?;
+        let decoder = default_decoder_for_venue(ctx.sim_venue.venue)
             .map_err(|e| format!("Failed to initialize historical decoder: {e}"))?;
         let instrument = decoder.instrument().clone();
         if let Some(sym) = ctx.symbol.as_deref() {
-            validate_historical_instrument(&instrument, sym).map_err(|e| e.to_string())?;
+            validate_historical_instrument(&instrument, sym)
+                .map_err(|e| InvalidInput(e.to_string()))?;
         }
-        let (streams, mut single_file_manifest) = ctx.market.single_file_plan(
-            &instrument,
-            FundingMode::Required,
-            window.from_ms,
-            window.to_ms,
-        )?;
+        let (streams, mut single_file_manifest) = ctx
+            .market
+            .single_file_plan(
+                &instrument,
+                FundingMode::Required,
+                window.from_ms,
+                window.to_ms,
+            )
+            .map_err(InvalidInput)?;
         let (active, memory) = workers.cache.read(
             &workers.memory,
             control.clone(),
@@ -1125,15 +1140,8 @@ fn run_in_memory_window(
     if decoded.total_frames == 0 {
         return Err("window contained zero market frames".to_owned());
     }
-    let sim_venue =
-        hyperliquid_simulated_venue_spec_with_params(ctx.initial_balance, ctx.sim_params.clone())
-            .map_err(|e| format!("Failed to configure simulated venue: {e}"))?;
-    let risk_gate = VeloRiskGuard::in_memory_with_config(velo_engine_core::PersistedRiskConfig {
-        max_order_notional: ctx.max_order_notional,
-        max_market_exposure: ctx.max_market_exposure,
-        ..Default::default()
-    })
-    .map_err(|e| format!("Invalid risk limit: {e}"))?;
+    let sim_venue = ctx.sim_venue.clone();
+    let risk_gate = VeloRiskGuard::in_memory_with_config(ctx.risk.clone())?;
 
     type InstSpec = (InstrumentAny, Option<Vec<(String, InstrumentAny)>>);
     let instances: Vec<InstSpec> = if let Some(ds) = &decoded.dataset {
@@ -1300,11 +1308,11 @@ fn run_in_memory_window(
         }).collect();
         metrics.manifest = Some(serde_json::json!({
             "version": 1, "catalog_sha256": ds.catalog_hash, "market_data": ds.market_data(),
-            "execution_data": ds.execution_data(ctx.sim_params.trade_execution),
+            "execution_data": ds.execution_data(ctx.sim_venue.trade_execution),
             "bar_source": ctx.market.bar_source, "bar_plan": ds.bar_plan(),
             "funding": FundingMode::Required, "from": decoded.window.from_ms, "to": decoded.window.to_ms,
-            "warmup_ms": ds.warmup_ms, "latency_ms": ctx.latency_ms, "queue_position": ctx.sim_params.queue_position, "clock": "event/visible-ms",
-            "balance": ctx.balance.normalize(), "max_order_notional": ctx.max_order_notional, "max_market_exposure": ctx.max_market_exposure, "bindings": bindings
+            "warmup_ms": ds.warmup_ms, "latency_ms": ctx.latency_ms, "queue_position": ctx.sim_venue.queue_position, "clock": "event/visible-ms",
+            "balance": ctx.balance.normalize(), "max_order_notional": ctx.risk.max_order_notional, "max_market_exposure": ctx.risk.max_market_exposure, "bindings": bindings
         }));
     } else {
         metrics.manifest = decoded.single_file_manifest.clone();
@@ -1483,10 +1491,10 @@ pub(crate) fn run_opt(
     stop_flag: Arc<AtomicBool>,
     out: &mut dyn Write,
     workers: &WorkerBudget,
-) -> Result<u8, String> {
-    workers.validate_jobs(args.jobs)?;
+) -> Result<u8, JobError> {
+    workers.validate_jobs(args.jobs).map_err(InvalidInput)?;
     if let Some(path) = &args.manifest {
-        let run = RunFile::load(path)?;
+        let run = RunFile::load(path).map_err(InvalidInput)?;
         args.strategies.push(run.strategy);
         args.params.extend(run.params);
         args.funding = run.funding;
@@ -1511,47 +1519,57 @@ pub(crate) fn run_opt(
         args.max_market_exposure = run.max_market_exposure;
     }
     if args.sim.queue_position && args.data_dir.is_none() {
-        return Err("--queue-position requires a catalog with both L2 and trades".into());
+        return Err(InvalidInput(
+            "--queue-position requires a catalog with both L2 and trades".into(),
+        ));
     }
     if args.funding == FundingMode::Disabled {
-        return Err("funding=disabled is an unranked experiment, use velo strat bt run".to_owned());
+        return Err(InvalidInput(
+            "funding=disabled is an unranked experiment, use velo strat bt run".to_owned(),
+        ));
     }
     if args.strategies.len() != 1 {
-        return Err("`velo strat bt opt` requires a single --strategy project; multiple --strategy arguments were provided".to_owned());
+        return Err(InvalidInput("`velo strat bt opt` requires a single --strategy project; multiple --strategy arguments were provided".to_owned()));
     }
     let strategy_path = args.strategies[0].clone();
     let root = strategy_path.canonicalize().map_err(|e| e.to_string())?;
     let reference = bundles
         .iter()
         .find(|b| b.root == root)
-        .ok_or("missing prepared strategy bundle")?;
+        .ok_or_else(|| "missing prepared strategy bundle".to_owned())?;
     let input_path = args
         .data_dir
         .clone()
         .or_else(|| args.parquet.clone())
-        .ok_or("expected --manifest, --data-dir or --parquet")?;
+        .ok_or_else(|| InvalidInput("expected --manifest, --data-dir or --parquet".into()))?;
     if args.data_dir.is_some() {
         if args.bind.is_none() && args.symbols.is_none() {
-            return Err("missing --symbols or --bind".to_owned());
-        }
-        if !input_path.join("catalog.json").is_file() {
-            return Err("missing catalog.json".to_owned());
+            return Err(InvalidInput("missing --symbols or --bind".to_owned()));
         }
     } else if !input_path.is_file() {
-        return Err(format!(
+        return Err(InvalidInput(format!(
             "Input Parquet file not found: {}",
             input_path.display()
-        ));
+        )));
     }
-    let windows = resolve_windows(args.from, args.to, args.split.as_deref())?;
+    let windows =
+        resolve_windows(args.from, args.to, args.split.as_deref()).map_err(InvalidInput)?;
     let mut grid_memory = workers.memory.reserve(0)?;
     let grid = expand_param_grid(&args.params, args.max_trials, &mut grid_memory)?;
     let chunk_frames = args.chunk_frames.unwrap_or(DEFAULT_CHUNK_FRAMES);
     if chunk_frames == 0 {
-        return Err("chunk-frames must be positive".to_owned());
+        return Err(InvalidInput("chunk-frames must be positive".to_owned()));
     }
     let initial_balance = Money::from_decimal_exact(args.balance, Currency::USDC())
-        .map_err(|e| format!("Invalid --balance: {e}"))?;
+        .map_err(|e| InvalidInput(format!("Invalid --balance: {e}")))?;
+    // Validate shared settings once, before any trial can turn an invalid
+    // option into a failed strategy report. Each trial still owns its guard.
+    let sim_venue = hyperliquid_simulated_venue_spec_with_params(
+        initial_balance,
+        args.sim.to_sim_params(args.seed, args.latency_ms),
+    )
+    .map_err(|e| InvalidInput(format!("Failed to configure simulated venue: {e}")))?;
+    let risk = risk_config(args.max_order_notional, args.max_market_exposure)?;
     let staged = stage(reference)?;
     let strategy_hash = reference.expected_sha256.clone();
     let strategy_name = reference.name.clone();
@@ -1597,10 +1615,9 @@ pub(crate) fn run_opt(
         warmup_ms: args.warmup_ms,
         seed: args.seed,
         chunk_frames,
-        max_order_notional: args.max_order_notional,
-        max_market_exposure: args.max_market_exposure,
+        risk,
         return_bucket_ms: args.return_bucket_ms,
-        sim_params: args.sim.to_sim_params(args.seed, args.latency_ms),
+        sim_venue,
         verify_hash: args.sim.verify_hash,
         stop_flag: Arc::clone(&stop_flag),
     };
@@ -1766,7 +1783,7 @@ pub(crate) fn run_opt(
                 for &ti in &top_indices {
                     trials[ti].holdout = None;
                     trials[ti].holdout_status = Some("failed".to_owned());
-                    trials[ti].holdout_error = Some(e.clone());
+                    trials[ti].holdout_error = Some(e.to_string());
                 }
             }
         }
@@ -1838,7 +1855,7 @@ pub(crate) fn run_opt(
         top_trials,
     };
     if args.json {
-        serde_json::to_writer_pretty(&mut *out, &report).map_err(|e| e.to_string())?;
+        serde_json::to_writer(&mut *out, &report).map_err(|e| e.to_string())?;
         writeln!(out).map_err(|e| e.to_string())?;
         out.flush().map_err(|e| e.to_string())?;
     } else {
@@ -1957,14 +1974,16 @@ mod tests {
             )?;
             let report: Value = serde_json::from_slice(&out).unwrap();
             assert_eq!(code, 0, "{report}");
-            Ok::<_, String>(report)
+            Ok::<_, JobError>(report)
         };
         assert_eq!(
-            run(&["--param", "period=1,2"]).unwrap_err(),
+            run(&["--param", "period=1,2"]).unwrap_err().to_string(),
             "Duplicate --param key 'period'"
         );
         assert_eq!(
-            run(&["--param", "bias=1", "--param", "bias=2"]).unwrap_err(),
+            run(&["--param", "bias=1", "--param", "bias=2"])
+                .unwrap_err()
+                .to_string(),
             "Duplicate --param key 'bias'"
         );
         let report = run(&["--param", "bias=1,2"]).unwrap();
@@ -1978,6 +1997,37 @@ mod tests {
     }
 
     #[test]
+    fn malformed_or_excessive_grids_are_usage_errors() {
+        let pool = HostMemory::new(1024 * 1024);
+        for (entries, limit) in [
+            ("", 1),
+            ("x=1", 0),
+            ("oops", 1),
+            ("=1", 1),
+            ("x=", 1),
+            ("x=1 x=2", 1),
+            ("x=1,,3", 3),
+            ("x=1..2", 2),
+            ("x=1..2:1:1", 2),
+            ("x=a..2:1", 2),
+            ("x=1..2:0", 2),
+            ("x=2..1:1", 2),
+            ("x=1,2,3", 2),
+            ("x=1..5:1", 2),
+            ("x=1,2 y=1,2", 3),
+            (
+                "x=9..9.000000000000000000000000001:0.0000000000000000000000000001",
+                100,
+            ),
+        ] {
+            let entries: Vec<_> = entries.split_whitespace().map(str::to_owned).collect();
+            let mut memory = pool.reserve(0).unwrap();
+            let error = expand_param_grid(&entries, limit, &mut memory).unwrap_err();
+            assert_eq!(error.exit_code(), 2, "{entries:?}: {error}");
+        }
+    }
+
+    #[test]
     fn budget_rejects_an_oversized_cartesian_product_before_grid_allocation() {
         let pool = HostMemory::new(1024 * 1024);
         let mut memory = pool.reserve(0).unwrap();
@@ -1986,7 +2036,9 @@ mod tests {
             10_000,
             &mut memory,
         );
-        assert!(result.unwrap_err().contains("memory budget"));
+        let err = result.unwrap_err();
+        assert_eq!(err.exit_code(), 1);
+        assert!(err.to_string().contains("memory budget"));
         drop(memory);
         assert_eq!(pool.free(), 1024 * 1024);
     }
@@ -2058,7 +2110,8 @@ mod tests {
             &mut Default::default(),
         )
         .unwrap_err();
-        assert_eq!(err, "--jobs must be between 1 and 1");
+        assert_eq!(err.exit_code(), 2);
+        assert_eq!(err.to_string(), "--jobs must be between 1 and 1");
     }
 
     #[test]

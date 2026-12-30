@@ -138,7 +138,7 @@ fn opt_ranks_offsetting_marks_like_flat_marks_by_portfolio_drawdown() {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let report: Value = velo_command::test_project::bt_report(&output);
         assert_eq!(report["completed_trials"], 2, "{report}");
         let trials = &report["trials"];
         assert_eq!(trials[0]["params"]["qty"], "0.01", "{trials}");
@@ -458,7 +458,7 @@ fn form_b_bar_signal_targets_only_eth_in_backtest_and_opt() {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let v: Value = velo_command::test_project::bt_report(&out);
         assert_eq!(v["completed_trials"], 2, "{v}");
         v["trials"].clone()
     };
@@ -798,12 +798,8 @@ fn shipped_projects_build_test_and_run_prebuilt_from_src() {
                 .unwrap();
             assert!(output.status.success(), "{relative} {args:?}: {output:?}");
             let mut value = serde_json::from_slice::<Value>(&output.stdout).unwrap();
-            if args[0] == "bt" {
-                value
-            } else {
-                assert_eq!(value["ok"], true);
-                value["data"].take()
-            }
+            assert_eq!(value["ok"], true);
+            value["data"].take()
         };
         let meta = invoke(&["build"]);
         assert_eq!(invoke(&["test"])["failed"], 0);
@@ -861,7 +857,7 @@ fn opt_resolves_the_project_from_its_root_and_src() {
             .output()
             .unwrap();
         assert!(out.status.success(), "{out:?}");
-        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let report: Value = velo_command::test_project::bt_report(&out);
         assert_eq!(report["completed_trials"], 2, "{report}");
     }
 }

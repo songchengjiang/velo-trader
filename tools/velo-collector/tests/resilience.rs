@@ -325,7 +325,7 @@ async fn audit_finds_only_the_unreported_part_of_a_restart_hole() {
             .output()
             .unwrap();
         assert!(ls.status.success(), "{ls:?}");
-        let listing: Value = serde_json::from_slice(&ls.stdout).unwrap();
+        let listing = cli_data(&ls, "data.ls");
         assert_eq!(
             listing["unreported_gaps"],
             report["instruments"][0]["unreported_gaps"]
@@ -1143,7 +1143,7 @@ async fn r11_midnight_repairs_are_day_local_in_either_order() {
                     .output()
                     .unwrap();
                 assert!(pulled.status.success(), "{pulled:?}");
-                let json: Value = serde_json::from_slice(&pulled.stdout).unwrap();
+                let json = cli_data(&pulled, "data.pull");
                 assert_eq!(json["revised_days"], usize::from(step > 0));
                 assert_eq!(json["downloaded_shards"], if step == 0 { 2 } else { 1 });
                 assert_eq!(json["cached_shards"], [0, 2, 3][step]);
@@ -1254,6 +1254,14 @@ async fn r11_archive_contract_and_split_gaps() {
     }
 }
 
+fn cli_data(output: &std::process::Output, command: &str) -> Value {
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let mut envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["command"], command);
+    assert_eq!(envelope["ok"], true);
+    envelope["data"].take()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r10_real_pull_repair_replay_and_live_only() {
     let Ok(velo) = std::env::var("VELO_TEST_CLI") else {
@@ -1289,7 +1297,7 @@ async fn r10_real_pull_repair_replay_and_live_only() {
             .output()
             .unwrap();
         assert!(result.status.success(), "{result:?}");
-        serde_json::from_slice::<Value>(&result.stdout).unwrap()
+        cli_data(&result, "data.pull")
     };
     let replay = || {
         let strategy =

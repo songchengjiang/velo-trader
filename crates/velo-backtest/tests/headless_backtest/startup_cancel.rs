@@ -78,7 +78,10 @@ fn replay(actions: &str, latency: u64) -> Value {
         &mut Default::default(),
     )
     .unwrap();
+    // The in-process engine returns a bare compact report, without a CLI envelope.
+    assert!(out.ends_with(b"\n") && !out[..out.len() - 1].contains(&b'\n'));
     let report: Value = serde_json::from_slice(&out).unwrap();
+    assert!(report.get("data").is_none());
     assert_eq!(code, 0, "{report}");
     assert_eq!(report["strategies"][0]["quotes_processed"], 5, "{report}");
     assert_eq!(
