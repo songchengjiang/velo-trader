@@ -97,7 +97,7 @@ fn main() -> ExitCode {
 }
 
 // Keep the Windows listener alive through the last stdout flush, even on a
-// second Ctrl-C. Only subscribe when entering a non-backtest runtime.
+// second Ctrl-C. Each invocation owns a dedicated current-thread runtime.
 #[derive(Default)]
 struct Invocation {
     json_help: bool,
@@ -138,6 +138,7 @@ fn dispatch(
         return Ok(ExitCode::SUCCESS);
     }
     if !help
+        && !matches!(argv.as_slice(), [a, b, ..] if a == "strat" && b == "bt")
         && flags
             .clone()
             .any(|s| s == "--workdir" || s.starts_with("--workdir="))

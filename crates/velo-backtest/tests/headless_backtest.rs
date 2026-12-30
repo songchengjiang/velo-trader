@@ -214,6 +214,7 @@ fn run_depth_strategy(source: &str) -> Value {
     )
     .unwrap();
     assert_eq!(code, 0, "{}", String::from_utf8_lossy(&out));
+    assert_eq!(out.iter().filter(|&&b| b == b'\n').count(), 1);
     let mut result: Value = serde_json::from_slice(&out).unwrap();
     result["strategies"][0].take()
 }
@@ -460,7 +461,7 @@ export default VeloStrategy({
         "direct failed: stderr={}",
         String::from_utf8_lossy(&direct.stderr)
     );
-    let direct_json: Value = serde_json::from_slice(&direct.stdout).unwrap();
+    let direct_json: Value = velo_command::test_project::bt_report(&direct);
     let obj = direct_json.as_object().unwrap();
     assert_eq!(obj.len(), 4, "fixed top-level JSON schema keys: {obj:?}");
     assert_eq!(direct_json["analytics"]["schema_version"], 1);
@@ -491,7 +492,7 @@ export default VeloStrategy({
         .output()
         .unwrap();
     assert!(!missing.status.success());
-    let error = String::from_utf8_lossy(&missing.stderr);
+    let error = velo_command::test_project::bt_error(&missing);
     assert!(
         error.contains("missing funding event time") && error.contains("1704081600000"),
         "{error}"
@@ -543,7 +544,7 @@ export default VeloStrategy({
             "velo strat bt run failed: stderr={}",
             String::from_utf8_lossy(&cli_out.stderr)
         );
-        let cli_json: Value = serde_json::from_slice(&cli_out.stdout).unwrap();
+        let cli_json: Value = velo_command::test_project::bt_report(&cli_out);
         assert_eq!(cli_json["status"], direct_json["status"]);
         assert_eq!(cli_json["summary"], direct_json["summary"]);
         assert_eq!(
@@ -606,13 +607,7 @@ export default {
         !out.status.success(),
         "OOM run must exit non-zero without aborting the process"
     );
-    let json: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
-        panic!(
-            "expected valid JSON on OOM fault ({e}): stdout={} stderr={}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        )
-    });
+    let json: Value = velo_command::test_project::bt_report(&out);
     assert_eq!(json["status"], "failed", "{json}");
     let st = &json["strategies"][0];
     assert_eq!(st["state"], "faulted", "{st}");
@@ -681,7 +676,7 @@ export default {
         elapsed < Duration::from_secs(6),
         "watchdog took too long to terminate infinite loop: {elapsed:?}"
     );
-    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let json: Value = velo_command::test_project::bt_report(&out);
     assert_eq!(json["status"], "failed", "{json}");
     let st = &json["strategies"][0];
     assert_eq!(st["state"], "faulted", "{st}");
@@ -729,7 +724,7 @@ export default {
         .unwrap();
 
     assert!(!out.status.success());
-    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let json: Value = velo_command::test_project::bt_report(&out);
     assert_eq!(json["status"], "failed", "{json}");
     let st = &json["strategies"][0];
     assert_eq!(st["state"], "faulted", "{st}");
@@ -960,7 +955,7 @@ export default VeloStrategy({
                     "parallel run failed: stderr={}",
                     String::from_utf8_lossy(&out.stderr)
                 );
-                serde_json::from_slice::<Value>(&out.stdout).unwrap()
+                velo_command::test_project::bt_report(&out)
             })
         })
         .collect();
@@ -2309,13 +2304,7 @@ export default VeloStrategy({
         "unsettled finish settlement exception must fail exit status: stdout={}",
         String::from_utf8_lossy(&out.stdout)
     );
-    let json: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
-        panic!(
-            "invalid JSON stdout ({e}): {}\nstderr: {}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        )
-    });
+    let json: Value = velo_command::test_project::bt_report(&out);
     assert_eq!(json["status"], "failed");
     let strat_json = &json["strategies"][0];
     assert_eq!(strat_json["state"], "faulted");
@@ -2393,7 +2382,7 @@ export default VeloStrategy({
         .output()
         .unwrap();
     assert!(!out_solo.status.success());
-    let solo_json: Value = serde_json::from_slice(&out_solo.stdout).unwrap();
+    let solo_json: Value = velo_command::test_project::bt_report(&out_solo);
     assert_eq!(solo_json["status"], "failed");
     assert_eq!(solo_json["summary"]["fill_count"], 0, "{solo_json}");
     assert_eq!(
@@ -2473,7 +2462,7 @@ export default VeloStrategy({
         .output()
         .unwrap();
     assert!(!out_pair.status.success());
-    let pair_json: Value = serde_json::from_slice(&out_pair.stdout).unwrap();
+    let pair_json: Value = velo_command::test_project::bt_report(&out_pair);
     assert_eq!(pair_json["status"], "failed");
     assert_eq!(pair_json["summary"]["fill_count"], 1, "{pair_json}");
     assert_eq!(pair_json["strategies"][0]["state"], "faulted");
@@ -2552,7 +2541,7 @@ export default VeloStrategy({
         .output()
         .unwrap();
     assert!(!out_a.status.success());
-    let json_a: Value = serde_json::from_slice(&out_a.stdout).unwrap();
+    let json_a: Value = velo_command::test_project::bt_report(&out_a);
     assert_eq!(json_a["status"], "failed", "{json_a}");
     assert_eq!(json_a["strategies"][0]["state"], "stopped", "{json_a}");
     assert_eq!(json_a["strategies"][1]["state"], "faulted", "{json_a}");
@@ -2592,7 +2581,7 @@ export default VeloStrategy({
         .output()
         .unwrap();
     assert!(!out_b.status.success());
-    let json_b: Value = serde_json::from_slice(&out_b.stdout).unwrap();
+    let json_b: Value = velo_command::test_project::bt_report(&out_b);
     assert_eq!(json_b["status"], "failed", "{json_b}");
     assert_eq!(json_b["strategies"][0]["state"], "faulted", "{json_b}");
     assert!(
@@ -2658,7 +2647,7 @@ export default VeloStrategy({
         String::from_utf8_lossy(&out_ok.stdout),
         String::from_utf8_lossy(&out_ok.stderr)
     );
-    let json_ok: Value = serde_json::from_slice(&out_ok.stdout).unwrap();
+    let json_ok: Value = velo_command::test_project::bt_report(&out_ok);
     assert_eq!(json_ok["status"], "completed");
     assert_eq!(json_ok["summary"]["fill_count"], 0);
     assert_eq!(json_ok["strategies"][0]["state"], "stopped");
@@ -2713,7 +2702,7 @@ export default VeloStrategy({
         .output()
         .unwrap();
     assert!(!out_err.status.success());
-    let json_err: Value = serde_json::from_slice(&out_err.stdout).unwrap();
+    let json_err: Value = velo_command::test_project::bt_report(&out_err);
     assert_eq!(json_err["status"], "failed");
     assert_eq!(json_err["strategies"][0]["state"], "faulted");
     assert!(
@@ -2796,10 +2785,11 @@ export default VeloStrategy({
         .unwrap();
     assert!(!out_first.status.success());
     assert!(
-        !String::from_utf8_lossy(&out_first.stderr).trim().is_empty(),
-        "expected streaming error diagnostic on stderr"
+        !velo_command::test_project::bt_error(&out_first)
+            .trim()
+            .is_empty()
     );
-    let json_first: Value = serde_json::from_slice(&out_first.stdout).unwrap();
+    let json_first: Value = velo_command::test_project::bt_report(&out_first);
     assert_eq!(json_first["status"], "failed", "{json_first}");
     assert_eq!(json_first["summary"]["frames"], 0, "{json_first}");
     assert_eq!(json_first["summary"]["fill_count"], 0, "{json_first}");
@@ -2853,12 +2843,11 @@ export default VeloStrategy({
         .unwrap();
     assert!(!out_second.status.success());
     assert!(
-        !String::from_utf8_lossy(&out_second.stderr)
+        !velo_command::test_project::bt_error(&out_second)
             .trim()
-            .is_empty(),
-        "expected streaming error diagnostic on stderr"
+            .is_empty()
     );
-    let json_second: Value = serde_json::from_slice(&out_second.stdout).unwrap();
+    let json_second: Value = velo_command::test_project::bt_report(&out_second);
     assert_eq!(json_second["status"], "failed", "{json_second}");
     assert_eq!(json_second["summary"]["frames"], 2_048u64, "{json_second}");
     assert_eq!(json_second["summary"]["fill_count"], 1, "{json_second}");
@@ -3109,6 +3098,14 @@ export default VeloStrategy({{
             let json: Value = serde_json::from_str(&stdout).unwrap_or_else(|err| {
                 panic!("mode `{mode}` did not emit clean JSON on Ctrl+C ({err}): stdout={stdout:?}, stderr={stderr:?}")
             });
+            assert!(stderr.is_empty(), "{stderr}");
+            assert!(stdout.ends_with('\n') && stdout.lines().count() == 1);
+            assert_eq!(json["ok"], false);
+            assert_eq!(json["command"], "strat.bt.run");
+            assert_eq!(json["environment"], "backtest");
+            assert_eq!(json["error"]["code"], "canceled");
+            assert_eq!(json["error"]["retryable"], true);
+            let json = &json["data"];
             assert_eq!(json["status"], "failed", "mode `{mode}` json={json}");
             let frames = json["summary"]["frames"].as_u64().unwrap_or(0);
             assert!(
@@ -3315,7 +3312,7 @@ export default VeloStrategy({
             "mode `{mode}` failed: stderr={}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let json: Value = velo_command::test_project::bt_report(&out);
         assert_eq!(json["status"], "completed", "{json}");
         assert_eq!(json["summary"]["frames"], 3);
         assert_eq!(json["summary"]["fill_count"], 1);
@@ -3371,7 +3368,7 @@ export default VeloStrategy({
             !out.status.success(),
             "expected failure for --param {bad_param}"
         );
-        let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let json: Value = velo_command::test_project::bt_report(&out);
         assert_eq!(json["status"], "failed", "{json}");
         assert_eq!(
             json["summary"]["frames"], 0,
@@ -3407,11 +3404,8 @@ export default VeloStrategy({
         .output()
         .unwrap();
     assert!(!multi.status.success());
-    assert!(
-        String::from_utf8_lossy(&multi.stderr).contains("single-strategy"),
-        "stderr={}",
-        String::from_utf8_lossy(&multi.stderr)
-    );
+    let error = velo_command::test_project::bt_error(&multi);
+    assert!(error.contains("single-strategy"), "{error}");
 }
 
 #[test]
@@ -3470,7 +3464,7 @@ export default VeloStrategy({
         .output()
         .unwrap();
     assert!(default_out.status.success());
-    let default_json: Value = serde_json::from_slice(&default_out.stdout).unwrap();
+    let default_json: Value = velo_command::test_project::bt_report(&default_out);
     assert_eq!(default_json.as_object().unwrap().len(), 4);
     assert_eq!(default_json["analytics"]["schema_version"], 1);
     assert_eq!(
@@ -3504,7 +3498,7 @@ export default VeloStrategy({
         "stderr={}",
         String::from_utf8_lossy(&bucket_out.stderr)
     );
-    let bucket_json: Value = serde_json::from_slice(&bucket_out.stdout).unwrap();
+    let bucket_json: Value = velo_command::test_project::bt_report(&bucket_out);
     assert_eq!(bucket_json["analytics"]["performance"]["bucket_ms"], 1000);
     let rs = bucket_json["return_stats"]
         .as_object()
@@ -3534,6 +3528,7 @@ export default VeloStrategy({
         .output()
         .unwrap();
     assert!(!zero_out.status.success());
+    velo_command::test_project::bt_envelope(&zero_out);
 }
 
 fn stage_project(

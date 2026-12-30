@@ -1,12 +1,14 @@
 //! Pure IPC client for the isolated historical service.
 mod exports;
 
+use crate::response::{CliResult, Failure, Output};
 use exports::{ReportDir, Targets};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    io::{self, Seek, Write},
+    io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
+    process::ExitCode,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tempfile::NamedTempFile;
@@ -17,25 +19,158 @@ use tokio::{
 use velo_command::{
     ipc::{Endpoint, connect, read_frame, write_frame},
     jobs::*,
-    protocol::{Environment, IpcRequest},
+    protocol::{CommandError, Environment, IpcRequest},
+    strategy_bundle::{BundleRef, prepare_job_with_warnings},
 };
 
-pub fn run(mut args: Vec<String>) -> io::Result<i32> {
-    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
-        println!(
-            "velo strat bt <run|opt> [--strategy <project-dir>] [--prebuilt] [--manifest <file>] [OPTIONS]"
-        );
-        return Ok(0);
+pub async fn run(
+    mut args: Vec<String>,
+    out: &mut Output,
+    interrupts: &mut crate::strategy_watch::Interrupt,
+) -> CliResult<ExitCode> {
+    let end = args.iter().position(|s| s == "--").unwrap_or(args.len());
+    let help = args[..end]
+        .iter()
+        .any(|s| matches!(s.as_str(), "-h" | "--help"));
+    if help {
+        // Request the real engine grammar without resolving projects or exports.
+        args.truncate(1);
+        args.push("--help".into());
+    } else if out.json {
+        args.insert(end, "--json".into());
     }
-    if !matches!(args[0].as_str(), "run" | "opt") {
-        return Err(io::Error::other("expected velo strat bt run or opt"));
+    let cwd = std::env::current_dir()?;
+    let output = JobOutput::parse(&args).map_err(|e| Failure::usage("invalid_input", e))?;
+    let bundles = prepare_job_with_warnings(&mut args, &cwd, |warning| {
+        if out.json {
+            out.warnings.push(warning);
+        } else {
+            eprintln!("WARN: {warning}");
+        }
+    })
+    .map_err(|e| {
+        if !out.json || e.kind() == io::ErrorKind::InvalidInput {
+            Failure::usage("invalid_input", e)
+        } else {
+            Failure::strategy(e)
+        }
+    })?;
+    if out.json {
+        for bundle in bundles.iter().filter(|b| b.extended) {
+            out.warnings
+                .push(format!("strategy {} [extended]", bundle.name));
+        }
     }
-    let bundles = velo_command::strategy_bundle::prepare_job(&mut args, &std::env::current_dir()?)?;
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?
-        .block_on(submit(args, bundles))
+
+    // Invocation owns the subscription until the last stdout flush, including
+    // the entire drain after the first signal on Windows.
+    let stop = async {
+        interrupts
+            .recv()
+            .await
+            .ok_or_else(|| io::Error::other("Ctrl-C listener closed"))
+    };
+    let result = submit(args, bundles, output, stop, out).await;
+    match result {
+        Err(_) if help => {
+            println!(
+                "velo strat bt {} [OPTIONS]",
+                if out.command.ends_with(".opt") {
+                    "opt"
+                } else {
+                    "run"
+                }
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(e) => Err(Failure::ipc(e)),
+        Ok(terminal) => terminal.emit(out),
+    }
 }
+
+#[derive(Debug)]
+enum Terminal {
+    Canceled(Option<serde_json::Value>),
+    Failed {
+        code: u8,
+        message: String,
+        accepted: bool,
+    },
+    Report {
+        file: NamedTempFile,
+        bytes: u64,
+        code: u8,
+        error: Option<String>,
+    },
+}
+
+impl Terminal {
+    fn emit(self, out: &Output) -> CliResult<ExitCode> {
+        match self {
+            Self::Canceled(partial) => {
+                if !out.json {
+                    if let Some(summary) = partial {
+                        println!("{summary}");
+                    }
+                    return Ok(ExitCode::from(130));
+                }
+                let mut failure = Failure::new("canceled", "Backtest canceled");
+                if let Some(summary) = partial.filter(serde_json::Value::is_object) {
+                    failure = failure.partial(summary);
+                }
+                Err(failure)
+            }
+            Self::Failed {
+                code,
+                message,
+                accepted,
+            } => {
+                if !out.json {
+                    eprintln!("velo: {message}");
+                    return Ok(ExitCode::from(code));
+                }
+                if code == 2
+                    || (message.starts_with("error: ") && message.contains("Usage: velo strat bt"))
+                {
+                    return Err(Failure::usage("invalid_input", message));
+                }
+                if !accepted {
+                    return Err(Failure::new("daemon_unavailable", message));
+                }
+                Err(Failure::new("internal_error", message))
+            }
+            Self::Report {
+                mut file,
+                bytes,
+                code,
+                error,
+            } => {
+                let mut stdout = io::stdout().lock();
+                if !out.json {
+                    if let Some(message) = error {
+                        eprintln!("velo: {message}");
+                    }
+                    io::copy(&mut file, &mut stdout)?;
+                    stdout.flush()?;
+                    return Ok(ExitCode::from(code));
+                }
+                let error = (code != 0).then(|| {
+                    let message = error.unwrap_or_else(|| match out.command.as_str() {
+                        "strat.bt.opt" => "Optimization or holdout failed".into(),
+                        _ => "Backtest strategy failed".into(),
+                    });
+                    CommandError::new("strategy_error", message).into()
+                });
+                // Never append a second envelope after a broken stdout write.
+                let failed = out
+                    .write_report(&mut stdout, file.take(bytes), error)
+                    .is_err();
+                Ok(ExitCode::from(u8::from(failed || code != 0)))
+            }
+        }
+    }
+}
+
 async fn send<W: AsyncWrite + Unpin, T: serde::Serialize>(
     w: &mut W,
     msg: &T,
@@ -54,27 +189,18 @@ fn invalid() -> io::Error {
 }
 async fn submit(
     args: Vec<String>,
-    bundles: Vec<velo_command::strategy_bundle::BundleRef>,
-) -> io::Result<i32> {
-    // Windows restores default termination when the last receiver goes away.
-    // Keep the subscription in this scope even after the first recv completes.
-    #[cfg(windows)]
-    let mut interrupts = tokio::signal::windows::ctrl_c()?;
-    #[cfg(windows)]
-    let stop = async {
-        interrupts
-            .recv()
-            .await
-            .ok_or_else(|| io::Error::other("Ctrl-C listener closed"))
-    };
-    #[cfg(not(windows))]
-    let stop = tokio::signal::ctrl_c();
+    bundles: Vec<BundleRef>,
+    output: JobOutput,
+    stop: impl Future<Output = io::Result<()>>,
+    out: &mut Output,
+) -> io::Result<Terminal> {
     tokio::pin!(stop);
     let ipc_start = std::env::var_os("VELO_BENCH_IPC").map(|_| Instant::now());
     let info = tokio::select! {
+        biased;
         signal = &mut stop => {
             signal?;
-            return Ok(130);
+            return Ok(Terminal::Canceled(None));
         }
         r = crate::daemon::ensure_daemon_running(Environment::Backtest) => r?,
     };
@@ -97,7 +223,7 @@ async fn submit(
     .await
     .map_err(io::Error::other)??;
     let connected = ipc_start.map(|t| t.elapsed());
-    let output = JobOutput::parse(&args, info.capabilities.iter().any(|c| c == CAPABILITY_V2))?;
+    output.check_capabilities(info.capabilities.iter().any(|c| c == CAPABILITY_V2))?;
     let session_id = format!(
         "{}-{}",
         std::process::id(),
@@ -123,10 +249,15 @@ async fn submit(
     )
     .await?;
     if let (Some(connect), Some(send)) = (connected, sending) {
-        eprintln!(
+        let timing = format!(
             "bench_ipc_submit_ns={}",
             (connect + send.elapsed()).as_nanos()
         );
+        if out.json {
+            out.warnings.push(timing);
+        } else {
+            eprintln!("{timing}");
+        }
     }
     let (reader, writer) = tokio::io::split(stream);
     receive(reader, writer, stop, job_id, output, DRAIN_TIMEOUT).await
@@ -136,6 +267,8 @@ struct JobOutput {
     streams: BTreeMap<StreamKind, (Sink, Option<PathBuf>)>,
     directory: Option<ReportDir>,
     is_run: bool,
+    json: bool,
+    requires_v2: bool,
 }
 
 fn target(path: &Path) -> io::Result<PathBuf> {
@@ -159,6 +292,8 @@ impl JobOutput {
             streams: BTreeMap::new(),
             directory: None,
             is_run: mode == Some("run"),
+            json: false,
+            requires_v2: false,
         };
         output.add(StreamKind::Report, None)?;
         output.add(StreamKind::Trades, export)?;
@@ -170,8 +305,10 @@ impl JobOutput {
             .insert(kind, (Sink::new(path.as_deref())?, path));
         Ok(())
     }
-    fn parse(args: &[String], v2: bool) -> io::Result<Self> {
+    fn parse(args: &[String]) -> io::Result<Self> {
+        let args = &args[..args.iter().position(|s| s == "--").unwrap_or(args.len())];
         let mut out = Self::new(args.first().map(String::as_str), None)?;
+        out.json = args.iter().any(|s| s == "--json");
         if !out.is_run
             || args
                 .iter()
@@ -183,7 +320,12 @@ impl JobOutput {
             let mut found = None;
             for (i, a) in args.iter().enumerate() {
                 let value = if a == flag {
-                    Some(args.get(i + 1).ok_or_else(invalid)?.as_str())
+                    Some(
+                        args.get(i + 1)
+                            .filter(|s| !s.starts_with('-'))
+                            .ok_or_else(|| io::Error::other(format!("missing {flag} value")))?
+                            .as_str(),
+                    )
                 } else {
                     a.strip_prefix(flag).and_then(|s| s.strip_prefix('='))
                 };
@@ -197,25 +339,19 @@ impl JobOutput {
             Ok(found)
         };
         let dir = arg("--report-dir")?;
-        if !v2
-            && (dir.is_some()
-                || args.iter().any(|s| {
-                    matches!(
-                        s.split('=').next(),
-                        Some(
-                            "--export-equity"
-                                | "--export-positions"
-                                | "--export-json"
-                                | "--export-html"
-                                | "--equity-sample-ms"
-                        )
+        out.requires_v2 = dir.is_some()
+            || args.iter().any(|s| {
+                matches!(
+                    s.split('=').next(),
+                    Some(
+                        "--export-equity"
+                            | "--export-positions"
+                            | "--export-json"
+                            | "--export-html"
+                            | "--equity-sample-ms"
                     )
-                }))
-        {
-            return Err(io::Error::other(
-                "upgrade velod: analytics exports require backtest_jobs_v2",
-            ));
-        }
+                )
+            });
         out.directory = dir.as_deref().map(ReportDir::new).transpose()?;
         for (kind, flag, name) in REPORT_FILES {
             let path = arg(flag)?;
@@ -239,35 +375,73 @@ impl JobOutput {
         Targets::check(&out)?;
         Ok(out)
     }
+    fn check_capabilities(&self, v2: bool) -> io::Result<()> {
+        if self.requires_v2 && !v2 {
+            return Err(io::Error::other(
+                "upgrade velod: analytics exports require backtest_jobs_v2",
+            ));
+        }
+        Ok(())
+    }
     fn sink(&mut self, kind: StreamKind) -> io::Result<&mut Sink> {
         Ok(&mut self.streams.get_mut(&kind).ok_or_else(invalid)?.0)
     }
     fn complete(&self, kind: StreamKind) -> bool {
         self.streams.get(&kind).is_some_and(|(s, _)| s.complete)
     }
-    fn finish(mut self, code: u8) -> io::Result<i32> {
+    fn publish(self) -> io::Result<()> {
+        for (sink, path) in self.streams.values() {
+            if path.is_some() {
+                sink.file.as_file().sync_all()?;
+            }
+        }
+        Targets::check(&self)?.publish(self)
+    }
+
+    fn finish(mut self, code: u8, error: Option<String>) -> io::Result<Terminal> {
         if !self.complete(StreamKind::Report) || !self.complete(StreamKind::Trades) {
             return Err(invalid());
         }
         let (mut report, _) = self.streams.remove(&StreamKind::Report).unwrap();
+        // The daemon ends both streams even when parsing/initialization failed.
+        if code != 0 && report.bytes == 0 {
+            return Ok(Terminal::Failed {
+                code,
+                message: error.ok_or_else(invalid)?,
+                accepted: true,
+            });
+        }
+        let bytes = if self.json {
+            report.json_len()?
+        } else {
+            report.bytes
+        };
+        report.file.rewind()?;
         if code == 0 {
+            if error.is_some() {
+                return Err(invalid());
+            }
             for (kind, (sink, path)) in &self.streams {
                 if !sink.complete
                     || (path.is_some() && *kind != StreamKind::Logs && sink.bytes == 0)
                 {
                     return Err(invalid());
                 }
-                if path.is_some() {
-                    sink.file.as_file().sync_all()?
-                }
             }
-            Targets::check(&self)?.publish(self)?;
+            if let Err(err) = self.publish() {
+                return Ok(Terminal::Failed {
+                    code: 1,
+                    message: err.to_string(),
+                    accepted: true,
+                });
+            }
         }
-        report.file.rewind()?;
-        let mut out = io::stdout().lock();
-        io::copy(&mut report.file, &mut out)?;
-        out.flush()?;
-        Ok(i32::from(code))
+        Ok(Terminal::Report {
+            file: report.file,
+            bytes,
+            code,
+            error,
+        })
     }
 }
 
@@ -278,7 +452,7 @@ async fn receive(
     job_id: u64,
     output: JobOutput,
     drain_timeout: Duration,
-) -> io::Result<i32> {
+) -> io::Result<Terminal> {
     tokio::pin!(stop);
     let mut output = output;
     // A short job can finish before the first read. An immediate heartbeat can
@@ -331,19 +505,26 @@ async fn receive(
             JobEvent::Finished {
                 job_id: id,
                 code,
-                error: Some(error),
-            } if id == job_id && code != 0 => {
-                eprintln!("velo: {error}");
-                if accepted
-                    && !acknowledged
-                    && output.complete(StreamKind::Report)
-                    && output.complete(StreamKind::Trades)
-                {
-                    let report = output.sink(StreamKind::Report)?;
-                    report.file.rewind()?;
-                    io::copy(&mut report.file, &mut io::stdout().lock())?;
+                error,
+            } if id == job_id => {
+                if acknowledged || code == 130 {
+                    return Ok(Terminal::Canceled(None));
                 }
-                return Ok(i32::from(code));
+                if code != 0
+                    && (!accepted
+                        || !output.complete(StreamKind::Report)
+                        || !output.complete(StreamKind::Trades))
+                {
+                    return Ok(Terminal::Failed {
+                        code,
+                        message: error.ok_or_else(invalid)?,
+                        accepted,
+                    });
+                }
+                if !accepted {
+                    return Err(invalid());
+                }
+                return output.finish(code, error);
             }
             _ if !accepted => return Err(invalid()),
             JobEvent::Heartbeat => continue 'frames,
@@ -352,12 +533,11 @@ async fn receive(
                 job_id: id,
                 partial,
             } if id == job_id => {
-                if output.is_run
-                    && let Some(summary) = partial
-                {
-                    println!("{summary}");
-                }
-                return Ok(130);
+                return Ok(Terminal::Canceled(if output.is_run {
+                    partial
+                } else {
+                    None
+                }));
             }
             JobEvent::Chunk {
                 job_id: id,
@@ -365,8 +545,11 @@ async fn receive(
                 seq,
                 data,
             } if id == job_id => {
-                let sink = output.sink(kind)?;
-                sink.append(seq, &data)?;
+                if output.json && kind == StreamKind::Report {
+                    output.sink(kind)?.append_json(seq, &data)?;
+                } else {
+                    output.sink(kind)?.append(seq, &data)?;
+                }
             }
             JobEvent::End {
                 job_id: id,
@@ -378,16 +561,6 @@ async fn receive(
                 let sink = output.sink(kind)?;
                 sink.verify(seq, total_bytes, &sha256)?;
             }
-            JobEvent::Finished {
-                job_id: id,
-                code,
-                error: None,
-            } if id == job_id => {
-                if acknowledged {
-                    return Ok(130);
-                }
-                return output.finish(code);
-            }
             _ => return Err(invalid()),
         }
     }
@@ -398,6 +571,7 @@ struct Sink {
     bytes: u64,
     hash: Sha256,
     complete: bool,
+    newline: bool,
 }
 impl Sink {
     fn new(target: Option<&Path>) -> io::Result<Self> {
@@ -416,7 +590,30 @@ impl Sink {
             bytes: 0,
             hash: Sha256::new(),
             complete: false,
+            newline: false,
         })
+    }
+    fn append_json(&mut self, seq: u64, data: &[u8]) -> io::Result<()> {
+        // The newline participates in the digest but not the enclosing JSON.
+        let body = data.strip_suffix(b"\n").unwrap_or(data);
+        if self.newline
+            || (seq == 0 && !body.starts_with(b"{"))
+            || body.contains(&b'\n')
+            || body.contains(&b'\r')
+        {
+            return Err(invalid());
+        }
+        self.append(seq, data)?;
+        self.newline = body.len() < data.len();
+        Ok(())
+    }
+    fn json_len(&mut self) -> io::Result<u64> {
+        // A valid checksum alone does not imply valid JSON. Discard the tokens
+        // without allocating a report DOM, before publishing files or stdout.
+        self.file.rewind()?;
+        serde_json::from_reader::<_, serde::de::IgnoredAny>(io::BufReader::new(&mut self.file))
+            .map_err(|_| invalid())?;
+        Ok(self.bytes - u64::from(self.newline))
     }
     fn append(&mut self, seq: u64, data: &[u8]) -> io::Result<()> {
         if self.complete || seq != self.seq || data.is_empty() || data.len() > CHUNK_BYTES {
@@ -456,6 +653,67 @@ mod tests {
     }
 
     #[test]
+    fn reject_a_second_line_and_invalid_json_before_publication() {
+        let mut report = Sink::new(None).unwrap();
+        assert!(report.append_json(0, b"{}\n{}").is_err());
+        report.append_json(0, b"{").unwrap();
+        report.append_json(1, b"\n").unwrap();
+        assert!(report.append_json(2, b"}").is_err());
+        assert!(report.json_len().is_err());
+    }
+
+    #[test]
+    fn large_verified_report_is_copied_in_bounded_writes_and_flushed_once() {
+        #[derive(Default)]
+        struct Counter {
+            bytes: u64,
+            lines: usize,
+            flushes: usize,
+        }
+        impl Write for Counter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                assert!(buf.len() <= CHUNK_BYTES);
+                self.bytes += buf.len() as u64;
+                self.lines += buf.iter().filter(|&&c| c == b'\n').count();
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.flushes += 1;
+                Ok(())
+            }
+        }
+
+        let mut report = Sink::new(None).unwrap();
+        let block = vec![b'x'; CHUNK_BYTES];
+        let mut digest = Sha256::new();
+        for chunk in std::iter::once(br#"{"ledger":""#.as_slice())
+            .chain(std::iter::repeat_n(block.as_slice(), 128))
+            .chain([b"\"}\n".as_slice()])
+        {
+            report.append_json(report.seq, chunk).unwrap();
+            digest.update(chunk);
+        }
+        report
+            .verify(
+                report.seq,
+                report.bytes,
+                &format!("{:x}", digest.finalize()),
+            )
+            .unwrap();
+        let bytes = report.json_len().unwrap();
+        assert_eq!(bytes + 1, report.bytes);
+        report.file.rewind().unwrap();
+        let mut out = Output::new(true, Some(Environment::Backtest));
+        out.command = "strat.bt.run".into();
+        let mut count = Counter::default();
+        out.write_report(&mut count, report.file.take(bytes), None)
+            .unwrap();
+        assert_eq!(count.flushes, 1);
+        assert_eq!(count.lines, 1);
+        assert_eq!(count.bytes - bytes, br#"{"schema_version":1,"ok":true,"command":"strat.bt.run","environment":"backtest","data":}"#.len() as u64 + 1);
+    }
+
+    #[test]
     fn v2_negotiation_and_destination_conflicts() {
         let dir = tempfile::tempdir().unwrap();
         let arg = |flag: &str, file: &str| format!("{flag}={}", dir.path().join(file).display());
@@ -463,17 +721,21 @@ mod tests {
         let equity = arg("--export-equity", "one");
         let batch = arg("--report-dir", "batch");
         let run = "run".to_string();
-        assert!(JobOutput::parse(&[run.clone(), trades.clone()], false).is_ok());
-        assert!(JobOutput::parse(&[run.clone(), equity.clone()], false).is_err());
-        assert!(JobOutput::parse(&[run.clone(), trades, equity.clone()], true).is_err());
-        assert!(JobOutput::parse(&[run.clone(), batch.clone(), equity], true).is_err());
         assert!(
-            JobOutput::parse(
-                &[run, batch, arg("--export-logs", "batch/equity.csv")],
-                true
-            )
-            .is_err()
+            JobOutput::parse(&[run.clone(), trades.clone()])
+                .unwrap()
+                .check_capabilities(false)
+                .is_ok()
         );
+        assert!(
+            JobOutput::parse(&[run.clone(), equity.clone()])
+                .unwrap()
+                .check_capabilities(false)
+                .is_err()
+        );
+        assert!(JobOutput::parse(&[run.clone(), trades, equity.clone()]).is_err());
+        assert!(JobOutput::parse(&[run.clone(), batch.clone(), equity]).is_err());
+        assert!(JobOutput::parse(&[run, batch, arg("--export-logs", "batch/equity.csv")]).is_err());
         assert!(dir.path().read_dir().unwrap().next().is_none());
     }
 
@@ -482,14 +744,11 @@ mod tests {
         for mode in ["eof", "canceled", "bad_hash", "missing", "success"] {
             let dir = tempfile::tempdir().unwrap();
             let dest = dir.path().join("report");
-            let sinks = JobOutput::parse(
-                &[
-                    "run".into(),
-                    format!("--report-dir={}", dest.display()),
-                    format!("--export-logs={}", dest.join("strategy.jsonl").display()),
-                ],
-                true,
-            )
+            let sinks = JobOutput::parse(&[
+                "run".into(),
+                format!("--report-dir={}", dest.display()),
+                format!("--export-logs={}", dest.join("strategy.jsonl").display()),
+            ])
             .unwrap();
             let (client, mut peer) = duplex(65536);
             let (reader, writer) = tokio::io::split(client);
@@ -563,11 +822,11 @@ mod tests {
             )
             .await;
             if mode == "success" {
-                assert_eq!(result.unwrap(), 0);
+                assert!(matches!(result.unwrap(), Terminal::Report { code: 0, .. }));
                 assert_eq!(dest.read_dir().unwrap().count(), 6);
             } else {
                 if mode == "canceled" {
-                    assert_eq!(result.unwrap(), 130)
+                    assert!(matches!(result.unwrap(), Terminal::Canceled(None)))
                 } else {
                     assert!(result.is_err())
                 }
@@ -657,7 +916,7 @@ mod tests {
         )
         .await;
         assert_eq!(writer.errors, [io::ErrorKind::BrokenPipe]);
-        assert_eq!(result.unwrap(), 0);
+        assert!(matches!(result.unwrap(), Terminal::Report { code: 0, .. }));
         assert_eq!(std::fs::read(path).unwrap(), data);
     }
 
@@ -699,7 +958,7 @@ mod tests {
                 );
             };
             let (code, ()) = tokio::join!(client, server);
-            assert_eq!(code.unwrap(), 130);
+            assert!(matches!(code.unwrap(), Terminal::Canceled(None)));
         }
     }
 
@@ -761,7 +1020,7 @@ mod tests {
         };
         // Poll the reader first so the signal interrupts an incomplete header.
         let (result, ()) = tokio::join!(biased; client, server);
-        assert_eq!(result.unwrap(), 7);
+        assert!(matches!(result.unwrap(), Terminal::Failed { code: 7, .. }));
     }
 
     #[tokio::test]

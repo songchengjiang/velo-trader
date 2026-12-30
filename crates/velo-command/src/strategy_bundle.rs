@@ -204,46 +204,81 @@ fn cache(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 /// Bind every strategy argument, including a relative v1 manifest entry, before connecting.
 pub fn prepare_job(args: &mut Vec<String>, cwd: &Path) -> io::Result<Vec<BundleRef>> {
-    if args
+    prepare_job_with_warnings(args, cwd, |warning| eprintln!("WARN: {warning}"))
+}
+
+pub fn prepare_job_with_warnings(
+    args: &mut Vec<String>,
+    cwd: &Path,
+    mut warn: impl FnMut(String),
+) -> io::Result<Vec<BundleRef>> {
+    let mut end = args.iter().position(|s| s == "--").unwrap_or(args.len());
+    if args[..end]
         .iter()
-        .any(|s| matches!(s.as_str(), "-h" | "--help" | "--version"))
+        .any(|s| matches!(s.as_str(), "-h" | "--help" | "-V" | "--version"))
     {
         return Ok(vec![]);
     }
-    let prebuilt = args.iter().any(|s| s == "--prebuilt");
-    args.retain(|s| s != "--prebuilt");
+    let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
+    let mut prebuilt = false;
     let mut roots = Vec::new();
-    let mut it = args.iter();
+    let mut it = args[..end].iter();
     while let Some(arg) = it.next() {
         let (flag, value) = arg
             .split_once('=')
             .map_or((arg.as_str(), None), |(k, v)| (k, Some(v)));
         match flag {
+            "--prebuilt" => {
+                if value.is_some() || prebuilt {
+                    return Err(invalid("invalid or repeated --prebuilt".to_owned()));
+                }
+                prebuilt = true;
+            }
             "--manifest" | "--strategy" => {
                 let value = value
-                    .or_else(|| it.next().map(String::as_str))
-                    .ok_or_else(|| io::Error::other(format!("missing {flag} value")))?;
+                    .or_else(|| {
+                        it.next()
+                            .map(String::as_str)
+                            .filter(|s| !s.starts_with('-'))
+                    })
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| invalid(format!("missing {flag} value")))?;
                 let mut root = cwd.join(value);
                 if flag == "--manifest" {
-                    root = RunFile::load(&root).map_err(io::Error::other)?.strategy
+                    root = RunFile::load(&root).map_err(invalid)?.strategy
                 }
                 roots.push(root);
             }
             "--indicators" => {
-                return Err(io::Error::other(
-                    "move custom indicators into the strategy project indicators/ directory",
+                return Err(invalid(
+                    "move custom indicators into the strategy project indicators/ directory"
+                        .to_owned(),
                 ));
             }
             _ => (),
         }
     }
+    if prebuilt {
+        args.remove(args[..end].iter().position(|s| s == "--prebuilt").unwrap());
+        end -= 1;
+    }
+    // Distinguish invalid job flags from strategy resolution and build errors.
+    let project =
+        |path: Option<&Path>| ProjectContext::resolve(cwd, path).map_err(io::Error::other);
     if roots.is_empty() {
-        let root = ProjectContext::resolve(cwd, None)?.root;
-        args.extend(["--strategy".into(), root.to_string_lossy().into_owned()]);
+        let root = project(None)?.root;
+        args.splice(
+            end..end,
+            ["--strategy".into(), root.to_string_lossy().into_owned()],
+        );
         roots.push(root)
     }
     roots
         .into_iter()
-        .map(|root| ProjectContext::resolve(cwd, Some(&root))?.prepare(prebuilt))
+        .map(|root| {
+            project(Some(&root))?
+                .prepare_with_warnings(prebuilt, &mut warn)
+                .map_err(io::Error::other)
+        })
         .collect()
 }

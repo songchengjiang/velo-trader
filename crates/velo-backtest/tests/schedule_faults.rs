@@ -12,7 +12,6 @@ use nautilus_model::{
     types::{Currency, Money, Price, Quantity},
 };
 use parquet::arrow::ArrowWriter;
-use serde_json::Value;
 use std::{
     collections::BTreeMap,
     fs,
@@ -123,6 +122,13 @@ fn cli_reports_overflow_and_excludes_failed_trials() {
         );
         cmd
     };
+    struct Shutdown(Command);
+    impl Drop for Shutdown {
+        fn drop(&mut self) {
+            let _ = self.0.args(["stop", "--environment", "backtest"]).output();
+        }
+    }
+    let shutdown = Shutdown(command());
     let invoke = |mode: &str, param: &str, chunk: &str, row: Option<usize>, jobs: &str| {
         let mut cmd = command();
         let parquet = row.map_or_else(
@@ -158,12 +164,8 @@ fn cli_reports_overflow_and_excludes_failed_trials() {
             cmd.args(["--jobs", jobs]);
         }
         let out = cmd.output().unwrap();
-        let report: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| {
-            let _ = command()
-                .args(["stop", "--environment", "backtest"])
-                .output();
-            panic!("{out:?}")
-        });
+        let mut envelope = velo_command::test_project::bt_envelope(&out);
+        let report = envelope["data"].take();
         eprintln!(
             "{mode} {param} jobs={jobs} exit={} status={} frames={} pending={} state={} error={} completed={} failed={}",
             out.status,
@@ -175,11 +177,14 @@ fn cli_reports_overflow_and_excludes_failed_trials() {
             report["completed_trials"],
             report["failed_trials"]
         );
-        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        let error = envelope["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
         if row.is_some() {
-            eprintln!("chunk={chunk} bad_row={row:?} stderr={stderr}");
+            eprintln!("chunk={chunk} bad_row={row:?} error={error}");
         }
-        (out.status.success(), report, stderr)
+        (out.status.success(), report, error)
     };
     let (ok, control, _) = invoke("run", "extra=0", "64", None, "");
     let (bad, overflow, _) = invoke("run", "extra=1", "64", None, "");
@@ -192,10 +197,7 @@ fn cli_reports_overflow_and_excludes_failed_trials() {
     let late = [("1", 514), ("64", 577)]
         .map(|(chunk, row)| invoke("run", "extra=1", chunk, Some(row), ""));
     let (early_ok, early, early_error) = invoke("run", "extra=1", "1", Some(513), "");
-    let _ = command()
-        .args(["stop", "--environment", "backtest"])
-        .output()
-        .unwrap();
+    drop(shutdown);
     assert!(ok, "{control}");
     assert_eq!(control["strategies"][0]["quotes_processed"], 515);
     assert_eq!(control["summary"]["pending_unsubmitted_commands"], 4096);

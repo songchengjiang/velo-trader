@@ -1838,7 +1838,7 @@ pub(crate) fn run_opt(
         top_trials,
     };
     if args.json {
-        serde_json::to_writer_pretty(&mut *out, &report).map_err(|e| e.to_string())?;
+        serde_json::to_writer(&mut *out, &report).map_err(|e| e.to_string())?;
         writeln!(out).map_err(|e| e.to_string())?;
         out.flush().map_err(|e| e.to_string())?;
     } else {

@@ -35,7 +35,7 @@ async fn repeated_ctrl_c_waits_for_the_terminal_frame() {
     const MODE: &str = "VELO_TEST_DOUBLE_CTRL_C";
     let Ok(mode) = std::env::var(MODE) else {
         let mut failures = Vec::new();
-        for mode in ["run", "opt"] {
+        for mode in ["run", "opt", "startup", "acknowledged", "partial"] {
             let status = Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
@@ -64,11 +64,12 @@ async fn repeated_ctrl_c_waits_for_the_terminal_frame() {
     let namespace = format!("bt-double-{}", std::process::id());
     let ep = Endpoint::with_namespace(Environment::Backtest, &namespace).unwrap();
     let mut listener = LocalListener::bind(&ep).unwrap();
+    let command = if mode == "opt" { "opt" } else { "run" };
     let mut child = Command::new(env!("CARGO_BIN_EXE_velo"))
         .args([
             "strat",
             "bt",
-            &mode,
+            command,
             "--json",
             "--strategy",
             concat!(
@@ -89,6 +90,16 @@ async fn repeated_ctrl_c_waits_for_the_terminal_frame() {
             read_frame(&mut probe).await.unwrap(),
             Some(IpcRequest::Control(ControlRequest::DaemonInfo))
         ));
+        if mode == "startup" {
+            interrupt(child.id());
+            assert!(
+                read_frame::<_, IpcRequest>(&mut probe)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            return;
+        }
         let info = serde_json::from_value(serde_json::json!({
             "environment":"backtest", "pid":std::process::id(), "execute_enabled":false,
             "offline":true, "book_feed":"historical", "capabilities":[CAPABILITY], "server_instance_id":"private"
@@ -119,15 +130,20 @@ async fn repeated_ctrl_c_waits_for_the_terminal_frame() {
             early.is_none(),
             "{mode} exited before the terminal event: {early:?}"
         );
-        write_frame(
-            &mut peer,
-            &JobEvent::BacktestCanceled {
+        let terminal = if mode == "acknowledged" {
+            JobEvent::Finished {
                 job_id,
-                partial: None,
-            },
-        )
-        .await
-        .unwrap();
+                code: 1,
+                error: Some("canceled during drain".into()),
+            }
+        } else {
+            JobEvent::BacktestCanceled {
+                job_id,
+                partial: matches!(mode.as_str(), "partial" | "opt")
+                    .then(|| serde_json::json!({"summary":{"frames":7}})),
+            }
+        };
+        write_frame(&mut peer, &terminal).await.unwrap();
         while let Some(control) = read_frame::<_, JobControl>(&mut peer).await.unwrap() {
             assert!(matches!(control, JobControl::Heartbeat), "duplicate Cancel");
         }
@@ -139,6 +155,12 @@ async fn repeated_ctrl_c_waits_for_the_terminal_frame() {
     }
     let output = child.wait_with_output().unwrap();
     assert_eq!(output.status.code(), Some(130), "{output:?}");
-    assert!(output.stdout.is_empty());
-    eprintln!("{mode}: two Ctrl-C events, one Cancel, terminal received, exit 130");
+    let envelope = velo_command::test_project::bt_envelope(&output);
+    assert_eq!(envelope["command"], format!("strat.bt.{command}"));
+    if mode == "partial" {
+        assert_eq!(envelope["data"]["summary"]["frames"], 7);
+    } else {
+        assert!(envelope.get("data").is_none());
+    }
+    eprintln!("{mode}: canceled, exit 130");
 }

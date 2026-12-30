@@ -104,6 +104,49 @@ export default VeloStrategy({
                 cwd: temp.path().to_owned(),
             })
         };
+        // Direct IPC still carries a bare report. Verify the compact bytes
+        // before exercising backpressure and cancellation on the long run.
+        let mut short = connect(&endpoint).await.unwrap();
+        let IpcRequest::Backtest(mut job) = request(5, true) else {
+            unreachable!()
+        };
+        *job.args.iter_mut().find(|a| *a == "75010").unwrap() = "40".into();
+        write_frame(&mut short, &IpcRequest::Backtest(job))
+            .await
+            .unwrap();
+        let mut report = Vec::new();
+        let mut verified = false;
+        loop {
+            match read_frame(&mut short).await.unwrap().unwrap() {
+                JobEvent::Chunk {
+                    kind: StreamKind::Report,
+                    data,
+                    ..
+                } => report.extend(data),
+                JobEvent::End {
+                    kind: StreamKind::Report,
+                    total_bytes,
+                    sha256,
+                    ..
+                } => {
+                    use sha2::{Digest, Sha256};
+                    assert_eq!(total_bytes, report.len() as u64);
+                    assert_eq!(sha256, format!("{:x}", Sha256::digest(&report)));
+                    verified = true;
+                }
+                JobEvent::Finished { code: 0, .. } => break,
+                failure @ (JobEvent::Finished { .. } | JobEvent::BacktestCanceled { .. }) => {
+                    panic!("{failure:?}")
+                }
+                _ => {}
+            }
+        }
+        assert!(verified && report.ends_with(b"\n"));
+        assert!(!report[..report.len() - 1].contains(&b'\n'));
+        let value: serde_json::Value = serde_json::from_slice(&report).unwrap();
+        assert_eq!(value["status"], "completed");
+        assert!(value.get("data").is_none());
+        drop(short);
         for id in [1, 3] {
             let mut heavy = connect(&endpoint).await.unwrap();
             write_frame(&mut heavy, &request(id, true)).await.unwrap();

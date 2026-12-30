@@ -55,7 +55,7 @@ fn optimize(file: &Path, split: &str) -> Value {
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report: Value = velo_command::test_project::bt_report(&out);
     assert_eq!(report["completed_trials"], 2, "{report}");
     assert_eq!(report["trials"][0]["params"]["qty"], "0.01", "{report}");
     report

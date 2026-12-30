@@ -8,7 +8,7 @@ fn parse(root: &Path, flags: &[(&str, &str)]) -> io::Result<JobOutput> {
             .iter()
             .map(|(flag, name)| format!("--{flag}={}", root.join(name).display())),
     );
-    JobOutput::parse(&args, true)
+    JobOutput::parse(&args)
 }
 
 fn complete(mut output: JobOutput) -> JobOutput {
@@ -49,7 +49,10 @@ fn new_export_names_follow_the_target_filesystem() {
             assert!(output.is_err());
             assert_eq!(root.read_dir().unwrap().count(), 0);
         } else {
-            assert_eq!(complete(output.unwrap()).finish(0).unwrap(), 0);
+            assert!(matches!(
+                complete(output.unwrap()).finish(0, None).unwrap(),
+                super::super::Terminal::Report { code: 0, .. }
+            ));
             assert_eq!(fs::read(root.join(a)).unwrap(), b"Equity");
             assert_eq!(fs::read(root.join(b)).unwrap(), b"Positions");
         }
@@ -89,7 +92,10 @@ fn report_aliases_share_reserved_names_and_publish_together() {
     let log = format!("{parent}/run.jsonl");
     let output = with_log(&log).unwrap();
     assert_eq!(dest.read_dir().unwrap().count(), 0);
-    assert_eq!(complete(output).finish(0).unwrap(), 0);
+    assert!(matches!(
+        complete(output).finish(0, None).unwrap(),
+        super::super::Terminal::Report { code: 0, .. }
+    ));
     assert_eq!(dest.read_dir().unwrap().count(), 6);
     assert_eq!(fs::read(dest.join("run.jsonl")).unwrap(), b"Logs");
     assert_eq!(fs::read(dest.join("equity.csv")).unwrap(), b"Equity");
@@ -112,7 +118,10 @@ fn new_report_name_is_reserved_even_before_it_exists() {
         assert_eq!(root.read_dir().unwrap().count(), 0);
     }
     let output = with_log("report/run.jsonl").unwrap();
-    assert_eq!(complete(output).finish(0).unwrap(), 0);
+    assert!(matches!(
+        complete(output).finish(0, None).unwrap(),
+        super::super::Terminal::Report { code: 0, .. }
+    ));
     assert_eq!(fs::read(root.join("report/run.jsonl")).unwrap(), b"Logs");
     assert_eq!(fs::read(root.join("Report/equity.csv")).unwrap(), b"Equity");
 }
@@ -127,7 +136,10 @@ fn directory_symlink_is_the_same_report() {
     let with_log = |log: &str| parse(root, &[("report-dir", "Report"), ("export-logs", log)]);
     assert!(with_log("link/summary.json").is_err());
     let output = with_log("link/run.jsonl").unwrap();
-    assert_eq!(complete(output).finish(0).unwrap(), 0);
+    assert!(matches!(
+        complete(output).finish(0, None).unwrap(),
+        super::super::Terminal::Report { code: 0, .. }
+    ));
     assert_eq!(root.join("Report").read_dir().unwrap().count(), 6);
 }
 
@@ -142,7 +154,10 @@ fn replacing_an_existing_export_preserves_other_links() {
         &[("export-equity", "one"), ("export-positions", "two")],
     )
     .unwrap();
-    assert_eq!(complete(output).finish(0).unwrap(), 0);
+    assert!(matches!(
+        complete(output).finish(0, None).unwrap(),
+        super::super::Terminal::Report { code: 0, .. }
+    ));
     assert_eq!(fs::read(root.join("one")).unwrap(), b"Equity");
     assert_eq!(fs::read(root.join("two")).unwrap(), b"Positions");
     assert_eq!(fs::read(root.join("link")).unwrap(), b"old");

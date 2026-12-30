@@ -52,6 +52,32 @@ class CalibrationTests(unittest.TestCase):
             f"103,201,{BTC},SELL,TAKER,0.010,50020,0.02,B,2\n"
         )
 
+    def test_cli_envelope_and_native_analytics(self):
+        data = json.loads(self.bt.read_bytes())
+        envelope = dict(schema_version=1, command="strat.bt.run", environment="backtest",
+                        ok=True, data=data)
+        native = dict(analytics_version=1, summary=data["summary"],
+                      provenance=dict(status="completed", **data["manifest"]))
+
+        def metrics(report):
+            self.bt.write_text(json.dumps(report))
+            return compare(self.audit, BTC, [("run", self.bt, self.csv)])["simulations"]["run"]
+
+        expected = metrics(data)
+        self.assertEqual(metrics(envelope), expected)
+        self.assertEqual(metrics(native), expected)
+        for ok in (False, 1, "true"):
+            with self.assertRaisesRegex(ValueError, "unsuccessful backtest"):
+                metrics(dict(envelope, ok=ok))
+        with self.assertRaisesRegex(ValueError, "invalid backtest envelope"):
+            metrics(dict(envelope, command="strat.bt.opt"))
+        native["provenance"]["bindings"][0]["roles"] = {"hedge": "ETH"}
+        with self.assertRaisesRegex(ValueError, "single matching instrument"):
+            metrics(native)
+        native["provenance"]["status"] = "failed"
+        with self.assertRaisesRegex(ValueError, "incomplete backtest"):
+            metrics(native)
+
     def test_cli_two_simulations_and_partial_fills(self):
         result = subprocess.run([
             sys.executable, "-B", str(Path(__file__).with_name("calibrate_matching.py")),

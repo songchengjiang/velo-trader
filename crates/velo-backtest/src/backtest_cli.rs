@@ -470,7 +470,12 @@ pub fn execute_prepared(
             write!(out, "{e}").map_err(|e| e.to_string())?;
             return Ok(0);
         }
-        Err(e) => return Err(e.to_string()),
+        Err(e) => {
+            // Preserve clap's usage exit code across the job boundary. No report
+            // was produced, even though the transport will end both empty streams.
+            diagnostics.error = Some(e.to_string().chars().take(8192).collect());
+            return Ok(2);
+        }
     };
     let resolve = |path: &mut PathBuf| {
         if path.is_relative() {
@@ -1113,7 +1118,7 @@ fn execute_run(
             strategies,
             return_stats,
         };
-        serde_json::to_writer_pretty(&mut *out, &payload).map_err(|e| e.to_string())?;
+        serde_json::to_writer(&mut *out, &payload).map_err(|e| e.to_string())?;
         writeln!(out).map_err(|e| e.to_string())?;
         out.flush().map_err(|e| e.to_string())?;
     } else {

@@ -31,9 +31,17 @@ def run_opt(binary, data, jobs):
     start = time.perf_counter_ns()
     output = subprocess.run(cmd, capture_output=True, timeout=120)
     elapsed = (time.perf_counter_ns() - start) / 1e6
-    if output.returncode:
+    # An archived reference build can still emit the original bare opt report.
+    if output.returncode and not output.stdout:
         raise RuntimeError(output.stderr.decode(errors="replace")[-800:])
     report = json.loads(output.stdout)
+    if "ok" in report:
+        if (report["ok"] is not True or report.get("command") != "strat.bt.opt"
+                or report.get("schema_version") != 1 or report.get("environment") != "backtest"):
+            raise RuntimeError(f"invalid or failed optimization: {report.get('error')}")
+        report = report["data"]
+    if output.returncode:
+        raise RuntimeError(f"optimization exited with code {output.returncode}")
     if report["completed_trials"] != 20 or report["failed_trials"] != 0:
         raise RuntimeError("incomplete trials")
     results = [report[key] for key in ("windows", "trials", "top_trials")]
