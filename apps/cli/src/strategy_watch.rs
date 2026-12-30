@@ -14,7 +14,7 @@ use velo_command::{
 };
 
 use crate::{
-    SessionInput, command_status, command_timeout, daemon::SessionClient, output,
+    SessionInput, SessionLine, command_status, command_timeout, daemon::SessionClient, output,
     terminal_command_error,
 };
 
@@ -106,9 +106,10 @@ pub(crate) async fn run(
 
 pub(crate) async fn quit_from_line_input(input: &mut SessionInput) -> io::Result<()> {
     loop {
-        let line = input.read_line().await?;
-        if line.is_empty() || line.trim().eq_ignore_ascii_case("q") {
-            return Ok(());
+        match input.read_line().await? {
+            SessionLine::Eof => return Ok(()),
+            SessionLine::Text(line) if line.trim().eq_ignore_ascii_case("q") => return Ok(()),
+            _ => continue,
         }
     }
 }

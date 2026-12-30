@@ -2,11 +2,11 @@
 use crate::response::{CliResult, Failure, Output};
 use clap::{Parser, ValueEnum};
 use serde_json::json;
-use std::process::ExitCode;
 use std::{
     env, fs,
-    io::{self, Write},
+    io::{self, BufRead, BufReader, Write},
     path::{Path, PathBuf},
+    process::{Child, Command as ProcessCommand, ExitCode, Stdio},
 };
 use tempfile::NamedTempFile;
 use velo_command::{
@@ -112,7 +112,12 @@ pub fn invocation(tokens: &[String]) -> Option<(&[String], bool)> {
 }
 
 /// Every top-level strat invocation ends here, before trading daemon setup.
-pub fn top_level(args: &[String], help: bool, out: &mut Output) -> CliResult<ExitCode> {
+pub fn top_level(
+    args: &[String],
+    help: bool,
+    out: &mut Output,
+    invocation: &mut crate::Invocation,
+) -> CliResult<ExitCode> {
     if help
         && out.json
         && !matches!(
@@ -127,7 +132,7 @@ pub fn top_level(args: &[String], help: bool, out: &mut Output) -> CliResult<Exi
     match command {
         None if help => out.help(HELP)?,
         Some("-h" | "--help") if args.len() == 2 => out.help(HELP)?,
-        Some("init" | "test" | "build") => local(args, help, out)?,
+        Some("init" | "test" | "build") => invocation.cancellable(local(args, help, out))?,
         Some("bt") => {
             let mut job = args[2..].to_vec();
             if help {
@@ -186,7 +191,7 @@ pub fn top_level(args: &[String], help: bool, out: &mut Output) -> CliResult<Exi
     Ok(ExitCode::SUCCESS)
 }
 
-pub fn session_command(
+pub async fn session_command(
     args: &[String],
     help: bool,
     out: &mut Output,
@@ -196,11 +201,23 @@ pub fn session_command(
         Some("-h" | "--help") if args.len() == 2 => out.help(HELP)?,
         Some("list") => {
             if let Some(opts) = parse::<ListArgs>(&args[1..], help, out)? {
-                list(&env::current_dir()?, opts.dir, out).map_err(Failure::strategy)?;
+                let cwd = env::current_dir()?;
+                let dir = opts.dir.map(|d| cwd.join(d));
+                if let Some(path) = &dir
+                    && !unlinked_metadata(path)
+                        .map_err(|e| Failure::usage("invalid_input", e))?
+                        .is_some_and(|m| m.is_dir())
+                {
+                    return Err(Failure::usage(
+                        "invalid_input",
+                        format!("Expected a directory: {}", path.display()),
+                    ));
+                }
+                list(&cwd, dir, out).map_err(Failure::strategy)?;
             }
         }
         Some("sdk") => return Err(Failure::usage("retired_command", sdk_removed())),
-        Some("init" | "test" | "build") => local(args, help, out)?,
+        Some("init" | "test" | "build") => local(args, help, out).await?,
         _ => {
             return Ok(
                 parse::<SessionArgs>(args, help, out)?.map(|opts| Command::Strat { cmd: opts.cmd })
@@ -225,19 +242,15 @@ fn parse<T: Parser>(args: &[String], help: bool, out: &Output) -> io::Result<Opt
     }
 }
 
-fn local(args: &[String], help: bool, out: &mut Output) -> CliResult {
+async fn local(args: &[String], help: bool, out: &mut Output) -> CliResult {
     let cwd = env::current_dir()?;
     // Even a missing <dir> inside a project must report ERR_ALREADY_IN_PROJECT.
     if args[1] == "init" && !help && !args.iter().any(|s| matches!(s.as_str(), "--help" | "-h")) {
         ensure_outside_project(&cwd).map_err(Failure::strategy)?;
     }
-    if let Some(command) = parse(args, help, out)? {
-        run(&cwd, command, out)?;
-    }
-    Ok(())
-}
-
-fn run(cwd: &Path, command: LocalCommand, out: &mut Output) -> CliResult {
+    let Some(command) = parse(args, help, out)? else {
+        return Ok(());
+    };
     let root = match command {
         LocalCommand::Init {
             dir,
@@ -251,7 +264,10 @@ fn run(cwd: &Path, command: LocalCommand, out: &mut Output) -> CliResult {
                     "expected a target directory: velo strat init <dir>",
                 ));
             }
-            init(&cwd.join(dir), template, name, force).map_err(Failure::strategy)?
+            let root = init(&cwd.join(dir), template, name, force);
+            // Finish the file writes before observing a pending interrupt.
+            tokio::task::yield_now().await;
+            root.map_err(Failure::strategy)?
         }
         LocalCommand::Test {
             path,
@@ -259,11 +275,11 @@ fn run(cwd: &Path, command: LocalCommand, out: &mut Output) -> CliResult {
             timeout_ms,
             bail,
             ..
-        } => return tests_run(cwd, path, &filter, timeout_ms, bail, out),
+        } => return tests_run(&cwd, path, &filter, timeout_ms, bail, out).await,
         LocalCommand::Build { dir } => {
             let project =
-                ProjectContext::resolve(cwd, dir.as_deref()).map_err(Failure::strategy)?;
-            return build(project, out).map_err(Failure::strategy);
+                ProjectContext::resolve(&cwd, dir.as_deref()).map_err(Failure::strategy)?;
+            return build(project, out).await.map_err(Failure::strategy);
         }
     };
     if out.json {
@@ -274,12 +290,17 @@ fn run(cwd: &Path, command: LocalCommand, out: &mut Output) -> CliResult {
     Ok(())
 }
 
-fn build(project: ProjectContext, out: &mut Output) -> io::Result<()> {
-    let manifest = &project.manifest;
+async fn build(project: ProjectContext, out: &mut Output) -> io::Result<()> {
     // Compare all embedded bytes, including the SDK_SHA256 metadata. This also
     // repairs individual missing files when the metadata is still current.
     write_files(&project.root, sdk_files(), true)?;
-    let artifact = velo_strategy_bundler::build(&project.compiler()).map_err(io::Error::other)?;
+    let (project, artifact) = tokio::task::spawn_blocking(move || {
+        let artifact = velo_strategy_bundler::build(&project.compiler());
+        (project, artifact)
+    })
+    .await?;
+    let artifact = artifact.map_err(io::Error::other)?;
+    let manifest = &project.manifest;
     let base = format!("{}/{}.velo", manifest.bundle.out_dir, manifest.name);
     let bundle = format!("{base}.mjs");
     let map = format!("{bundle}.map");
@@ -290,6 +311,7 @@ fn build(project: ProjectContext, out: &mut Output) -> io::Result<()> {
     }
     files.push((&metadata, format!("{:#}\n", artifact.meta)));
     write_files(&project.root, files, true)?;
+    tokio::task::yield_now().await;
     let meta = artifact.meta;
     if out.json {
         out.warnings = artifact.warnings;
@@ -577,57 +599,102 @@ fn collect_tests(dir: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
     Ok(())
 }
 
+// The async task owns the process, even while a blocking worker owns both
+// pipes. Dropping the losing select branch reaps the runner before reporting.
+struct Runner {
+    child: Child,
+}
+
+impl Runner {
+    fn start(binary: &Path, quiet: bool) -> io::Result<Self> {
+        let mut command = ProcessCommand::new(binary);
+        // Only velo handles terminal interrupts. Keep the console and stderr.
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            use windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP;
+            command.creation_flags(CREATE_NEW_PROCESS_GROUP);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let child = command
+            .args(["--run-strategy-tests", "--jsonl"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(if quiet {
+                Stdio::null()
+            } else {
+                Stdio::inherit()
+            })
+            .spawn()?;
+        Ok(Self { child })
+    }
+
+    async fn finish(mut self) -> io::Result<std::process::ExitStatus> {
+        drop(self.child.stdin.take());
+        loop {
+            if let Some(status) = self.child.try_wait()? {
+                return Ok(status);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+}
+
+impl Drop for Runner {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 // Send one file at a time. An isolate fault is a normal reply. If V8 aborts
 // the process, only the outstanding file fails and the next file starts fresh.
-fn run_test_file(
-    runner: &mut Option<std::process::Child>,
+async fn run_test_file(
+    runner: &mut Option<Runner>,
     binary: &Path,
     input: serde_json::Value,
     quiet: bool,
 ) -> io::Result<Vec<serde_json::Value>> {
-    use std::io::{BufRead, BufReader};
-    use std::process::{Command, Stdio};
-
     let mut request = input.to_string();
     request.push('\n');
     if request.len() > 32 << 20 {
         return Err(io::Error::other("strategy test input exceeds 32 MiB"));
     }
-    let child = match runner {
-        Some(child) => child,
-        None => runner.insert(
-            Command::new(binary)
-                .args(["--run-strategy-tests", "--jsonl"])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(if quiet {
-                    Stdio::null()
-                } else {
-                    Stdio::inherit()
-                })
-                .spawn()?,
-        ),
+    let active = match runner {
+        Some(active) => active,
+        None => runner.insert(Runner::start(binary, quiet)?),
     };
-    let reply = (|| -> io::Result<Result<_, String>> {
-        child
-            .stdin
-            .as_mut()
-            .unwrap()
-            .write_all(request.as_bytes())?;
+    let mut stdin = active.child.stdin.take().expect("piped runner stdin");
+    let stdout = active.child.stdout.take().expect("piped runner stdout");
+    let reply = tokio::task::spawn_blocking(move || -> io::Result<_> {
+        stdin.write_all(request.as_bytes())?;
         let mut line = String::new();
-        BufReader::new(child.stdout.as_mut().unwrap()).read_line(&mut line)?;
-        Ok(serde_json::from_str(&line)?)
-    })();
+        let mut reader = BufReader::new(stdout);
+        reader.read_line(&mut line)?;
+        let result: Result<_, String> = serde_json::from_str(&line)?;
+        Ok((stdin, reader.into_inner(), result))
+    })
+    .await
+    .map_err(io::Error::other)
+    .flatten();
     match reply {
-        Ok(result) => result.map_err(io::Error::other),
+        Ok((stdin, stdout, result)) => {
+            active.child.stdin = Some(stdin);
+            active.child.stdout = Some(stdout);
+            result.map_err(io::Error::other)
+        }
         Err(err) => {
-            let status = runner.take().unwrap().wait()?;
+            let status = runner.take().expect("active runner").finish().await?;
             Err(io::Error::other(format!("test runner {status}: {err}")))
         }
     }
 }
 
-fn tests_run(
+async fn tests_run(
     cwd: &Path,
     path: Option<PathBuf>,
     filter: &str,
@@ -639,11 +706,22 @@ fn tests_run(
     let project = if let Some(path) = &path
         && path.to_string_lossy().ends_with(".test.ts")
     {
-        unlinked_metadata(path)?;
-        let file = path.canonicalize()?;
+        let path = cwd.join(path);
+        if !unlinked_metadata(&path)
+            .map_err(|e| Failure::usage("invalid_input", e))?
+            .is_some_and(|m| m.is_file())
+        {
+            return Err(Failure::usage(
+                "invalid_input",
+                format!("Expected a test file: {}", path.display()),
+            ));
+        }
+        let file = path
+            .canonicalize()
+            .map_err(|e| Failure::usage("invalid_input", e))?;
         let p = ProjectContext::resolve(
             file.parent()
-                .ok_or_else(|| io::Error::other("missing parent"))?,
+                .ok_or_else(|| Failure::usage("invalid_input", "missing parent"))?,
             None,
         )
         .map_err(Failure::strategy)?;
@@ -651,22 +729,36 @@ fn tests_run(
         p
     } else {
         let p = ProjectContext::resolve(cwd, path.as_deref()).map_err(Failure::strategy)?;
-        collect_tests(&project_path(&p.root, "tests")?, &mut files)?;
+        let tests = p.root.join("tests");
+        if let Some(meta) =
+            unlinked_metadata(&tests).map_err(|e| Failure::usage("invalid_strategy_project", e))?
+        {
+            if !meta.is_dir() {
+                return Err(Failure::usage(
+                    "invalid_strategy_project",
+                    "Expected tests/ to be a directory",
+                ));
+            }
+            collect_tests(&tests, &mut files)?;
+        }
         p
     };
+    let mut entries = files
+        .into_iter()
+        .map(|path| {
+            path.strip_prefix(&project.root)
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .map_err(|_| Failure::usage("invalid_input", "Test file outside project root"))
+        })
+        .collect::<CliResult<Vec<_>>>()?;
+    entries.sort();
     let mut report = Vec::new();
-    let binary = crate::daemon::resolve_velod_binary()?;
-    let relative = |p: &Path| {
-        p.strip_prefix(&project.root)
-            .unwrap()
-            .to_string_lossy()
-            .replace('\\', "/")
-    };
-    files.sort_by_key(|p| relative(p));
     let mut runner = None;
-    for path in files {
-        let entry = relative(&path);
-        let mut run = || -> io::Result<Vec<serde_json::Value>> {
+    for entry in entries {
+        // Also yield between files if the previous bundle failed before I/O.
+        tokio::task::yield_now().await;
+        let binary = crate::daemon::resolve_velod_binary()?;
+        let run = async {
             let built = velo_strategy_bundler::build(&velo_strategy_bundler::Project {
                 test_mode: true,
                 sourcemap: true,
@@ -678,9 +770,9 @@ fn tests_run(
                 "code": built.code, "sha256": built.meta["bundle_sha256"], "map": built.map,
                 "filter": filter, "timeout_ms": timeout_ms, "bail": bail
             });
-            run_test_file(&mut runner, &binary, input, out.json)
+            run_test_file(&mut runner, &binary, input, out.json).await
         };
-        let results = run().unwrap_or_else(|err| {
+        let results = run.await.unwrap_or_else(|err| {
             vec![json!({
                 "name": "load", "passed": false, "duration_ms": 0,
                 "error": err.to_string(), "logs": []
@@ -713,8 +805,10 @@ fn tests_run(
             break;
         }
     }
-    // wait() closes stdin, including on --bail.
-    let status = runner.map(|mut child| child.wait()).transpose()?;
+    let status = match runner {
+        Some(runner) => Some(runner.finish().await?),
+        None => None,
+    };
     let passed = report.iter().filter(|r| r["passed"] == true).count();
     let failed = report.len() - passed;
     if !out.json {

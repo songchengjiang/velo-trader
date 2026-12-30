@@ -28,6 +28,7 @@ use velo_command::{
 
 use daemon::SessionClient;
 use response::{CliResult, Failure, Output};
+use strategy_watch::Interrupt;
 
 const PAPER_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 const EXCHANGE_COMMAND_TIMEOUT: Duration = Duration::from_secs(25);
@@ -83,15 +84,11 @@ fn main() -> ExitCode {
     let mut argv: Vec<_> = env::args_os().skip(1).collect();
     let json = extract_json(&mut argv);
     let mut output = Output::new(json, None);
-    let help = json
-        && argv
-            .iter()
-            .take_while(|s| *s != "--")
-            .any(|s| s == "-h" || s == "--help");
-    match dispatch(argv, &mut output) {
+    let mut invocation = Invocation::default();
+    match dispatch(argv, &mut output, &mut invocation) {
         Ok(status) => status,
         // Even a malformed topic must not turn a help request into a JSON error.
-        Err(err) if help && err.status == 2 => {
+        Err(err) if invocation.json_help && err.status == 2 => {
             println!("{}", Options::command().render_long_help());
             ExitCode::SUCCESS
         }
@@ -99,7 +96,35 @@ fn main() -> ExitCode {
     }
 }
 
-fn dispatch(argv: Vec<OsString>, output: &mut Output) -> CliResult<ExitCode> {
+// Keep the Windows listener alive through the last stdout flush, even on a
+// second Ctrl-C. Only subscribe when entering a non-backtest runtime.
+#[derive(Default)]
+struct Invocation {
+    json_help: bool,
+    interrupt: Option<Interrupt>,
+}
+
+impl Invocation {
+    fn run<T>(&mut self, task: impl AsyncFnOnce(&mut Interrupt) -> CliResult<T>) -> CliResult<T> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                let interrupt = self.interrupt.insert(strategy_watch::interrupt()?);
+                task(interrupt).await
+            })
+    }
+
+    fn cancellable<T>(&mut self, work: impl Future<Output = CliResult<T>>) -> CliResult<T> {
+        self.run(async |interrupt| cancellable(interrupt, work).await?)
+    }
+}
+
+fn dispatch(
+    argv: Vec<OsString>,
+    output: &mut Output,
+    invocation: &mut Invocation,
+) -> CliResult<ExitCode> {
     let flags = argv
         .iter()
         .take_while(|s| *s != "--")
@@ -107,6 +132,7 @@ fn dispatch(argv: Vec<OsString>, output: &mut Output) -> CliResult<ExitCode> {
     output.environment = daemon::infer_environment_from_args(flags.clone());
     let version = flags.clone().any(|s| matches!(s, "-V" | "--version"));
     let help = flags.clone().any(|s| matches!(s, "-h" | "--help"));
+    invocation.json_help = output.json && help;
     if version {
         println!("velo {}", env!("CARGO_PKG_VERSION"));
         return Ok(ExitCode::SUCCESS);
@@ -124,7 +150,7 @@ fn dispatch(argv: Vec<OsString>, output: &mut Output) -> CliResult<ExitCode> {
     // Keep non-UTF8 output paths intact for data transfers.
     if argv.first().is_some_and(|s| s == "data") {
         output.json &= !help;
-        return data::run(argv.into_iter().skip(1), output);
+        return invocation.cancellable(data::run(argv.into_iter().skip(1), output));
     }
     let options = match Options::try_parse_from(
         std::iter::once(OsString::from("velo")).chain(argv.iter().cloned()),
@@ -148,20 +174,29 @@ fn dispatch(argv: Vec<OsString>, output: &mut Output) -> CliResult<ExitCode> {
     if options.stdin {
         output.command = "stdin".into();
         output.environment = Some(environment);
-        return runtime()?.block_on(run_session(
-            environment,
-            options.instrument,
-            false,
-            output.json,
-            options.no_autostart,
-        ));
+        return invocation.run(async |interrupt| {
+            run_session(
+                environment,
+                options.instrument,
+                false,
+                output.json,
+                options.no_autostart,
+                interrupt,
+            )
+            .await
+        });
     }
     let mut tokens = options.command;
-    if let [line] = tokens.as_slice() {
+    // clap can consume a leading separator. Count it even if another literal
+    // "--" remains in the trailing arguments.
+    if !tokens.is_empty()
+        && tokens.iter().filter(|s| s.as_str() == "--").count()
+            < argv.iter().filter(|s| *s == "--").count()
+    {
+        tokens.insert(0, "--".into());
+    } else if let [line] = tokens.as_slice() {
         let mut split = split_repl_args(line).map_err(|e| Failure::usage("invalid_command", e))?;
-        if !argv.iter().any(|s| s == "--") {
-            output.json |= extract_json(&mut split);
-        }
+        output.json |= extract_json(&mut split);
         tokens = split;
     }
     // Expand once. The same tokens must pass the top-level gate and reach
@@ -178,8 +213,8 @@ fn dispatch(argv: Vec<OsString>, output: &mut Output) -> CliResult<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     if switches.clone().any(|s| matches!(s, "-h" | "--help")) {
-        let json = std::mem::take(&mut output.json);
-        if json
+        invocation.json_help = std::mem::take(&mut output.json);
+        if invocation.json_help
             && let Some((args, _)) = strat::invocation(&tokens)
             && !matches!(
                 args.get(1).map(String::as_str),
@@ -205,10 +240,13 @@ fn dispatch(argv: Vec<OsString>, output: &mut Output) -> CliResult<ExitCode> {
     }
     strat::reject_retired(&tokens).map_err(|e| Failure::usage("retired_command", e))?;
     if tokens.first().is_some_and(|s| s == "data") {
-        return data::run(tokens.into_iter().skip(1).map(OsString::from), output);
+        return invocation.cancellable(data::run(
+            tokens.into_iter().skip(1).map(OsString::from),
+            output,
+        ));
     }
     if let Some((args, help)) = strat::invocation(&tokens) {
-        return strat::top_level(args, help, output);
+        return strat::top_level(args, help, output, invocation);
     }
     output.environment = daemon::infer_environment_from_args(tokens.iter().map(String::as_str))
         .or(Some(environment));
@@ -230,7 +268,7 @@ fn dispatch(argv: Vec<OsString>, output: &mut Output) -> CliResult<ExitCode> {
             daemon::ControlCommand::Status(args) => args.environment,
             daemon::ControlCommand::Stop(args) => args.environment,
         });
-        return runtime()?.block_on(async {
+        return invocation.run(async |interrupt| {
             match control {
                 daemon::ControlCommand::Start(args) => {
                     if options.no_autostart {
@@ -239,7 +277,7 @@ fn dispatch(argv: Vec<OsString>, output: &mut Output) -> CliResult<ExitCode> {
                             "--no-autostart conflicts with start",
                         ));
                     }
-                    let info = cancellable(daemon::ensure_daemon_started(&args))
+                    let info = cancellable(interrupt, daemon::ensure_daemon_started(&args))
                         .await?
                         .map_err(|e| Failure::new("daemon_unavailable", e))?;
                     daemon::show_info(&info, output)?;
@@ -248,17 +286,24 @@ fn dispatch(argv: Vec<OsString>, output: &mut Output) -> CliResult<ExitCode> {
                         && args.environment != Environment::Backtest
                         && io::stdin().is_terminal()
                     {
-                        return run_session(args.environment, args.instrument, true, false, false)
-                            .await;
+                        return run_session(
+                            args.environment,
+                            args.instrument,
+                            true,
+                            false,
+                            false,
+                            interrupt,
+                        )
+                        .await;
                     }
                 }
                 daemon::ControlCommand::Stop(args) => {
-                    cancellable(daemon::run_stop(args, output))
+                    cancellable(interrupt, daemon::run_stop(args, output))
                         .await?
                         .map_err(Failure::ipc)?;
                 }
                 daemon::ControlCommand::Status(args) => {
-                    cancellable(daemon::run_status(args, output))
+                    cancellable(interrupt, daemon::run_status(args, output))
                         .await?
                         .map_err(Failure::ipc)?;
                 }
@@ -287,18 +332,11 @@ fn dispatch(argv: Vec<OsString>, output: &mut Output) -> CliResult<ExitCode> {
         ));
     }
     let mut session = Session::new(environment, options.instrument, options.no_autostart);
-    runtime()?.block_on(cancellable(session.execute(cmd, output, None)))??;
+    invocation.cancellable(session.execute(cmd, output, None))?;
     Ok(ExitCode::SUCCESS)
 }
 
-fn runtime() -> io::Result<tokio::runtime::Runtime> {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-}
-
-async fn cancellable<T>(work: impl Future<Output = T>) -> CliResult<T> {
-    let mut interrupt = strategy_watch::interrupt()?;
+async fn cancellable<T>(interrupt: &mut Interrupt, work: impl Future<Output = T>) -> CliResult<T> {
     tokio::select! {
         biased;
         _ = interrupt.recv() => Err(Failure::new("canceled", "Interrupted")),
@@ -334,7 +372,7 @@ impl Session {
         line: &str,
         out: &mut Output,
         input: &mut SessionInput,
-        interrupt: &mut strategy_watch::Interrupt,
+        interrupt: &mut Interrupt,
     ) -> CliResult {
         let mut tokens = split_repl_args(line).map_err(|e| Failure::usage("invalid_command", e))?;
         out.json |= extract_json(&mut tokens);
@@ -351,7 +389,9 @@ impl Session {
         }
         strat::reject_retired(&tokens).map_err(|e| Failure::usage("retired_command", e))?;
         let cmd = if let Some((args, help)) = strat::invocation(&tokens) {
-            let Some(cmd) = strat::session_command(args, help, out)? else {
+            let Some(cmd) =
+                cancellable(interrupt, strat::session_command(args, help, out)).await??
+            else {
                 return Ok(());
             };
             cmd
@@ -361,38 +401,32 @@ impl Session {
             }
             parse_command(&tokens, out)?
         };
-        if out.json {
-            tokio::select! {
-                biased;
-                _ = interrupt.recv() => Err(Failure::new("canceled", "Interrupted")),
-                result = self.execute(cmd, out, None) => result,
+        if matches!(
+            cmd,
+            Command::Strat {
+                cmd: StratCmd::Logs { follow: true, .. } | StratCmd::Status { watch: true, .. }
             }
-        } else {
-            self.execute(cmd, out, Some((input, interrupt))).await
+        ) {
+            if out.json {
+                return Err(Failure::usage(
+                    "interactive_only",
+                    "Follow and watch require a text session. Use --after-seq to poll logs.",
+                ));
+            }
+            // Text watch/follow own Ctrl-C so they can return to the prompt.
+            return self.execute(cmd, out, Some((input, interrupt))).await;
         }
+        cancellable(interrupt, self.execute(cmd, out, None)).await?
     }
 
     async fn execute(
         &mut self,
         mut cmd: Command,
         out: &mut Output,
-        terminal: Option<(&mut SessionInput, &mut strategy_watch::Interrupt)>,
+        terminal: Option<(&mut SessionInput, &mut Interrupt)>,
     ) -> CliResult {
         let env = self.environment;
         out.command = cmd.canonical_name().into();
-        if out.json
-            && matches!(
-                cmd,
-                Command::Strat {
-                    cmd: StratCmd::Logs { follow: true, .. } | StratCmd::Status { watch: true, .. }
-                }
-            )
-        {
-            return Err(Failure::usage(
-                "interactive_only",
-                "Follow and watch require a text session. Use --after-seq to poll logs.",
-            ));
-        }
         let offline = matches!(
             cmd,
             Command::Strat {
@@ -450,10 +484,10 @@ async fn run_session(
     interactive: bool,
     json: bool,
     no_autostart: bool,
+    interrupt: &mut Interrupt,
 ) -> CliResult<ExitCode> {
     let mut session = Session::new(environment, initial_instrument, interactive || no_autostart);
     let mut input = SessionInput::start()?;
-    let mut interrupt = strategy_watch::interrupt()?;
     let mut had_error = false;
     loop {
         if interactive {
@@ -473,9 +507,20 @@ async fn run_session(
             }
             line = input.read_line() => line?,
         };
-        if line.is_empty() {
-            break;
-        }
+        let line = match line {
+            SessionLine::Eof => break,
+            SessionLine::InvalidUtf8 => {
+                let mut out = Output::new(json, Some(environment));
+                out.command = "stdin".into();
+                let _ = out.report(Failure::usage(
+                    "invalid_input",
+                    "Expected a UTF-8 command line",
+                ));
+                had_error = true;
+                continue;
+            }
+            SessionLine::Text(line) => line,
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
@@ -484,14 +529,15 @@ async fn run_session(
             break;
         }
         let mut out = Output::new(json, Some(environment));
-        if let Err(err) = session
-            .line(trimmed, &mut out, &mut input, &mut interrupt)
-            .await
-        {
+        if let Err(err) = session.line(trimmed, &mut out, &mut input, interrupt).await {
             let canceled = err.status == 130;
             let code = out.report(err);
-            if canceled && !interactive {
-                return Ok(code);
+            if canceled {
+                if !interactive {
+                    return Ok(code);
+                }
+                // A canceled IPC exchange can still have an unread reply.
+                session.client = None;
             }
             had_error = true;
         }
@@ -680,21 +726,35 @@ pub(crate) fn terminal_command_error(environment: Environment, error: CommandErr
     io::Error::other(format!("[{environment}:{}] {}", error.code, error.message))
 }
 
+enum SessionLine {
+    Eof,
+    InvalidUtf8,
+    Text(String),
+}
+
 pub(crate) struct SessionInput {
-    requests: mpsc::SyncSender<oneshot::Sender<io::Result<String>>>,
-    pending: Option<oneshot::Receiver<io::Result<String>>>,
+    requests: mpsc::SyncSender<oneshot::Sender<io::Result<SessionLine>>>,
+    pending: Option<oneshot::Receiver<io::Result<SessionLine>>>,
 }
 
 impl SessionInput {
     fn start() -> io::Result<Self> {
-        let (tx, rx) = mpsc::sync_channel::<oneshot::Sender<io::Result<String>>>(1);
+        let (tx, rx) = mpsc::sync_channel::<oneshot::Sender<io::Result<SessionLine>>>(1);
         thread::Builder::new()
             .name("velo-stdin".into())
             .spawn(move || {
                 let mut stdin = io::stdin().lock();
                 while let Ok(reply) = rx.recv() {
-                    let mut line = String::new();
-                    let _ = reply.send(stdin.read_line(&mut line).map(|_| line));
+                    let mut bytes = Vec::new();
+                    let line = stdin.read_until(b'\n', &mut bytes).map(|n| {
+                        if n == 0 {
+                            SessionLine::Eof
+                        } else {
+                            String::from_utf8(bytes)
+                                .map_or(SessionLine::InvalidUtf8, SessionLine::Text)
+                        }
+                    });
+                    let _ = reply.send(line);
                 }
             })?;
         Ok(Self {
@@ -703,7 +763,7 @@ impl SessionInput {
         })
     }
 
-    pub(crate) async fn read_line(&mut self) -> io::Result<String> {
+    async fn read_line(&mut self) -> io::Result<SessionLine> {
         // A watch or follow can finish while its next read is in flight.
         // Keep that read for the session instead of losing the next command.
         if self.pending.is_none() {

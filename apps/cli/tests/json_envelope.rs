@@ -1,4 +1,7 @@
 //! Black-box contract for the non-backtest CLI. All IPC uses a private namespace.
+#[path = "json_envelope/cancel.rs"]
+mod cancel;
+
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -48,7 +51,7 @@ impl Fixture {
         row
     }
 
-    fn batch(&self, env: &str, input: &str, status: i32) -> Vec<Value> {
+    fn batch(&self, env: &str, input: impl AsRef<[u8]>, status: i32) -> Vec<Value> {
         let mut child = self
             .command(&["--environment", env, "--no-autostart", "--stdin", "--json"])
             .stdin(Stdio::piped())
@@ -60,7 +63,7 @@ impl Fixture {
             .stdin
             .take()
             .unwrap()
-            .write_all(input.as_bytes())
+            .write_all(input.as_ref())
             .unwrap();
         decode(child.wait_with_output().unwrap(), status)
     }
@@ -141,6 +144,105 @@ fn flags_help_and_top_level_rejections_do_not_launch() {
         .unwrap();
     assert!(!literal.status.success() && literal.stdout.is_empty() && !literal.stderr.is_empty());
     assert!(!f.dir.path().join("data").exists());
+}
+
+#[test]
+fn help_after_splitting_and_literal_switches_after_a_separator() {
+    let f = Fixture::new("literal");
+    let help = f
+        .command(&["--no-autostart", "query", "bad", "--help", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(help.status.code(), Some(0));
+    assert!(help.stderr.is_empty() && help.stdout.starts_with(b"Velo"));
+    for args in [
+        &["--no-autostart", "query bad --help --json"][..],
+        &["--json", "--no-autostart", "query bad --help"],
+        &["--no-autostart", "query bad -h --json"],
+    ] {
+        let quoted = f.command(args).output().unwrap();
+        assert_eq!(quoted, help, "{args:?}");
+    }
+    for tail in [
+        &["query", "balance", "--version"][..],
+        &["query", "balance", "--help"],
+        &["query", "balance", "--help", "--"],
+        &["--", "query", "balance", "--version"],
+        &["query balance --help --json"],
+        &["query", "balance", "--json"],
+    ] {
+        let mut args = vec!["--json", "--no-autostart", "--"];
+        args.extend_from_slice(tail);
+        let row = f.one(&args, 2);
+        assert_eq!(row["error"]["code"], "invalid_command", "{args:?}");
+        assert_eq!(row["error"]["category"], "invalid_input");
+    }
+    let literal = f
+        .command(&["--no-autostart", "--", "query balance --json"])
+        .output()
+        .unwrap();
+    assert_eq!(literal.status.code(), Some(2));
+    assert!(literal.stdout.is_empty() && !literal.stderr.is_empty());
+}
+
+#[test]
+fn invalid_utf8_is_one_failed_line_even_without_a_final_newline() {
+    let f = Fixture::new("utf8");
+    let rows = f.batch("paper", b"strat list\n\xff\nstrat list\nquit\n", 1);
+    assert_eq!(rows.len(), 3);
+    for row in [&rows[0], &rows[2]] {
+        assert_eq!(row["command"], "strat.list");
+        assert_eq!(row["ok"], true);
+    }
+    assert_eq!(rows[1]["environment"], "paper");
+    assert_eq!(rows[1]["ok"], false);
+    assert_eq!(rows[1]["error"]["code"], "invalid_input");
+    assert_eq!(rows[1]["error"]["category"], "invalid_input");
+    assert_eq!(rows[1]["error"]["retryable"], false);
+    let partial = f.batch("paper", b"strat list\r\nstrat list\n\xc3", 1);
+    assert_eq!(partial, [rows[0].clone(), rows[2].clone(), rows[1].clone()]);
+}
+
+#[test]
+fn invalid_explicit_paths_and_an_absent_test_directory_are_distinct() {
+    let f = Fixture::new("paths");
+    f.one(&["strat", "init", "demo", "--json"], 0);
+    let root = f.dir.path().join("demo");
+    fs::create_dir(root.join("dir.test.ts")).unwrap();
+    for path in ["missing.test.ts", "demo/dir.test.ts"] {
+        let row = f.one(&["strat", "test", path, "--json"], 2);
+        assert_eq!(row["error"]["code"], "invalid_input");
+        assert_eq!(row["error"]["category"], "invalid_input");
+        assert_eq!(row["error"]["retryable"], false);
+    }
+    let rows = f.batch(
+        "paper",
+        "strat list missing_dir\nstrat list demo/src/index.ts\nstrat list .\n",
+        1,
+    );
+    assert_eq!(rows.len(), 3);
+    for row in &rows[..2] {
+        assert_eq!(row["command"], "strat.list");
+        assert_eq!(row["error"]["code"], "invalid_input");
+        assert_eq!(row["error"]["category"], "invalid_input");
+        assert_eq!(row["error"]["retryable"], false);
+    }
+    assert_eq!(rows[2]["ok"], true);
+    fs::rename(root.join("tests"), root.join("saved")).unwrap();
+    let args = ["strat", "test", "demo", "--json"];
+    let empty = f.one(&args, 1);
+    assert_eq!(empty["error"]["code"], "no_matching_tests");
+    assert_eq!(
+        empty["data"],
+        json!({"total":0, "passed":0, "failed":0, "tests":[]})
+    );
+    fs::write(root.join("tests"), "not a directory").unwrap();
+    let invalid = f.one(&args, 2);
+    assert_eq!(invalid["error"]["code"], "invalid_strategy_project");
+    assert_eq!(invalid["error"]["category"], "invalid_input");
+    let missing = f.one(&["strat", "test", "unknown", "--json"], 1);
+    assert_eq!(missing["error"]["code"], "ERR_EXPECTED_PROJECT_ROOT");
+    assert_eq!(missing["error"]["category"], "strategy_error");
 }
 
 #[test]

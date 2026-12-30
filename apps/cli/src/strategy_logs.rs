@@ -176,7 +176,6 @@ pub async fn run(
     if out.json {
         return aggregate(env, cmd, scoped, out).await;
     }
-    let (input, interrupt) = terminal.expect("text session");
     let follow = matches!(cmd, StratCmd::Logs { follow: true, .. });
     let poll = async {
         loop {
@@ -203,10 +202,13 @@ pub async fn run(
             .await;
         }
     };
+    let Some((input, interrupt)) = terminal else {
+        return poll.await;
+    };
     tokio::select! {
         biased;
         _ = interrupt.recv() => Ok(()),
-        result = quit_from_line_input(input), if follow => result.map_err(Into::into),
+        result = quit_from_line_input(input) => result.map_err(Into::into),
         result = poll => result,
     }
 }

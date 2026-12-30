@@ -283,7 +283,7 @@ struct PullState {
 type HttpClient = Client<hyper_rustls::HttpsConnector<HttpConnector>, Full<Bytes>>;
 type PulledDailyMap = BTreeMap<String, (Vec<RemoteSpecSpan>, Vec<RemoteShard>, Vec<RemoteGap>)>;
 
-pub fn run(args: impl Iterator<Item = OsString>, out: &mut Output) -> CliResult<ExitCode> {
+pub async fn run(args: impl Iterator<Item = OsString>, out: &mut Output) -> CliResult<ExitCode> {
     let mut argv = vec![OsString::from("velo data")];
     argv.extend(args);
     out.command = match argv.get(1).and_then(|s| s.to_str()) {
@@ -300,8 +300,8 @@ pub fn run(args: impl Iterator<Item = OsString>, out: &mut Output) -> CliResult<
         }
         Err(err) => return Err(Failure::usage("invalid_input", err)),
     };
-    crate::runtime()?
-        .block_on(crate::cancellable(execute(cli.command, out)))?
+    execute(cli.command, out)
+        .await
         .map_err(|err| match err.kind() {
             io::ErrorKind::InvalidInput => Failure::usage("invalid_input", err),
             _ => Failure::new("data_error", err),
