@@ -422,15 +422,128 @@ fn velo_binary(word: &str) -> bool {
     matches!(word.rsplit(['/', '\\']).next(), Some("velo" | "velo.exe"))
 }
 
-// Include bare CLI lines as well as Markdown code. A prose suffix like "-test"
-// is not a switch. Commands in pipelines are checked independently.
-fn snippets(doc: &str) -> Vec<&str> {
+fn is_env_assignment(token: &str) -> bool {
+    let Some((name, _)) = token.split_once('=') else {
+        return false;
+    };
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+// A shell may set variables both before and after the env utility.
+fn env_prefix<'a>(words: impl Iterator<Item = &'a str>) -> usize {
+    let mut seen_env = false;
+    words
+        .take_while(|&word| {
+            if word == "env" && !seen_env {
+                seen_env = true;
+                return true;
+            }
+            is_env_assignment(word)
+        })
+        .count()
+}
+
+// Match split_repl_args' quoting rules while retaining the original slices.
+fn outside_quotes() -> impl FnMut(char) -> bool + Clone {
+    let mut quote = None;
+    let mut escaped = false;
+    move |ch| {
+        if escaped {
+            escaped = false;
+        } else if let Some(end) = quote {
+            if ch == end {
+                quote = None;
+            } else if end == '"' && ch == '\\' {
+                escaped = true;
+            }
+        } else if matches!(ch, '"' | '\'') {
+            quote = Some(ch);
+        } else {
+            return true;
+        }
+        false
+    }
+}
+
+fn command_words(line: &str) -> impl Iterator<Item = &str> + Clone {
+    let mut outside = outside_quotes();
+    let words = line
+        .split(move |ch: char| outside(ch) && ch.is_whitespace())
+        .filter(|s| !s.is_empty());
+    let prefix = env_prefix(words.clone());
+    words.skip(prefix).flat_map(str::split_whitespace)
+}
+
+fn is_session_verb(word: &str, session: &Grammar) -> bool {
+    session
+        .keys()
+        .any(|k| k.split_whitespace().next() == Some(word))
+}
+
+fn is_known_or_retired_verb(word: &str, session: &Grammar) -> bool {
+    matches!(
+        word,
+        "start"
+            | "stop"
+            | "status"
+            | "data"
+            | "strat"
+            | "help"
+            | "alias"
+            | "unalias"
+            | "bt"
+            | "backtest"
+            | "mcp"
+            | "replay"
+            | "reload"
+            | "handover"
+            | "indicator"
+    ) || is_session_verb(word, session)
+}
+
+// Only infer a command outside Markdown code when the line looks like a CLI call.
+fn bare_cli_line(line: &str, session: &Grammar) -> bool {
+    if !line.is_ascii()
+        || line.contains('`')
+        || line.contains("](")
+        || line.trim_end().ends_with(['.', ',', ';', ':', '?', '!'])
+    {
+        return false;
+    }
+    let mut words = command_words(line);
+    let Some(head) = words.next().filter(|word| velo_binary(word)) else {
+        return false;
+    };
+    if head.contains(['/', '\\']) || head.ends_with(".exe") {
+        return true;
+    }
+    let Some(next) = words.next() else {
+        return false;
+    };
+    next.starts_with("--")
+        || matches!(next, "-h" | "-V")
+        || next.starts_with(['"', '\''])
+        || is_known_or_retired_verb(next, session)
+        || (next.starts_with('-')
+            && next.len() >= 2
+            && words.any(|w| is_known_or_retired_verb(w, session)))
+}
+
+fn snippets<'a>(doc: &'a str, session: &Grammar) -> Vec<&'a str> {
     let mut result = Vec::new();
     let mut fenced = false;
+    let mut mermaid = false;
     for line in doc.lines().map(str::trim) {
-        if line.starts_with("```") {
+        if let Some(lang) = line.strip_prefix("```") {
             fenced = !fenced;
-        } else if fenced || line.split_whitespace().next().is_some_and(velo_binary) {
+            mermaid = fenced && lang.trim() == "mermaid";
+        } else if mermaid {
+            continue;
+        } else if fenced || bare_cli_line(line, session) {
             result.push(line);
         } else {
             result.extend(code(line));
@@ -438,6 +551,35 @@ fn snippets(doc: &str) -> Vec<&str> {
     }
     assert!(!fenced, "unclosed code fence");
     result
+}
+
+// Split shell operators, preserving quoted expressions and choices like <ls|pull>.
+fn split_shell_segments(snippet: &str) -> Vec<&str> {
+    let mut segments = Vec::new();
+    let mut chars = snippet.char_indices().peekable();
+    let mut start = 0;
+    let mut outside = outside_quotes();
+    while let Some((i, ch)) = chars.next() {
+        if !outside(ch) {
+            continue;
+        }
+        match ch {
+            '<' if snippet[i..].contains('>') => {
+                chars.find(|&(_, c)| c == '>');
+            }
+            '|' | ';' | '&' => {
+                let double = ch != ';' && chars.next_if(|&(_, c)| c == ch).is_some();
+                if ch == '&' && !double {
+                    continue;
+                }
+                segments.push(snippet[start..i].trim());
+                start = i + 1 + usize::from(double);
+            }
+            _ => {}
+        }
+    }
+    segments.push(snippet[start..].trim());
+    segments
 }
 
 // Mirror Options' trailing command boundary. The binary removes --json both
@@ -486,6 +628,36 @@ fn valid_metric(value: &str) -> bool {
         .any(|line| line.trim() == format!("#[value(name = \"{value}\")]"))
 }
 
+fn normalize_args(parts: &mut [String]) {
+    for arg in parts {
+        // Square brackets in syntax references denote optional arguments.
+        if let Some(optional) = arg.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            *arg = optional.to_owned();
+        }
+        let value = arg
+            .split_once('=')
+            .filter(|(key, _)| key.starts_with("--"))
+            .map_or(arg.as_str(), |(_, value)| value);
+        let sample = match value {
+            "$ENV" | "<ENV>" | "<env>" => "testnet",
+            "$SYM" | "<SYM>" | "<sym>" | "<SYMBOL>" | "<symbol>" => "BTC",
+            "<SEQ>" | "<seq>" => "0",
+            "<N>" | "<n>" => "50",
+            "$FROM" | "<FROM>" | "<from>" | "<ms>" | "<MS>" => "1704083260000",
+            "$TO" | "<TO>" | "<to>" => "1704083290000",
+            "<run-id>" | "<RUN_ID>" | "<id>" | "<ID>" => "demo-1",
+            "<path>" | "<PATH>" | "<dir>" | "<DIR>" | "<project-dir>" => "./demo",
+            "$URL" | "<URL>" | "<url>" => "https://data.velod.ai/v1",
+            _ => continue,
+        };
+        arg.replace_range(arg.len() - value.len().., sample);
+    }
+}
+
+fn has_placeholder(parts: &[String]) -> bool {
+    parts.iter().any(|p| p.contains('<') && p.contains('>'))
+}
+
 fn check_local(parts: &[String], shell: &Grammar) -> Result<(), String> {
     let depth = match parts[0].as_str() {
         "strat" if parts.get(1).is_some_and(|s| s == "bt") => 3,
@@ -495,6 +667,9 @@ fn check_local(parts: &[String], shell: &Grammar) -> Result<(), String> {
     let Some((path, rest)) = parts.split_at_checked(depth) else {
         return Err(format!("incomplete command: {parts:?}"));
     };
+    if has_placeholder(path) {
+        return Ok(());
+    }
     let route = path.join(" ");
     let opts = shell
         .get(&route)
@@ -510,7 +685,11 @@ fn check_local(parts: &[String], shell: &Grammar) -> Result<(), String> {
         if key.starts_with('-') && !matches!(key, "-h" | "--help") && !opts.contains(key) {
             return Err(format!("{route}: unexpected {key}"));
         }
-        if key == "--metric" && !value.or_else(|| args.next()).is_some_and(valid_metric) {
+        if key == "--metric"
+            && !value
+                .or_else(|| args.next())
+                .is_some_and(|v| (v.starts_with('<') && v.ends_with('>')) || valid_metric(v))
+        {
             return Err("invalid optimization metric".into());
         }
     }
@@ -521,39 +700,25 @@ fn check_invocation(example: &str, shell: &Grammar, session: &Grammar) -> Result
     let Some(head) = example.split_whitespace().next() else {
         return Ok(());
     };
-    let session_verb = |word: &str| {
-        session
-            .keys()
-            .any(|k| k.split_whitespace().next() == Some(word))
-    };
-    if !velo_binary(head) && !session_verb(head) && !head.starts_with(['"', '\'']) {
+    let session_verb = |word: &str| is_session_verb(word, session);
+    let prefixed = head == "env" || is_env_assignment(head) || head.starts_with(['"', '\'']);
+    if !velo_binary(head) && !session_verb(head) && !prefixed {
         return Ok(());
     }
     let mut parts = split_repl_args(example)?;
-    let Some(first) = parts.first() else {
+    let prefix = env_prefix(parts.iter().map(String::as_str));
+    let Some(first) = parts.get(prefix) else {
         return Ok(());
     };
     let top = velo_binary(first);
     if !top && !session_verb(first) {
         return Ok(());
     }
-    for arg in &mut parts {
-        // Square brackets in syntax references denote optional arguments.
-        if let Some(optional) = arg.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            *arg = optional.to_owned();
-        }
-        let value = match arg.as_str() {
-            "$ENV" | "<ENV>" | "<env>" => "testnet",
-            "--environment=$ENV" | "--environment=<ENV>" | "--environment=<env>" => {
-                "--environment=testnet"
-            }
-            "$URL" => "https://data.velod.ai/v1",
-            "$FROM" => "1704083260000",
-            "$TO" => "1704083290000",
-            _ => continue,
-        };
-        *arg = value.into();
+    if !top && prefix != 0 {
+        return Err("shell assignments are not valid in a session".into());
     }
+    parts.drain(..prefix);
+    normalize_args(&mut parts);
     strip_json(&mut parts)?;
     let mut globals = Globals::default();
     if top {
@@ -570,6 +735,7 @@ fn check_invocation(example: &str, shell: &Grammar, session: &Grammar) -> Result
             && line.contains(char::is_whitespace)
         {
             parts = split_repl_args(line)?;
+            normalize_args(&mut parts);
             strip_json(&mut parts)?;
         }
     }
@@ -587,9 +753,14 @@ fn check_invocation(example: &str, shell: &Grammar, session: &Grammar) -> Result
         return Err(format!("not a top-level command: {example}"));
     }
     // Inline references can name a command family or describe syntax, not a call.
-    if (parts.len() == 1 && (!top || matches!(first, "data" | "strat")))
-        || (example.contains('<') && example.contains('>'))
-    {
+    if parts.len() == 1 && (!top || matches!(first, "data" | "strat")) {
+        return Ok(());
+    }
+    // Local options and concrete metrics are checkable even with template values.
+    if top && matches!(first, "data" | "strat") {
+        return check_local(&parts, shell);
+    }
+    if has_placeholder(&parts) {
         return Ok(());
     }
     if top {
@@ -599,7 +770,7 @@ fn check_invocation(example: &str, shell: &Grammar, session: &Grammar) -> Result
         if parse_control(globals.environment, globals.instrument.is_some(), &parts)? {
             return Ok(());
         }
-        if matches!(first, "data" | "strat" | "help" | "alias" | "unalias") {
+        if matches!(first, "help" | "alias" | "unalias") {
             return check_local(&parts, shell);
         }
     }
@@ -621,9 +792,10 @@ fn check_examples(
     documented: &mut BTreeSet<String>,
 ) -> Result<(), String> {
     let joined = doc.replace("\\\r\n", " ").replace("\\\n", " ");
-    for snippet in snippets(&joined) {
-        for segment in snippet.split('|').map(str::trim) {
-            let Some(head) = segment.split_whitespace().next() else {
+    for snippet in snippets(&joined, session) {
+        for segment in split_shell_segments(snippet) {
+            let words = command_words(segment);
+            let Some(head) = words.clone().next() else {
                 continue;
             };
             let binary = head
@@ -637,7 +809,7 @@ fn check_examples(
             ) {
                 continue;
             }
-            for word in segment.split_whitespace().take_while(|word| *word != "--") {
+            for word in words.take_while(|word| *word != "--") {
                 if !word.trim_start_matches(['"', '\'', '[']).starts_with('-') {
                     continue;
                 }
@@ -986,7 +1158,7 @@ fn paper_market_examples_require_online_data() {
 #[test]
 fn command_regressions() {
     let session = session_grammar();
-    let shell = Grammar::new();
+    let shell = shell_grammar();
     for example in [
         "./target/debug/velo --json strat start ./demo",
         "velo --json bt run",
@@ -1003,7 +1175,7 @@ fn command_regressions() {
         "limit buy 1 50000 --dms-timeout-secs 15",
     ] {
         assert!(
-            check_invocation(example, &shell, &session).is_err(),
+            check_invocation(example, shell, &session).is_err(),
             "{example}"
         );
     }
@@ -1015,9 +1187,86 @@ fn command_regressions() {
         "strat start ./demo",
         "limit buy 1 50000 -s BTC",
     ] {
-        check_invocation(example, &shell, &session).unwrap_or_else(|e| panic!("{example}: {e}"));
+        check_invocation(example, shell, &session).unwrap_or_else(|e| panic!("{example}: {e}"));
     }
-    let check = |s: &str| check_examples(s, &shell, &session, &mut BTreeSet::new());
+    let check = |s: &str| check_examples(s, shell, &session, &mut BTreeSet::new());
+    for example in [
+        "velo 是命令行客户端，velod 是后台服务。",
+        "velo 的测试样例以 -test 作为文件名后缀。",
+        "-test 是文件名后缀。",
+        "使用 velo 时，-test 是文件名后缀。",
+        "velo is the command-line client and velod is the daemon.",
+        "velo uses -test as a file suffix.",
+        "velo uses -test as a suffix",
+        "velo 支持 `status` 与 `--json`。",
+        "velo status is described [here](README.md)",
+        "velo status displays the daemon state.",
+        "./target/debug/velo --json status --environment paper",
+        "```sh\nVELO_IPC_NAMESPACE=demo ./target/debug/velo --environment paper --no-autostart --json status\n```",
+        "```mermaid\nvelo --> velod\n```",
+        "`ENV=testnet`",
+        "`FOO=-bar env A_1=2 velo --environment=<env> status`",
+        "`FOO='text -bar | x' env A_1=2 velo --environment=paper status`",
+        "`env FOO=demo cargo build --locked`",
+        "`strat logs --after-seq <SEQ> --tail <N>`",
+        "`strat logs <run-id> --offline`",
+        "`strat pause <run-id>`",
+        "`velo data <ls|pull> --json`",
+        "`velo strat bt opt --strategy=<path> --metric=sharpe`",
+        "`velo strat bt opt --strategy <custom> --metric <metric>`",
+    ] {
+        let result = check(example);
+        assert!(result.is_ok(), "{example}: {result:?}");
+    }
+    for example in [
+        "velo --json strat start demo",
+        "velo status --wrong",
+        "velo strat logs",
+        "velo --json bt run",
+        "velo --json mcp",
+        "velo mcp",
+        "velo -x status",
+        "velo 支持 `--connection-timeout` 选项。",
+        "velo 支持 `--wrong`。",
+        "VELO_IPC_NAMESPACE=demo velo --json mcp",
+        "env VELO_IPC_NAMESPACE=demo velo status --wrong",
+        "env FOO='text && x' velo --json mcp",
+        "```sh\nVELO_IPC_NAMESPACE=demo ./target/debug/velo --json strat start ./demo\n```",
+        "```sh\nVELO_IPC_NAMESPACE=demo velo --json mcp\n```",
+        "```sh\nVELO_IPC_NAMESPACE=demo velo --json bt run\n```",
+        "```sh\nexport VELO_IPC_NAMESPACE=demo && ./target/debug/velo --json mcp\n```",
+        "`env velo --json mcp`",
+        "`env A=1 B=2 velo --json strat logs`",
+        "`A=1 limit buy 1 50000`",
+        "`env A=1 strat start demo`",
+        "`velo status || velo mcp`",
+        "`velo status; velo --json bt run`",
+        "`velo --environment <env> start --offline --mainnet-data`",
+        "`velo --environment=<ENV> start --offline --mainnet-data`",
+        "`velo strat bt opt --strategy <path> --metric rubbish`",
+        "`velo strat bt opt --strategy=<project-dir> --metric=rubbish`",
+        "`velo strat bt opt --strategy <custom> --metric rubbish`",
+        "`velo data ls --symbol <custom> --offline`",
+        "`strat logs <run-id> --after-seq <SEQ> --tail bad`",
+    ] {
+        assert!(check(example).is_err(), "{example}");
+    }
+    assert_eq!(
+        split_shell_segments(
+            r#"echo 'a|b' && echo "c;d||e" | velo data <ls|pull>; velo status || echo ok"#
+        ),
+        [
+            "echo 'a|b'",
+            r#"echo "c;d||e""#,
+            "velo data <ls|pull>",
+            "velo status",
+            "echo ok"
+        ]
+    );
+    assert!(is_env_assignment("_A1=-bar"));
+    for token in ["=x", "9A=x", "A-B=x", "--environment=paper"] {
+        assert!(!is_env_assignment(token), "{token}");
+    }
     assert!(check("-test 是文件名后缀").is_ok());
     assert!(check("`audit-<env>-YYYYMMDD.jsonl`").is_ok());
     assert!(check("`--connection-timeout`").is_err());
