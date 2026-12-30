@@ -21,6 +21,7 @@ use velo_engine_core::bridge::BridgeSubscriptions;
 use velo_venues_core::funding::FundingPlan;
 
 use super::batch::DataBatch;
+use crate::JobError::InvalidInput;
 use crate::{
     data::{
         Catalog, DecodeControl, HistoricalDataDecoder, HyperliquidL2ParquetDecoder, MarketEvent,
@@ -61,10 +62,13 @@ fn select_streams(
     let selectors = run.map_or(&[][..], |r| r.market_data.as_slice());
     let mut requested = BTreeSet::new();
     for name in selectors {
-        ensure!(!name.is_empty(), "empty market data selector");
+        ensure!(
+            !name.is_empty(),
+            InvalidInput("empty market data selector".into())
+        );
         ensure!(
             requested.insert(name.as_str()),
-            "duplicate market data selector {name}"
+            InvalidInput(format!("duplicate market data selector {name}"))
         );
     }
     let mut required = Vec::new();
@@ -105,16 +109,22 @@ fn select_streams(
             candidates.push((source, interval_ms, bar));
         }
         if let Some(name) = missing.first() {
-            anyhow::bail!("missing or unsupported market data selector {name} for {id}");
+            anyhow::bail!(InvalidInput(format!(
+                "missing or unsupported market data selector {name} for {id}"
+            )));
         }
         if feeds.l2 && feeds.quotes {
             ensure!(
                 requested.is_empty(),
-                "l2 already includes a paired quote for {id}; select either l2 or quotes"
+                InvalidInput(format!(
+                    "l2 already includes a paired quote for {id}; select either l2 or quotes"
+                ))
             );
             feeds.quotes = false;
         }
-        feeds.bind_bars(id, run.map_or(&[], |r| r.bars.as_slice()))?;
+        feeds
+            .bind_bars(id, run.map_or(&[], |r| r.bars.as_slice()))
+            .map_err(|e| InvalidInput(e.to_string()))?;
         for (source, interval_ms, bar) in candidates {
             if source == Source::Quotes && !feeds.quotes
                 || bar.is_some_and(|bt| !feeds.bars.contains(&bt))
@@ -131,7 +141,9 @@ fn select_streams(
         ensure!(feeds.execution().is_some(), "no market data for {id}");
         ensure!(
             !run.is_some_and(|r| r.queue_position) || (feeds.l2 && feeds.trades),
-            "queue_position requires both L2 and trades for {id}"
+            InvalidInput(format!(
+                "queue_position requires both L2 and trades for {id}"
+            ))
         );
         selected.insert(id, feeds);
     }
@@ -170,14 +182,32 @@ impl Dataset {
         control: DecodeControl,
     ) -> Result<Self> {
         control.check()?;
+        // Validate only the supplied bounds here. A window derived from
+        // catalog coverage can still be empty due to a data failure.
+        let specs = if let Some(run) = run {
+            if let Some(from) = run.from {
+                ensure!(run.warmup_ms <= from, InvalidInput("invalid warmup".into()));
+                ensure!(
+                    run.to.is_none_or(|to| from < to),
+                    InvalidInput("empty trading window".into())
+                );
+            }
+            let specs = run.specs().map_err(InvalidInput)?;
+            ensure!(
+                dir.join("catalog.json").is_file(),
+                InvalidInput("missing catalog.json".into())
+            );
+            Some(specs)
+        } else {
+            None
+        };
         let catalog = Arc::new(Catalog::load_controlled(
             &dir.join("catalog.json"),
             control,
         )?);
         let catalog_hash = catalog.fingerprint()?;
         let mut bindings = Vec::new();
-        let ids = if let Some(run) = run {
-            let specs = run.specs().map_err(anyhow::Error::msg)?;
+        let ids = if let (Some(run), Some(specs)) = (run, specs) {
             let strategy = run
                 .strategy
                 .file_stem()
@@ -207,7 +237,7 @@ impl Dataset {
                 normalize_bindings(inputs, &BTreeMap::from([(strategy, roles)]), |s| {
                     catalog.resolve(s).map_err(|e| e.to_string())
                 })
-                .map_err(anyhow::Error::msg)?;
+                .map_err(InvalidInput)?;
             let mut all_ids = BTreeSet::new();
             for b in normalized {
                 match &b.targets {

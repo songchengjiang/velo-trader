@@ -10,6 +10,7 @@ use std::{
     },
 };
 
+use crate::JobError::{self, InvalidInput};
 use crate::analytics::{self, Cycle, Point};
 use crate::execution::host::{
     BacktestHostHandle, BacktestReturnStats, BacktestRunConfig, MountedBacktestStrategy,
@@ -441,9 +442,14 @@ pub fn execute(
     trades: &mut dyn Write,
     workers: &crate::WorkerBudget,
     diagnostics: &mut JobDiagnostics,
-) -> Result<u8, String> {
-    let bundles =
-        velo_command::strategy_bundle::prepare_job(&mut args, cwd).map_err(|e| e.to_string())?;
+) -> Result<u8, JobError> {
+    let bundles = velo_command::strategy_bundle::prepare_job(&mut args, cwd).map_err(|e| {
+        if e.kind() == io::ErrorKind::InvalidInput {
+            InvalidInput(e.to_string())
+        } else {
+            JobError::Runtime(e.to_string())
+        }
+    })?;
     execute_prepared(
         args,
         (cwd, &bundles),
@@ -463,7 +469,7 @@ pub fn execute_prepared(
     trades: &mut dyn Write,
     workers: &crate::WorkerBudget,
     diagnostics: &mut JobDiagnostics,
-) -> Result<u8, String> {
+) -> Result<u8, JobError> {
     let cli = match Cli::try_parse_from(std::iter::once("velo strat bt".to_owned()).chain(args)) {
         Ok(cli) => cli,
         Err(e) if !e.use_stderr() => {
@@ -591,6 +597,21 @@ impl LogExport {
     }
 }
 
+pub(crate) fn risk_config(
+    max_order_notional: Option<Decimal>,
+    max_market_exposure: Option<Decimal>,
+) -> Result<velo_engine_core::PersistedRiskConfig, JobError> {
+    let config = velo_engine_core::PersistedRiskConfig {
+        max_order_notional,
+        max_market_exposure,
+        ..Default::default()
+    };
+    config
+        .validate()
+        .map_err(|e| InvalidInput(format!("Invalid risk limit: {e}")))?;
+    Ok(config)
+}
+
 fn execute_run(
     mut args: RunArgs,
     bundles: &[velo_command::strategy_bundle::BundleRef],
@@ -599,12 +620,12 @@ fn execute_run(
     trades: &mut dyn Write,
     diagnostics: &mut JobDiagnostics,
     workers: &crate::WorkerBudget,
-) -> Result<u8, String> {
+) -> Result<u8, JobError> {
     if args.chunk_frames == 0 {
-        return Err("chunk-frames must be positive".into());
+        return Err(InvalidInput("chunk-frames must be positive".into()));
     }
     let run = if let Some(path) = &args.manifest {
-        let mut f = RunFile::load(path)?;
+        let mut f = RunFile::load(path).map_err(InvalidInput)?;
         args.sim.queue_position |= f.queue_position;
         f.queue_position = args.sim.queue_position;
         args.funding = f.funding;
@@ -618,7 +639,9 @@ fn execute_run(
         Some(f)
     } else if let Some(dir) = args.data_dir {
         if args.strategies.len() != 1 {
-            return Err("catalog runs require exactly one --strategy".into());
+            return Err(InvalidInput(
+                "catalog runs require exactly one --strategy".into(),
+            ));
         }
         Some(RunFile {
             funding: args.funding,
@@ -648,7 +671,13 @@ fn execute_run(
         None
     };
     if args.sim.queue_position && run.is_none() {
-        return Err("--queue-position requires a catalog with both L2 and trades".into());
+        return Err(InvalidInput(
+            "--queue-position requires a catalog with both L2 and trades".into(),
+        ));
+    }
+    let raw_params = parse_raw_params(&args.params).map_err(InvalidInput)?;
+    if !raw_params.is_empty() && args.strategies.len() > 1 {
+        return Err(InvalidInput("--param overrides are only supported for single-strategy runs; specify a single --strategy".to_owned()));
     }
     let history = crate::budget::JobHistory::new(workers.memory.reserve(0)?);
     let control = history.decode_control(stop_flag.clone(), args.chunk_frames);
@@ -657,8 +686,7 @@ fn execute_run(
         .map(|r| {
             Dataset::load_controlled(&r.data_dir, Some(r), args.sim.verify_hash, control.clone())
         })
-        .transpose()
-        .map_err(|e| e.to_string())?;
+        .transpose()?;
     let instances = dataset
         .as_ref()
         .map_or(args.strategies.len(), |ds| ds.bindings.len());
@@ -677,36 +705,38 @@ fn execute_run(
         args.chunk_frames,
         dataset.as_ref().map_or(1, Dataset::source_count),
     )?;
-    let raw_params = parse_raw_params(&args.params)?;
-    if !raw_params.is_empty() && args.strategies.len() > 1 {
-        return Err("--param overrides are only supported for single-strategy runs; specify a single --strategy".to_owned());
-    }
     let (path, from, to) = if let (Some(ds), Some(r)) = (&dataset, &run) {
         (r.data_dir.clone(), ds.from, ds.to)
     } else {
         let path = args
             .parquet
-            .ok_or("expected --manifest, --data-dir or --parquet")?;
+            .ok_or_else(|| InvalidInput("expected --manifest, --data-dir or --parquet".into()))?;
         if !path.is_file() {
-            return Err(format!("Input Parquet file not found: {}", path.display()));
+            return Err(InvalidInput(format!(
+                "Input Parquet file not found: {}",
+                path.display()
+            )));
         }
         let (from, to) = (
-            args.from.ok_or("missing --from")?,
-            args.to.ok_or("missing --to")?,
+            args.from
+                .ok_or_else(|| InvalidInput("missing --from".into()))?,
+            args.to.ok_or_else(|| InvalidInput("missing --to".into()))?,
         );
         if to < from {
-            return Err("End timestamp --to must be at or after --from".into());
+            return Err(InvalidInput(
+                "End timestamp --to must be at or after --from".into(),
+            ));
         }
         ReplayReader::open(&path, from, to).map_err(|e| format!("{}: {e}", path.display()))?;
         (path, from, to)
     };
     let initial_balance = Money::from_decimal_exact(args.balance, Currency::USDC())
-        .map_err(|e| format!("Invalid --balance: {e}"))?;
+        .map_err(|e| InvalidInput(format!("Invalid --balance: {e}")))?;
     let sim_venue = hyperliquid_simulated_venue_spec_with_params(
         initial_balance,
         args.sim.to_sim_params(args.seed, args.latency_ms),
     )
-    .map_err(|e| format!("Failed to configure simulated venue: {e}"))?;
+    .map_err(|e| InvalidInput(format!("Failed to configure simulated venue: {e}")))?;
     let all = args.report_dir.is_some();
     let html = all || args.export_html.is_some();
     let package = all || args.export_json.is_some();
@@ -734,7 +764,8 @@ fn execute_run(
         .map_err(|e| format!("Failed to initialize historical decoder: {e}"))?;
     let instrument = decoder.instrument().clone();
     if let Some(symbol) = args.symbol.as_deref() {
-        validate_historical_instrument(&instrument, symbol).map_err(|e| e.to_string())?;
+        validate_historical_instrument(&instrument, symbol)
+            .map_err(|e| InvalidInput(e.to_string()))?;
     }
 
     let mut single_file = ReplayBacktestSource::new(decoder)
@@ -742,9 +773,10 @@ fn execute_run(
         .with_funding(args.funding == FundingMode::Required);
     let mut single_file_manifest = None;
     if dataset.is_none() {
-        let (streams, manifest) =
-            args.market
-                .single_file_plan(&instrument, args.funding, from, to)?;
+        let (streams, manifest) = args
+            .market
+            .single_file_plan(&instrument, args.funding, from, to)
+            .map_err(InvalidInput)?;
         single_file = single_file.with_market_streams(streams);
         single_file_manifest = manifest;
     }
@@ -763,12 +795,10 @@ fn execute_run(
         );
     }
 
-    let risk_gate = VeloRiskGuard::in_memory_with_config(velo_engine_core::PersistedRiskConfig {
-        max_order_notional: args.max_order_notional,
-        max_market_exposure: args.max_market_exposure,
-        ..Default::default()
-    })
-    .map_err(|e| format!("Invalid risk limit: {e}"))?;
+    let risk_gate = VeloRiskGuard::in_memory_with_config(risk_config(
+        args.max_order_notional,
+        args.max_market_exposure,
+    )?)?;
 
     type StrategyInstance<'a> = (
         &'a PathBuf,
@@ -819,7 +849,8 @@ fn execute_run(
             <velo_command::strategy_log::LogLevel as clap::ValueEnum>::from_str(
                 &args.log_level,
                 false,
-            )?,
+            )
+            .map_err(InvalidInput)?,
         )
     };
     let export = args
@@ -841,7 +872,7 @@ fn execute_run(
         let reference = bundles
             .iter()
             .find(|b| b.root == root)
-            .ok_or("missing prepared strategy bundle")?;
+            .ok_or_else(|| "missing prepared strategy bundle".to_owned())?;
         let staged = stage(reference)?;
         identities.push(json!({
             "strategy": reference.name,

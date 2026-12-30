@@ -104,6 +104,14 @@ enum Terminal {
     },
 }
 
+fn has_frame_summary(partial: &serde_json::Value) -> bool {
+    partial
+        .get("summary")
+        .and_then(|summary| summary.get("frames"))
+        .and_then(serde_json::Value::as_u64)
+        .is_some()
+}
+
 impl Terminal {
     fn emit(self, out: &Output) -> CliResult<ExitCode> {
         match self {
@@ -115,7 +123,7 @@ impl Terminal {
                     return Ok(ExitCode::from(130));
                 }
                 let mut failure = Failure::new("canceled", "Backtest canceled");
-                if let Some(summary) = partial.filter(serde_json::Value::is_object) {
+                if let Some(summary) = partial {
                     failure = failure.partial(summary);
                 }
                 Err(failure)
@@ -129,9 +137,7 @@ impl Terminal {
                     eprintln!("velo: {message}");
                     return Ok(ExitCode::from(code));
                 }
-                if code == 2
-                    || (message.starts_with("error: ") && message.contains("Usage: velo strat bt"))
-                {
+                if code == 2 {
                     return Err(Failure::usage("invalid_input", message));
                 }
                 if !accepted {
@@ -463,6 +469,7 @@ async fn receive(
     let mut drain_until = None;
     let mut canceling = false;
     let mut acknowledged = false;
+    let mut invalid_report = false;
     'frames: loop {
         // Keep a partially read frame alive across control writes. Neither
         // heartbeats nor an acknowledgement extend the overall drain.
@@ -498,6 +505,15 @@ async fn receive(
                 drain_until.get_or_insert_with(|| Instant::now() + drain_timeout);
             }
         };
+        if invalid_report {
+            if matches!(
+                event,
+                JobEvent::Finished { .. } | JobEvent::BacktestCanceled { .. }
+            ) {
+                return Err(invalid());
+            }
+            continue;
+        }
         match event {
             JobEvent::BacktestAccepted { job_id: id } if !accepted && id == job_id => {
                 accepted = true
@@ -534,7 +550,7 @@ async fn receive(
                 partial,
             } if id == job_id => {
                 return Ok(Terminal::Canceled(if output.is_run {
-                    partial
+                    partial.filter(has_frame_summary)
                 } else {
                     None
                 }));
@@ -546,7 +562,16 @@ async fn receive(
                 data,
             } if id == job_id => {
                 if output.json && kind == StreamKind::Report {
-                    output.sink(kind)?.append_json(seq, &data)?;
+                    if let Err(err) = output.sink(kind)?.append_json(seq, &data) {
+                        if err.kind() != io::ErrorKind::InvalidData {
+                            return Err(err);
+                        }
+                        // Reject the report now. Discard subsequent frames and
+                        // defer stdout until the terminal event, as for JSON
+                        // syntax errors. Heartbeats cannot extend this deadline.
+                        invalid_report = true;
+                        drain_until.get_or_insert(frame_until.min(Instant::now() + drain_timeout));
+                    }
                 } else {
                     output.sink(kind)?.append(seq, &data)?;
                 }
@@ -572,6 +597,8 @@ struct Sink {
     hash: Sha256,
     complete: bool,
     newline: bool,
+    utf8_tail: [u8; 3],
+    utf8_len: usize,
 }
 impl Sink {
     fn new(target: Option<&Path>) -> io::Result<Self> {
@@ -591,6 +618,8 @@ impl Sink {
             hash: Sha256::new(),
             complete: false,
             newline: false,
+            utf8_tail: [0; 3],
+            utf8_len: 0,
         })
     }
     fn append_json(&mut self, seq: u64, data: &[u8]) -> io::Result<()> {
@@ -603,10 +632,46 @@ impl Sink {
         {
             return Err(invalid());
         }
+        self.validate_utf8(data)?;
         self.append(seq, data)?;
         self.newline = body.len() < data.len();
         Ok(())
     }
+    // IgnoredAny skips string contents, so validate their encoding as the
+    // bytes arrive. Only the unfinished code point can span two chunks.
+    fn validate_utf8(&mut self, mut data: &[u8]) -> io::Result<()> {
+        if self.utf8_len != 0 {
+            let n = self.utf8_len;
+            let take = data.len().min(4 - n);
+            let mut prefix = [0; 4];
+            prefix[..n].copy_from_slice(&self.utf8_tail[..n]);
+            prefix[n..n + take].copy_from_slice(&data[..take]);
+            let prefix = &prefix[..n + take];
+            let consumed = match std::str::from_utf8(prefix) {
+                Ok(_) => take,
+                // The buffer may contain the start of the next character.
+                Err(e) if e.valid_up_to() > 0 => e.valid_up_to() - n,
+                Err(e) if e.error_len().is_some() => return Err(invalid()),
+                Err(_) => {
+                    self.utf8_tail[..prefix.len()].copy_from_slice(prefix);
+                    self.utf8_len = prefix.len();
+                    return Ok(());
+                }
+            };
+            self.utf8_len = 0;
+            data = &data[consumed..];
+        }
+        if let Err(e) = std::str::from_utf8(data) {
+            if e.error_len().is_some() {
+                return Err(invalid());
+            }
+            let tail = &data[e.valid_up_to()..];
+            self.utf8_tail[..tail.len()].copy_from_slice(tail);
+            self.utf8_len = tail.len();
+        }
+        Ok(())
+    }
+
     fn json_len(&mut self) -> io::Result<u64> {
         // A valid checksum alone does not imply valid JSON. Discard the tokens
         // without allocating a report DOM, before publishing files or stdout.
@@ -627,6 +692,7 @@ impl Sink {
     }
     fn verify(&mut self, seq: u64, bytes: u64, digest: &str) -> io::Result<()> {
         if self.complete
+            || self.utf8_len != 0
             || seq != self.seq
             || bytes != self.bytes
             || format!("{:x}", self.hash.clone().finalize()) != digest
@@ -660,6 +726,141 @@ mod tests {
         report.append_json(1, b"\n").unwrap();
         assert!(report.append_json(2, b"}").is_err());
         assert!(report.json_len().is_err());
+    }
+
+    fn receive_report(dest: &Path, data: &[u8], chunk_size: usize) -> io::Result<Terminal> {
+        let mut job = JobOutput::parse(&[
+            "run".into(),
+            "--json".into(),
+            format!("--report-dir={}", dest.display()),
+        ])?;
+        // All five exports are ready before the report arrives.
+        for (kind, (sink, _)) in &mut job.streams {
+            if *kind != StreamKind::Report {
+                sink.append(0, b"x")?;
+                sink.verify(1, 1, &format!("{:x}", Sha256::digest(b"x")))?;
+            }
+        }
+        let report = job.sink(StreamKind::Report)?;
+        let digest = format!("{:x}", Sha256::digest(data));
+        for chunk in data.chunks(chunk_size) {
+            report.append_json(report.seq, chunk)?;
+        }
+        report.verify(report.seq, data.len() as u64, &digest)?;
+        job.finish(0, None)
+    }
+
+    #[test]
+    fn invalid_utf8_with_matching_digest_never_publishes_exports() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("report");
+        for bytes in [
+            b"{\"s\":\"\xff\"}".as_slice(),
+            b"{\"s\":\"\x80\"}",
+            b"{\"s\":\"\xc0\xaf\"}",
+            b"{\"s\":\"\xed\xa0\x80\"}",
+            b"{\"s\":\"\xe6\xb1X\"}",
+            b"{\"s\":\"\xc3\xa9\xff\"}",
+            b"{\"s\":\"\xf0\x9f\x98",
+        ] {
+            for size in [1, 7, CHUNK_BYTES] {
+                let err = receive_report(&dest, bytes, size).unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+                assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+            }
+        }
+        // A truncated character must fail at End, independently of JSON syntax.
+        let mut sink = Sink::new(None).unwrap();
+        let data = b"{\"\xf0\x9f\x98";
+        sink.append_json(0, data).unwrap();
+        assert!(
+            sink.verify(1, data.len() as u64, &format!("{:x}", Sha256::digest(data)))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn utf8_crossing_single_byte_and_full_chunks_round_trips_in_one_line() {
+        let mut out = Output::new(true, Some(Environment::Backtest));
+        out.command = "strat.bt.run".into();
+        for symbol in ['\u{e9}', '\u{6c49}', '\u{1f600}'] {
+            for split in 1..symbol.len_utf8() {
+                for size in [1, CHUNK_BYTES] {
+                    let dir = tempfile::tempdir().unwrap();
+                    let dest = dir.path().join("report");
+                    let padding = if size == 1 {
+                        0
+                    } else {
+                        size - br#"{"s":""#.len() - split
+                    };
+                    let message = format!("{}{symbol}\u{6c49}\u{1f600}", "x".repeat(padding));
+                    let report = format!("{{\"s\":\"{message}\"}}\n");
+                    let Terminal::Report { file, bytes, .. } =
+                        receive_report(&dest, report.as_bytes(), size).unwrap()
+                    else {
+                        panic!("expected a verified report")
+                    };
+                    let mut line = Vec::new();
+                    out.write_report(&mut line, file.take(bytes), None).unwrap();
+                    assert_eq!(line.iter().filter(|&&c| c == b'\n').count(), 1);
+                    let json: serde_json::Value = serde_json::from_slice(&line).unwrap();
+                    assert_eq!(json["data"]["s"], message);
+                    assert_eq!(dest.read_dir().unwrap().count(), 5);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn canceled_jobs_only_keep_run_snapshots_with_unsigned_frame_counts() {
+        use serde_json::json;
+        for (mode, partial, keep) in [
+            ("run", json!({}), false),
+            ("run", json!({"summary":null}), false),
+            ("run", json!({"summary":{}}), false),
+            ("run", json!([]), false),
+            ("run", json!(null), false),
+            ("run", json!({"summary":{"frames":-1}}), false),
+            ("run", json!({"summary":{"frames":"7"}}), false),
+            ("run", json!({"summary":{"frames":1.5}}), false),
+            ("run", json!({"summary":{"frames":7}}), true),
+            (
+                "run",
+                json!({"summary":{"frames":0},"status":"failed","strategies":[]}),
+                true,
+            ),
+            ("opt", json!({"summary":{"frames":7}}), false),
+        ] {
+            let (client, mut peer) = duplex(4096);
+            let (reader, writer) = tokio::io::split(client);
+            let job_id = 1;
+            write_frame(&mut peer, &JobEvent::BacktestAccepted { job_id })
+                .await
+                .unwrap();
+            write_frame(
+                &mut peer,
+                &JobEvent::BacktestCanceled {
+                    job_id,
+                    partial: Some(partial.clone()),
+                },
+            )
+            .await
+            .unwrap();
+            let terminal = receive(
+                reader,
+                writer,
+                std::future::pending(),
+                job_id,
+                output(mode),
+                DRAIN_TIMEOUT,
+            )
+            .await
+            .unwrap();
+            let Terminal::Canceled(data) = terminal else {
+                panic!("expected cancellation")
+            };
+            assert_eq!(data, keep.then_some(partial));
+        }
     }
 
     #[test]

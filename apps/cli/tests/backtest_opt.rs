@@ -417,7 +417,7 @@ fn cli_surface_preserves_option_a_and_validates_opt_guards() {
         ])
         .output()
         .unwrap();
-    assert!(!multi_strat.status.success());
+    assert_eq!(multi_strat.status.code(), Some(2));
     assert!(
         String::from_utf8_lossy(&multi_strat.stderr).contains("single --strategy"),
         "stderr={}",
@@ -445,7 +445,7 @@ fn cli_surface_preserves_option_a_and_validates_opt_guards() {
         ])
         .output()
         .unwrap();
-    assert!(!over_limit.status.success());
+    assert_eq!(over_limit.status.code(), Some(2));
     assert!(
         String::from_utf8_lossy(&over_limit.stderr).contains("--max-trials"),
         "stderr={}",
@@ -526,7 +526,9 @@ export default VeloStrategy({{
         String::from_utf8_lossy(&total_json_out.stdout),
         String::from_utf8_lossy(&total_json_out.stderr)
     );
-    let total_json: Value = velo_command::test_project::bt_report(&total_json_out);
+    let mut envelope = velo_command::test_project::bt_envelope(&total_json_out);
+    assert_eq!(envelope["error"]["code"], "strategy_error");
+    let total_json = envelope["data"].take();
     assert_eq!(total_json["status"], "holdout_failed");
     assert_eq!(total_json["completed_trials"], 3);
     assert_eq!(total_json["failed_trials"], 0);
@@ -1085,6 +1087,102 @@ fn bt_json_usage_help_and_preparation_failures() {
     assert_eq!(envelope["error"]["category"], "strategy_error");
     assert_eq!(envelope["error"]["retryable"], false);
     assert!(envelope.get("data").is_none());
+}
+
+#[test]
+fn bt_semantic_errors_are_usage_failures_but_corrupt_data_and_strategy_faults_are_not() {
+    use velo_command::test_project::{bt_envelope, write_test_strategy_project};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_test_strategy_project(
+        root.join("demo"),
+        r#"export default {
+        params: {bias: {type:"integer", default:1}},
+        on_quote() { throw new Error("run failed"); }
+    }"#,
+    )
+    .unwrap();
+    fs::copy(fixture_parquet(), root.join("book.parquet")).unwrap();
+    fs::write(root.join("broken.parquet"), b"not parquet").unwrap();
+    fs::write(root.join("catalog.json"), b"{").unwrap();
+    let invoke = |mode: &str, options: &str| {
+        let out = Command::new(velo_bin())
+            .current_dir(root)
+            .env("VELO_DAEMON_BIN", daemon_bin())
+            .args(["strat", "bt", mode, "--strategy", "demo", "--json"])
+            .args(options.split_whitespace())
+            .output()
+            .unwrap();
+        let value = bt_envelope(&out);
+        assert_eq!(value["command"], format!("strat.bt.{mode}"));
+        (out.status.code(), value)
+    };
+    let usage = |mode: &str, options: &str| {
+        let (code, value) = invoke(mode, options);
+        assert_eq!(code, Some(2), "{mode} {options}: {value}");
+        assert_eq!(value["error"]["code"], "invalid_input", "{value}");
+    };
+
+    let market = format!("--parquet book.parquet --from {T0} --to {}", T0 + 30_000);
+    for flags in [
+        "--chunk-frames 0",
+        "--param oops",
+        "--param =123",
+        "--param bias=1 --param bias=2",
+        "--strategy demo --param bias=1",
+        "--queue-position",
+        "--symbol ETH",
+        "--bars 2m",
+        "--balance 1.00000000000000001",
+        "--prob-slippage 1.1",
+        "--log-level trace",
+    ] {
+        usage("run", &format!("{market} {flags}"));
+    }
+    for flags in [
+        "--param bias=1 --split 60/0/20",
+        "--param oops",
+        "--param bias=1..2:0",
+        "--param bias=1 --jobs 9999999",
+        "--param bias=1 --chunk-frames 0",
+        "--param bias=1 --funding disabled",
+        "--param bias=1 --strategy demo",
+        "--param bias=1 --queue-position",
+        "--param bias=1 --bars 2m",
+        "--param bias=1 --symbol ETH",
+        "--param bias=1 --prob-fill-on-limit 2",
+        "--param bias=1 --balance 1.00000000000000001",
+        "--param bias=1,2 --param other=1,2 --max-trials 3",
+    ] {
+        usage("opt", &format!("{market} {flags}"));
+    }
+    for (mode, params) in [("run", ""), ("opt", "--param bias=1")] {
+        for flags in [
+            "",
+            "--parquet book.parquet --from 1",
+            "--parquet book.parquet --to 1",
+            "--parquet book.parquet --from 2 --to 1",
+            "--parquet absent --from 1 --to 2",
+            "--data-dir absent --symbols BTC --from 1 --to 2",
+            "--data-dir . --from 1 --to 2",
+            "--data-dir . --symbols BTC --from 2 --to 2",
+            "--data-dir . --symbols BTC --from 1 --to 2 --warmup-ms 2",
+            "--data-dir . --bind a= --from 1 --to 2",
+        ] {
+            usage(mode, &format!("{params} {flags}"));
+        }
+        for source in ["--parquet broken.parquet", "--data-dir . --symbols BTC"] {
+            let (code, value) = invoke(mode, &format!("{params} {source} --from 1 --to 2"));
+            assert_eq!(code, Some(1), "{value}");
+            assert_eq!(value["error"]["code"], "internal_error", "{value}");
+            assert!(value.get("data").is_none());
+        }
+    }
+    let (code, value) = invoke("run", &format!("{market} --funding disabled"));
+    assert_eq!(code, Some(1), "{value}");
+    assert_eq!(value["error"]["code"], "strategy_error");
+    assert_eq!(value["data"]["status"], "failed");
 }
 
 #[test]
