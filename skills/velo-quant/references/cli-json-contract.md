@@ -64,7 +64,7 @@
 | `execution_incomplete` | `false` | `execution_incomplete` `close_deadline_exceeded` `client_disconnected` `twap_unknown` `nuke_unverified` |
 | `canceled` | `true` | `canceled` |
 | `risk_denied` | `false` | `risk_*` `*notional*` `*exposure*` `*drawdown*` `*daily_loss*` `*spread*` `*adverse_price*` `*liquidation*` `*rate_limit*` `*stp*` `*dms*` `*halted*` `*paused*` `*opening_blocked*` |
-| `strategy_error` | `false` | `no_matching_tests` `strategy_*` `bundle_*` `sandbox_*` `ERR_*` |
+| `strategy_error` | `false` | `strategy_control_unavailable` `no_matching_tests` `strategy_*` `bundle_*` `sandbox_*` `ERR_*` |
 | `internal_error` | `false` | `*` |
 
 `strategy_control_unavailable` 归 `strategy_error`，`retryable: false`。例如改参应答丢失，先查实例和参数版本。

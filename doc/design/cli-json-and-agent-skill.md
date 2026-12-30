@@ -31,7 +31,8 @@
 规范名来自解析结果，例如 `market`、`cancel-all`、`risk.reset-drawdown`。详见[完整名称、错误分类与示例](../../skills/velo-quant/references/cli-json-contract.md)。
 
 - 退出 0 表示成功。执行、构建、单测、业务拒绝或部分失败退 1。参数、语法与入口错误退 2。中断和协作取消退 130。
-- `daemon_unavailable`、`canceled` 的 retryable 为真。`invalid_input`、`policy_denied`、`risk_denied`、`strategy_error`、`execution_incomplete`、`internal_error` 均为假。`strategy_control_unavailable` 属于 `strategy_error`。类别和进程退出码有各自的判定规则。
+- `daemon_unavailable`、`canceled` 的 retryable 为真。`invalid_input`、`policy_denied`、`risk_denied`、`strategy_error`、`execution_incomplete`、`internal_error` 均为假。类别和进程退出码有各自的判定规则。
+- `strategy_control_unavailable` 属于 `strategy_error`，`retryable: false`。先核对实例和参数版本，禁止盲目重提。
 - `close`、`cancel-all`、`nuke` 未完成核验时，同一对象包含完整 data 与 execution_incomplete 错误。单测失败或无匹配也保留测试摘要。不要以 data 存在判断成功。
 
 ## 会话与日志

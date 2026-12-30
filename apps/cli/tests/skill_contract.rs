@@ -14,13 +14,47 @@ use velo_command::{
         CLI_JSON_SCHEMA_VERSION, CliEnvelope, ErrorCategory, canonical_command_name,
         classify_command_error,
     },
+    protocol::Environment,
     sdk_assets::{SDK_SOURCE, SDK_TESTING},
 };
 
-// The exit policy lives in the binary, not the wire crate.
 #[allow(dead_code)]
 #[path = "../src/response.rs"]
 mod response;
+
+// daemon.rs belongs to the binary. Keep its IPC tests local to this function so the
+// documentation suite doesn't register them again or require a running/built velod.
+fn parse_control(
+    env: Option<Environment>,
+    instrument: bool,
+    args: &[String],
+) -> Result<bool, String> {
+    #[allow(dead_code, unnameable_test_items)]
+    #[path = "../src/daemon.rs"]
+    mod daemon;
+    match daemon::parse_control_command(env, instrument, args) {
+        Ok(cmd) => Ok(cmd.is_some()),
+        Err(daemon::ControlParseOutcome::DisplayedHelp) => Ok(true),
+        Err(daemon::ControlParseOutcome::Error(err)) => Err(err.to_string()),
+    }
+}
+
+// Binary-only hooks referenced by the daemon's display and IPC tests. Parsing
+// must never dispatch a command or write a status.
+mod output {
+    pub fn write_daemon_status(
+        _: &mut impl std::io::Write,
+        _: &velo_command::protocol::DaemonInfo,
+    ) -> std::io::Result<()> {
+        unreachable!("parse only")
+    }
+}
+fn command_timeout(_: Environment, _: &Command) -> std::time::Duration {
+    unreachable!("parse only")
+}
+fn is_idempotent(_: &Command) -> bool {
+    unreachable!("parse only")
+}
 
 const SKILL: &str = "skills/velo-quant";
 const DESIGN: &str = "doc/design/cli-json-and-agent-skill.md";
@@ -54,10 +88,11 @@ fn skill_files(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-fn guides() -> Vec<PathBuf> {
+fn documents() -> Vec<PathBuf> {
     skill_files(&root().join(SKILL))
         .into_iter()
         .filter(|path| path.extension().is_some_and(|ext| ext == "md"))
+        .chain(["README.md", "doc/design/README.md", DESIGN].map(|name| root().join(name)))
         .collect()
 }
 
@@ -99,7 +134,7 @@ fn check_link(file: &Path, dest: &str) {
 
 #[test]
 fn skill_is_discoverable_and_local_links_resolve() {
-    let mut docs = guides();
+    let docs = documents();
     let skill = read(&root().join(SKILL).join("SKILL.md"));
     let lines = skill.lines().count();
     assert!(lines <= 280, "SKILL.md: {lines} lines");
@@ -124,7 +159,6 @@ fn skill_is_discoverable_and_local_links_resolve() {
             "unlinked guide {name}"
         );
     }
-    docs.extend(["README.md", "doc/design/README.md", DESIGN].map(|name| root().join(name)));
     for file in docs {
         for line in read(&file).lines() {
             for link in line.split("](").skip(1) {
@@ -191,8 +225,7 @@ fn session_grammar() -> Grammar {
     grammar
 }
 
-#[test]
-fn every_session_leaf_has_a_parseable_example_and_canonical_name() {
+fn canonical_names() -> BTreeSet<String> {
     let mut missing = session_grammar();
     let mut canonical = BTreeSet::new();
     for line in examples(OPS, "text") {
@@ -206,11 +239,6 @@ fn every_session_leaf_has_a_parseable_example_and_canonical_name() {
         missing.remove(&leaf);
     }
     assert!(missing.is_empty(), "missing session examples: {missing:?}");
-    let names = table_rows(CONTRACT)
-        .filter(|line| !line.starts_with("| `") && !line.contains("`command`"))
-        .flat_map(code)
-        .map(str::to_owned)
-        .collect::<BTreeSet<_>>();
     for route in shell_grammar().keys().filter(|s| !s.is_empty()) {
         if route.starts_with("data ") || route.starts_with("strat ") {
             let cmd = format!("velo {route} ");
@@ -223,7 +251,18 @@ fn every_session_leaf_has_a_parseable_example_and_canonical_name() {
         out.identify(&split_repl_args(route).unwrap());
         canonical.insert(out.command);
     }
-    assert_eq!(names, canonical);
+    assert_eq!(canonical.len(), 54);
+    canonical
+}
+
+#[test]
+fn every_session_leaf_has_a_parseable_example_and_canonical_name() {
+    let names = table_rows(CONTRACT)
+        .filter(|line| !line.starts_with("| `") && !line.contains("`command`"))
+        .flat_map(code)
+        .map(str::to_owned)
+        .collect::<BTreeSet<_>>();
+    assert_eq!(names, canonical_names());
 }
 
 // Query only built-in help and fixed, side-effect-free probes, with no access to a daemon.
@@ -287,7 +326,14 @@ fn job_flags(source: &str, args: &str) -> BTreeSet<String> {
         .collect()
 }
 
-fn shell_grammar() -> Grammar {
+const OPT_SOURCE: &str = include_str!("../../../crates/velo-backtest/src/optimization/mod.rs");
+
+fn shell_grammar() -> &'static Grammar {
+    static SHELL: std::sync::OnceLock<Grammar> = std::sync::OnceLock::new();
+    SHELL.get_or_init(load_shell_grammar)
+}
+
+fn load_shell_grammar() -> Grammar {
     let mut shell = Grammar::new();
     let help = cli("--help", 0);
     let data = cli("data --help", 0);
@@ -362,8 +408,7 @@ fn shell_grammar() -> Grammar {
         shell.entry(local.into()).or_default();
     }
     let run = include_str!("../../../crates/velo-backtest/src/backtest_cli.rs");
-    let opt = include_str!("../../../crates/velo-backtest/src/optimization/mod.rs");
-    for (name, source, args) in [("run", run, "RunArgs"), ("opt", opt, "OptArgs")] {
+    for (name, source, args) in [("run", run, "RunArgs"), ("opt", OPT_SOURCE, "OptArgs")] {
         let mut options = job_flags(source, args);
         options.extend(job_flags(run, "MarketArgs"));
         options.extend(job_flags(run, "SimArgs"));
@@ -373,46 +418,247 @@ fn shell_grammar() -> Grammar {
     shell
 }
 
-fn check_invocation(example: &str, shell: &Grammar, session: &Grammar) {
-    let mut parts = split_repl_args(example).unwrap();
-    let top = parts.first().is_some_and(|s| s == "velo");
-    if top {
-        parts.remove(0);
-        parts.retain(|s| s != "--json");
-        while let Some(flag) = parts.first().filter(|s| s.starts_with('-')) {
-            let key = flag.split('=').next().unwrap();
-            assert!(shell[""].contains(key), "{example}: {key}");
-            let value = matches!(key, "--environment" | "--instrument") && !flag.contains('=');
-            parts.drain(..1 + usize::from(value));
-        }
-        if parts.len() == 1 && parts[0].contains(' ') {
-            parts = split_repl_args(&parts[0]).unwrap();
-            parts.retain(|s| s != "--json");
+fn velo_binary(word: &str) -> bool {
+    matches!(word.rsplit(['/', '\\']).next(), Some("velo" | "velo.exe"))
+}
+
+// Include bare CLI lines as well as Markdown code. A prose suffix like "-test"
+// is not a switch. Commands in pipelines are checked independently.
+fn snippets(doc: &str) -> Vec<&str> {
+    let mut result = Vec::new();
+    let mut fenced = false;
+    for line in doc.lines().map(str::trim) {
+        if line.starts_with("```") {
+            fenced = !fenced;
+        } else if fenced || line.split_whitespace().next().is_some_and(velo_binary) {
+            result.push(line);
+        } else {
+            result.extend(code(line));
         }
     }
-    let Some(first) = parts.first() else { return };
-    let depth = match first.as_str() {
+    assert!(!fenced, "unclosed code fence");
+    result
+}
+
+// Mirror Options' trailing command boundary. The binary removes --json both
+// from argv and from the one-argument REPL form, never past a literal "--".
+#[derive(Default, Parser)]
+#[command(version)]
+struct Globals {
+    #[arg(long)]
+    environment: Option<Environment>,
+    #[arg(long)]
+    instrument: Option<String>,
+    #[arg(long)]
+    no_autostart: bool,
+    #[arg(long, conflicts_with = "command")]
+    stdin: bool,
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    command: Vec<String>,
+}
+
+fn strip_json(args: &mut Vec<String>) -> Result<(), String> {
+    let mut literal = false;
+    for arg in args.iter().take_while(|a| *a != "--") {
+        if matches!(
+            arg.split('=').next(),
+            Some("--execute" | "--connect" | "--workdir")
+        ) {
+            return Err(format!("retired option {arg}"));
+        }
+    }
+    args.retain(|arg| {
+        literal |= arg == "--";
+        literal || arg != "--json"
+    });
+    Ok(())
+}
+
+fn valid_metric(value: &str) -> bool {
+    OPT_SOURCE
+        .split_once("pub enum OptMetric {")
+        .unwrap()
+        .1
+        .split_once('}')
+        .unwrap()
+        .0
+        .lines()
+        .any(|line| line.trim() == format!("#[value(name = \"{value}\")]"))
+}
+
+fn check_local(parts: &[String], shell: &Grammar) -> Result<(), String> {
+    let depth = match parts[0].as_str() {
         "strat" if parts.get(1).is_some_and(|s| s == "bt") => 3,
-        "query" | "risk" | "strat" | "twap" | "data" => 2,
+        "strat" | "data" => 2,
         _ => 1,
     };
-    let route = parts[..depth].join(" ");
-    // Let the real parser resolve aliases such as query balances and query recovery.
-    if !top && !session.contains_key(&route) && !shell.contains_key(&route) {
-        Command::parse_tokens(&parts).unwrap_or_else(|err| panic!("{example}: {err:?}"));
-        return;
-    }
-    let opts = if top && (first == "strat" || shell.contains_key(&route)) {
-        shell.get(&route)
-    } else {
-        session.get(&route).or_else(|| shell.get(&route))
-    }
-    .unwrap_or_else(|| panic!("unknown command: {example}"));
-    for arg in &parts[depth..] {
-        if let Some(flag) = flags(arg).next() {
-            assert!(opts.contains(flag) || flag == "--json", "{example}: {flag}");
+    let Some((path, rest)) = parts.split_at_checked(depth) else {
+        return Err(format!("incomplete command: {parts:?}"));
+    };
+    let route = path.join(" ");
+    let opts = shell
+        .get(&route)
+        .ok_or_else(|| format!("unknown shell route {route}"))?;
+    let mut args = rest.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            break;
+        }
+        let (key, value) = arg
+            .split_once('=')
+            .map_or((arg, None), |(k, v)| (k, Some(v)));
+        if key.starts_with('-') && !matches!(key, "-h" | "--help") && !opts.contains(key) {
+            return Err(format!("{route}: unexpected {key}"));
+        }
+        if key == "--metric" && !value.or_else(|| args.next()).is_some_and(valid_metric) {
+            return Err("invalid optimization metric".into());
         }
     }
+    Ok(())
+}
+
+fn check_invocation(example: &str, shell: &Grammar, session: &Grammar) -> Result<(), String> {
+    let Some(head) = example.split_whitespace().next() else {
+        return Ok(());
+    };
+    let session_verb = |word: &str| {
+        session
+            .keys()
+            .any(|k| k.split_whitespace().next() == Some(word))
+    };
+    if !velo_binary(head) && !session_verb(head) && !head.starts_with(['"', '\'']) {
+        return Ok(());
+    }
+    let mut parts = split_repl_args(example)?;
+    let Some(first) = parts.first() else {
+        return Ok(());
+    };
+    let top = velo_binary(first);
+    if !top && !session_verb(first) {
+        return Ok(());
+    }
+    for arg in &mut parts {
+        // Square brackets in syntax references denote optional arguments.
+        if let Some(optional) = arg.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            *arg = optional.to_owned();
+        }
+        let value = match arg.as_str() {
+            "$ENV" | "<ENV>" | "<env>" => "testnet",
+            "--environment=$ENV" | "--environment=<ENV>" | "--environment=<env>" => {
+                "--environment=testnet"
+            }
+            "$URL" => "https://data.velod.ai/v1",
+            "$FROM" => "1704083260000",
+            "$TO" => "1704083290000",
+            _ => continue,
+        };
+        *arg = value.into();
+    }
+    strip_json(&mut parts)?;
+    let mut globals = Globals::default();
+    if top {
+        let separators = parts.iter().filter(|s| *s == "--").count();
+        globals = match Globals::try_parse_from(parts) {
+            Ok(g) => g,
+            Err(err) if !err.use_stderr() => return Ok(()),
+            Err(err) => return Err(err.to_string()),
+        };
+        parts = std::mem::take(&mut globals.command);
+        if parts.iter().filter(|s| *s == "--").count() < separators {
+            parts.insert(0, "--".into());
+        } else if let [line] = parts.as_slice()
+            && line.contains(char::is_whitespace)
+        {
+            parts = split_repl_args(line)?;
+            strip_json(&mut parts)?;
+        }
+    }
+    let Some(first) = parts.first().map(String::as_str) else {
+        return Ok(());
+    };
+    let sub = parts.get(1).map(String::as_str);
+    const SESSION_ONLY: &[&str] = &[
+        "start", "stop", "pause", "resume", "set", "status", "logs", "list", "sdk",
+    ];
+    if top
+        && (matches!(first, "bt" | "backtest" | "mcp")
+            || (first == "strat" && sub.is_some_and(|s| SESSION_ONLY.contains(&s))))
+    {
+        return Err(format!("not a top-level command: {example}"));
+    }
+    // Inline references can name a command family or describe syntax, not a call.
+    if (parts.len() == 1 && (!top || matches!(first, "data" | "strat")))
+        || (example.contains('<') && example.contains('>'))
+    {
+        return Ok(());
+    }
+    if top {
+        if first == "start" && globals.no_autostart {
+            return Err("--no-autostart conflicts with start".into());
+        }
+        if parse_control(globals.environment, globals.instrument.is_some(), &parts)? {
+            return Ok(());
+        }
+        if matches!(first, "data" | "strat" | "help" | "alias" | "unalias") {
+            return check_local(&parts, shell);
+        }
+    }
+    // strat.rs handles an optional project directory before Command::parse_tokens.
+    if first == "strat" && sub == Some("list") && parts.len() == 3 && !parts[2].starts_with('-') {
+        parts.pop();
+    } else if first == "strat" && matches!(sub, Some("init" | "build" | "test")) {
+        return check_local(&parts, shell);
+    }
+    Command::parse_tokens(&parts)
+        .map(|_| ())
+        .map_err(|e| e.message)
+}
+
+fn check_examples(
+    doc: &str,
+    shell: &Grammar,
+    session: &Grammar,
+    documented: &mut BTreeSet<String>,
+) -> Result<(), String> {
+    let joined = doc.replace("\\\r\n", " ").replace("\\\n", " ");
+    for snippet in snippets(&joined) {
+        for segment in snippet.split('|').map(str::trim) {
+            let Some(head) = segment.split_whitespace().next() else {
+                continue;
+            };
+            let binary = head
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap()
+                .trim_end_matches(".exe");
+            if matches!(
+                binary,
+                "cargo" | "velo-collector" | "velo-cli" | "velo-backtest"
+            ) {
+                continue;
+            }
+            for word in segment.split_whitespace().take_while(|word| *word != "--") {
+                if !word.trim_start_matches(['"', '\'', '[']).starts_with('-') {
+                    continue;
+                }
+                for flag in flags(word) {
+                    if !shell
+                        .values()
+                        .chain(session.values())
+                        .any(|opts| opts.contains(flag))
+                    {
+                        return Err(format!("{segment}: unknown option {flag}"));
+                    }
+                    documented.insert(flag.to_owned());
+                }
+            }
+            let command = segment
+                .strip_prefix("echo ")
+                .map_or(segment, |s| s.trim_matches(['"', '\'']));
+            check_invocation(command, shell, session).map_err(|err| format!("{segment}: {err}"))?;
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -420,27 +666,31 @@ fn documented_routes_and_flags_match_cli_and_session_grammars() {
     let shell = shell_grammar();
     let session = session_grammar();
     let mut documented = BTreeSet::new();
-    for path in guides() {
+    for path in documents() {
         let doc = read(&path);
-        for flag in flags(&doc) {
-            assert!(
-                shell
-                    .values()
-                    .chain(session.values())
-                    .any(|opts| opts.contains(flag)),
-                "{}: {flag}",
-                path.display()
-            );
-            documented.insert(flag.to_string());
+        let current = if path.ends_with(DESIGN) {
+            let (current, future) = doc.split_once("\n## 未来演进预留").unwrap();
+            assert!(future.trim().starts_with("本阶段不实施") && !future.contains("\n## "));
+            current
+        } else {
+            &doc
+        };
+        for item in [
+            "VELO_CLI_EXECUTION_POLICY",
+            "VELO_CALLER_TAG",
+            "Request.caller",
+            "AuditRecord.caller",
+        ] {
+            assert!(!current.contains(item), "{}: {item}", path.display());
         }
-        for snippet in examples(&doc, "sh").chain(doc.lines().flat_map(code)) {
-            if snippet.starts_with("velo ")
-                || ["query ", "strat ", "risk ", "twap "]
-                    .iter()
-                    .any(|s| snippet.starts_with(s))
-            {
-                check_invocation(snippet, &shell, &session);
-            }
+        for line in current.lines().filter(|s| !s.trim_start().starts_with('|')) {
+            assert!(valid_control_note(line), "{}: {line}", path.display());
+        }
+        let mut flags = BTreeSet::new();
+        check_examples(current, shell, &session, &mut flags)
+            .unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+        if path.starts_with(root().join(SKILL)) {
+            documented.extend(flags);
         }
     }
     for route in ["", "data ls", "data pull"] {
@@ -455,10 +705,54 @@ fn documented_routes_and_flags_match_cli_and_session_grammars() {
     }
 }
 
+const CONTROL_ERROR: &str = "strategy_control_unavailable";
+
+fn valid_control_note(line: &str) -> bool {
+    if !code(line).any(|token| token == CONTROL_ERROR) {
+        return true;
+    }
+    let mut category = false;
+    let mut retry = false;
+    for token in code(line) {
+        match token {
+            "strategy_error" => category = true,
+            "retryable: false" => retry = true,
+            _ if token.starts_with("retryable")
+                || serde_json::from_value::<ErrorCategory>(token.into()).is_ok() =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    category && retry
+}
+
+fn valid_exit_label(status: u8, label: &str) -> bool {
+    let required: &[&str] = match status {
+        0 => &["成功"],
+        1 => &["业务", "运行", "部分失败"],
+        2 => &["参数", "语法", "入口拒绝"],
+        130 => &["Ctrl-C", "取消"],
+        _ => return false,
+    };
+    required.iter().all(|word| label.contains(word))
+}
+
+fn parse_example(line: &str, names: &BTreeSet<String>) -> Result<CliEnvelope, String> {
+    let envelope: CliEnvelope = serde_json::from_str(line).map_err(|e| e.to_string())?;
+    if !names.contains(&envelope.command) {
+        return Err(format!("unknown JSON command: {}", envelope.command));
+    }
+    Ok(envelope)
+}
+
 #[test]
 fn json_examples_categories_retry_rules_and_exit_codes() {
+    let names = canonical_names();
+    assert!(examples(CONTRACT, "json").count() >= 2);
     for line in examples(CONTRACT, "json") {
-        let envelope: CliEnvelope = serde_json::from_str(line).unwrap();
+        let envelope = parse_example(line, &names).unwrap();
         assert_eq!(envelope.schema_version, CLI_JSON_SCHEMA_VERSION);
         assert_eq!(envelope.ok, envelope.error.is_none());
         if let Some(error) = envelope.error {
@@ -476,6 +770,10 @@ fn json_examples_categories_retry_rules_and_exit_codes() {
         let mut fields = code(row);
         let key = fields.next().unwrap();
         if let Ok(status) = key.parse::<u8>() {
+            assert!(
+                valid_exit_label(status, row.split('|').nth(2).unwrap()),
+                "{row}"
+            );
             exits.push(status);
             continue;
         }
@@ -490,6 +788,12 @@ fn json_examples_categories_retry_rules_and_exit_codes() {
             | InternalError => false,
         };
         assert_eq!(retry, expected_retry, "{key}");
+        if category == ErrorCategory::StrategyError {
+            assert!(
+                code(row).skip(2).any(|field| field == CONTROL_ERROR),
+                "{row}"
+            );
+        }
         let mut count = 0;
         for pattern in fields {
             let sample = pattern.replace('*', "example");
@@ -504,18 +808,21 @@ fn json_examples_categories_retry_rules_and_exit_codes() {
     }
     assert_eq!(categories.len(), 8);
     assert_eq!(
-        classify_command_error("strategy_control_unavailable"),
+        classify_command_error(CONTROL_ERROR),
         (ErrorCategory::StrategyError, false)
     );
-    assert!(CONTRACT.contains("`strategy_control_unavailable`"));
-    use response::Failure;
+    assert!(
+        CONTRACT
+            .lines()
+            .any(|s| !s.trim_start().starts_with('|') && code(s).any(|v| v == CONTROL_ERROR))
+    );
     assert_eq!(
         exits,
         [
             0,
-            Failure::new("internal_error", "").status,
-            Failure::usage("invalid_input", "").status,
-            Failure::new("canceled", "").status
+            response::Failure::new("internal_error", "").status,
+            response::Failure::usage("invalid_input", "").status,
+            response::Failure::new("canceled", "").status
         ]
     );
     assert_eq!(exits, [0, 1, 2, 130]);
@@ -537,7 +844,25 @@ fn json_examples_categories_retry_rules_and_exit_codes() {
 }
 
 #[test]
+fn json_regressions() {
+    let names = BTreeSet::from(["query.balance".to_owned()]);
+    let sample = r#"{"schema_version":1,"ok":true,"command":"query.balance","data":{}}"#;
+    assert!(parse_example(sample, &names).is_ok());
+    assert!(parse_example(&sample.replace("query.balance", "query.bad"), &names).is_err());
+    let note = "`strategy_control_unavailable` 归 `strategy_error`，`retryable: false`";
+    assert!(valid_control_note(note));
+    assert!(!valid_control_note(
+        &note.replace("strategy_error", "daemon_unavailable")
+    ));
+    assert!(!valid_control_note(&note.replace("false", "true")));
+    assert!(!valid_control_note(&format!("{note} `daemon_unavailable`")));
+    assert!(!valid_control_note(&format!("{note} `retryable: true`")));
+    assert!(!valid_exit_label(2, "运行、语法、顶层入口拒绝"));
+}
+
+#[test]
 fn sdk_symbols_are_exports_of_the_documented_module() {
+    let mut exports = BTreeSet::new();
     for (module, source, required) in [
         (
             "@velo/strategy-sdk",
@@ -569,6 +894,20 @@ fn sdk_symbols_are_exports_of_the_documented_module() {
                 "{module} does not export {symbol}"
             );
         }
+        exports.extend(exported);
+    }
+    for token in STRATEGY.lines().flat_map(code) {
+        let (name, call) = token
+            .split_once('(')
+            .map_or((token, false), |(name, _)| (name.trim(), true));
+        // Standalone camelCase references also name SDK exports. Member calls
+        // and file paths are not top-level identifiers.
+        if name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && (call || (!name.contains('_') && name.chars().any(|c| c.is_ascii_uppercase())))
+        {
+            assert!(exports.contains(name), "unknown SDK export {name}");
+        }
     }
     for name in STRATEGY.split("Indicators.").skip(1) {
         let name = name
@@ -584,52 +923,107 @@ fn sdk_symbols_are_exports_of_the_documented_module() {
     }
 }
 
-#[test]
-fn retired_and_unimplemented_invocations_are_absent() {
-    for path in skill_files(&root().join(SKILL))
-        .into_iter()
-        .chain(["README.md", "doc/design/README.md", DESIGN].map(|s| root().join(s)))
-    {
-        let doc = read(&path);
-        let normalized = doc.split_whitespace().collect::<Vec<_>>().join(" ");
-        for cmd in [
-            "start", "stop", "pause", "resume", "set", "status", "logs", "list", "sdk",
-        ] {
-            assert!(
-                !normalized.contains(&format!("velo strat {cmd}")),
-                "{}: {cmd}",
-                path.display()
-            );
-        }
-        for retired in [
-            "velo bt",
-            "velo backtest",
-            "--execute",
-            "--connect",
-            "--workdir",
-        ] {
-            assert!(
-                !normalized.contains(retired),
-                "{}: {retired}",
-                path.display()
-            );
-        }
-        let current = if path.ends_with(DESIGN) {
-            let (current, future) = doc.split_once("## 未来演进预留").unwrap();
-            assert!(future.trim().starts_with("本阶段不实施") && !future.contains("\n## "));
-            current
-        } else {
-            &doc
-        };
-        let current = current.split_whitespace().collect::<Vec<_>>().join(" ");
-        for item in [
-            "velo mcp",
-            "VELO_CLI_EXECUTION_POLICY",
-            "VELO_CALLER_TAG",
-            "Request.caller",
-            "AuditRecord.caller",
-        ] {
-            assert!(!current.contains(item), "{}: {item}", path.display());
-        }
+fn valid_preflight(doc: &str) -> bool {
+    let Some((_, section)) = doc.split_once("## 实盘变更必须先核验") else {
+        return false;
+    };
+    let section = section.split("\n## ").next().unwrap();
+    if section.lines().filter(|line| *line == "```sh").count() != 1 {
+        return false;
     }
+    let expected = [
+        "status",
+        "query status",
+        "risk status",
+        "query positions",
+        "query orders",
+    ];
+    examples(section, "sh")
+        .map(|s| split_repl_args(s).ok())
+        .eq(expected.map(|command| {
+            split_repl_args(&format!(
+                "velo --environment $ENV --no-autostart --json {command}"
+            ))
+            .ok()
+        }))
+}
+
+#[test]
+fn live_preflight_is_complete_and_ordered() {
+    assert!(valid_preflight(OPS));
+    assert!(!valid_preflight(
+        &OPS.replace("query positions", "query orders")
+    ));
+    assert!(!valid_preflight(&OPS.replace(
+        "--no-autostart --json risk status",
+        "--json risk status"
+    )));
+}
+
+#[test]
+fn paper_market_examples_require_online_data() {
+    let (_, paper) = OPS.split_once("### 离线 Paper").unwrap();
+    let (offline, online) = paper.split_once("### 在线 Paper").unwrap();
+    let online = online.split_once("### Testnet").unwrap().0;
+    for (section, mode) in [(offline, "--offline"), (online, "--mainnet-data")] {
+        assert!(examples(section, "sh").any(|s| s.starts_with("velo start ") && s.contains(mode)));
+    }
+    for query in ["query instruments", "query instrument BTC"] {
+        assert!(
+            examples(offline, "sh").any(|s| s.ends_with(query)),
+            "{query}"
+        );
+    }
+    for query in ["query quote", "query book"] {
+        assert!(
+            !examples(offline, "sh").any(|s| s.contains(query)),
+            "{query}"
+        );
+        assert!(examples(online, "sh").any(|s| s.contains(query)), "{query}");
+    }
+}
+
+#[test]
+fn command_regressions() {
+    let session = session_grammar();
+    let shell = Grammar::new();
+    for example in [
+        "./target/debug/velo --json strat start ./demo",
+        "velo --json bt run",
+        "velo --json mcp",
+        r#"target\debug\velo.exe --environment=paper --instrument BTC "--json strat logs""#,
+        "velo start --environment paper --offline --mainnet-data --detach --json",
+        "velo start --environment testnet --dms-timeout-secs 14",
+        "velo --no-autostart start",
+        "velo status --wrong",
+        "velo query orders --workdir=tmp",
+        "velo --connect=paper status",
+        "velo start --execute=true",
+        "velo --stdin query orders",
+        "limit buy 1 50000 --dms-timeout-secs 15",
+    ] {
+        assert!(
+            check_invocation(example, &shell, &session).is_err(),
+            "{example}"
+        );
+    }
+    for example in [
+        "velo --environment=paper --no-autostart --json status",
+        "target/debug/velo --instrument=BTC 'query quote --json'",
+        "velo.exe start --environment paper --offline --detach --json",
+        "velo-collector --json mcp",
+        "strat start ./demo",
+        "limit buy 1 50000 -s BTC",
+    ] {
+        check_invocation(example, &shell, &session).unwrap_or_else(|e| panic!("{example}: {e}"));
+    }
+    let check = |s: &str| check_examples(s, &shell, &session, &mut BTreeSet::new());
+    assert!(check("-test 是文件名后缀").is_ok());
+    assert!(check("`audit-<env>-YYYYMMDD.jsonl`").is_ok());
+    assert!(check("`--connection-timeout`").is_err());
+    assert!(check("```sh\n echo ok | ./target/debug/velo \\\n  mcp\n```").is_err());
+    assert!(valid_metric("sharpe") && !valid_metric("rubbish"));
+    let mut tokens = split_repl_args("query order --json -- --json --connect").unwrap();
+    strip_json(&mut tokens).unwrap();
+    assert_eq!(tokens, ["query", "order", "--", "--json", "--connect"]);
 }

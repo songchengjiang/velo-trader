@@ -5,21 +5,43 @@
 `velo` 是客户端。每个环境按 IPC 命名空间连接对应的 velod。所有示例都要先确认目标，交易语法块是独立示例，禁止整块提交。系统终端使用 `velo`，会话行不带此前缀。
 
 - Offline / Backtest 用[策略与回测指南](strategy-and-backtest.md)的本地工具。回测自动托管独立服务，可用 `velo status --environment backtest --json` 查看。该服务不接受实时交易。向 `velo --environment backtest --no-autostart --stdin --json` 输入 `strat list` 或 `strat logs * --offline` 可读本地工程或该环境存档。作业日志另用 `--export-logs`。
-- Paper 默认模拟撮合。先设置隔离的 `VELO_IPC_NAMESPACE`（1 至 64 位 ASCII 字母、数字、下划线、连字符），所有相关终端沿用同一值。`--offline` 只用内置样本，可验证选品和预览。完整订单、风控与策略演练使用在线 Paper，`--mainnet-data` 只切换公开行情到主网，与 `--offline` 互斥。
-- Testnet 和 Mainnet 新服务默认只读，允许公开行情和部分非减仓 limit、market 估算，账户操作会被拒绝。**不要靠发单探测模式**。已有服务可能是 live，必须先查 `status`。Testnet 的 `--live` 操作测试网账户，Mainnet 的 `--live` 会动用真实资金。
 - `start` 启动或附着，`--detach` 启动后退出客户端。文本交互会话可用 `exit` 离开。`stop` 关闭指定服务，先查运行中的策略、挂单和风险，不能假定停止服务将撤单或平仓。切换配置前不要擅停现有进程。
 
-以下是 Paper 示例。先查状态，只在本次独占的环境中选择一种启动方式。
+两组 Paper 示例各用一个独占的 `VELO_IPC_NAMESPACE`（1 至 64 位 ASCII 字母、数字、下划线、连字符），同组终端沿用同一值。先查 `status`，仅在 `data.running` 为 `false` 时启动。核对启动响应中的 `data.mode` 和 `data.pid`，只停止本次启动的实例。
+
+### 离线 Paper
+
+启动后确认 `data.mode` 为 `offline`。只有内置 BTC 合约夹具（`BTC-USD-PERP.HYPERLIQUID`）。选品用 `query instruments`、`query instrument BTC` 或会话里的 `use BTC`，核对 `data.exchange`。非减仓、非百分比数量的 `limit` 可做规格试算，读 `data.limit`，不产生撮合结果。
 
 ```sh
 velo status --environment paper --json
 velo start --environment paper --offline --detach --json
-velo start --environment paper --mainnet-data --detach --json
-velo --environment paper --instrument BTC --no-autostart --json query quote
+velo --environment paper --no-autostart --json query instruments
+velo --environment paper --no-autostart --json query instrument BTC
+velo --environment paper --no-autostart --json limit buy 0.01 50000 -s BTC
 velo stop --environment paper --json
 ```
 
-测试网或主网只读监控先查状态。需要新建只读服务时用 `velo start --environment testnet --detach --json` 或 `velo start --environment mainnet --detach --json`，返回后核对 `data.mode` 为 `read_only`。
+离线查 BTC 的 `query quote` 退出 1，错误码为 `market_data_unavailable`。`query book`、账户查询（balance、positions、orders、order、fills、funding、leverage）、`query risk`、`query status`、`risk status` 即使返回 `ok: true`，`data` 也只有 `command` 和 `simulated: true`。**严禁将缺少 `data.exchange` 的命令回显当作有效盘口、空仓位、账户余额或风控状态。**
+
+### 在线 Paper
+
+完整模拟撮合、账户、风控与策略演练使用在线 Paper。默认用 `velo start --environment paper --detach --json`，下例用 `--mainnet-data` 切换到主网公开行情。该选项与 `--offline` 互斥。启动后确认 `data.mode` 为 `simulated`，等行情就绪再查报价和盘口。
+
+```sh
+velo status --environment paper --json
+velo start --environment paper --mainnet-data --detach --json
+velo --environment paper --instrument BTC --no-autostart --json query quote
+velo --environment paper --no-autostart --json query book BTC --depth 10
+velo stop --environment paper --json
+```
+
+### Testnet 与 Mainnet 只读监控
+
+**先查 `status`，不要靠发单探测模式。** 已有服务可能是 `live`。Testnet 的 `--live` 操作测试网账户，Mainnet 的 `--live` 会动用真实资金。新服务默认只读，用 `velo start --environment testnet --detach --json` 或 `velo start --environment mainnet --detach --json`，核对 `data.mode` 为 `read_only`。
+
+- 两者均可查公开行情（instruments、instrument、quote、book），拒绝账户操作。非减仓、非百分比数量的 `limit` 规格试算返回 `data.limit`。
+- 仅 Testnet 只读态在有新鲜报价时支持非减仓、非百分比数量的 `market` 市价估算（含 `buy`、`sell`），返回 `data.quote` 和 `data.market_estimate`。Mainnet 只读态对此返回 `mainnet_account_not_configured`，退出 1。
 
 ## 实盘变更必须先核验
 
@@ -36,10 +58,20 @@ velo --environment "$ENV" --no-autostart --json query positions
 velo --environment "$ENV" --no-autostart --json query orders
 ```
 
-1. `status` 核对 environment、running、pid、mode、execute_enabled、perp_dexes 和 dms_timeout_secs。检查期间实例变化就重新开始。
+1. `status` 核对 environment、running、pid、mode、execute_enabled 和 dms_timeout_secs，按下表核实 `data.perp_dexes`。检查期间实例变化就重新开始。
 2. `query status` 查看 `data.exchange.data`。要求 state 为 `ready`，account_configured、execution_connected 均为真，无未解决对账项、故障订单或 `nuke_task` 锁存。检查 execution_health 内的连接代次、账户快照及 DMS 确认。
 3. `risk status` 核实单笔、市场及账户硬限额已配置，检查敞口、暂停、恢复、损失和策略限制。缺限额、异常暂停或无法核实则报告人类处理，禁止自行放宽。
 4. `query positions`、`query orders` 检查全部仓位和挂单。按需加查 `query balance`、`query fills`、`query twap`、`strat status --all`。按实际标的和未决委托核实本次风险变化。
+
+运行中的 Testnet / Mainnet 服务按下表解释 `status --json`。命令行优先于 `VELO_PERP_DEXES`。
+
+| DEX 配置 | `data.perp_dexes` | 范围 |
+| --- | --- | --- |
+| 未传 `--perp-dexes` 且未设 `VELO_PERP_DEXES` | 省略字段 | 自动全覆盖（`AutoAll`） |
+| `--perp-dexes default` | 空数组 `"perp_dexes": []` | 仅默认 DEX |
+| 用逗号列出获准的 builder DEX | 非空字符串数组，只列 builder DEX 名 | 默认 DEX 始终包含，另加所列 DEX |
+
+Paper 或 `--offline` 模式也省略该字段。**字段省略不能证明已核实账户范围。** 若无法独立核实作用域与可见仓位一致，必须停止并交人类处理。
 
 **展示确认摘要**。列明环境、实例与 DEX、目标标的、方向、数量、名义金额与计算依据、价格或滑点、减仓属性、有效期、订单或计划 ID、策略运行 ID、`bundle_sha256`、参数版本、限额变化、最坏影响及拟执行命令。不适用项明确标注，有疑义停止。
 **获得人类针对该次操作的显式确认**后，复核状态未变才能执行一项操作。拒绝跨环境、跨批次复用确认。变更后立即重新查询，报告实际成交、剩余敞口和未确认结果。
@@ -47,15 +79,14 @@ velo --environment "$ENV" --no-autostart --json query orders
 **首次启用**。同样先走四步，缺服务或只读时账户检查无法通过。`--no-autostart` 与 `start` 冲突。列明未通过项、启动参数、账户风险和拟用硬限额，请人类明确确认并亲自完成启动或切换。Agent 不得为补检查自行启用交易。启动后重新完成全部四步，另行确认每次写入。
 
 - 给操作员核对的启动形式为 `velo start --environment testnet --live --detach --json` 或 `velo start --environment mainnet --live --detach --json`。结合批准的 `--max-order-notional`、`--max-market-exposure`、`--max-account-exposure` 设定硬限额。不要把示例当作完整风险配置。
-- `--perp-dexes default` 只含默认 DEX，逗号列表添加获准的 builder DEX，默认 DEX 始终包含。命令行优先于 `VELO_PERP_DEXES`，两者都未设时自动覆盖全部。确认作用域和可见仓位匹配。
 - `--dms-timeout-secs` 默认 0 关闭，启用须 >= 15 秒。每次重连核对本代确认及到期时间。DMS 定时撤单影响同账户全部挂单，不保证平仓或终止 TWAP。禁用时不能假定崩溃会撤单。
 
 ## 查询与会话
 
 `velo --environment paper --stdin --json` 对在线命令可自动拉起服务。只附着时用 `velo --environment paper --no-autostart --stdin --json`，实盘监控始终替换为明确环境并保留此限制。
-逐行读[响应](cli-json-contract.md)，普通失败不会终止余下输入。交易和查询也可单发，例如 `velo --environment paper --no-autostart --json query book BTC`。
+逐行读[响应](cli-json-contract.md)，普通失败不会终止余下输入。交易和查询也可单发，例如在**在线 Paper** 查盘口用 `velo --environment paper --no-autostart --json query book BTC`。
 
-公开行情可用以下会话行。`use` 选择会话标的，`use --clear` 清除。单发时用全局 `--instrument` 或命令内 `-s`（`--symbol`），防止选错市场。
+在线服务可用以下会话行查询公开行情。`use` 选择会话标的，`use --clear` 清除。单发时用全局 `--instrument` 或命令内 `-s`（`--symbol`），防止选错市场。
 
 ```text
 query instruments --page 1
@@ -100,7 +131,7 @@ close --all
 leverage 2 --mode isolated -s BTC
 ```
 
-会话里的 `stop sell` 是触发单。系统终端的 `velo stop` 管理服务。`cancel-all` 不带标的和 `close --all` 都可能影响多个市场，须逐项列出范围。
+会话里的 `stop` 是触发单。系统终端的 `velo stop` 管理服务。`cancel-all` 不带标的和 `close --all` 都可能影响多个市场，须逐项列出范围。
 
 Hyperliquid 原生 TWAP 仅用于 Live。总量用基础数量或美元金额，不接受百分比。时长为 5 至 10080 整分钟。确认整笔预占和计划结束时间。用交易所 twap_id 查询或撤销，撤销只停止未来切片，已成交仓位仍在。
 
