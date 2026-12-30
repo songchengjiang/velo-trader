@@ -52,8 +52,19 @@ impl Fixture {
     }
 
     fn batch(&self, env: &str, input: impl AsRef<[u8]>, status: i32) -> Vec<Value> {
+        self.batch_in(self.dir.path(), env, input, status)
+    }
+
+    fn batch_in(
+        &self,
+        cwd: &std::path::Path,
+        env: &str,
+        input: impl AsRef<[u8]>,
+        status: i32,
+    ) -> Vec<Value> {
         let mut child = self
             .command(&["--environment", env, "--no-autostart", "--stdin", "--json"])
+            .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -207,13 +218,70 @@ fn invalid_utf8_is_one_failed_line_even_without_a_final_newline() {
 fn invalid_explicit_paths_and_an_absent_test_directory_are_distinct() {
     let f = Fixture::new("paths");
     f.one(&["strat", "init", "demo", "--json"], 0);
+    f.one(&["strat", "init", "sibling", "--json"], 0);
     let root = f.dir.path().join("demo");
-    fs::create_dir(root.join("dir.test.ts")).unwrap();
-    for path in ["missing.test.ts", "demo/dir.test.ts"] {
-        let row = f.one(&["strat", "test", path, "--json"], 2);
+    let outside = f.dir.path().join("outside.test.ts");
+    fs::write(&outside, "// no owning project").unwrap();
+    let test_file = |path: &str, status| {
+        let output = f
+            .command(&["strat", "test", path, "--json"])
+            .current_dir(&root)
+            .env_remove("VELO_DAEMON_BIN")
+            .output()
+            .unwrap();
+        let mut rows = decode(output, status);
+        assert_eq!(rows.len(), 1, "{path}: {rows:?}");
+        let row = rows.pop().unwrap();
+        assert_eq!(row["command"], "strat.test");
+        assert_eq!(row["ok"], status == 0);
+        row
+    };
+    let invalid_file = |row: &Value| {
+        assert_eq!(row["command"], "strat.test");
+        assert_eq!(row["ok"], false);
         assert_eq!(row["error"]["code"], "invalid_input");
         assert_eq!(row["error"]["category"], "invalid_input");
         assert_eq!(row["error"]["retryable"], false);
+    };
+    fs::create_dir(root.join("dir.test.ts")).unwrap();
+    for path in [
+        "missing.test.ts",
+        "demo/dir.test.ts",
+        "demo/../outside.test.ts",
+    ] {
+        invalid_file(&f.one(&["strat", "test", path, "--json"], 2));
+    }
+    for path in ["../outside.test.ts", outside.to_str().unwrap()] {
+        invalid_file(&test_file(path, 2));
+    }
+    let rows = f.batch_in(
+        &root,
+        "paper",
+        "strat test ../outside.test.ts\nstrat list .\nquit\n",
+        1,
+    );
+    assert_eq!(rows.len(), 2);
+    invalid_file(&rows[0]);
+    assert_eq!(rows[1]["command"], "strat.list");
+    assert_eq!(rows[1]["ok"], true);
+
+    let sibling = "../sibling/tests/strategy.test.ts";
+    for path in [sibling, "tests/../tests/strategy.test.ts"] {
+        let row = test_file(path, 0);
+        assert_eq!(row["data"]["passed"], 2);
+        assert_eq!(row["data"]["failed"], 0);
+        assert_eq!(row["data"]["tests"][0]["file"], "tests/strategy.test.ts");
+    }
+    let implicit = f.one(&["strat", "test", "--json"], 1);
+    assert_eq!(implicit["error"]["code"], "ERR_NOT_IN_STRATEGY_PROJECT");
+    assert_eq!(implicit["error"]["category"], "strategy_error");
+    for (path, code) in [
+        ("src", "ERR_EXPECTED_PROJECT_ROOT"),
+        ("demo.velo.mjs", "ERR_BUNDLE_FILE_NOT_ACCEPTED"),
+    ] {
+        let row = test_file(path, 1);
+        assert_eq!(row["error"]["code"], code);
+        assert_eq!(row["error"]["category"], "strategy_error");
     }
     let rows = f.batch(
         "paper",
@@ -228,6 +296,16 @@ fn invalid_explicit_paths_and_an_absent_test_directory_are_distinct() {
         assert_eq!(row["error"]["retryable"], false);
     }
     assert_eq!(rows[2]["ok"], true);
+    let manifest = f.dir.path().join("sibling/velo.strategy.json");
+    for contents in [
+        "{",
+        r#"{"schema_version":1,"name":"sibling","version":"0.1.0","entry":"missing.ts"}"#,
+    ] {
+        fs::write(&manifest, contents).unwrap();
+        let broken = test_file(sibling, 1);
+        assert_eq!(broken["error"]["category"], "strategy_error");
+        assert_eq!(broken["error"]["retryable"], false);
+    }
     fs::rename(root.join("tests"), root.join("saved")).unwrap();
     let args = ["strat", "test", "demo", "--json"];
     let empty = f.one(&args, 1);
@@ -243,6 +321,40 @@ fn invalid_explicit_paths_and_an_absent_test_directory_are_distinct() {
     let missing = f.one(&["strat", "test", "unknown", "--json"], 1);
     assert_eq!(missing["error"]["code"], "ERR_EXPECTED_PROJECT_ROOT");
     assert_eq!(missing["error"]["category"], "strategy_error");
+}
+
+#[test]
+fn explicit_test_file_rejects_linked_directories_and_manifest_errors_separately() {
+    #[cfg(unix)]
+    use std::os::unix::fs::{symlink as link_dir, symlink as link_file};
+    #[cfg(windows)]
+    use std::os::windows::fs::{symlink_dir as link_dir, symlink_file as link_file};
+
+    let f = Fixture::new("test-links");
+    f.one(&["strat", "init", "demo", "--json"], 0);
+    let root = f.dir.path().join("demo");
+    let link = link_dir(root.join("tests"), root.join("linked"));
+    #[cfg(windows)]
+    if link.as_ref().is_err_and(|e| e.raw_os_error() == Some(1314)) {
+        // Creating symlinks requires Developer Mode or SeCreateSymbolicLinkPrivilege.
+        return;
+    }
+    link.unwrap();
+    let linked = f.one(
+        &["strat", "test", "demo/linked/strategy.test.ts", "--json"],
+        2,
+    );
+    assert_eq!(linked["error"]["code"], "invalid_input");
+    link_file(
+        root.join("velo.strategy.json"),
+        root.join("tests/velo.strategy.json"),
+    )
+    .unwrap();
+    let broken = f.one(
+        &["strat", "test", "demo/tests/strategy.test.ts", "--json"],
+        1,
+    );
+    assert_eq!(broken["error"]["category"], "strategy_error");
 }
 
 #[test]

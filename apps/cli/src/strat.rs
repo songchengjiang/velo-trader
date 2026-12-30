@@ -13,8 +13,8 @@ use velo_command::{
     command::{Command, StratCmd},
     sdk_assets::{SDK_PACKAGE, SDK_SHA256, SDK_SOURCE, SDK_TESTING, SDK_VERSION},
     strategy_project::{
-        MANIFEST, ProjectContext, ProjectManifest, ensure_no_subprojects, ensure_outside_project,
-        project_path, unlinked_metadata,
+        MANIFEST, ProjectContext, ProjectManifest, discover_project_root, ensure_no_subprojects,
+        ensure_outside_project, project_path, unlinked_metadata,
     },
 };
 
@@ -537,9 +537,7 @@ pub fn resolve(command: &mut Command, out: &mut Output) -> io::Result<bool> {
         }
         Status {
             target, all: false, ..
-        } if target.is_none()
-            && velo_command::strategy_project::discover_project_root(&cwd)?.is_some() =>
-        {
+        } if target.is_none() && discover_project_root(&cwd)?.is_some() => {
             *target = Some(ProjectContext::resolve(&cwd, None)?.manifest.name);
             return Ok(true);
         }
@@ -550,7 +548,7 @@ pub fn resolve(command: &mut Command, out: &mut Output) -> io::Result<bool> {
 
 fn list(cwd: &Path, dir: Option<PathBuf>, out: &Output) -> io::Result<()> {
     let mut projects = vec![];
-    if dir.is_none() && velo_command::strategy_project::discover_project_root(cwd)?.is_some() {
+    if dir.is_none() && discover_project_root(cwd)?.is_some() {
         projects.push(ProjectContext::resolve(cwd, None)?)
     } else {
         for entry in fs::read_dir(dir.as_deref().unwrap_or(cwd))? {
@@ -719,12 +717,32 @@ async fn tests_run(
         let file = path
             .canonicalize()
             .map_err(|e| Failure::usage("invalid_input", e))?;
-        let p = ProjectContext::resolve(
-            file.parent()
-                .ok_or_else(|| Failure::usage("invalid_input", "missing parent"))?,
-            None,
-        )
-        .map_err(Failure::strategy)?;
+        let parent = file
+            .parent()
+            .ok_or_else(|| Failure::usage("invalid_input", "missing parent"))?;
+        let root = discover_project_root(parent)
+            .map_err(Failure::strategy)?
+            .ok_or_else(|| {
+                Failure::usage(
+                    "invalid_input",
+                    format!(
+                        "Test file is not inside a strategy project: {}",
+                        file.display()
+                    ),
+                )
+            })?;
+        let p = ProjectContext::resolve(&root, Some(&root)).map_err(Failure::strategy)?;
+        // Canonicalization hides links in the supplied path. Check those parents
+        // only inside the selected project, never system aliases above its root.
+        for dir in path.ancestors().skip(1) {
+            let resolved = dir
+                .canonicalize()
+                .map_err(|e| Failure::usage("invalid_input", e))?;
+            if resolved == p.root || !resolved.starts_with(&p.root) {
+                break;
+            }
+            unlinked_metadata(dir).map_err(|e| Failure::usage("invalid_input", e))?;
+        }
         files.push(file);
         p
     } else {
@@ -746,9 +764,12 @@ async fn tests_run(
     let mut entries = files
         .into_iter()
         .map(|path| {
-            path.strip_prefix(&project.root)
+            let entry = path
+                .strip_prefix(&project.root)
                 .map(|p| p.to_string_lossy().replace('\\', "/"))
-                .map_err(|_| Failure::usage("invalid_input", "Test file outside project root"))
+                .map_err(|_| Failure::usage("invalid_input", "Test file outside project root"))?;
+            project_path(&project.root, &entry).map_err(|e| Failure::usage("invalid_input", e))?;
+            Ok(entry)
         })
         .collect::<CliResult<Vec<_>>>()?;
     entries.sort();
