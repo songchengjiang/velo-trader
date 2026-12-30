@@ -825,13 +825,21 @@ fn e2e_offline_paper_rejects_unknown_query_targets() {
 
     for target in ["impossible", "typo"] {
         let output = daemon.run_cli(&format!("query {target}"));
-        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
         assert!(output.stdout.is_empty(), "{output:?}");
         assert!(
             String::from_utf8_lossy(&output.stderr).contains("unrecognized subcommand"),
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
+
+        let output = daemon.run_cli(&format!("query {target} --json"));
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(reply["ok"], false);
+        assert_eq!(reply["error"]["code"], "invalid_command");
+        assert_eq!(reply["error"]["category"], "invalid_input");
     }
 
     let (output, instruments) = daemon.cli("query instruments");

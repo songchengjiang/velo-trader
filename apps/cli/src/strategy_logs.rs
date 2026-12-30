@@ -2,6 +2,7 @@
 use crate::{
     SessionInput, command_timeout,
     daemon::SessionClient,
+    response::{CliResult, Failure, Output},
     strategy_watch::{Interrupt, quit_from_line_input},
     terminal_command_error,
 };
@@ -15,36 +16,31 @@ use velo_command::{
     strategy::StrategyState,
     strategy_log::StrategyLogPage,
 };
-use velo_storage::strategy_log::{directory, offline as read};
+use velo_storage::strategy_log::{directory, offline as read, page};
 
-pub fn print(out: &mut impl Write, page: &StrategyLogPage, json: bool) -> io::Result<()> {
+pub fn print(out: &mut impl Write, page: &StrategyLogPage) -> io::Result<()> {
     for r in &page.entries {
-        if json {
-            serde_json::to_writer(&mut *out, r)?;
-            writeln!(out)?;
+        let line = &r.line;
+        let prefix = if page.run_id.is_none() {
+            format!("[{}|{}] ", r.strategy, r.run_id)
         } else {
-            let line = &r.line;
-            let prefix = if page.run_id.is_none() {
-                format!("[{}|{}] ", r.strategy, r.run_id)
-            } else {
-                String::new()
-            };
-            write!(
-                out,
-                "{prefix}{} {:?} {:?} {}{}",
-                r.ts_ms,
-                r.source,
-                line.level,
-                line.hook
-                    .as_ref()
-                    .map_or_else(String::new, |h| format!("{h} ")),
-                line.msg.replace(char::is_control, " ")
-            )?;
-            if !line.fields.is_empty() {
-                write!(out, " {}", serde_json::to_string(&line.fields)?)?;
-            }
-            writeln!(out)?;
+            String::new()
+        };
+        write!(
+            out,
+            "{prefix}{} {:?} {:?} {}{}",
+            r.ts_ms,
+            r.source,
+            line.level,
+            line.hook
+                .as_ref()
+                .map_or_else(String::new, |h| format!("{h} ")),
+            line.msg.replace(char::is_control, " ")
+        )?;
+        if !line.fields.is_empty() {
+            write!(out, " {}", serde_json::to_string(&line.fields)?)?;
         }
+        writeln!(out)?;
     }
     out.flush()
 }
@@ -61,60 +57,131 @@ fn advance(cmd: &mut StratCmd, page: &StrategyLogPage) {
     }
 }
 
+async fn fetch(
+    env: Environment,
+    cmd: &StratCmd,
+    scoped: bool,
+    json: bool,
+) -> CliResult<StrategyLogPage> {
+    if matches!(cmd, StratCmd::Logs { offline: true, .. }) {
+        let query = cmd.clone();
+        return tokio::task::spawn_blocking(move || {
+            let dir = directory(env)?;
+            if json
+                && matches!(&query, StratCmd::Logs { target, .. } if target == "*")
+                && !dir.try_exists()?
+            {
+                return page(&query, Vec::new());
+            }
+            read(&dir, &query, scoped)
+        })
+        .await
+        .map_err(|e| Failure::new("internal_error", e))?
+        .map_err(Failure::strategy);
+    }
+    // Release the connection permit before printing or sleeping.
+    let mut client = SessionClient::for_environment(env).map_err(Failure::ipc)?;
+    let req = Request {
+        command: Command::Strat { cmd: cmd.clone() },
+        instrument: None,
+        project_scoped: scoped,
+    };
+    match client
+        .send_command(&req, command_timeout(env, &req.command), true)
+        .await
+        .map_err(|e| {
+            if json {
+                Failure::ipc(e)
+            } else {
+                Failure::new(
+                    "ipc_error",
+                    format!("velod unavailable: {e}; try strat logs --offline in this session"),
+                )
+            }
+        })? {
+        Reply::CommandResult { result, .. } => match result.exchange {
+            Some(ExchangeResult::StrategyLogs(page)) => Ok(page),
+            _ => Err(Failure::new(
+                "ipc_error",
+                "velod did not return strategy logs",
+            )),
+        },
+        Reply::CommandError { error } if json => Err(error.into()),
+        Reply::CommandError { error } => Err(terminal_command_error(env, error).into()),
+        _ => Err(Failure::new("ipc_error", "unexpected velod reply")),
+    }
+}
+
+async fn aggregate(
+    env: Environment,
+    mut cmd: StratCmd,
+    mut scoped: bool,
+    out: &Output,
+) -> CliResult {
+    let mut entries = Vec::new();
+    loop {
+        let StratCmd::Logs {
+            tail,
+            limit,
+            after_seq,
+            ..
+        } = &mut cmd
+        else {
+            unreachable!()
+        };
+        let remaining = *tail as usize - entries.len();
+        // The storage reader applies tail only to the initial query. On continuation,
+        // bound the page too so next_seq never acknowledges unseen matches.
+        *limit = remaining.clamp(1, 256) as u32;
+        let previous = *after_seq;
+        let mut page = fetch(env, &cmd, scoped, true).await?;
+        if page.entries.len() > remaining {
+            page.entries.truncate(remaining);
+            page.next_seq = page
+                .entries
+                .last()
+                .map(|r| r.seq)
+                .or(previous)
+                .unwrap_or_default();
+            page.has_more = true;
+        }
+        let complete = !page.has_more || page.entries.len() == remaining;
+        entries.append(&mut page.entries);
+        if complete {
+            out.success(serde_json::json!({
+                "run_id": page.run_id, "run_state": page.run_state,
+                "entries": entries, "next_seq": page.next_seq,
+                "has_more": page.has_more, "truncated": page.has_more || page.dropped_total > 0,
+            }))?;
+            return Ok(());
+        }
+        if page.next_seq <= previous.unwrap_or_default() {
+            return Err(Failure::new(
+                "ipc_error",
+                "strategy log cursor did not advance",
+            ));
+        }
+        advance(&mut cmd, &page);
+        scoped = false;
+    }
+}
+
 pub async fn run(
     env: Environment,
-    command: Command,
+    mut cmd: StratCmd,
     mut scoped: bool,
-    json_output: bool,
-    interrupt: &mut Interrupt,
-    input: &mut SessionInput,
-) -> io::Result<()> {
-    let timeout = command_timeout(env, &command);
-    let Command::Strat { mut cmd } = command else {
-        unreachable!()
-    };
-    let StratCmd::Logs {
-        follow,
-        offline,
-        json,
-        ..
-    } = cmd
-    else {
-        unreachable!()
-    };
+    out: &Output,
+    terminal: Option<(&mut SessionInput, &mut Interrupt)>,
+) -> CliResult {
+    if out.json {
+        return aggregate(env, cmd, scoped, out).await;
+    }
+    let (input, interrupt) = terminal.expect("text session");
+    let follow = matches!(cmd, StratCmd::Logs { follow: true, .. });
     let poll = async {
         loop {
-            let page = if !offline {
-                // Release the connection permit before printing or sleeping.
-                let mut client = SessionClient::for_environment(env)?;
-                let req = Request {
-                    command: Command::Strat { cmd: cmd.clone() },
-                    instrument: None,
-                    project_scoped: scoped,
-                };
-                match client
-                    .send_command(&req, timeout, true)
-                    .await
-                    .map_err(|e| {
-                        io::Error::other(format!(
-                            "velod unavailable: {e}; try strat logs --offline in this session"
-                        ))
-                    })? {
-                    Reply::CommandResult { result, .. } => match result.exchange {
-                        Some(ExchangeResult::StrategyLogs(page)) => page,
-                        _ => return Err(io::Error::other("velod did not return strategy logs")),
-                    },
-                    Reply::CommandError { error } => {
-                        return Err(terminal_command_error(env, error));
-                    }
-                    _ => return Err(io::Error::other("unexpected velod reply")),
-                }
-            } else {
-                let query = cmd.clone();
-                tokio::task::spawn_blocking(move || read(&directory(env)?, &query, scoped))
-                    .await??
-            };
-            print(&mut io::stdout().lock(), &page, json || json_output)?;
+            let page = fetch(env, &cmd, scoped, false).await?;
+            print(&mut io::stdout().lock(), &page)?;
             advance(&mut cmd, &page);
             scoped = false;
             if page.has_more {
@@ -138,8 +205,8 @@ pub async fn run(
     };
     tokio::select! {
         biased;
-        _=interrupt.recv()=>Ok(()),
-        r=quit_from_line_input(input), if follow=>r,
-        r=poll=>r,
+        _ = interrupt.recv() => Ok(()),
+        result = quit_from_line_input(input), if follow => result.map_err(Into::into),
+        result = poll => result,
     }
 }

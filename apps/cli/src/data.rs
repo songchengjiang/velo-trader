@@ -17,6 +17,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use crate::response::{CliResult, Failure, Output};
 use bytes::Bytes;
 use chrono::{DateTime, Datelike, Utc};
 use clap::{Parser, Subcommand};
@@ -30,6 +31,7 @@ use hyper_util::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::process::ExitCode;
 use tokio::{fs::OpenOptions, io::AsyncWriteExt, sync::Semaphore};
 use velo_command::binding::is_canonical_instrument_id;
 
@@ -281,43 +283,40 @@ struct PullState {
 type HttpClient = Client<hyper_rustls::HttpsConnector<HttpConnector>, Full<Bytes>>;
 type PulledDailyMap = BTreeMap<String, (Vec<RemoteSpecSpan>, Vec<RemoteShard>, Vec<RemoteGap>)>;
 
-pub fn run(args: impl Iterator<Item = OsString>) -> io::Result<i32> {
+pub fn run(args: impl Iterator<Item = OsString>, out: &mut Output) -> CliResult<ExitCode> {
     let mut argv = vec![OsString::from("velo data")];
     argv.extend(args);
+    out.command = match argv.get(1).and_then(|s| s.to_str()) {
+        Some("ls") => "data.ls",
+        Some("pull") => "data.pull",
+        _ => "data",
+    }
+    .into();
     let cli = match DataCli::try_parse_from(argv) {
         Ok(c) => c,
-        Err(err) => {
-            if matches!(
-                err.kind(),
-                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
-            ) {
-                print!("{err}");
-                let _ = io::stdout().flush();
-                return Ok(0);
-            }
-            eprint!("{err}");
-            return Ok(2);
+        Err(err) if !err.use_stderr() => {
+            out.help(err)?;
+            return Ok(ExitCode::SUCCESS);
         }
+        Err(err) => return Err(Failure::usage("invalid_input", err)),
     };
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    match rt.block_on(execute(cli.command)) {
-        Ok(()) => Ok(0),
-        Err(err) => {
-            eprintln!("velo data: {err}");
-            Ok(1)
-        }
-    }
+    crate::runtime()?
+        .block_on(crate::cancellable(execute(cli.command, out)))?
+        .map_err(|err| match err.kind() {
+            io::ErrorKind::InvalidInput => Failure::usage("invalid_input", err),
+            _ => Failure::new("data_error", err),
+        })?;
+    Ok(ExitCode::SUCCESS)
 }
 
-async fn execute(cmd: DataCommand) -> io::Result<()> {
+async fn execute(cmd: DataCommand, response: &Output) -> io::Result<()> {
+    let json = response.json;
     match cmd {
         DataCommand::Ls {
             source,
             symbol,
             allow_insecure_http,
-            json,
+            ..
         } => {
             let base = resolve_source_url(source, allow_insecure_http)?;
             let token = std::env::var("VELO_DATA_TOKEN")
@@ -388,21 +387,17 @@ async fn execute(cmd: DataCommand) -> io::Result<()> {
                         .map(|g| (g.from, g.to)),
                 );
                 if json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "instrument_id": inst.instrument_id,
-                            "sz_decimals": inst.sz_decimals,
-                            "from": inst.from,
-                            "to": inst.to,
-                            "days": inst.days.len(), "day_revisions":revisions,
-                            "shards": shards.len(),
-                            "continuous_segments": segments,
-                            "gaps": gaps,
-                            "unreported_gaps": unreported,
-                        }))
-                        .map_err(io::Error::other)?
-                    );
+                    response.success(serde_json::json!({
+                        "instrument_id": inst.instrument_id,
+                        "sz_decimals": inst.sz_decimals,
+                        "from": inst.from,
+                        "to": inst.to,
+                        "days": inst.days.len(), "day_revisions":revisions,
+                        "shards": shards.len(),
+                        "continuous_segments": segments,
+                        "gaps": gaps,
+                        "unreported_gaps": unreported,
+                    }))?;
                 } else {
                     println!(
                         "{} (szDecimals={}) [{}, {}) days={} shards={}",
@@ -433,10 +428,7 @@ async fn execute(cmd: DataCommand) -> io::Result<()> {
             }
 
             if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&manifest).map_err(io::Error::other)?
-                );
+                response.success(&manifest)?;
             } else if manifest.instruments.is_empty() {
                 println!("No instruments published yet at {base}");
             } else {
@@ -464,7 +456,7 @@ async fn execute(cmd: DataCommand) -> io::Result<()> {
             live_only,
             concurrency,
             allow_insecure_http,
-            json,
+            ..
         } => {
             let base = resolve_source_url(source, allow_insecure_http)?;
             let token = std::env::var("VELO_DATA_TOKEN")
@@ -779,10 +771,7 @@ async fn execute(cmd: DataCommand) -> io::Result<()> {
             };
 
             if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&report).map_err(io::Error::other)?
-                );
+                response.success(&report)?;
             } else {
                 println!(
                     "Pulled {} shard(s) ({} cached, {} bytes) into {} revised_days={revised_days} backfilled_shards={backfilled_shards}",

@@ -232,7 +232,14 @@ async fn nuke_prints_the_report_and_only_verified_completion_succeeds() {
             let text = String::from_utf8(output.stdout).unwrap();
             if json {
                 let result: serde_json::Value = serde_json::from_str(&text).unwrap();
-                assert_eq!(result["exchange"], expected);
+                assert!(output.stderr.is_empty());
+                assert_eq!(result["ok"], success);
+                assert_eq!(result["data"]["exchange"], expected);
+                if !success {
+                    assert_eq!(result["error"]["code"], "execution_incomplete");
+                    assert_eq!(result["error"]["retryable"], false);
+                    assert_eq!(output.status.code(), Some(1));
+                }
             } else {
                 assert_eq!(text.starts_with("velo: incomplete"), !success, "{text}");
                 assert!(
@@ -454,7 +461,7 @@ async fn use_clear_keeps_selection_until_the_daemon_acknowledges_it() {
         .unwrap();
     server.abort();
     assert!(!out.status.success(), "{out:?}");
-    assert!(String::from_utf8_lossy(&out.stderr).contains("too_many_requests"));
+    assert!(out.stderr.is_empty());
     assert_eq!(
         requests.try_iter().collect::<Vec<_>>(),
         [
@@ -469,8 +476,9 @@ async fn use_clear_keeps_selection_until_the_daemon_acknowledges_it() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(results.len(), 3);
-    assert_eq!(results[1]["cleared"], true);
+    assert_eq!(results.len(), 4);
+    assert_eq!(results[0]["error"]["code"], "too_many_requests");
+    assert_eq!(results[2]["data"]["cleared"], true);
 }
 
 #[test]

@@ -1,6 +1,8 @@
 //! Local strategy project commands. Top-level development commands and session project resolution.
+use crate::response::{CliResult, Failure, Output};
 use clap::{Parser, ValueEnum};
 use serde_json::json;
+use std::process::ExitCode;
 use std::{
     env, fs,
     io::{self, Write},
@@ -110,12 +112,22 @@ pub fn invocation(tokens: &[String]) -> Option<(&[String], bool)> {
 }
 
 /// Every top-level strat invocation ends here, before trading daemon setup.
-pub fn top_level(args: &[String], help: bool, json: bool) -> io::Result<i32> {
+pub fn top_level(args: &[String], help: bool, out: &mut Output) -> CliResult<ExitCode> {
+    if help
+        && out.json
+        && !matches!(
+            args.get(1).map(String::as_str),
+            Some("init" | "build" | "test")
+        )
+    {
+        out.help(HELP)?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let command = args.get(1).map(String::as_str);
     match command {
-        None if help => println!("{HELP}"),
-        Some("-h" | "--help") if args.len() == 2 => println!("{HELP}"),
-        Some("init" | "test" | "build") => local(args, help, json)?,
+        None if help => out.help(HELP)?,
+        Some("-h" | "--help") if args.len() == 2 => out.help(HELP)?,
+        Some("init" | "test" | "build") => local(args, help, out)?,
         Some("bt") => {
             let mut job = args[2..].to_vec();
             if help {
@@ -123,57 +135,82 @@ pub fn top_level(args: &[String], help: bool, json: bool) -> io::Result<i32> {
             }
             match job.first().map(String::as_str) {
                 Some("run" | "opt") => {
-                    if json && !job.iter().any(|s| s == "--json") {
-                        job.push("--json".into());
+                    // PR 1 preserves the raw historical report and its exit codes.
+                    if out.json {
+                        let end = job.iter().position(|s| s == "--").unwrap_or(job.len());
+                        job.insert(end, "--json".into());
+                        out.json = false;
                     }
                 }
                 Some("-h" | "--help") if job.len() == 1 => (),
                 _ => {
-                    return Err(invalid(
+                    return Err(Failure::usage(
+                        "invalid_command",
                         "Expected velo strat bt run or velo strat bt opt. See velo help strat.",
                     ));
                 }
             }
-            return crate::backtest::run(job);
+            return crate::backtest::run(job)
+                .map(|status| ExitCode::from(status as u8))
+                .map_err(|e| Failure::usage("invalid_input", e));
         }
-        Some("sdk") => return Err(sdk_removed()),
+        Some("sdk") => return Err(Failure::usage("retired_command", sdk_removed())),
         Some(
             cmd @ ("start" | "stop" | "pause" | "resume" | "set" | "status" | "logs" | "list"),
         ) => {
-            return Err(invalid(format!(
-                "Run velo start to open a session, then enter 'strat {cmd} ...' (or pipe commands to velo --stdin)."
-            )));
+            if out.json
+                && matches!(
+                    SessionArgs::try_parse_from(args).map(|s| s.cmd),
+                    Ok(StratCmd::Logs { follow: true, .. } | StratCmd::Status { watch: true, .. })
+                )
+            {
+                return Err(Failure::usage(
+                    "interactive_only",
+                    "Run velo start to follow logs or watch status in a text session.",
+                ));
+            }
+            return Err(Failure::usage(
+                "session_only_command",
+                format!(
+                    "Run velo start to open a session, then enter 'strat {cmd} ...' (or pipe commands to velo --stdin)."
+                ),
+            ));
         }
         _ => {
-            return Err(invalid(
+            return Err(Failure::usage(
+                "invalid_command",
                 "Expected velo strat init, test, build, bt run or bt opt. See velo help strat. For session commands run velo start, then enter 'strat ...'.",
             ));
         }
     }
-    Ok(0)
+    Ok(ExitCode::SUCCESS)
 }
 
-pub fn session_command(args: &[String], help: bool, json: bool) -> io::Result<Option<Command>> {
+pub fn session_command(
+    args: &[String],
+    help: bool,
+    out: &mut Output,
+) -> CliResult<Option<Command>> {
     match args.get(1).map(String::as_str) {
-        None if help => println!("{HELP}"),
-        Some("-h" | "--help") if args.len() == 2 => println!("{HELP}"),
+        None if help => out.help(HELP)?,
+        Some("-h" | "--help") if args.len() == 2 => out.help(HELP)?,
         Some("list") => {
-            if let Some(opts) = parse::<ListArgs>(&args[1..], help)? {
-                list(&env::current_dir()?, opts.dir, json)?;
+            if let Some(opts) = parse::<ListArgs>(&args[1..], help, out)? {
+                list(&env::current_dir()?, opts.dir, out).map_err(Failure::strategy)?;
             }
         }
-        Some("sdk") => return Err(sdk_removed()),
-        Some("init" | "test" | "build") => local(args, help, json)?,
+        Some("sdk") => return Err(Failure::usage("retired_command", sdk_removed())),
+        Some("init" | "test" | "build") => local(args, help, out)?,
         _ => {
             return Ok(
-                parse::<SessionArgs>(args, help)?.map(|opts| Command::Strat { cmd: opts.cmd })
+                parse::<SessionArgs>(args, help, out)?.map(|opts| Command::Strat { cmd: opts.cmd })
             );
         }
     }
     Ok(None)
 }
 
-fn parse<T: Parser>(args: &[String], help: bool) -> io::Result<Option<T>> {
+fn parse<T: Parser>(args: &[String], help: bool, out: &Output) -> io::Result<Option<T>> {
     let args = args
         .iter()
         .map(String::as_str)
@@ -181,26 +218,26 @@ fn parse<T: Parser>(args: &[String], help: bool) -> io::Result<Option<T>> {
     match T::try_parse_from(args) {
         Ok(command) => Ok(Some(command)),
         Err(err) if !err.use_stderr() => {
-            err.print()?;
+            out.help(err)?;
             Ok(None)
         }
         Err(err) => Err(invalid(err.to_string())),
     }
 }
 
-fn local(args: &[String], help: bool, json_output: bool) -> io::Result<()> {
+fn local(args: &[String], help: bool, out: &mut Output) -> CliResult {
     let cwd = env::current_dir()?;
     // Even a missing <dir> inside a project must report ERR_ALREADY_IN_PROJECT.
     if args[1] == "init" && !help && !args.iter().any(|s| matches!(s.as_str(), "--help" | "-h")) {
-        ensure_outside_project(&cwd)?;
+        ensure_outside_project(&cwd).map_err(Failure::strategy)?;
     }
-    if let Some(command) = parse(args, help)? {
-        run(&cwd, command, json_output)?;
+    if let Some(command) = parse(args, help, out)? {
+        run(&cwd, command, out)?;
     }
     Ok(())
 }
 
-fn run(cwd: &Path, command: LocalCommand, json_output: bool) -> io::Result<()> {
+fn run(cwd: &Path, command: LocalCommand, out: &mut Output) -> CliResult {
     let root = match command {
         LocalCommand::Init {
             dir,
@@ -209,35 +246,35 @@ fn run(cwd: &Path, command: LocalCommand, json_output: bool) -> io::Result<()> {
             force,
         } => {
             if dir.as_os_str().is_empty() {
-                return Err(io::Error::other(
+                return Err(Failure::usage(
+                    "invalid_input",
                     "expected a target directory: velo strat init <dir>",
                 ));
             }
-            init(&cwd.join(dir), template, name, force)?
+            init(&cwd.join(dir), template, name, force).map_err(Failure::strategy)?
         }
         LocalCommand::Test {
             path,
             filter,
             timeout_ms,
             bail,
-            json,
-        } => return tests_run(cwd, path, &filter, timeout_ms, bail, json || json_output),
+            ..
+        } => return tests_run(cwd, path, &filter, timeout_ms, bail, out),
         LocalCommand::Build { dir } => {
-            return build(ProjectContext::resolve(cwd, dir.as_deref())?, json_output);
+            let project =
+                ProjectContext::resolve(cwd, dir.as_deref()).map_err(Failure::strategy)?;
+            return build(project, out).map_err(Failure::strategy);
         }
     };
-    if json_output {
-        println!(
-            "{}",
-            json!({"project_root": root, "sdk_version": SDK_VERSION})
-        );
+    if out.json {
+        out.success(json!({"project_root": root, "sdk_version": SDK_VERSION}))?;
     } else {
         println!("Initialized {} (SDK {SDK_VERSION})", root.display());
     }
     Ok(())
 }
 
-fn build(project: ProjectContext, json_output: bool) -> io::Result<()> {
+fn build(project: ProjectContext, out: &mut Output) -> io::Result<()> {
     let manifest = &project.manifest;
     // Compare all embedded bytes, including the SDK_SHA256 metadata. This also
     // repairs individual missing files when the metadata is still current.
@@ -253,13 +290,14 @@ fn build(project: ProjectContext, json_output: bool) -> io::Result<()> {
     }
     files.push((&metadata, format!("{:#}\n", artifact.meta)));
     write_files(&project.root, files, true)?;
-    for warning in artifact.warnings {
-        eprintln!("WARN: {warning}")
-    }
     let meta = artifact.meta;
-    if json_output {
-        println!("{meta}")
+    if out.json {
+        out.warnings = artifact.warnings;
+        out.success(meta)?;
     } else {
+        for warning in artifact.warnings {
+            eprintln!("WARN: {warning}")
+        }
         println!(
             "Built {bundle} [{}] {} bytes, {} modules\nbundle_sha256 {}",
             meta["tier"].as_str().unwrap(),
@@ -435,7 +473,7 @@ pub fn reject_retired(args: &[String]) -> io::Result<()> {
     ))
 }
 
-pub fn resolve(command: &mut Command) -> io::Result<bool> {
+pub fn resolve(command: &mut Command, out: &mut Output) -> io::Result<bool> {
     use StratCmd::*;
     let Command::Strat { cmd } = command else {
         return Ok(false);
@@ -449,9 +487,18 @@ pub fn resolve(command: &mut Command) -> io::Result<bool> {
             ..
         } => {
             let p = ProjectContext::resolve(&cwd, (!name.is_empty()).then(|| Path::new(name)))?;
-            let prepared = p.prepare(*prebuilt)?;
+            let prepared = if out.json {
+                p.prepare_with_warnings(*prebuilt, |warning| out.warnings.push(warning))?
+            } else {
+                p.prepare(*prebuilt)?
+            };
             if prepared.extended {
-                eprintln!("strategy {} [extended]", prepared.name)
+                let warning = format!("strategy {} [extended]", prepared.name);
+                if out.json {
+                    out.warnings.push(warning);
+                } else {
+                    eprintln!("{warning}");
+                }
             }
             *name = prepared.name.clone();
             *bundle = Some(Box::new(prepared));
@@ -479,7 +526,7 @@ pub fn resolve(command: &mut Command) -> io::Result<bool> {
     Ok(false)
 }
 
-fn list(cwd: &Path, dir: Option<PathBuf>, json_output: bool) -> io::Result<()> {
+fn list(cwd: &Path, dir: Option<PathBuf>, out: &Output) -> io::Result<()> {
     let mut projects = vec![];
     if dir.is_none() && velo_command::strategy_project::discover_project_root(cwd)?.is_some() {
         projects.push(ProjectContext::resolve(cwd, None)?)
@@ -501,15 +548,15 @@ fn list(cwd: &Path, dir: Option<PathBuf>, json_output: bool) -> io::Result<()> {
             "missing or invalid"
         };
         rows.push(json!({"root":p.root,"name":m.name,"version":m.version,"entry":m.entry,"tier":m.bundle.tier,"dist":dist}));
-        if !json_output {
+        if !out.json {
             println!(
                 "{} {} {} {:?} dist: {dist}",
                 m.name, m.version, m.entry, m.bundle.tier
             )
         }
     }
-    if json_output {
-        println!("{}", json!(rows))
+    if out.json {
+        out.success(rows)?;
     } else if rows.is_empty() {
         println!("No strategy projects found.")
     }
@@ -536,6 +583,7 @@ fn run_test_file(
     runner: &mut Option<std::process::Child>,
     binary: &Path,
     input: serde_json::Value,
+    quiet: bool,
 ) -> io::Result<Vec<serde_json::Value>> {
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
@@ -552,6 +600,11 @@ fn run_test_file(
                 .args(["--run-strategy-tests", "--jsonl"])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
+                .stderr(if quiet {
+                    Stdio::null()
+                } else {
+                    Stdio::inherit()
+                })
                 .spawn()?,
         ),
     };
@@ -580,8 +633,8 @@ fn tests_run(
     filter: &str,
     timeout_ms: u64,
     bail: bool,
-    json_output: bool,
-) -> io::Result<()> {
+    out: &Output,
+) -> CliResult {
     let mut files = Vec::new();
     let project = if let Some(path) = &path
         && path.to_string_lossy().ends_with(".test.ts")
@@ -592,11 +645,12 @@ fn tests_run(
             file.parent()
                 .ok_or_else(|| io::Error::other("missing parent"))?,
             None,
-        )?;
+        )
+        .map_err(Failure::strategy)?;
         files.push(file);
         p
     } else {
-        let p = ProjectContext::resolve(cwd, path.as_deref())?;
+        let p = ProjectContext::resolve(cwd, path.as_deref()).map_err(Failure::strategy)?;
         collect_tests(&project_path(&p.root, "tests")?, &mut files)?;
         p
     };
@@ -624,7 +678,7 @@ fn tests_run(
                 "code": built.code, "sha256": built.meta["bundle_sha256"], "map": built.map,
                 "filter": filter, "timeout_ms": timeout_ms, "bail": bail
             });
-            run_test_file(&mut runner, &binary, input)
+            run_test_file(&mut runner, &binary, input, out.json)
         };
         let results = run().unwrap_or_else(|err| {
             vec![json!({
@@ -634,7 +688,7 @@ fn tests_run(
         });
         for mut row in results {
             row["file"] = json!(entry);
-            if !json_output {
+            if !out.json {
                 let label = if row["passed"] == true {
                     "PASS"
                 } else {
@@ -659,28 +713,27 @@ fn tests_run(
             break;
         }
     }
-    if let Some(mut child) = runner {
-        let status = child.wait()?; // closes stdin, including on --bail
-        if !status.success() {
-            return Err(io::Error::other(format!("test runner {status}")));
-        }
-    }
+    // wait() closes stdin, including on --bail.
+    let status = runner.map(|mut child| child.wait()).transpose()?;
     let passed = report.iter().filter(|r| r["passed"] == true).count();
     let failed = report.len() - passed;
-    if json_output {
-        println!(
-            "{}",
-            json!({"total":report.len(),"passed":passed,"failed":failed,"tests":report})
-        )
-    } else {
-        println!("{passed} passed, {failed} failed")
+    if !out.json {
+        println!("{passed} passed, {failed} failed");
     }
-    if failed != 0 || report.is_empty() {
-        return Err(io::Error::other(if failed == 0 {
-            "no matching tests"
-        } else {
-            "strategy tests failed"
-        }));
+    let data = json!({"total":report.len(),"passed":passed,"failed":failed,"tests":report});
+    if let Some(status) = status.filter(|s| !s.success()) {
+        return Err(
+            Failure::new("strategy_test_failed", format!("test runner {status}")).partial(data),
+        );
+    }
+    if report.is_empty() {
+        return Err(Failure::new("no_matching_tests", "no matching tests").partial(data));
+    }
+    if failed != 0 {
+        return Err(Failure::new("strategy_test_failed", "strategy tests failed").partial(data));
+    }
+    if out.json {
+        out.success(data)?;
     }
     Ok(())
 }

@@ -1,14 +1,14 @@
 //! Singleton `velod` lifecycle management and persistent IPC [`SessionClient`] for `velo`.
 
 use std::{
-    error::Error,
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    process::{Child, Command as ProcessCommand, ExitCode, Stdio},
+    process::{Child, Command as ProcessCommand, Stdio},
     time::Duration,
 };
 
+use crate::{output, response::Output};
 use clap::{Parser, error::ErrorKind};
 use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 use velo_command::{
@@ -23,8 +23,6 @@ use velo_command::{
         parse_adverse_price_bps, parse_risk_decimal, parse_spread_bps, validate_order_rate_limit,
     },
 };
-
-use crate::output;
 
 pub const DAEMON_READY_TIMEOUT: Duration = Duration::from_secs(45);
 pub const DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(35);
@@ -1038,13 +1036,25 @@ fn check_daemon_compatibility(spec: &StartArgs, info: &DaemonInfo) -> io::Result
     Ok(())
 }
 
-pub async fn run_stop(args: StopArgs) -> Result<ExitCode, Box<dyn Error>> {
+pub async fn run_stop(args: StopArgs, out: &Output) -> io::Result<()> {
+    let environment = args.environment;
+    let was_running = stop(args).await?;
+    if out.json {
+        out.success(serde_json::json!({"environment": environment, "running": false, "was_running": was_running, "stopped": true}))
+    } else if was_running {
+        writeln!(io::stdout().lock(), "velo: stopped velod ({environment})")
+    } else {
+        writeln!(
+            io::stdout().lock(),
+            "velo: velod ({environment}) is not running"
+        )
+    }
+}
+
+async fn stop(args: StopArgs) -> io::Result<bool> {
     let endpoint = Endpoint::for_environment(args.environment)?;
-    let mut stdout = io::stdout().lock();
     if !endpoint_in_use(&endpoint).await? {
-        writeln!(stdout, "velo: velod ({}) is not running", args.environment)?;
-        stdout.flush()?;
-        return Ok(ExitCode::SUCCESS);
+        return Ok(false);
     }
     let mut stream = timeout(CONTROL_TIMEOUT, connect(&endpoint))
         .await
@@ -1066,32 +1076,42 @@ pub async fn run_stop(args: StopArgs) -> Result<ExitCode, Box<dyn Error>> {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!("Timed out waiting for velod ({}) to stop", args.environment),
-            )
-            .into());
+            ));
         }
         sleep(backoff).await;
         backoff = (backoff * 2).min(MAX_BACKOFF);
     }
-    writeln!(stdout, "velo: stopped velod ({})", args.environment)?;
-    stdout.flush()?;
-    Ok(ExitCode::SUCCESS)
+    Ok(true)
 }
 
-pub async fn run_status(args: StatusArgs, json: bool) -> Result<ExitCode, Box<dyn Error>> {
-    let endpoint = Endpoint::for_environment(args.environment)?;
-    let mut stdout = io::stdout().lock();
-    match query_daemon_info(&endpoint, Instant::now() + CONTROL_TIMEOUT).await? {
-        Some(info) if json => writeln!(stdout, "{}", serde_json::to_string(&info)?)?,
-        Some(info) => output::write_daemon_status(&mut stdout, &info)?,
-        None if json => writeln!(
-            stdout,
-            "{}",
-            serde_json::json!({ "running": false, "environment": args.environment })
-        )?,
-        None => writeln!(stdout, "velo: velod ({}) is not running", args.environment)?,
+pub fn show_info(info: &DaemonInfo, out: &Output) -> io::Result<()> {
+    if out.json {
+        let mut data = serde_json::to_value(info)?;
+        data["running"] = true.into();
+        data["mode"] = if info.offline || info.environment == Environment::Backtest {
+            "offline".into()
+        } else {
+            serde_json::to_value(info.execution_mode())?
+        };
+        out.success(data)
+    } else {
+        output::write_daemon_status(&mut io::stdout().lock(), info)
     }
-    stdout.flush()?;
-    Ok(ExitCode::SUCCESS)
+}
+
+pub async fn run_status(args: StatusArgs, out: &Output) -> io::Result<()> {
+    let endpoint = Endpoint::for_environment(args.environment)?;
+    match query_daemon_info(&endpoint, Instant::now() + CONTROL_TIMEOUT).await? {
+        Some(info) => show_info(&info, out),
+        None if out.json => {
+            out.success(serde_json::json!({ "running": false, "environment": args.environment }))
+        }
+        None => writeln!(
+            io::stdout().lock(),
+            "velo: velod ({}) is not running",
+            args.environment
+        ),
+    }
 }
 
 fn spawn_detached_velod(
@@ -1511,7 +1531,7 @@ mod tests {
             } else {
                 Ok(())
             };
-            let _ = run_stop(StopArgs { environment }).await.unwrap();
+            let _ = stop(StopArgs { environment }).await.unwrap();
             assert_eq!(misses.get(), 2);
             let info = result.unwrap();
             job.unwrap();
@@ -1799,7 +1819,7 @@ mod tests {
                 assert_eq!(a.await.unwrap().pid, pending.pid);
             }
             let status = peer.wait().unwrap();
-            let _ = run_stop(StopArgs { environment }).await.unwrap();
+            let _ = stop(StopArgs { environment }).await.unwrap();
             assert!(status.success(), "{status}");
             let info: DaemonInfo =
                 serde_json::from_slice(&std::fs::read(path.join("ready")).unwrap()).unwrap();
@@ -1843,7 +1863,7 @@ mod tests {
         assert_eq!(existing.pid, info.pid);
         assert_eq!(existing.server_instance_id, info.server_instance_id);
         let finished = timeout(CONTROL_TIMEOUT, finish_backtest(&endpoint, &info)).await;
-        let _ = run_stop(StopArgs { environment }).await.unwrap();
+        let _ = stop(StopArgs { environment }).await.unwrap();
         finished.unwrap();
     }
 

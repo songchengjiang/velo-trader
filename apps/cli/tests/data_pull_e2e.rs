@@ -180,7 +180,7 @@ async fn velo_data_ls_pull_incremental_resume_and_tamper_defense() {
         let source = source.clone();
         move || {
             Command::new(velo)
-                .args(["data", "ls", "--source", &source, "--json"])
+                .args(["--json", "data", "ls", "--source", &source])
                 .output()
                 .unwrap()
         }
@@ -193,6 +193,10 @@ async fn velo_data_ls_pull_incremental_resume_and_tamper_defense() {
         String::from_utf8_lossy(&ls_out.stderr)
     );
     let ls_json: serde_json::Value = serde_json::from_slice(&ls_out.stdout).unwrap();
+    assert!(ls_out.stderr.is_empty());
+    assert_eq!(ls_json["command"], "data.ls");
+    assert_eq!(ls_json["ok"], true);
+    let ls_json = &ls_json["data"];
     assert_eq!(
         ls_json["instruments"][0]["instrument_id"],
         "BTC-USD-PERP.HYPERLIQUID"
@@ -232,6 +236,10 @@ async fn velo_data_ls_pull_incremental_resume_and_tamper_defense() {
         String::from_utf8_lossy(&pull1.stderr)
     );
     let rep1: serde_json::Value = serde_json::from_slice(&pull1.stdout).unwrap();
+    assert!(pull1.stderr.is_empty());
+    assert_eq!(rep1["command"], "data.pull");
+    assert_eq!(rep1["ok"], true);
+    let rep1 = &rep1["data"];
     assert_eq!(rep1["downloaded_shards"], 2);
     assert_eq!(rep1["cached_shards"], 0);
     assert_eq!(
@@ -277,6 +285,10 @@ async fn velo_data_ls_pull_incremental_resume_and_tamper_defense() {
     .unwrap();
     assert!(pull2.status.success());
     let rep2: serde_json::Value = serde_json::from_slice(&pull2.stdout).unwrap();
+    assert!(pull2.stderr.is_empty());
+    assert_eq!(rep2["command"], "data.pull");
+    assert_eq!(rep2["ok"], true);
+    let rep2 = &rep2["data"];
     assert_eq!(rep2["downloaded_shards"], 0);
     assert_eq!(rep2["cached_shards"], 2);
 

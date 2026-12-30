@@ -60,6 +60,14 @@ impl ProjectContext {
         }
     }
     pub fn prepare(&self, prebuilt: bool) -> io::Result<BundleRef> {
+        self.prepare_with_warnings(prebuilt, |warning| eprintln!("WARN: {warning}"))
+    }
+
+    pub fn prepare_with_warnings(
+        &self,
+        prebuilt: bool,
+        mut warn: impl FnMut(String),
+    ) -> io::Result<BundleRef> {
         let project = self.compiler();
         let name = project.name;
         if prebuilt {
@@ -97,7 +105,7 @@ impl ProjectContext {
         }
         let artifact = bundler::build(&project).map_err(io::Error::other)?;
         for warning in artifact.warnings {
-            eprintln!("WARN: {warning}");
+            warn(warning);
         }
         let fp = bundler::sha256(artifact.code.as_bytes());
         let base = format!(".velo/cache/{fp}.velo");

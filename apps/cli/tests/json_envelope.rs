@@ -1,0 +1,470 @@
+//! Black-box contract for the non-backtest CLI. All IPC uses a private namespace.
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::Write,
+    process::{Command, Output, Stdio},
+    time::Duration,
+};
+use velo_command::{
+    command::Command as TradingCommand,
+    ipc::{Endpoint, LocalListener, namespace_hash, read_frame, write_frame},
+    protocol::{
+        CancelBatchResult, CloseBatchResult, CloseBatchSummary, CommandError, CommandResult,
+        ControlRequest, DaemonInfo, Environment, ExchangeResult, IpcRequest, Reply,
+    },
+};
+
+struct Fixture {
+    dir: tempfile::TempDir,
+    namespace: String,
+}
+
+impl Fixture {
+    fn new(name: &str) -> Self {
+        Self {
+            dir: tempfile::tempdir().unwrap(),
+            namespace: format!("json-{name}-{}", std::process::id()),
+        }
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut cli = Command::new(env!("CARGO_BIN_EXE_velo"));
+        cli.current_dir(self.dir.path())
+            .env("VELO_CI_LOOPBACK_ONLY", "1")
+            .env("VELO_DAEMON_BIN", self.dir.path().join("missing"))
+            .env("VELO_IPC_NAMESPACE", &self.namespace)
+            .env("VELO_DATA_DIR", self.dir.path().join("data"))
+            .env("VELO_ALIASES_FILE", self.dir.path().join("aliases.json"))
+            .args(args);
+        cli
+    }
+
+    fn one(&self, args: &[&str], status: i32) -> Value {
+        let mut rows = decode(self.command(args).output().unwrap(), status);
+        assert_eq!(rows.len(), 1, "{args:?}: {rows:?}");
+        let row = rows.pop().unwrap();
+        assert_eq!(row["ok"], status == 0, "{row}");
+        row
+    }
+
+    fn batch(&self, env: &str, input: &str, status: i32) -> Vec<Value> {
+        let mut child = self
+            .command(&["--environment", env, "--no-autostart", "--stdin", "--json"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        decode(child.wait_with_output().unwrap(), status)
+    }
+}
+
+fn decode(output: Output, status: i32) -> Vec<Value> {
+    assert_eq!(output.status.code(), Some(status), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert!(output.stdout.is_empty() || output.stdout.ends_with(b"\n"));
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let row: Value =
+                serde_json::from_str(line).unwrap_or_else(|err| panic!("{line}: {err}"));
+            assert!(line.starts_with('{') && line.ends_with('}'));
+            assert_eq!(row["schema_version"], 1);
+            assert!(row["command"].is_string());
+            if row["ok"].as_bool().unwrap() {
+                assert!(
+                    row.get("data").is_some() && row.get("error").is_none(),
+                    "{row}"
+                );
+            } else {
+                for key in ["code", "message", "category"] {
+                    assert!(row["error"][key].is_string(), "{row}");
+                }
+                assert!(row["error"]["retryable"].is_boolean());
+            }
+            row
+        })
+        .collect()
+}
+
+#[test]
+fn flags_help_and_top_level_rejections_do_not_launch() {
+    let f = Fixture::new("flags");
+    for args in [
+        &["--json", "strat", "start", "demo"][..],
+        &["strat", "list", "--json"],
+        &["strat status --json"],
+        &["--json", "strat", "logs", "demo", "-f"],
+        &["strat", "status", "--watch", "--json"],
+        &["--json", "--execute"],
+        &["start", "--connect", "--json"],
+        &["--workdir", "bad", "--json"],
+        &["--json", "--environment", "bad", "status"],
+        &["--json", "query", "bad"],
+        &["--json", "data", "pull"],
+        &["data", "ls", "--source", "bad", "--json"],
+        &["strat", "test", "--timeout-ms", "0", "--json"],
+    ] {
+        let error = &f.one(args, 2)["error"];
+        assert_eq!(error["category"], "invalid_input", "{args:?}");
+        if args.contains(&"-f") || args.contains(&"--watch") {
+            assert_eq!(error["code"], "interactive_only");
+        }
+    }
+    for args in [
+        &["--json", "--help"][..],
+        &["--json", "query", "balance", "-h"],
+        &["data", "ls", "--json", "--help"],
+        &["strat", "build", "--help", "--json"],
+        &["--json", "strat", "logs", "--help"],
+        &["--json", "query", "bad", "--help"],
+        &["--json", "-V"],
+        &["--version", "--json"],
+    ] {
+        let out = f.command(args).output().unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+        assert!(!out.stdout.is_empty() && !out.stdout.starts_with(b"{"));
+    }
+    // A literal flag after the separator must not activate JSON mode.
+    let literal = f
+        .command(&["query", "order", "--", "--json"])
+        .arg("--extra")
+        .output()
+        .unwrap();
+    assert!(!literal.status.success() && literal.stdout.is_empty() && !literal.stderr.is_empty());
+    assert!(!f.dir.path().join("data").exists());
+}
+
+#[test]
+fn stopped_environments_and_no_autostart_batch() {
+    let f = Fixture::new("stopped");
+    let quoted = f.one(&["status --environment mainnet --json"], 0);
+    assert_eq!(quoted["environment"], "mainnet");
+    let override_env = f.one(
+        &[
+            "--environment",
+            "paper",
+            "status",
+            "--environment",
+            "mainnet",
+            "--json",
+        ],
+        0,
+    );
+    assert_eq!(quoted, override_env);
+    for env in ["paper", "testnet", "mainnet", "backtest"] {
+        let before = f.one(&["--environment", env, "--json", "status"], 0);
+        let after = f.one(&["status", "--environment", env, "--json"], 0);
+        assert_eq!(before, after);
+        assert_eq!(before["environment"], env);
+        assert_eq!(before["data"], json!({"environment":env,"running":false}));
+        let stop = f.one(&["stop", "--environment", env, "--json"], 0);
+        assert_eq!(
+            stop["data"],
+            json!({"environment":env,"running":false,"was_running":false,"stopped":true})
+        );
+        let offline = env == "backtest";
+        let single = f.one(
+            &[
+                "--environment",
+                env,
+                "--no-autostart",
+                "query balances --json",
+            ],
+            if offline { 2 } else { 1 },
+        );
+        assert_eq!(single["command"], "query.balance");
+        assert_eq!(
+            single["error"]["code"],
+            if offline {
+                "wrong_environment"
+            } else {
+                "daemon_not_running"
+            },
+            "{single}"
+        );
+        assert_eq!(single["error"]["retryable"], !offline);
+        let rows = f.batch(
+            env,
+            "\n # ignored\nstrat list\nquery balance\nhelp strat\nquit\nquery quote\n",
+            1,
+        );
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["data"], json!([]));
+        assert_eq!(rows[1], single);
+        assert_eq!(rows[2]["command"], "help");
+    }
+    assert!(!f.dir.path().join("data").exists());
+}
+
+#[test]
+fn one_reply_per_line_including_local_commands_and_errors() {
+    let f = Fixture::new("batch");
+    let rows = f.batch(
+        "mainnet",
+        "
+        # comment
+        alias funds query balances
+        alias list
+        funds
+        unalias funds
+        help
+        strat status --watch
+        strat logs demo -f
+        strat start missing
+        invalid
+        query 'bad
+        strat list
+        exit
+        help
+    ",
+        1,
+    );
+    assert_eq!(rows.len(), 11, "{rows:?}");
+    for i in [0, 1, 3, 4, 10] {
+        assert_eq!(rows[i]["ok"], true);
+    }
+    assert_eq!(rows[2]["command"], "query.balance");
+    assert_eq!(rows[2]["error"]["code"], "daemon_not_running");
+    for i in [5, 6] {
+        assert_eq!(rows[i]["error"]["code"], "interactive_only");
+    }
+    assert_eq!(rows[7]["error"]["category"], "strategy_error");
+    for i in [8, 9] {
+        assert_eq!(rows[i]["error"]["category"], "invalid_input");
+    }
+    assert!(f.batch("paper", "\n#ignore\nexit\n", 0).is_empty());
+    assert!(!f.dir.path().join("data").exists());
+}
+
+#[test]
+fn offline_logs_aggregate_and_resume_without_skipping_rows() {
+    let f = Fixture::new("logs");
+    let hash = namespace_hash(&f.namespace).unwrap();
+    let path = f
+        .dir
+        .path()
+        .join(format!("data/logs/strategies/backtest.{hash}"));
+    fs::create_dir_all(&path).unwrap();
+    let mut file = fs::File::create(path.join("run-1.jsonl")).unwrap();
+    for seq in 1..=600 {
+        writeln!(
+            file,
+            "{}",
+            json!({"v":1,"seq":seq,"ts_ms":seq,"run_id":"run-1","strategy":"demo",
+                "source":"strategy","level":"info","msg":"ready"})
+        )
+        .unwrap();
+    }
+    drop(file);
+    let rows = f.batch(
+        "backtest",
+        "
+        strat logs run-1 --offline --tail 300
+        strat logs run-1 --offline --after-seq 0 --tail 300
+        strat logs run-1 --offline --after-seq 300
+        strat logs run-1 --offline --after-seq 600
+        strat logs run-1 --offline --tail 10001
+        strat logs run-1 --offline --tail 0
+    ",
+        1,
+    );
+    assert_eq!(rows.len(), 6);
+    for (index, count, first, next, more) in [
+        (0, 300, 301, 600, false),
+        (1, 300, 1, 300, true),
+        (2, 100, 301, 400, true),
+        (3, 0, 0, 600, false),
+        (5, 0, 0, 600, false),
+    ] {
+        let page = &rows[index]["data"];
+        assert_eq!(page["run_id"], "run-1");
+        assert!(page.get("run_state").is_some());
+        assert_eq!(page["entries"].as_array().unwrap().len(), count);
+        if count > 0 {
+            assert_eq!(page["entries"][0]["seq"], first);
+        }
+        assert_eq!(page["next_seq"], next);
+        assert_eq!(page["has_more"], more);
+        assert_eq!(page["truncated"], more);
+    }
+    assert_eq!(rows[4]["error"]["category"], "invalid_input");
+}
+
+#[test]
+fn project_build_warnings_errors_and_test_summary() {
+    let f = Fixture::new("project");
+    let init = f.one(&["--json", "strat", "init", "demo"], 0);
+    assert_eq!(init["command"], "strat.init");
+    assert!(init["data"]["sdk_version"].is_string());
+    let entry = f.dir.path().join("demo/src/index.ts");
+    fs::write(
+        &entry,
+        format!(
+            "export default {{on_start(ctx) {{ctx.log('{}')}}}}",
+            "x".repeat(530_000)
+        ),
+    )
+    .unwrap();
+    let built = f.one(&["strat", "build", "demo", "--json"], 0);
+    assert!(built["data"]["bundle_sha256"].is_string());
+    assert!(!built["warnings"].as_array().unwrap().is_empty());
+    let start = f.batch("paper", "strat start demo -s BTC\n", 1);
+    assert_eq!(start[0]["warnings"], built["warnings"]);
+    assert_eq!(start[0]["error"]["code"], "daemon_not_running");
+    fs::write(&entry, "export default { on_start(ctx) { eval('1'); } }").unwrap();
+    let failure = f.one(&["--json", "strat", "build", "demo"], 1);
+    assert_eq!(failure["error"]["category"], "strategy_error");
+    assert_eq!(
+        f.command(&["strat", "build", "demo"])
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(1)
+    );
+    let tests = f
+        .command(&["--json", "strat", "test", "demo", "--filter", "absent-case"])
+        .env_remove("VELO_DAEMON_BIN")
+        .output()
+        .unwrap();
+    let rows = decode(tests, 1);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["error"]["code"], "no_matching_tests", "{rows:?}");
+    assert_eq!(rows[0]["data"]["total"], 0);
+}
+
+fn command_reply(command: TradingCommand) -> Reply {
+    let exchange = match command {
+        TradingCommand::CancelAll { .. } => ExchangeResult::CancelBatch(CancelBatchResult {
+            canceled: 1,
+            rejected: 0,
+            unknown: 1,
+            not_sent: 0,
+            omitted: 0,
+            items: vec![],
+        }),
+        TradingCommand::Close { .. } => ExchangeResult::CloseBatch(CloseBatchResult {
+            items: vec![],
+            omitted: 0,
+            summary: Some(CloseBatchSummary {
+                total: 2,
+                failed: 1,
+                unsubmitted: 1,
+                ..Default::default()
+            }),
+        }),
+        _ => {
+            let code = match command {
+                TradingCommand::Halt => "read_only",
+                TradingCommand::Resume => "risk_halted",
+                TradingCommand::Strat { .. } => "strategy_control_unavailable",
+                _ => "canceled",
+            };
+            let mut error = CommandError::new(code, "mock reply");
+            error.offset = Some(4);
+            return Reply::CommandError { error };
+        }
+    };
+    Reply::CommandResult {
+        simulated: true,
+        result: CommandResult {
+            command,
+            limit: None,
+            quote: None,
+            market_estimate: None,
+            exchange: Some(exchange),
+        },
+    }
+}
+
+// Serve the real IPC grammar without opening an exchange connection or reading credentials.
+async fn serve(mut listener: LocalListener, environment: Environment, live: bool) {
+    let info: DaemonInfo = serde_json::from_value(json!({
+        "environment":environment, "pid":42, "execute_enabled":live,
+        "offline":environment == Environment::Backtest, "book_feed":"l2Book",
+        "capabilities":[velo_command::jobs::CAPABILITY], "server_instance_id":"fixture"
+    }))
+    .unwrap();
+    loop {
+        let mut stream = listener.accept().await.unwrap();
+        while let Some(req) = read_frame::<_, IpcRequest>(&mut stream).await.unwrap() {
+            let reply = match req {
+                IpcRequest::Control(ControlRequest::DaemonInfo) => {
+                    Reply::DaemonInfo { info: info.clone() }
+                }
+                IpcRequest::Control(ControlRequest::Shutdown) => {
+                    write_frame(&mut stream, &Reply::ShutdownAck).await.unwrap();
+                    return;
+                }
+                IpcRequest::Command(req) => command_reply(req.command),
+                IpcRequest::Backtest(_) => panic!("unexpected historical job"),
+            };
+            write_frame(&mut stream, &reply).await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn daemon_modes_partial_execution_business_errors_and_cancellation() {
+    for (environment, mode) in [
+        (Environment::Backtest, "offline"),
+        (Environment::Paper, "simulated"),
+        (Environment::Mainnet, "read_only"),
+        (Environment::Testnet, "live"),
+    ] {
+        let f = Fixture::new(mode);
+        let env = environment.as_str();
+        let endpoint = Endpoint::with_namespace(environment, &f.namespace).unwrap();
+        let listener = LocalListener::bind(&endpoint).unwrap();
+        let server = tokio::spawn(serve(listener, environment, mode == "live"));
+        tokio::task::spawn_blocking(move || {
+            let start = f.one(&["start", "--environment", env, "--detach", "--json"], 0);
+            let status = f.one(&["--json", "status", "--environment", env], 0);
+            assert_eq!(start["data"], status["data"]);
+            assert_eq!(status["data"]["pid"], 42);
+            assert_eq!(status["data"]["running"], true);
+            assert_eq!(status["data"]["mode"], mode);
+            if environment == Environment::Paper {
+                for cmd in ["close --all", "cancel-all"] {
+                    let reply = f.one(&["--no-autostart", "--json", cmd], 1);
+                    assert_eq!(reply["data"]["simulated"], true);
+                    assert!(reply["data"]["exchange"]["data"].is_object());
+                    assert_eq!(reply["error"]["category"], "execution_incomplete");
+                    assert_eq!(reply["error"]["retryable"], false);
+                }
+                let canceled = f.one(&["--no-autostart", "query", "balance", "--json"], 130);
+                assert_eq!(canceled["error"]["category"], "canceled");
+                assert_eq!(canceled["error"]["details"]["offset"], 4);
+                let rows = f.batch(env, "halt\nresume\nstrat stop run-1\n", 1);
+                assert_eq!(rows.len(), 3);
+                for (row, category) in
+                    rows.iter()
+                        .zip(["policy_denied", "risk_denied", "strategy_error"])
+                {
+                    assert_eq!(row["error"]["category"], category);
+                    assert_eq!(row["error"]["retryable"], false);
+                }
+            }
+            let stop = f.one(&["--json", "stop", "--environment", env], 0);
+            assert_eq!(
+                stop["data"],
+                json!({"environment":env,"running":false,"was_running":true,"stopped":true})
+            );
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
