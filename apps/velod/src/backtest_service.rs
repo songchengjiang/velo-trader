@@ -132,6 +132,8 @@ impl Drop for JobTicket {
 }
 
 struct State {
+    #[cfg(test)]
+    test_log_sink: Option<velo_ts_runtime::LogSink>,
     info: DaemonInfo,
     shutdown: watch::Sender<Option<Instant>>,
     drain_timeout: Duration,
@@ -153,6 +155,8 @@ impl State {
 fn service_state(workers: Arc<velo_backtest::WorkerBudget>, drain_timeout: Duration) -> Rc<State> {
     let job_slots = workers.job_slots();
     Rc::new(State {
+        #[cfg(test)]
+        test_log_sink: None,
         info: DaemonInfo {
             daemon_kind: velo_command::protocol::DaemonKind::Velot,
             daemon_version: env!("CARGO_PKG_VERSION").into(),
@@ -347,6 +351,8 @@ async fn session(mut stream: LocalConnection, state: Rc<State>) -> io::Result<()
     let worker_memory = memory.clone();
     let worker_ticket = ticket.clone();
     let worker_shutdown = shutdown.clone();
+    #[cfg(test)]
+    let test_log_sink = state.test_log_sink.clone();
     let mut worker = tokio::task::spawn(async move {
         let admission = permits.acquire_owned();
         tokio::pin!(admission);
@@ -369,7 +375,11 @@ async fn session(mut stream: LocalConnection, state: Rc<State>) -> io::Result<()
             let _memory = worker_memory;
             let mut out = ChunkWriter::new(&tx, job_id, StreamKind::Report, &job_stop);
             let mut csv = ChunkWriter::new(&tx, job_id, StreamKind::Trades, &job_stop);
-            let mut diagnostics = velo_backtest::JobDiagnostics::default();
+            let mut diagnostics = velo_backtest::JobDiagnostics {
+                #[cfg(test)]
+                test_log_sink,
+                ..Default::default()
+            };
             let result = velo_backtest::execute_prepared(
                 request.args,
                 (&request.cwd, &request.bundles),
@@ -829,10 +839,15 @@ mod tests {
         )
         .unwrap();
         let mut listener = LocalListener::bind(&endpoint).unwrap();
-        let state = service_state(
+        let mut state = service_state(
             Arc::new(velo_backtest::WorkerBudget::for_host(1)),
             DRAIN_TIMEOUT,
         );
+        let (progress, mut callbacks) = mpsc::unbounded_channel();
+        Rc::get_mut(&mut state).unwrap().test_log_sink =
+            Some(velo_ts_runtime::LogSink(Arc::new(move |line| {
+                progress.send(line).is_ok()
+            })));
         // Warm the actual service and prove that the same fixture fills an
         // order and finishes seven frames before testing both cancel points.
         for (id, callback) in [
@@ -850,7 +865,14 @@ mod tests {
                 &if callback.is_empty() {
                     String::new()
                 } else {
-                    format!("{callback}(c){{if(c.query.fills().length===1)while(true){{}}}}")
+                    format!(
+                        r#"{callback}(c) {{
+                        if (c.query.fills().length === 1) {{
+                            c.log("filled");
+                            while (true) {{}}
+                        }}
+                    }}"#
+                    )
                 },
             );
             velo_command::test_project::write_test_strategy_project(
@@ -904,7 +926,14 @@ mod tests {
                     let event: JobEvent = read_frame(&mut peer).await.unwrap().unwrap();
                     match event {
                         JobEvent::BacktestAccepted { job_id } if id != 1 => {
-                            tokio::time::sleep(Duration::from_millis(350)).await;
+                            // Acceptance precedes worker startup. Wait for the fill in the
+                            // first frame, or for settlement (on_stop) in the no-partial case.
+                            let line = timeout(FRAME_TIMEOUT, callbacks.recv())
+                                .await
+                                .unwrap_or_else(|_| panic!("job {id} never reached {callback}"))
+                                .expect("strategy log channel closed");
+                            assert_eq!(line.hook.as_deref(), Some(callback));
+                            assert_eq!(line.msg, "filled");
                             if id == 4 {
                                 // Shutdown must drain the same running job without a client Cancel.
                                 state.begin_shutdown();
@@ -932,7 +961,9 @@ mod tests {
                             if id == 2 {
                                 assert!(partial.is_none(), "{partial:?}");
                             } else {
-                                let partial = partial.unwrap();
+                                let partial = partial.unwrap_or_else(|| {
+                                    panic!("job {id} lost first-frame progress after {callback}")
+                                });
                                 assert_eq!(partial["summary"]["frames"], 1);
                                 assert_eq!(partial["summary"]["fill_count"], 1);
                             }

@@ -7602,7 +7602,7 @@ mod tests {
         )
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn reconnect_skips_historical_orders_when_no_local_orders_and_keeps_fills_by_time() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let app = Router::new().route(
@@ -7613,7 +7613,10 @@ mod tests {
             }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut http = make_http_client();
+        // Use real time for loopback I/O and disable retries so each read sends one request.
+        let mut http =
+            HyperliquidHttpClient::new(HyperliquidEnvironment::Testnet, 10, None).unwrap();
+        http.set_info_retry_config(0, Duration::ZERO, Duration::ZERO);
         http.set_base_info_url(format!("http://{}/info", listener.local_addr().unwrap()));
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let gates = crate::velo::HyperliquidExecutionGates::new();
@@ -7646,7 +7649,9 @@ mod tests {
             let fills = rx.try_recv().unwrap();
             assert_eq!(fills["type"], "userFillsByTime");
             assert_eq!(fills["startTime"], 12345);
-            assert!(rx.try_recv().is_err());
+            if let Ok(extra) = rx.try_recv() {
+                panic!("case {case}: unexpected extra /info request: {extra}");
+            }
         }
         server.abort();
     }

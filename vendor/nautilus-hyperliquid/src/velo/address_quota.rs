@@ -329,9 +329,24 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn address_quota_normal_poll_is_60s_and_wakes_immediately_on_low() {
         use axum::{Json, Router, routing::post};
+
+        // Keep Tokio runnable during real I/O so only explicit advances move the
+        // poll clock. Bound the wait by wall time, independent of executor speed.
+        async fn wait_for_loopback(ready: impl Fn() -> bool) {
+            let start = std::time::Instant::now();
+            while !ready() {
+                assert!(
+                    start.elapsed() < Duration::from_secs(10),
+                    "loopback stalled"
+                );
+                tokio::task::yield_now().await;
+            }
+        }
+
         let (tx, mut calls) = tokio::sync::mpsc::unbounded_channel();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut client = HyperliquidHttpClient::default();
+        client.set_info_retry_config(0, Duration::ZERO, Duration::ZERO);
         client.set_base_info_url(format!("http://{}/info", listener.local_addr().unwrap()));
         let router = Router::new().route(
             "/info",
@@ -350,18 +365,10 @@ mod tests {
         let quota = AddressQuota::default();
         let cancel = CancellationToken::new();
         let check = async {
-            // Keep the paused runtime runnable during loopback I/O so it cannot
-            // auto-advance through the HTTP timeout or the next poll.
             let start = Instant::now();
             for seconds in [0, 60] {
                 let expected = start + Duration::from_secs(seconds);
-                for _ in 0..100_000 {
-                    if quota.state.lock().refreshed == Some(expected) {
-                        break;
-                    }
-                    tokio::task::yield_now().await;
-                }
-                assert_eq!(quota.state.lock().refreshed, Some(expected));
+                wait_for_loopback(|| quota.state.lock().refreshed == Some(expected)).await;
                 assert_eq!(calls.try_recv().unwrap(), expected);
                 if seconds == 0 {
                     tokio::time::advance(Duration::from_secs(59)).await;
@@ -373,12 +380,7 @@ mod tests {
             let now = Instant::now();
             drop(quota.reserve(Cost::new(1, false), false).unwrap());
             assert_eq!(quota.health()["remaining"], LOW);
-            for _ in 0..100_000 {
-                if !calls.is_empty() {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
+            wait_for_loopback(|| !calls.is_empty()).await;
             assert_eq!(calls.try_recv().unwrap(), now);
             cancel.cancel();
         };

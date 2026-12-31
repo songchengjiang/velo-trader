@@ -6,6 +6,7 @@ rust-version.workspace = true
 
 [features]
 default = ["ts"]
+test-support = ["ts"]
 ts = ["dep:flate2", "dep:base64", "dep:tempfile", "dep:clap", "dep:sysinfo", "dep:velo-ts-runtime"]
 
 [dependencies]

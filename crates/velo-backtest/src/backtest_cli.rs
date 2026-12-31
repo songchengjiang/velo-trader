@@ -427,6 +427,8 @@ struct BacktestJsonOutput {
 
 #[derive(Default)]
 pub struct JobDiagnostics {
+    #[cfg(feature = "test-support")]
+    pub test_log_sink: Option<velo_ts_runtime::LogSink>,
     /// Anonymous spool. Only the IPC client opens the requested destination.
     pub logs: Option<std::fs::File>,
     pub exports: Vec<(StreamKind, std::fs::File)>,
@@ -911,6 +913,10 @@ fn execute_run(
         let mut guard_config = RuntimeGuardConfig::default().with_stop_flag(Arc::clone(&stop_flag));
         guard_config.historical_seed = Some(args.seed);
         guard_config.log_level = level;
+        #[cfg(feature = "test-support")]
+        if let Some(sink) = &diagnostics.test_log_sink {
+            guard_config.log_sink = Some(sink.clone());
+        }
         if let Some(export) = &export {
             guard_config.log_sink =
                 Some(export.sink(format!("bt-{ordinal}"), reference.name.clone()));
