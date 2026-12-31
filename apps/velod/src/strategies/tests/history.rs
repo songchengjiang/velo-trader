@@ -81,7 +81,9 @@ async fn shutdown_flushes_metadata_but_restart_has_no_run_or_resume_authority() 
                 .path();
             let bytes = fs::read_to_string(path).unwrap();
             assert!(!bytes.contains("PRIVATE") && !bytes.contains("spread"));
-            let records: Vec<serde_json::Value> = serde_json::from_str(&bytes).unwrap();
+            let file: serde_json::Value = serde_json::from_str(&bytes).unwrap();
+            assert_eq!(file["schema_version"], 1);
+            let records = file["runs"].as_array().unwrap();
             assert_eq!(records.len(), 2);
             assert_eq!(records[0]["run_id"], pending.run_id);
             assert_eq!(records[0]["interrupted"], true);

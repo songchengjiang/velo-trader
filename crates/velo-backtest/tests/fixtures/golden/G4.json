@@ -1,0 +1,379 @@
+{
+  "analytics": {
+    "costs": {
+      "fee_to_gross_profit_ratio": null,
+      "fee_to_gross_profit_ratio_unavailable_reason": "no_gross_profit",
+      "funding_cashflow": "-2.506004",
+      "funding_disabled": false,
+      "funding_paid": "3.307936",
+      "funding_received": "0.801932",
+      "maker_fees": "0",
+      "maker_price_improvement_usdc": "0",
+      "slippage_bases": [
+        "arrival_bbo_touch_vs_fill_px"
+      ],
+      "slippage_basis": "arrival_bbo_touch_vs_fill_px",
+      "slippage_unavailable_reason": null,
+      "taker_avg_slippage_bps": "0.1999960000799984000320000",
+      "taker_avg_slippage_bps_unavailable_reason": null,
+      "taker_fees": "0.25001",
+      "taker_half_spread_and_slippage_usdc": "0.020000",
+      "taker_slippage_usdc": "0.010000",
+      "total_cost_drag_usdc": "2.76601400",
+      "total_fees": "0.25001"
+    },
+    "drawdown": {
+      "max_drawdown_abs": "2.05539600",
+      "max_drawdown_duration_ms": 169200300,
+      "max_drawdown_pct": "0.02055258342495684655534005",
+      "max_drawdown_peak_ts_ms": 3600300,
+      "max_drawdown_recovered": false,
+      "max_drawdown_recovery_ts_ms": null,
+      "max_drawdown_trough_ts_ms": 169200000,
+      "underwater_pct": "97.91628930864924830282930262"
+    },
+    "performance": {
+      "annualization_periods_per_year": "8760.0000000000",
+      "annualized_return_pct": "0.3357699808393754018320358004",
+      "annualized_return_pct_unavailable_reason": null,
+      "annualized_unreliable": false,
+      "bucket_ms": 3600000,
+      "calmar": "16.337118010753453723057490618",
+      "calmar_unavailable_reason": null,
+      "mean_return": "0.0000003727",
+      "net_pnl": "0.18398600",
+      "peak_drawdown_pct": "0.02055258342495684655534005",
+      "sample_count": 50,
+      "sharpe": "0.3535987752",
+      "sharpe_unavailable_reason": null,
+      "sortino": "0.4631763803",
+      "sortino_unavailable_reason": null,
+      "std_dev": "0.0000986610",
+      "total_return_pct": "0.0018398600"
+    },
+    "schema_version": 1,
+    "trading": {
+      "avg_hold_ms": null,
+      "avg_loss": null,
+      "avg_loss_unavailable_reason": "no_losing_trades",
+      "avg_win": null,
+      "avg_win_unavailable_reason": "no_winning_trades",
+      "breakeven": 0,
+      "closed_position_count": 0,
+      "expectancy": null,
+      "expectancy_unavailable_reason": "no_closed_trades",
+      "hold_ms_unavailable_reason": "no_closed_trades",
+      "largest_loss": null,
+      "largest_loss_unavailable_reason": "no_losing_trades",
+      "largest_win": null,
+      "largest_win_unavailable_reason": "no_winning_trades",
+      "losses": 0,
+      "max_consecutive_losses": 0,
+      "max_consecutive_wins": 0,
+      "max_hold_ms": null,
+      "median_hold_ms": null,
+      "min_hold_ms": null,
+      "open_position_count": 1,
+      "p95_hold_ms": null,
+      "payoff_ratio": null,
+      "payoff_ratio_unavailable_reason": "no_winning_trades",
+      "profit_factor": null,
+      "profit_factor_unavailable_reason": "no_losing_trades",
+      "unavailable_reason": "no_closed_trades",
+      "unrealized_pnl": "2.94",
+      "win_rate": null,
+      "win_rate_unavailable_reason": "no_closed_trades",
+      "wins": 0
+    }
+  },
+  "events": [
+    {
+      "first": [
+        3600100,
+        50104,
+        0
+      ],
+      "last": [
+        176400200,
+        50296,
+        "0.0002000000"
+      ],
+      "updates": 98
+    }
+  ],
+  "ledger": [
+    {
+      "cashflow": "-0.100208",
+      "currency": "USDC",
+      "period_ms": 3600000
+    },
+    {
+      "cashflow": "-0.099916",
+      "currency": "USDC",
+      "period_ms": 7200000
+    },
+    {
+      "cashflow": "0.050037",
+      "currency": "USDC",
+      "period_ms": 10800000
+    },
+    {
+      "cashflow": "-0.100032",
+      "currency": "USDC",
+      "period_ms": 14400000
+    },
+    {
+      "cashflow": "-0.10024",
+      "currency": "USDC",
+      "period_ms": 18000000
+    },
+    {
+      "cashflow": "0.049974",
+      "currency": "USDC",
+      "period_ms": 21600000
+    },
+    {
+      "cashflow": "-0.100106",
+      "currency": "USDC",
+      "period_ms": 25200000
+    },
+    {
+      "cashflow": "-0.100064",
+      "currency": "USDC",
+      "period_ms": 28800000
+    },
+    {
+      "cashflow": "0.050136",
+      "currency": "USDC",
+      "period_ms": 32400000
+    },
+    {
+      "cashflow": "-0.09998",
+      "currency": "USDC",
+      "period_ms": 36000000
+    },
+    {
+      "cashflow": "-0.100138",
+      "currency": "USDC",
+      "period_ms": 39600000
+    },
+    {
+      "cashflow": "0.050048",
+      "currency": "USDC",
+      "period_ms": 43200000
+    },
+    {
+      "cashflow": "-0.100304",
+      "currency": "USDC",
+      "period_ms": 46800000
+    },
+    {
+      "cashflow": "-0.100012",
+      "currency": "USDC",
+      "period_ms": 50400000
+    },
+    {
+      "cashflow": "0.050085",
+      "currency": "USDC",
+      "period_ms": 54000000
+    },
+    {
+      "cashflow": "-0.100128",
+      "currency": "USDC",
+      "period_ms": 57600000
+    },
+    {
+      "cashflow": "-0.100336",
+      "currency": "USDC",
+      "period_ms": 61200000
+    },
+    {
+      "cashflow": "0.050022",
+      "currency": "USDC",
+      "period_ms": 64800000
+    },
+    {
+      "cashflow": "-0.100202",
+      "currency": "USDC",
+      "period_ms": 68400000
+    },
+    {
+      "cashflow": "-0.10016",
+      "currency": "USDC",
+      "period_ms": 72000000
+    },
+    {
+      "cashflow": "0.050184",
+      "currency": "USDC",
+      "period_ms": 75600000
+    },
+    {
+      "cashflow": "-0.100076",
+      "currency": "USDC",
+      "period_ms": 79200000
+    },
+    {
+      "cashflow": "-0.100234",
+      "currency": "USDC",
+      "period_ms": 82800000
+    },
+    {
+      "cashflow": "0.050096",
+      "currency": "USDC",
+      "period_ms": 86400000
+    },
+    {
+      "cashflow": "-0.1004",
+      "currency": "USDC",
+      "period_ms": 90000000
+    },
+    {
+      "cashflow": "-0.100108",
+      "currency": "USDC",
+      "period_ms": 93600000
+    },
+    {
+      "cashflow": "0.050133",
+      "currency": "USDC",
+      "period_ms": 97200000
+    },
+    {
+      "cashflow": "-0.100224",
+      "currency": "USDC",
+      "period_ms": 100800000
+    },
+    {
+      "cashflow": "-0.100432",
+      "currency": "USDC",
+      "period_ms": 104400000
+    },
+    {
+      "cashflow": "0.05007",
+      "currency": "USDC",
+      "period_ms": 108000000
+    },
+    {
+      "cashflow": "-0.100298",
+      "currency": "USDC",
+      "period_ms": 111600000
+    },
+    {
+      "cashflow": "-0.100256",
+      "currency": "USDC",
+      "period_ms": 115200000
+    },
+    {
+      "cashflow": "0.050232",
+      "currency": "USDC",
+      "period_ms": 118800000
+    },
+    {
+      "cashflow": "-0.100172",
+      "currency": "USDC",
+      "period_ms": 122400000
+    },
+    {
+      "cashflow": "-0.10033",
+      "currency": "USDC",
+      "period_ms": 126000000
+    },
+    {
+      "cashflow": "0.050144",
+      "currency": "USDC",
+      "period_ms": 129600000
+    },
+    {
+      "cashflow": "-0.100496",
+      "currency": "USDC",
+      "period_ms": 133200000
+    },
+    {
+      "cashflow": "-0.100204",
+      "currency": "USDC",
+      "period_ms": 136800000
+    },
+    {
+      "cashflow": "0.050181",
+      "currency": "USDC",
+      "period_ms": 140400000
+    },
+    {
+      "cashflow": "-0.10032",
+      "currency": "USDC",
+      "period_ms": 144000000
+    },
+    {
+      "cashflow": "-0.100528",
+      "currency": "USDC",
+      "period_ms": 147600000
+    },
+    {
+      "cashflow": "0.050118",
+      "currency": "USDC",
+      "period_ms": 151200000
+    },
+    {
+      "cashflow": "-0.100394",
+      "currency": "USDC",
+      "period_ms": 154800000
+    },
+    {
+      "cashflow": "-0.100352",
+      "currency": "USDC",
+      "period_ms": 158400000
+    },
+    {
+      "cashflow": "0.05028",
+      "currency": "USDC",
+      "period_ms": 162000000
+    },
+    {
+      "cashflow": "-0.100268",
+      "currency": "USDC",
+      "period_ms": 165600000
+    },
+    {
+      "cashflow": "-0.100426",
+      "currency": "USDC",
+      "period_ms": 169200000
+    },
+    {
+      "cashflow": "0.050192",
+      "currency": "USDC",
+      "period_ms": 172800000
+    },
+    {
+      "cashflow": "-0.100592",
+      "currency": "USDC",
+      "period_ms": 176400000
+    }
+  ],
+  "summary": {
+    "avg_hold_ms": 0,
+    "cancel_count": 0,
+    "currency": "USDC",
+    "end_time_ms": 176400300,
+    "fill_count": 1,
+    "final_available_balance": "9997.24398600",
+    "final_balance": "9997.24398600",
+    "final_equity": "10000.18398600",
+    "frames": 51,
+    "funding_cashflow": "-2.506004",
+    "funding_disabled": false,
+    "gross_pnl": "0",
+    "initial_balance": "10000.00000000",
+    "maker_fills": 0,
+    "maker_volume_ratio": "0",
+    "max_drawdown": "2.055396",
+    "order_count": 1,
+    "order_to_trade_ratio": "1",
+    "pending_unsubmitted_commands": 0,
+    "realized_pnl": "-0.25001",
+    "start_time_ms": 3598000,
+    "taker_fills": 1,
+    "total_fees": "0.25001",
+    "total_funding": "-2.506004",
+    "turnover_notional": "500.02",
+    "unrealized_pnl": "2.94"
+  }
+}

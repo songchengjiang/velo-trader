@@ -280,9 +280,9 @@ fn visible_mark_cancels_before_the_first_later_book() {
             strategy_logs(&report),
             [
                 "quote/3600006",
-                "3600106/0/10000.00000000 USDC/0",
+                "3600106/0/10000.00000000/0",
                 "quote/3600156",
-                "3600206/0/10000.00000000 USDC/0.001",
+                "3600206/0/10000.00000000/0.001",
                 "quote/3600256",
             ]
         );
@@ -345,11 +345,11 @@ fn marks_in_an_idle_gap_observe_only_their_own_settlement_before_bars_and_eof() 
     assert_eq!(
         logs,
         [
-            "3600106/1/9999.23999500 USDC/0",
+            "3600106/1/9999.23999500/0",
             "bar/3660000",
-            "7200106/1/9998.21999500 USDC/0",
-            "7200206/1/9998.21999500 USDC/0.001",
-            "7200206/1/9998.21999500 USDC/0.002",
+            "7200106/1/9998.21999500/0",
+            "7200206/1/9998.21999500/0.001",
+            "7200206/1/9998.21999500/0.002",
         ]
     );
     assert_eq!(report["summary"]["funding_cashflow"], "-1.53");
@@ -586,14 +586,14 @@ fn independent_mark_changes_the_callback_but_not_the_single_oracle_debit() {
     assert_eq!(legacy["manifest"]["mark_price_source"], "oracle_fallback");
     assert_eq!(
         strategy_logs(&legacy),
-        ["3600006/51000/51000/0.001/9999.23999500 USDC"]
+        ["3600006/51000/51000/0.001/9999.23999500"]
     );
     revise_btc_receipt(root, T, |v| v["mark_price"] = json!("52000.0"));
     let independent = run(root, "128");
     assert_eq!(independent["manifest"]["mark_price_source"], "independent");
     assert_eq!(
         strategy_logs(&independent),
-        ["3600006/52000/51000/0.001/9999.23999500 USDC"]
+        ["3600006/52000/51000/0.001/9999.23999500"]
     );
     for key in ["summary", "attribution", "return_stats"] {
         assert_eq!(legacy[key], independent[key], "{key}");

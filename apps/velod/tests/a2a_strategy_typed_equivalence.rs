@@ -3881,9 +3881,9 @@ export default VeloStrategy({
   on_quote(ctx) {
     seen += 1;
     if (seen === 2) {
-      const orders: any[] = ctx.query.orders() ?? [];
+      const orders = ctx.query.orders();
       const summary = orders
-        .filter((o) => (o.order_type === "LIMIT" && o.price === "48500.6") || o.order_type === "STOP_LIMIT")
+        .filter((o) => (o.order_type === "limit" && o.price === "48500.6") || o.order_type === "stop_limit")
         .sort((a, b) => String(a.order_type).localeCompare(String(b.order_type)))
         .map((o) => `${o.order_type}:${o.quantity}:${o.price}:${o.trigger_price ?? "none"}`)
         .join("|");
@@ -3965,7 +3965,7 @@ export default VeloStrategy({
     assert!(log_strings.contains(&"ok:limit_alo"), "{log_strings:?}");
     assert!(
         log_strings
-            .contains(&"ok:batch:LIMIT:0.01111:48500.6:none|STOP_LIMIT:0.01000:51601.0:51500.4"),
+            .contains(&"ok:batch:limit:0.01111:48500.6:none|stop_limit:0.01000:51601.0:51500.4"),
         "{log_strings:?}"
     );
     assert!(

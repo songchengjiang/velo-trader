@@ -71,6 +71,18 @@ fn initial_book() -> OrderBookDeltas {
 }
 
 #[test]
+fn private_indicators_cannot_be_registered_directly() {
+    let mut indicators = IndicatorRegistry::default();
+    for kind in ["amat", "pressure", "swings", "fuzzy", "kp"] {
+        let config = json!({"kind": kind, "input": "bar"});
+        assert_eq!(
+            indicators.add(config, btc(), Some(bars(1))).unwrap_err(),
+            format!("Unknown native indicator {kind}")
+        );
+    }
+}
+
+#[test]
 fn all_native_catalogue_entries_produce_outputs_after_warmup() {
     let cases = [
         (
@@ -88,10 +100,6 @@ fn all_native_catalogue_entries_produce_outputs_after_warmup() {
         (json!({"kind":"wma","period":3,"weights":[1,2,3]}), "value"),
         (json!({"kind":"zscore","period":3}), "std"),
         (json!({"kind":"imbalance","input":"book_deltas"}), "value"),
-        (
-            json!({"kind":"amat","fastPeriod":2,"slowPeriod":4,"signalPeriod":2}),
-            "short_run",
-        ),
         (json!({"kind":"aroon","period":3}), "aroon_down"),
         (json!({"kind":"bb","period":3,"k":2}), "upper"),
         (json!({"kind":"bias","period":3}), "value"),
@@ -108,7 +116,6 @@ fn all_native_catalogue_entries_produce_outputs_after_warmup() {
             "histogram",
         ),
         (json!({"kind":"obv"}), "value"),
-        (json!({"kind":"pressure","period":3}), "value_cumulative"),
         (json!({"kind":"psl","period":3}), "value"),
         (json!({"kind":"roc","period":3,"mode":"RATIO"}), "value"),
         (json!({"kind":"rsi","period":3}), "value"),
@@ -116,7 +123,6 @@ fn all_native_catalogue_entries_produce_outputs_after_warmup() {
             json!({"kind":"stochastics","periodK":3,"periodD":2,"dMethod":"MOVING_AVERAGE"}),
             "value_k",
         ),
-        (json!({"kind":"swings","period":3}), "direction"),
         (json!({"kind":"vhf","period":3}), "value"),
         (json!({"kind":"efficiency_ratio","period":3}), "value"),
         (
@@ -125,12 +131,7 @@ fn all_native_catalogue_entries_produce_outputs_after_warmup() {
         ),
         (json!({"kind":"atr","period":3}), "value"),
         (json!({"kind":"dc","period":3}), "middle"),
-        (
-            json!({"kind":"fuzzy","period":3,"threshold1":0.5,"threshold2":1,"threshold3":2,"threshold4":3}),
-            "vector",
-        ),
         (json!({"kind":"kc","period":3,"kMultiplier":2}), "upper"),
-        (json!({"kind":"kp","period":3,"kMultiplier":2}), "value"),
         (json!({"kind":"rvi","period":3}), "value"),
         (
             json!({"kind":"vpin","input":"trade","bucketVolume":2,"window":2}),
@@ -159,7 +160,7 @@ fn all_native_catalogue_entries_produce_outputs_after_warmup() {
             (kind, id, field)
         })
         .collect();
-    assert_eq!(expected.len(), 40);
+    assert_eq!(expected.len(), 35);
 
     indicators
         .update(Input::BookDeltas(&initial_book()))

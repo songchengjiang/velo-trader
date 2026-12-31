@@ -1202,16 +1202,8 @@
         return emptyLogs;
       }
       if (name === "execution") {
-        const { type, data } = event;
-        name = executionHooks[type];
-        if (name === undefined) throw new StrategyError(`Unknown execution event: ${type}`);
-        event = data;
-        event.type = type;
-        if (event.ts_event !== undefined) event.ts_event = integerString(event.ts_event);
-        if (event.ts_init !== undefined) event.ts_init = integerString(event.ts_init);
-        if (event.ts_opened !== undefined) event.ts_opened = integerString(event.ts_opened);
-        if (event.ts_closed != null) event.ts_closed = integerString(event.ts_closed);
-        if (event.duration !== undefined) event.duration = integerString(event.duration);
+        name = executionHooks[event.type];
+        if (name === undefined) throw new StrategyError('Unknown execution event: ' + event.type);
       }
       if ((name === "on_start" || name === "__prepare") && details !== undefined) {
         mainBarType = details.bar_type ?? undefined;

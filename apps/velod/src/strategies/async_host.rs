@@ -17,8 +17,10 @@ use velo_command::{
     strategy::{StrategyQueryResult, normalize_strategy_data},
 };
 use velo_engine_core::{
-    StrategyStepOutcome, TsExecutionDriver, bridge::VeloStrategyBridge,
-    projections::order_to_status_report, role_gate::RoleGate,
+    StrategyStepOutcome, TsExecutionDriver,
+    bridge::VeloStrategyBridge,
+    projections::{order_report_to_dto, order_to_status_report},
+    role_gate::RoleGate,
 };
 use velo_strategy_step::{
     Session, StepBatch, StepReply, StepRequest, StrategyExecutionEvent, StrategyQuery,
@@ -58,9 +60,9 @@ impl io::Write for OrderBytes {
     }
 }
 
-fn bounded_orders<T>(
+fn bounded_orders<T, R: serde::Serialize>(
     orders: impl IntoIterator<Item = T>,
-    project: impl Fn(T) -> serde_json::Result<Value>,
+    project: impl Fn(T) -> Result<R, CommandError>,
 ) -> Result<Value, CommandError> {
     let mut rows = Vec::new();
     let mut bytes = OrderBytes(MAX_ORDER_BYTES - 2); // Array brackets.
@@ -71,7 +73,7 @@ fn bounded_orders<T>(
                 "Open orders exceed the 256 order budget",
             ));
         }
-        let mut row = project(order)
+        let mut row = serde_json::to_value(project(order)?)
             .map_err(|e| error("strategy_query_serialization_failed", e.to_string()))?;
         normalize_strategy_data(&mut row, None);
         if (!rows.is_empty() && io::Write::write_all(&mut bytes, b",").is_err())
@@ -119,7 +121,7 @@ fn cached_open_orders(
             && scope.is_none_or(|id| o.instrument_id() == id)
     });
     bounded_orders(orders, |o| {
-        serde_json::to_value(order_to_status_report(&o, account))
+        order_report_to_dto(&order_to_status_report(&o, account))
     })
 }
 
@@ -1001,7 +1003,7 @@ mod tests {
         let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
         let price = Price::from("50000.0");
         let qty = Quantity::from("0.01");
-        let ts = UnixNanos::from(42u64);
+        let ts = UnixNanos::from(42_000_000u64);
         let key = |n: usize| ClientOrderId::from(format!("Q-{n}").as_str());
         let vid = |n: usize| VenueOrderId::from(format!("V-{n}").as_str());
         let add = |cache: &mut Cache, n| {
@@ -1082,7 +1084,7 @@ mod tests {
         add(&mut cache, 0);
         let mut long = cache.order_ref(&key(0)).unwrap().cloned();
         for n in 1..=10_000u64 {
-            let now = UnixNanos::from(42 + n);
+            let now = UnixNanos::from((42 + n) * 1_000_000 + 999_999);
             long.apply(OrderEventAny::Updated(OrderUpdated::new(
                 trader,
                 sid,
@@ -1105,8 +1107,19 @@ mod tests {
         cache.replace_order(&long).unwrap();
         let projected = query(&cache, account).unwrap();
         assert_eq!(projected.as_array().unwrap().len(), 1);
-        assert_eq!(projected[0]["ts_accepted"], "42");
-        assert_eq!(projected[0]["ts_last"], "10042");
+        let row = &projected[0];
+        assert_eq!(row["ts_accepted_ms"], 42);
+        assert_eq!(row["ts_last_ms"], 10042);
+        assert_eq!(row["status"], "accepted");
+        for private in [
+            "ts_accepted",
+            "ts_last",
+            "report_id",
+            "ts_init",
+            "order_status",
+        ] {
+            assert!(row.get(private).is_none(), "{row}");
+        }
         for n in 1..MAX_SCANNED_ORDERS {
             add(&mut cache, n);
         }

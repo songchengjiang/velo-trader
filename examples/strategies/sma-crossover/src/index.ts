@@ -24,15 +24,9 @@ export default defineStrategy({
   },
 
   on_start(ctx) {
-    const inst = ctx.query.instrument() as {
-      instrument: string;
-      symbol: string;
-      size_increment: string;
-    };
-    const positions = ctx.query.positions(inst.instrument) as Array<{
-      quantity?: string;
-    }>;
-    if (Array.isArray(positions) && positions.some((p) => Number(p.quantity ?? 0) > 0)) {
+    const inst = ctx.query.instrument();
+    const positions = ctx.query.positions(inst.instrument);
+    if (positions.some((p) => Number(p.quantity) > 0)) {
       throw new Error("Start this example with a flat position in the selected instrument.");
     }
     sizeStep = Number(inst.size_increment);

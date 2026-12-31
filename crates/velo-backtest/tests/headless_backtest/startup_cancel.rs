@@ -1,4 +1,6 @@
 use super::*;
+use arrow_array::{Int64Array, RecordBatch};
+use parquet::arrow::ArrowWriter;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
@@ -288,7 +290,7 @@ fn check_denial_chain(scope: &str, active: bool, denials: u32) {
     assert_eq!(snap.summary.fill_count, 0, "{case}");
     assert_eq!(risk.status().open_orders_count, 0, "{case}");
     assert!(risk.status().total_open_notional.is_zero(), "{case}");
-    let mut logs = vec!["31 id=32 market_data_unavailable @59000000000".to_owned()];
+    let mut logs = vec!["31 id=32 market_data_unavailable @59000".to_owned()];
     if denials == 32 {
         assert_eq!(state.state, StrategyState::Faulted, "{case}");
         assert_eq!(
@@ -296,12 +298,12 @@ fn check_denial_chain(scope: &str, active: bool, denials: u32) {
             Some("Local rejection callback limit exceeded"),
             "{case}"
         );
-        logs.push("32 id=33 market_data_unavailable @59000000000".into());
+        logs.push("32 id=33 market_data_unavailable @59000".into());
     } else {
         assert_eq!(state.state, StrategyState::Stopped, "{case}");
         assert!(state.last_error.is_none(), "{case}");
         let ms = if active { 60200 } else { START };
-        logs.push(format!("32 id=33 cancel_rate_limited @{ms}000000"));
+        logs.push(format!("32 id=33 cancel_rate_limited @{ms}"));
         logs.push(if active { "trade" } else { "attempted" }.into());
         logs.push("stop 32".into());
     }

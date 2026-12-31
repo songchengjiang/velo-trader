@@ -14,7 +14,7 @@ export default VeloStrategy({
   },
 
   on_bar(ctx, bar: Bar) {
-    ctx.log(`${bar.bar_type} open=${bar.open} high=${bar.high} low=${bar.low} close=${bar.close} volume=${bar.volume} ts=${bar.ts_event}`);
+    ctx.log(`${bar.instrument_id} ${bar.timeframe} open=${bar.open} high=${bar.high} low=${bar.low} close=${bar.close} volume=${bar.volume} ts=${bar.ts_event}`);
   },
 
   on_stop(ctx) {
