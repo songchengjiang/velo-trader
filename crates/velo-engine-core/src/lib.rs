@@ -23,7 +23,7 @@ pub use velo_storage::{
 /// An action or log is valid only for the input frame that produced it.
 #[derive(Debug)]
 pub struct StrategyStepOutcome {
-    pub stamp: velo_command::strategy_step::StepStamp,
-    pub actions: Vec<velo_command::strategy_step::StrategyTradeAction>,
+    pub stamp: velo_strategy_step::StepStamp,
+    pub actions: Vec<velo_strategy_step::StrategyTradeAction>,
     pub logs: Vec<String>,
 }

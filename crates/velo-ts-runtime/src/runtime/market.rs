@@ -7,9 +7,9 @@ use std::{
 use nautilus_model::{data::QuoteTick, identifiers::InstrumentId};
 use velo_command::{
     protocol::{CommandError, InstrumentInfo},
-    strategy::{BookSnapshot, StrategyQuery, StrategyQueryResult, normalize_strategy_data},
-    strategy_step::{InputGap, Session, StrategyMarketSnapshot},
+    strategy::{StrategyQueryResult, normalize_strategy_data},
 };
+use velo_strategy_step::{BookSnapshot, InputGap, Session, StrategyMarketSnapshot, StrategyQuery};
 
 /// Historical queries already execute synchronously against the engine cache.
 /// Threaded queries are answered here even on misses, never via a host request.
@@ -56,18 +56,24 @@ impl LocalMarket {
         seed: StrategyMarketSnapshot,
     ) -> Result<(), String> {
         let bound = |id| session.instrument_table.contains(&id);
-        if seed.instruments.iter().any(|i| !bound(i.instrument))
-            || seed.quotes.iter().any(|q| !bound(q.instrument_id))
+        if seed.quotes.iter().any(|q| !bound(q.instrument_id))
             || seed.books.iter().any(|b| !bound(b.instrument_id))
         {
             return Err("Unbound market in strategy snapshot".into());
         }
         let mut aliases = HashMap::new();
-        for i in &seed.instruments {
-            let id = i.instrument;
+        let mut instruments = HashMap::new();
+        for i in seed.instruments {
+            let id = i
+                .instrument
+                .parse::<InstrumentId>()
+                .map_err(|e| e.to_string())?;
+            if !bound(id) {
+                return Err("Unbound market in strategy snapshot".into());
+            }
             let symbol = id.symbol.as_str().to_ascii_uppercase();
             let short = symbol.strip_suffix("-USD-PERP").unwrap_or(&symbol);
-            for name in [i.symbol.as_str(), &id.to_string(), &symbol, short] {
+            for name in [i.symbol.as_str(), &i.instrument, &symbol, short] {
                 aliases
                     .entry(name.to_ascii_uppercase())
                     .and_modify(|entry| {
@@ -77,14 +83,11 @@ impl LocalMarket {
                     })
                     .or_insert(Some(id));
             }
+            instruments.insert(id, i);
         }
         self.deferred = None;
         self.worker = Some(WorkerView {
-            instruments: seed
-                .instruments
-                .into_iter()
-                .map(|i| (i.instrument, i))
-                .collect(),
+            instruments,
             aliases,
             quotes: HashMap::new(),
             delta_instruments: session

@@ -1364,7 +1364,7 @@ fn concurrent_polls_after_ready_do_not_reopen_a_verified_child_on_lagging_histor
             .unwrap()
             .quote
             .unwrap();
-        assert_eq!(quote.ask_price.as_decimal(), Decimal::from(50_000));
+        assert_eq!(quote.ask_price, Decimal::from(50_000));
         gate.open(gate.state().generation);
         state.dex.requests.lock().unwrap().clear();
         close(&ctx, &state, "close -s BTC", Decimal::new(1, 3)).await;

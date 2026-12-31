@@ -21,11 +21,10 @@ use velo_command::{
         CommandError, DEFAULT_MAX_ADVERSE_PRICE_BPS, DEFAULT_MAX_SPREAD_BPS, InstrumentPage,
         RecoveryState, RecoveryStatus, RiskStatus,
     },
-    strategy::{
-        StrategyExecutionEvent, StrategyQuery, StrategyStatus, StrategyTrade,
-        normalize_strategy_data,
-    },
-    strategy_step::StrategyTradeAction,
+    strategy::{StrategyStatus, normalize_strategy_data},
+};
+use velo_strategy_step::{
+    StrategyExecutionEvent, StrategyQuery, StrategyTrade, StrategyTradeAction,
 };
 
 use super::host::validate_historical_instrument;

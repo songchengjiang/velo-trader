@@ -13,10 +13,7 @@ pub mod strategy;
 pub mod strategy_bundle;
 pub mod strategy_log;
 pub mod strategy_project;
-pub mod strategy_step;
 #[cfg(feature = "test-support")]
 pub mod test_project;
 
-// The CLI does not link the execution adapter. Compile the same wire grammar.
-#[path = "../../../vendor/nautilus-hyperliquid/src/dex_scope.rs"]
 pub mod dex_scope;

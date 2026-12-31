@@ -1,35 +1,12 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Resolve Form B role declarations once, before mounting or attaching any strategy.
-
-use super::*;
-use crate::{
+use crate::{InputGap, Session};
+use nautilus_model::{data::BarType, identifiers::InstrumentId};
+use std::collections::{BTreeMap, BTreeSet};
+use velo_command::{
+    binding::{IndicatorInput, Permission, Role, RoleSpec, valid_role_name, validate_roles},
     strategy::{StrategyIndicatorSubscriptions, StrategyMarketCallbacks},
-    strategy_step::{InputGap, Session},
 };
-use nautilus_model::data::BarType;
-
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum Permission {
-    Observe,
-    Trade,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct RoleSpec {
-    pub name: String,
-    pub permission: Permission,
-    pub inputs: Vec<String>,
-    #[serde(default)]
-    pub depends_on: Vec<String>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct IndicatorInput {
-    pub role: String,
-    pub input: String,
-}
 
 pub type Feed = (InstrumentId, InputGap);
 
@@ -248,6 +225,7 @@ impl RolePlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use velo_command::binding::{BindingSpec, is_canonical_instrument_id};
 
     #[test]
     fn canonical_ids_are_reserved_even_outside_the_binding() {

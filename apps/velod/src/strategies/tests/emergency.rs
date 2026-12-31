@@ -20,8 +20,8 @@ use velo_command::{
     command::{Command, StratCmd},
     protocol::{CommandError, Environment, NukeTaskState},
     strategy::{StrategyQueryResult, StrategyState, StrategyStatus},
-    strategy_step::{Session, StepReply, StepRequest},
 };
+use velo_strategy_step::{Session, StepReply, StepRequest};
 use velod::{
     live_host::{LIVE_NODE_TEST_LOCK, LiveNodeContext, LiveNodeHost},
     nuke_manager::{EmergencyStopParticipant, execute_kill_switch},

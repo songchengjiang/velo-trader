@@ -1,10 +1,6 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Typed strategy inputs, binding validation and the SDK binary trade codec.
 
-use crate::strategy::{
-    BookSnapshot, MarkFundingEvent, StrategyBatchModifyLeg, StrategyBatchOrder,
-    StrategyExecutionEvent, StrategyIndicatorSubscriptions, StrategyMarketCallbacks,
-    StrategyParamSpec, StrategyQuery, StrategyQueryResult, StrategyTimeInForce, StrategyTrade,
-};
 use nautilus_model::{
     data::{Bar, BarType, OrderBookDeltas, QuoteTick, TradeTick},
     enums::{BarAggregation, OrderSide},
@@ -13,6 +9,36 @@ use nautilus_model::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
+use velo_command::command::Side;
+use velo_command::strategy::{
+    StrategyBatchModifyLeg, StrategyIndicatorSubscriptions, StrategyMarketCallbacks,
+    StrategyParamSpec, StrategyQueryResult, StrategyTimeInForce,
+};
+
+mod events;
+mod plan;
+pub use events::{BookSnapshot, MarkFundingEvent, StrategyExecutionEvent};
+pub use plan::{Feed, Requirements, RolePlan};
+
+// Keep interned IDs and native order sides on the hot path. The command
+// schema defaults to owned strings and Side and never imports the engine.
+pub type StrategyTrade = velo_command::strategy::StrategyTrade<InstrumentId, OrderSide>;
+pub type StrategyQuery = velo_command::strategy::StrategyQuery<InstrumentId>;
+pub type StrategyBatchOrder = velo_command::strategy::StrategyBatchOrder<OrderSide>;
+
+pub const fn to_order_side(side: Side) -> OrderSide {
+    match side {
+        Side::Buy => OrderSide::Buy,
+        Side::Sell => OrderSide::Sell,
+    }
+}
+pub const fn from_order_side(side: OrderSide) -> Side {
+    match side {
+        OrderSide::Buy => Side::Buy,
+        OrderSide::Sell => Side::Sell,
+    }
+}
+
 pub const TRADE_TAG_MARKET: u8 = 1;
 pub const TRADE_TAG_LIMIT: u8 = 2;
 pub const TRADE_TAG_STOP: u8 = 3;
@@ -167,7 +193,7 @@ impl Session {
             || !self.roles.is_empty()
                 && (self.roles.len() != n
                     || self.roles.iter().any(|(name, idx)| {
-                        !crate::binding::valid_role_name(name)
+                        !velo_command::binding::valid_role_name(name)
                             || self
                                 .instrument_table
                                 .iter()
@@ -208,8 +234,8 @@ impl Session {
                 .iter()
                 .map(|(name, i)| (name.clone(), self.instrument_table[*i as usize]))
                 .collect();
-            let mut plan = crate::binding::RolePlan::compile(declaration, &bindings)?
-                .ok_or("missing strategy binding")?;
+            let mut plan =
+                RolePlan::compile(declaration, &bindings)?.ok_or("missing strategy binding")?;
             plan.session.session_id = self.session_id;
             // Preserve non-role runtime subscription flags (e.g. timer_ms / mark_funding) while matching role feeds strictly.
             for (actual, expected) in self
@@ -340,7 +366,7 @@ impl Session {
             Some(s) => self
                 .roles
                 .iter()
-                .find(|(r, _)| r == s && !crate::binding::is_canonical_instrument_id(s))
+                .find(|(r, _)| r == s && !velo_command::binding::is_canonical_instrument_id(s))
                 .and_then(|(_, i)| self.instrument_table.get(*i as usize))
                 .copied()
                 .or_else(|| {
@@ -449,7 +475,7 @@ pub struct StrategyTradeAction {
 /// exclusively in the same ordered frames as the corresponding callbacks.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StrategyMarketSnapshot {
-    pub instruments: Vec<crate::protocol::InstrumentInfo>,
+    pub instruments: Vec<velo_command::protocol::InstrumentInfo>,
     pub quotes: Vec<QuoteTick>,
     pub books: Vec<BookSnapshot>,
     pub freshness: Option<std::time::Duration>,

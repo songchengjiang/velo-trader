@@ -809,16 +809,21 @@ impl LiveNodeContext {
                 .unwrap_or(Duration::from_secs(10)),
         )?;
         let deadline = Instant::now() + remaining;
-        let size = plan_size(inst, args.amount, quote, side.into())?;
+        let size = plan_size(
+            inst,
+            args.amount,
+            quote,
+            velo_strategy_step::to_order_side(side),
+        )?;
         if args.reduce_only {
             check_position(
-                side.into(),
+                velo_strategy_step::to_order_side(side),
                 size,
                 self.sizing_inputs(inst, false, true)?.position,
             )?;
         }
         let request = VenueTwapRequest {
-            side: side.into(),
+            side: velo_strategy_step::to_order_side(side),
             quantity: size,
             reduce_only: args.reduce_only,
             minutes: args.minutes,
@@ -973,7 +978,7 @@ impl LiveNodeContext {
         }
         Ok(ExchangeResult::TwapPlaced(TwapPlaced {
             twap_id: id,
-            instrument: inst.id(),
+            instrument: inst.id().to_string(),
             side,
             size,
             minutes: args.minutes,
@@ -1132,7 +1137,7 @@ impl LiveNodeContext {
             }));
         Ok(ExchangeResult::TwapCancel(TwapCancel {
             twap_id: id,
-            instrument: inst.id(),
+            instrument: inst.id().to_string(),
         }))
     }
 

@@ -8,7 +8,7 @@ use nautilus_model::{
     identifiers::{InstrumentId, StrategyId},
     types::{Price, Quantity},
 };
-use velo_command::strategy::StrategyTrade;
+use velo_strategy_step::StrategyTrade;
 use velod::bridge::MarketMailbox;
 
 use super::{
@@ -36,7 +36,7 @@ fn live_market_mailbox_conflates_quotes_and_preserves_bars() {
     assert!(mailbox.push_quote(quote));
     assert!(!mailbox.push_bar(bar));
 
-    let mut batch = velo_command::strategy_step::StepBatch::default();
+    let mut batch = velo_strategy_step::StepBatch::default();
     assert!(mailbox.drain_into_batch(&mut batch));
     assert_eq!(batch.quotes, vec![quote]);
     assert_eq!(batch.bars, vec![bar]);
@@ -74,7 +74,7 @@ fn stale_run_epoch_trade_intent_is_deterministically_rejected() {
             ttl_ms: None,
             client_order_id: Some("S1-1".into()),
         };
-        let action = velo_command::strategy_step::StrategyTradeAction {
+        let action = velo_strategy_step::StrategyTradeAction {
             cloid: "S1-1".into(),
             trade,
         };
@@ -109,7 +109,7 @@ fn ordered_ingress_preserves_quotes_versions_and_fences_before_delivery() {
         }
     }
     for seq in 42..44 {
-        let mut batch = velo_command::strategy_step::StepBatch::default();
+        let mut batch = velo_strategy_step::StepBatch::default();
         assert!(inbox.drain_into_batch(&mut batch));
         assert_eq!(inbox.frame_version(), Some(seq));
         assert_eq!(batch.quotes, vec![quote]);

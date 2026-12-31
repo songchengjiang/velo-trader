@@ -284,6 +284,12 @@ fn mock_daemon(
     let conn_srv = Arc::clone(&connections);
     let server = tokio::spawn(async move {
         let info = DaemonInfo {
+            daemon_kind: velo_command::protocol::DaemonKind::Velod,
+            daemon_version: env!("CARGO_PKG_VERSION").into(),
+            ipc_schema_version: velo_command::protocol::IPC_SCHEMA_VERSION,
+            engine_parity_version: velo_command::protocol::ENGINE_PARITY_VERSION,
+            sdk_version: velo_command::sdk_assets::SDK_VERSION.into(),
+            sdk_sha256: velo_command::sdk_assets::SDK_SHA256.clone(),
             capabilities: Vec::new(),
             server_instance_id: None,
             pid: 3000,

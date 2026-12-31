@@ -69,7 +69,7 @@ fn live_node_manual_typed_commands_order_amend_cancel_book_and_risk_crud() {
             let Some(ExchangeResult::Book(book)) = book_res.exchange else {
                 panic!("expected Book snapshot, got {:?}", book_res.exchange);
             };
-            assert_eq!(book.instrument, btc);
+            assert_eq!(book.instrument, btc.to_string());
             assert!(!book.bids.is_empty() && !book.asks.is_empty());
 
             // 2. Resting limit order + amend + cancel via typed Command.

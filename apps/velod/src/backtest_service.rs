@@ -154,6 +154,12 @@ fn service_state(workers: Arc<velo_backtest::WorkerBudget>, drain_timeout: Durat
     let job_slots = workers.job_slots();
     Rc::new(State {
         info: DaemonInfo {
+            daemon_kind: velo_command::protocol::DaemonKind::Velot,
+            daemon_version: env!("CARGO_PKG_VERSION").into(),
+            ipc_schema_version: velo_command::protocol::IPC_SCHEMA_VERSION,
+            engine_parity_version: velo_command::protocol::ENGINE_PARITY_VERSION,
+            sdk_version: velo_command::sdk_assets::SDK_VERSION.into(),
+            sdk_sha256: velo_command::sdk_assets::SDK_SHA256.clone(),
             server_instance_id: Some(nautilus_core::UUID4::new().to_string()),
             capabilities: vec![CAPABILITY.into(), CAPABILITY_V2.into()],
             pid: std::process::id(),

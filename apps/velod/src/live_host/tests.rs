@@ -18,9 +18,9 @@ use tokio::{
 use velo_command::{
     command::Command,
     protocol::{NukeTaskState, RecoveryState},
-    strategy::{StrategyBatchOrder, StrategyTrade},
 };
 use velo_storage::AuditLog;
+use velo_strategy_step::{StrategyBatchOrder, StrategyTrade};
 
 use super::{lifecycle::WatcherGuard, *};
 
@@ -2887,7 +2887,7 @@ fn live_position_queries_use_nautilus_cache_and_reject_stale_snapshots() {
                 panic!("expected live position details")
             };
             assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0].position.signed_decimal_qty, Decimal::from(3));
+            assert_eq!(rows[0].position.signed_qty, Decimal::from(3));
         }
         add(ctx.account_id, "3", OrderSide::Sell, 2.0);
         assert_eq!(

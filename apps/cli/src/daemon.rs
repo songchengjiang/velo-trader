@@ -19,8 +19,9 @@ use velo_command::{
     },
     ipc::{Endpoint, FrameError, LocalClient, connect, endpoint_in_use, read_frame, write_frame},
     protocol::{
-        ControlRequest, DaemonInfo, Environment, IpcRequest, Reply, Request,
-        parse_adverse_price_bps, parse_risk_decimal, parse_spread_bps, validate_order_rate_limit,
+        CommandError, ControlRequest, DaemonInfo, Environment, IPC_SCHEMA_VERSION, IpcRequest,
+        Reply, Request, parse_adverse_price_bps, parse_risk_decimal, parse_spread_bps,
+        validate_order_rate_limit,
     },
 };
 
@@ -73,7 +74,7 @@ impl SessionClient {
         )
         .await
         .map_err(|error| {
-            if close {
+            if close && !crate::response::is_version_mismatch(&error) {
                 io::Error::new(
                     error.kind(),
                     format!("{error}. Close outcome unknown. Check orders, fills and positions before retrying."),
@@ -124,9 +125,12 @@ impl SessionClient {
 
     async fn try_exchange(&mut self, req: &IpcRequest, timeout_dur: Duration) -> io::Result<Reply> {
         if self.conn.is_none() {
-            let stream = timeout(CONTROL_TIMEOUT, connect(&self.endpoint))
+            let mut stream = timeout(CONTROL_TIMEOUT, connect(&self.endpoint))
                 .await
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "IPC connect timed out"))??;
+            // Validate the actual connection, including --no-autostart and reconnects.
+            // A successful earlier launch probe cannot vouch for a replacement daemon.
+            handshake(&mut stream).await?;
             self.conn = Some(stream);
         }
         let stream = self.conn.as_mut().expect("connection initialized");
@@ -226,7 +230,7 @@ pub struct StartArgs {
     #[arg(long)]
     pub max_order_submit_rate: Option<String>,
 
-    /// Maximum Nautilus RiskEngine order modification rate as `<limit>/<HH:MM:SS>`.
+    /// Maximum order modification rate as `<limit>/<HH:MM:SS>`.
     #[arg(long)]
     pub max_order_modify_rate: Option<String>,
 
@@ -647,6 +651,49 @@ pub fn auto_start_spec(environment: Environment) -> StartArgs {
     }
 }
 
+async fn read_daemon_info(stream: &mut LocalClient) -> io::Result<DaemonInfo> {
+    let req = IpcRequest::Control(ControlRequest::DaemonInfo);
+    write_frame(stream, &req).await.map_err(frame_to_io)?;
+    match read_frame::<_, Reply>(stream).await.map_err(frame_to_io)? {
+        Some(Reply::DaemonInfo { info }) => Ok(info),
+        None => Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "velod closed the connection before sending DaemonInfo",
+        )),
+        Some(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid DaemonInfo reply",
+        )),
+    }
+}
+
+fn check_daemon_version(info: &DaemonInfo) -> io::Result<()> {
+    if info.ipc_schema_version == IPC_SCHEMA_VERSION && !info.daemon_version.trim().is_empty() {
+        return Ok(());
+    }
+    Err(io::Error::other(CommandError::new(
+        "daemon_version_mismatch",
+        format!(
+            "CLI IPC schema {IPC_SCHEMA_VERSION} is incompatible with the running daemon (version {}, IPC schema {}). Run 'velo stop --environment {}' and restart it with the matching version.",
+            if info.daemon_version.trim().is_empty() {
+                "unknown"
+            } else {
+                &info.daemon_version
+            },
+            info.ipc_schema_version,
+            info.environment
+        ),
+    )))
+}
+
+pub(super) async fn handshake(stream: &mut LocalClient) -> io::Result<DaemonInfo> {
+    let info = timeout(CONTROL_TIMEOUT, read_daemon_info(stream))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Daemon handshake timed out"))??;
+    check_daemon_version(&info)?;
+    Ok(info)
+}
+
 async fn query_daemon_info(
     endpoint: &Endpoint,
     deadline: Instant,
@@ -663,22 +710,7 @@ async fn query_daemon_info(
             }
         };
         // Keep the original connection while the node becomes ready.
-        let req = IpcRequest::Control(ControlRequest::DaemonInfo);
-        write_frame(&mut stream, &req).await.map_err(frame_to_io)?;
-        match read_frame::<_, Reply>(&mut stream)
-            .await
-            .map_err(frame_to_io)?
-        {
-            Some(Reply::DaemonInfo { info }) => Ok(Some(info)),
-            None => Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "velod closed the connection before sending DaemonInfo",
-            )),
-            Some(_) => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Invalid DaemonInfo reply",
-            )),
-        }
+        read_daemon_info(&mut stream).await.map(Some)
     })
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Daemon probe timed out"))?
@@ -698,6 +730,9 @@ async fn ensure_daemon_started_inner(spec: &StartArgs, strict: bool) -> io::Resu
     let deadline = Instant::now() + DAEMON_READY_TIMEOUT;
     let probe = || async {
         let info = query_daemon_info(&endpoint, deadline).await?;
+        if let Some(info) = &info {
+            check_daemon_version(info)?;
+        }
         if (strict || spec.environment == Environment::Backtest)
             && let Some(info) = &info
         {
@@ -1907,7 +1942,7 @@ mod tests {
 
     fn paper_info(pid: u32) -> DaemonInfo {
         serde_json::from_value(serde_json::json!({
-            "pid": pid, "environment": "paper", "execute_enabled": false,
+            "daemon_version":"fixture", "ipc_schema_version":1, "pid": pid, "environment": "paper", "execute_enabled": false,
             "offline": false, "book_feed": "l2"
         }))
         .unwrap()
@@ -2240,6 +2275,18 @@ mod tests {
         let (release, wait) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
             let mut first = listener.accept().await.unwrap();
+            assert!(matches!(
+                read_frame(&mut first).await.unwrap(),
+                Some(IpcRequest::Control(ControlRequest::DaemonInfo))
+            ));
+            write_frame(
+                &mut first,
+                &Reply::DaemonInfo {
+                    info: paper_info(1),
+                },
+            )
+            .await
+            .unwrap();
             let request = read_frame::<_, IpcRequest>(&mut first)
                 .await
                 .unwrap()
@@ -2254,6 +2301,18 @@ mod tests {
             wait.await.unwrap();
             let _ = write_frame(&mut first, &Reply::ShutdownAck).await;
             let mut next = listener.accept().await.unwrap();
+            assert!(matches!(
+                read_frame(&mut next).await.unwrap(),
+                Some(IpcRequest::Control(ControlRequest::DaemonInfo))
+            ));
+            write_frame(
+                &mut next,
+                &Reply::DaemonInfo {
+                    info: paper_info(1),
+                },
+            )
+            .await
+            .unwrap();
             let request = read_frame::<_, IpcRequest>(&mut next)
                 .await
                 .unwrap()
@@ -2311,6 +2370,12 @@ mod tests {
                     IpcRequest::Backtest(_) => panic!("unexpected job"),
                     IpcRequest::Control(ControlRequest::DaemonInfo) => Reply::DaemonInfo {
                         info: DaemonInfo {
+                            daemon_kind: velo_command::protocol::DaemonKind::Velod,
+                            daemon_version: env!("CARGO_PKG_VERSION").into(),
+                            ipc_schema_version: velo_command::protocol::IPC_SCHEMA_VERSION,
+                            engine_parity_version: velo_command::protocol::ENGINE_PARITY_VERSION,
+                            sdk_version: velo_command::sdk_assets::SDK_VERSION.into(),
+                            sdk_sha256: velo_command::sdk_assets::SDK_SHA256.clone(),
                             capabilities: Vec::new(),
                             server_instance_id: None,
                             pid: 1,

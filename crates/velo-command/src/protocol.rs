@@ -2,14 +2,6 @@ use crate::{
     command::{Command, MarginMode, Side},
     strategy::StrategyStatus,
 };
-use nautilus_model::{
-    data::QuoteTick,
-    enums::OrderStatus,
-    events::AccountState,
-    identifiers::InstrumentId,
-    reports::{FillReport, OrderStatusReport, PositionStatusReport},
-    types::{Money, Price, Quantity},
-};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, ffi::OsStr, fmt, str::FromStr, time::Duration};
@@ -82,8 +74,31 @@ pub enum DaemonExecutionMode {
     Simulated,
 }
 
+pub const IPC_SCHEMA_VERSION: u32 = 1;
+pub const ENGINE_PARITY_VERSION: u32 = 1;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DaemonKind {
+    #[default]
+    Velod,
+    Velot,
+}
+
 #[derive(Debug, Clone, Deserialize, Eq, PartialEq, Serialize)]
 pub struct DaemonInfo {
+    #[serde(default)]
+    pub daemon_kind: DaemonKind,
+    #[serde(default)]
+    pub daemon_version: String,
+    #[serde(default)]
+    pub ipc_schema_version: u32,
+    #[serde(default)]
+    pub engine_parity_version: u32,
+    #[serde(default)]
+    pub sdk_version: String,
+    #[serde(default)]
+    pub sdk_sha256: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -269,13 +284,163 @@ impl From<Result<CommandResult, CommandError>> for Reply {
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VeloOrderType {
+    Market,
+    Limit,
+    StopMarket,
+    StopLimit,
+    MarketToLimit,
+    MarketIfTouched,
+    LimitIfTouched,
+    TrailingStopMarket,
+    TrailingStopLimit,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VeloTimeInForce {
+    Gtc,
+    Ioc,
+    Fok,
+    Gtd,
+    Day,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VeloOrderStatus {
+    Initialized,
+    Denied,
+    Submitted,
+    Accepted,
+    Rejected,
+    Canceled,
+    Expired,
+    Triggered,
+    PendingUpdate,
+    PendingCancel,
+    PartiallyFilled,
+    Filled,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VeloLiquiditySide {
+    Maker,
+    Taker,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VeloPositionSide {
+    Flat,
+    Long,
+    Short,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct QuoteSnapshot {
+    pub instrument_id: String,
+    pub bid_price: Decimal,
+    pub ask_price: Decimal,
+    pub bid_size: Decimal,
+    pub ask_size: Decimal,
+    pub ts_event_ms: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AccountSummary {
+    pub account_id: String,
+    pub account_type: String,
+    pub base_currency: Option<String>,
+    pub balances: Vec<AccountBalanceEntry>,
+    pub margins: Vec<MarginBalanceEntry>,
+    pub ts_event_ms: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AccountBalanceEntry {
+    pub currency: String,
+    pub total: Decimal,
+    pub locked: Decimal,
+    pub free: Decimal,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct MarginBalanceEntry {
+    pub currency: String,
+    pub initial: Decimal,
+    pub maintenance: Decimal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instrument_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct OrderReport {
+    pub account_id: String,
+    pub instrument_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_order_id: Option<String>,
+    pub venue_order_id: String,
+    pub side: Side,
+    pub order_type: VeloOrderType,
+    pub time_in_force: VeloTimeInForce,
+    pub status: VeloOrderStatus,
+    pub quantity: Decimal,
+    pub filled_qty: Decimal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_price: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_px: Option<Decimal>,
+    pub post_only: bool,
+    pub reduce_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_reason: Option<String>,
+    pub ts_accepted_ms: u64,
+    pub ts_last_ms: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct FillRecord {
+    pub account_id: String,
+    pub instrument_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_order_id: Option<String>,
+    pub venue_order_id: String,
+    pub trade_id: String,
+    pub side: Side,
+    pub last_qty: Decimal,
+    pub last_px: Decimal,
+    pub commission: Decimal,
+    pub commission_currency: String,
+    pub liquidity_side: VeloLiquiditySide,
+    pub ts_event_ms: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PositionReport {
+    pub account_id: String,
+    pub instrument_id: String,
+    pub side: VeloPositionSide,
+    pub quantity: Decimal,
+    pub signed_qty: Decimal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_px_open: Option<Decimal>,
+    pub ts_last_ms: u64,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct CommandResult {
     pub command: Command,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<LimitResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub quote: Option<QuoteTick>,
+    pub quote: Option<QuoteSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub market_estimate: Option<MarketEstimate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -292,31 +457,31 @@ pub enum ExchangeResult {
     RiskStatus(RiskStatus),
     StrategyRuns(Vec<StrategyStatus>),
     StrategyLogs(crate::strategy_log::StrategyLogPage),
-    Order(OrderStatusReport),
+    Order(OrderReport),
     OrderBatch(OrderBatchResult),
     Amend(AmendResult),
     Cancel(CancelResult),
     CancelBatch(CancelBatchResult),
     CloseBatch(CloseBatchResult),
     Nuke(NukeReport),
-    Orders(Vec<OrderStatusReport>),
-    Fills(Vec<FillReport>),
+    Orders(Vec<OrderReport>),
+    Fills(Vec<FillRecord>),
     Funding(Vec<FundingPayment>),
-    Positions(Vec<PositionStatusReport>),
+    Positions(Vec<PositionReport>),
     PositionDetails(Vec<PositionDetails>),
     MarginSettings(MarginSettings),
     MarginSettingsChange(MarginSettingsChange),
     TwapPlaced(TwapPlaced),
     TwapCancel(TwapCancel),
     TwapHistory(Vec<TwapHistoryEntry>),
-    Account(AccountState),
-    OrderStatus(Option<OrderStatusReport>),
+    Account(AccountSummary),
+    OrderStatus(Option<OrderReport>),
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct TwapPlaced {
     pub twap_id: u64,
-    pub instrument: InstrumentId,
+    pub instrument: String,
     pub side: Side,
     pub size: Decimal,
     pub minutes: u32,
@@ -328,7 +493,7 @@ pub struct TwapPlaced {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct TwapCancel {
     pub twap_id: u64,
-    pub instrument: InstrumentId,
+    pub instrument: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -348,16 +513,16 @@ pub struct TwapHistoryEntry {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct BookLevel {
-    pub price: Price,
-    pub size: Quantity,
+    pub price: Decimal,
+    pub size: Decimal,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct BookSnapshotResult {
-    pub instrument: InstrumentId,
+    pub instrument: String,
     pub bids: Vec<BookLevel>,
     pub asks: Vec<BookLevel>,
-    pub ts_event: u64,
+    pub ts_event_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -386,20 +551,26 @@ impl BacktestState {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+fn default_usdc() -> String {
+    "USDC".into()
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct BacktestSummary {
+    #[serde(default = "default_usdc")]
+    pub currency: String,
     pub start_time_ms: Option<u64>,
     pub end_time_ms: Option<u64>,
     pub frames: u64,
-    pub initial_balance: Option<Money>,
-    pub final_balance: Option<Money>,
+    pub initial_balance: Option<Decimal>,
+    pub final_balance: Option<Decimal>,
     #[serde(default)]
-    pub final_available_balance: Option<Money>,
+    pub final_available_balance: Option<Decimal>,
     #[serde(default)]
     pub funding_cashflow: Decimal,
     #[serde(default)]
     pub funding_disabled: bool,
-    pub final_equity: Option<Money>,
+    pub final_equity: Option<Decimal>,
     pub realized_pnl: Decimal,
     pub unrealized_pnl: Decimal,
     pub total_fees: Decimal,
@@ -428,6 +599,39 @@ pub struct BacktestSummary {
     pub order_to_trade_ratio: Decimal,
 }
 
+impl Default for BacktestSummary {
+    fn default() -> Self {
+        Self {
+            currency: default_usdc(),
+            start_time_ms: Default::default(),
+            end_time_ms: Default::default(),
+            frames: Default::default(),
+            initial_balance: Default::default(),
+            final_balance: Default::default(),
+            final_available_balance: Default::default(),
+            funding_cashflow: Default::default(),
+            funding_disabled: Default::default(),
+            final_equity: Default::default(),
+            realized_pnl: Default::default(),
+            unrealized_pnl: Default::default(),
+            total_fees: Default::default(),
+            fill_count: Default::default(),
+            max_drawdown: Default::default(),
+            pending_unsubmitted_commands: Default::default(),
+            maker_fills: Default::default(),
+            taker_fills: Default::default(),
+            maker_volume_ratio: Default::default(),
+            gross_pnl: Default::default(),
+            total_funding: Default::default(),
+            turnover_notional: Default::default(),
+            avg_hold_ms: Default::default(),
+            order_count: Default::default(),
+            cancel_count: Default::default(),
+            order_to_trade_ratio: Default::default(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MarketProduct {
@@ -440,10 +644,10 @@ pub enum MarketProduct {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct InstrumentInfo {
     pub symbol: String,
-    pub instrument: InstrumentId,
+    pub instrument: String,
     pub product: MarketProduct,
-    pub price_increment: Price,
-    pub size_increment: Quantity,
+    pub price_increment: Decimal,
+    pub size_increment: Decimal,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -741,10 +945,12 @@ pub struct RiskStatus {
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct PositionDetails {
-    pub position: PositionStatusReport,
-    pub mark_price: Option<Price>,
-    pub unrealized_pnl: Option<Money>,
-    pub margin_used: Option<Money>,
+    #[serde(default = "default_usdc")]
+    pub currency: String,
+    pub position: PositionReport,
+    pub mark_price: Option<Decimal>,
+    pub unrealized_pnl: Option<Decimal>,
+    pub margin_used: Option<Decimal>,
     pub leverage: Option<u32>,
     pub mode: Option<MarginMode>,
 }
@@ -752,7 +958,10 @@ pub struct PositionDetails {
 #[derive(Debug, Deserialize, Serialize)]
 pub struct FundingPayment {
     pub ts_ms: u64,
-    pub amount: Money,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instrument_id: Option<String>,
+    pub currency: String,
+    pub amount: Decimal,
     pub position_size: Decimal,
     pub funding_rate: Decimal,
 }
@@ -778,14 +987,14 @@ pub struct CancelResult {
 pub struct AmendResult {
     pub order_id: String,
     pub cloid: String,
-    pub limit_price: Price,
+    pub limit_price: Decimal,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub quantity: Option<Quantity>,
+    pub quantity: Option<Decimal>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct OrderBatchResult {
-    pub instrument: InstrumentId,
+    pub instrument: String,
     pub accepted: usize,
     pub filled: usize,
     #[serde(default)]
@@ -805,9 +1014,9 @@ pub struct OrderBatchItem {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "status", content = "data", rename_all = "snake_case")]
 pub enum OrderBatchOutcome {
-    Accepted(OrderStatusReport),
-    Filled(OrderStatusReport),
-    Canceled(OrderStatusReport),
+    Accepted(OrderReport),
+    Filled(OrderReport),
+    Canceled(OrderReport),
     Denied(CommandError),
     Rejected(CommandError),
     Unknown(CommandError),
@@ -934,24 +1143,20 @@ impl CloseBatchResult {
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct CloseBatchItem {
-    pub instrument: InstrumentId,
+    pub instrument: String,
     pub outcome: CloseBatchOutcome,
 }
 
 #[must_use]
-pub fn is_incomplete_close_order(order: &OrderStatusReport) -> bool {
-    order.order_status != OrderStatus::Filled || order.filled_qty < order.quantity
+pub fn is_incomplete_close_order(order: &OrderReport) -> bool {
+    order.status != VeloOrderStatus::Filled || order.filled_qty < order.quantity
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "status", content = "data", rename_all = "snake_case")]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "Keep close batch receipts simple"
-)]
 pub enum CloseBatchOutcome {
     Flat,
-    Submitted(OrderStatusReport),
+    Submitted(OrderReport),
     Failed(CommandError),
     Unknown(CommandError),
 }
@@ -977,17 +1182,19 @@ impl CloseBatchOutcome {
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct LimitResult {
-    pub instrument: InstrumentId,
-    pub quantity: Quantity,
-    pub limit_price: Price,
-    pub notional: Money,
+    pub instrument: String,
+    pub quantity: Decimal,
+    pub limit_price: Decimal,
+    pub notional: Decimal,
+    pub currency: String,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct MarketEstimate {
-    pub reference_price: Price,
-    pub quantity: Quantity,
-    pub notional: Money,
+    pub reference_price: Decimal,
+    pub quantity: Decimal,
+    pub notional: Decimal,
+    pub currency: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Error, PartialEq, Eq, Serialize)]
@@ -1130,4 +1337,30 @@ mod tests {
         };
         assert_eq!(decoded, status);
     }
+}
+
+#[test]
+fn summary_amounts_are_decimal_strings_with_a_single_currency() {
+    let summary = BacktestSummary {
+        initial_balance: Some(Decimal::new(10000, 2)),
+        final_balance: Some(Decimal::new(10200, 2)),
+        final_available_balance: Some(Decimal::new(9900, 2)),
+        final_equity: Some(Decimal::new(10300, 2)),
+        ..Default::default()
+    };
+    let mut json = serde_json::to_value(&summary).unwrap();
+    assert_eq!(json["currency"], "USDC");
+    for (field, expected) in [
+        ("initial_balance", "100.00"),
+        ("final_balance", "102.00"),
+        ("final_available_balance", "99.00"),
+        ("final_equity", "103.00"),
+    ] {
+        assert_eq!(json[field], expected);
+    }
+    json.as_object_mut().unwrap().remove("currency");
+    assert_eq!(
+        serde_json::from_value::<BacktestSummary>(json).unwrap(),
+        summary
+    );
 }

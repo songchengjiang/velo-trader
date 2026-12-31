@@ -12,13 +12,15 @@ use velo_command::{
     protocol::{
         CommandError, Environment, InstrumentPage, RecoveryState, RecoveryStatus, RiskStatus,
     },
-    strategy::{StrategyQuery, StrategyTrade, normalize_strategy_data},
-    strategy_step::{Session, StrategyMarketSnapshot, StrategyTradeAction},
+    strategy::normalize_strategy_data,
 };
 use velo_engine_core::{
     bridge::{DEFAULT_BOOK_SNAPSHOT_DEPTH, capture_book_snapshot},
     projections::{instrument_to_info, validate_order_id, validate_query_range},
     role_gate::RoleGate,
+};
+use velo_strategy_step::{
+    Session, StrategyMarketSnapshot, StrategyQuery, StrategyTrade, StrategyTradeAction,
 };
 use velod::order_planner::{OrderPlanner, PlanContext};
 
@@ -347,7 +349,7 @@ mod tests {
         let quote = offline_paper_fixture_default_quote(id);
         ctx.node.cache.borrow_mut().add_quote(quote).unwrap();
         let seed = initial_market(&backend, &instruments, &Session::all(id)).unwrap();
-        assert_eq!(seed.instruments[0].instrument, id);
+        assert_eq!(seed.instruments[0].instrument, id.to_string());
         assert_eq!(seed.quotes, [quote]);
         assert_eq!(seed.books[0].instrument_id, id);
         let gate = velo_venues::OrderGate::new(velo_venues::OrderDenial::Disconnected);

@@ -9,7 +9,8 @@ use nautilus_model::{
     orders::Order,
 };
 use rust_decimal::Decimal;
-use velo_command::{protocol::CommandError, strategy::StrategyTrade};
+use velo_command::protocol::CommandError;
+use velo_strategy_step::StrategyTrade;
 
 use super::OrderPlanner;
 

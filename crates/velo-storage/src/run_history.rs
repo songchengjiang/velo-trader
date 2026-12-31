@@ -91,7 +91,7 @@ impl RunHistory {
             strategy_id,
             name: status.name.clone(),
             source_sha256: status.version.clone(),
-            instrument_id: status.instrument_id.map(|id| id.to_string()),
+            instrument_id: status.instrument_id.clone(),
             bindings,
             candle_interval: status.candle_interval.clone(),
             bar_source,

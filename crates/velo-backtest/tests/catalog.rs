@@ -304,8 +304,9 @@ fn selected_trades_skip_unselected_files_and_keep_visible_groups() {
 
 #[test]
 fn automatic_selection_tracks_inputs_per_instrument_and_checks_dependencies() {
-    use velo_command::{binding::RolePlan, strategy::StrategyIndicatorSubscriptions};
+    use velo_command::strategy::StrategyIndicatorSubscriptions;
     use velo_engine_core::role_gate::RoleGate;
+    use velo_strategy_step::RolePlan;
 
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();

@@ -922,20 +922,37 @@ fn parse_example(line: &str, names: &BTreeSet<String>) -> Result<CliEnvelope, St
 #[test]
 fn json_examples_categories_retry_rules_and_exit_codes() {
     let names = canonical_names();
-    assert!(examples(CONTRACT, "json").count() >= 2);
+    let mut saw_quote = false;
+    let mut saw_mismatch = false;
     for line in examples(CONTRACT, "json") {
         let envelope = parse_example(line, &names).unwrap();
         assert_eq!(envelope.schema_version, CLI_JSON_SCHEMA_VERSION);
         assert_eq!(envelope.ok, envelope.error.is_none());
         if let Some(error) = envelope.error {
+            if error.code == "daemon_version_mismatch" {
+                assert_eq!(
+                    (error.category, error.retryable),
+                    (ErrorCategory::DaemonUnavailable, false)
+                );
+                saw_mismatch = true;
+            }
             assert_eq!(
                 classify_command_error(&error.code),
                 (error.category, error.retryable)
             );
         } else {
-            assert!(envelope.data.is_some());
+            let data = envelope.data.unwrap();
+            if envelope.command == "query.quote" {
+                let result: velo_command::protocol::CommandResult =
+                    serde_json::from_value(data.clone()).unwrap();
+                let quote = result.quote.unwrap();
+                assert_eq!(serde_json::to_value(&quote).unwrap(), data["quote"]);
+                assert_eq!(quote.instrument_id, "BTC-USD-PERP.HYPERLIQUID");
+                saw_quote = true;
+            }
         }
     }
+    assert!(saw_mismatch && saw_quote);
     let mut categories = BTreeSet::new();
     let mut exits = Vec::new();
     for row in table_rows(CONTRACT).filter(|l| l.starts_with("| `")) {

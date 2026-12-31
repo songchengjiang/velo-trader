@@ -255,7 +255,7 @@ fn initial(id: InstrumentId, version: String) -> StrategyStatus {
     StrategyStatus {
         metrics: None,
         name: "test".into(),
-        instrument_id: Some(id),
+        instrument_id: Some(id.to_string()),
         run_id: "test".into(),
         version,
         state: StrategyState::Starting,

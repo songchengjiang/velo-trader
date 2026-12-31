@@ -6,7 +6,7 @@ use std::{
     collections::VecDeque,
     sync::{Arc, atomic::AtomicU64},
 };
-use velo_command::strategy::StrategyQuery;
+use velo_strategy_step::StrategyQuery;
 
 const MAX_ENTRIES: usize = 16;
 const MAX_BYTES: usize = 256 * 1024;

@@ -54,7 +54,9 @@ pub(crate) fn evaluate_command(
         }
         Command::Query { target } => match target {
             QueryTarget::Quote { .. } => {
-                result.quote = Some(require_market(environment, quote)?);
+                result.quote = Some(velo_engine_core::projections::quote_to_snapshot(
+                    &require_market(environment, quote)?,
+                ));
             }
             QueryTarget::Balance
             | QueryTarget::Positions { .. }
@@ -87,11 +89,12 @@ pub(crate) fn evaluate_command(
                 return Err(invalid("Market reference price must be positive"));
             }
             let (quantity, notional) = calculate_amount(instrument, *amount, ref_px)?;
-            result.quote = Some(q);
+            result.quote = Some(velo_engine_core::projections::quote_to_snapshot(&q));
             result.market_estimate = Some(MarketEstimate {
-                reference_price: ref_px,
-                quantity,
-                notional,
+                reference_price: ref_px.as_decimal(),
+                quantity: quantity.as_decimal(),
+                notional: notional.as_decimal(),
+                currency: notional.currency.to_string(),
             });
         }
         _ => {}
@@ -146,10 +149,11 @@ fn calculate_limit(
     }
     let (quantity, notional) = calculate_amount(instrument, amount, limit_price)?;
     Ok(LimitResult {
-        instrument: instrument.id(),
-        quantity,
-        limit_price,
-        notional,
+        instrument: instrument.id().to_string(),
+        quantity: quantity.as_decimal(),
+        limit_price: limit_price.as_decimal(),
+        notional: notional.as_decimal(),
+        currency: notional.currency.to_string(),
     })
 }
 
@@ -223,7 +227,10 @@ mod tests {
         );
         let market = Some((&inst, quote));
         let result = evaluate("query quote", Environment::Testnet, market).unwrap();
-        assert_eq!(result.quote, Some(quote));
+        assert_eq!(
+            result.quote,
+            Some(velo_engine_core::projections::quote_to_snapshot(&quote))
+        );
         assert!(result.market_estimate.is_none());
 
         for (expr, price, qty) in [
@@ -232,9 +239,10 @@ mod tests {
         ] {
             let res = evaluate(expr, Environment::Testnet, market).unwrap();
             let est = res.market_estimate.unwrap();
-            assert_eq!(est.reference_price, price);
-            assert_eq!(est.quantity, qty);
-            assert_eq!(est.notional.to_string(), "1000.00000000 USDC");
+            assert_eq!(est.reference_price, price.as_decimal());
+            assert_eq!(est.quantity, qty.as_decimal());
+            assert_eq!(est.notional, Decimal::from(1000));
+            assert_eq!(est.currency, "USDC");
         }
     }
 
@@ -244,8 +252,8 @@ mod tests {
             .unwrap()
             .limit
             .unwrap();
-        assert_eq!(limit.quantity, Quantity::from("0.010"));
-        assert_eq!(limit.limit_price, Price::from("50000"));
+        assert_eq!(limit.quantity, Quantity::from("0.010").as_decimal());
+        assert_eq!(limit.limit_price, Price::from("50000").as_decimal());
         assert_eq!(
             evaluate("query quote", Environment::Paper, None)
                 .unwrap_err()

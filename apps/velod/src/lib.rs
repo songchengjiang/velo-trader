@@ -21,7 +21,7 @@ const _: () = assert!(HIGH_PRECISION);
 /// Build identifier reported in `process_ready`.
 #[must_use]
 pub fn engine_build_id() -> &'static str {
-    option_env!("VELO_ENGINE_BUILD_LABEL").unwrap_or("nautilus-0.69.0")
+    option_env!("VELO_ENGINE_BUILD_LABEL").unwrap_or("velo-engine-0.1.0")
 }
 
 #[derive(Debug, Error)]

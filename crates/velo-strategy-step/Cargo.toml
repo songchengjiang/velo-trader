@@ -1,0 +1,13 @@
+[package]
+name = "velo-strategy-step"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "LGPL-3.0-or-later"
+
+[dependencies]
+velo-command.workspace = true
+nautilus-model.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

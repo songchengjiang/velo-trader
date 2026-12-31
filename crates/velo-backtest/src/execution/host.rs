@@ -455,7 +455,8 @@ impl BacktestHostHandle {
         let snapshot = Arc::new(Mutex::new(BacktestSnapshot {
             instrument: Some(source.instrument().clone()),
             summary: BacktestSummary {
-                initial_balance: Some(cfg.initial_balance),
+                initial_balance: Some(cfg.initial_balance.as_decimal()),
+                currency: cfg.initial_balance.currency.to_string(),
                 ..BacktestSummary::default()
             },
             ..BacktestSnapshot::default()
@@ -1269,7 +1270,7 @@ fn run_engine_thread(
         analysis.is_some(),
     );
     if let (Some(ts), Some(closing)) = (equity.pending_ts.take(), final_snap.summary.final_equity) {
-        equity.record(ts, closing.as_decimal());
+        equity.record(ts, closing);
         final_snap.summary.max_drawdown = equity.max_drawdown.get().normalize();
     }
     final_snap.bar_subscriptions = bar_subscriptions;
@@ -1783,14 +1784,16 @@ fn capture_snapshot(
         start_time_ms,
         end_time_ms,
         frames,
-        initial_balance: Some(initial_balance),
-        final_balance,
+        currency: initial_balance.currency.to_string(),
+        initial_balance: Some(initial_balance.as_decimal()),
+        final_balance: final_balance.map(|b| b.as_decimal()),
         final_available_balance: cache
             .account_for_venue(&venue)
-            .and_then(|a| a.balance_free(Some(Currency::USDC()))),
+            .and_then(|a| a.balance_free(Some(Currency::USDC())))
+            .map(|b| b.as_decimal()),
         funding_cashflow: Decimal::ZERO,
         funding_disabled: false,
-        final_equity,
+        final_equity: final_equity.map(|b| b.as_decimal()),
         realized_pnl: realized_pnl.normalize(),
         unrealized_pnl: unrealized_pnl.normalize(),
         total_fees: total_fees.normalize(),
@@ -1875,8 +1878,8 @@ mod return_stats_tests {
         let summary = BacktestSummary {
             start_time_ms: Some(0),
             end_time_ms: Some(10_800_000),
-            initial_balance: Some(Money::from("100 USDC")),
-            final_equity: Some(Money::from("108 USDC")),
+            initial_balance: Some(Decimal::from(100)),
+            final_equity: Some(Decimal::from(108)),
             ..Default::default()
         };
         let a = analytics::performance(
@@ -2307,7 +2310,7 @@ mod return_stats_tests {
         };
         use nautilus_common::cache::Cache;
         use std::sync::{atomic::AtomicUsize, mpsc};
-        use velo_command::strategy::{StrategyExecutionEvent, StrategyTrade};
+        use velo_strategy_step::{StrategyExecutionEvent, StrategyTrade};
 
         struct Amend {
             instrument: InstrumentAny,
@@ -2660,7 +2663,7 @@ mod return_stats_tests {
         assert_eq!(status.job_initial_balance, Some(balance));
         assert_eq!(
             status.summary.as_ref().and_then(|s| s.initial_balance),
-            Some(balance)
+            Some(balance.as_decimal())
         );
     }
 }

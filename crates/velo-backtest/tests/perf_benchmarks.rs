@@ -16,11 +16,8 @@ use nautilus_model::{
 };
 use rust_decimal::Decimal;
 use serde_json::json;
-use velo_command::{
-    strategy::StrategyTrade,
-    strategy_step::{Session, StepBatch, StepReply, StepRequest},
-};
 use velo_engine_core::risk_guard::{ProposedRiskOrder, VeloRiskGuard};
+use velo_strategy_step::{Session, StepBatch, StepReply, StepRequest, StrategyTrade};
 
 fn cli_path() -> PathBuf {
     std::env::current_exe()
@@ -176,18 +173,18 @@ fn bench_admission<const MARKED: bool>() {
 }
 
 #[derive(Default)]
-struct CapturedOrders(Vec<velo_command::strategy_step::StrategyTradeAction>);
+struct CapturedOrders(Vec<velo_strategy_step::StrategyTradeAction>);
 
 impl velo_ts_runtime::StrategyHostChannel for CapturedOrders {
     fn query(
         &mut self,
-        _: velo_command::strategy::StrategyQuery,
+        _: velo_strategy_step::StrategyQuery,
     ) -> std::io::Result<velo_command::strategy::StrategyQueryResult> {
         panic!("unexpected cold query in quote benchmark")
     }
     fn push_trade(
         &mut self,
-        order: velo_command::strategy_step::StrategyTradeAction,
+        order: velo_strategy_step::StrategyTradeAction,
     ) -> std::io::Result<()> {
         self.0.push(order);
         Ok(())

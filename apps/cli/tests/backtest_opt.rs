@@ -886,6 +886,19 @@ export default VeloStrategy({
     assert_eq!(package["analytics_version"], 1);
     assert_eq!(package["analytics"], *analytics);
     assert_eq!(package["summary"], *s);
+    assert_eq!(s["currency"], "USDC");
+    for field in [
+        "initial_balance",
+        "final_balance",
+        "final_available_balance",
+        "final_equity",
+    ] {
+        let value = s[field].as_str().unwrap();
+        assert!(
+            value.parse::<rust_decimal::Decimal>().is_ok(),
+            "{field}={value}"
+        );
+    }
     assert_eq!(
         package["provenance"]["source_tree_sha256"]
             .as_str()

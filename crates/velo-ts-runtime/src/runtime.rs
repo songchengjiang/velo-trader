@@ -44,16 +44,15 @@ use std::{
 use velo_command::{
     sdk_assets::SDK_SOURCE,
     strategy::{
-        BookSnapshot, MarkFundingEvent, StrategyExecutionEvent, StrategyIndicatorSubscriptions,
-        StrategyMarketCallbacks, StrategyParamSpec, StrategyQuery, StrategyQueryResult,
-        validate_param_schema, validate_param_updates,
-    },
-    strategy_step::{
-        InputGap, Session, StepBatch, StrategyMarketSnapshot, build_bar_type_table,
-        decode_trade_action_binary,
+        StrategyIndicatorSubscriptions, StrategyMarketCallbacks, StrategyParamSpec,
+        StrategyQueryResult, validate_param_schema, validate_param_updates,
     },
 };
 use velo_strategy_bundler::{HEADER, MAX_BUNDLE_BYTES, Tier, verify_bundle};
+use velo_strategy_step::{
+    BookSnapshot, InputGap, MarkFundingEvent, Session, StepBatch, StrategyExecutionEvent,
+    StrategyMarketSnapshot, StrategyQuery, build_bar_type_table, decode_trade_action_binary,
+};
 
 const STRATEGY_MODULE: &str = "velo:strategy.ts";
 const SDK_IMPORT: &str = "@velo/strategy-sdk";
@@ -1682,11 +1681,10 @@ mod tests {
         identifiers::InstrumentId,
         types::{Price, Quantity},
     };
-    use velo_command::{
-        strategy::{
-            BookSnapshot, MarkFundingEvent, StrategyQuery, StrategyQueryResult, StrategyTrade,
-        },
-        strategy_step::{Session, StepBatch, StrategyTradeAction},
+    use velo_command::strategy::StrategyQueryResult;
+    use velo_strategy_step::{
+        BookSnapshot, MarkFundingEvent, Session, StepBatch, StrategyQuery, StrategyTrade,
+        StrategyTradeAction,
     };
 
     use super::*;
@@ -2121,7 +2119,7 @@ export default VeloStrategy({
                 .unwrap();
         assert_eq!(subs.roles.len(), 2);
         assert!(rt.has_indicator_deps());
-        let plan = velo_command::binding::RolePlan::compile(
+        let plan = velo_strategy_step::RolePlan::compile(
             &subs,
             &BTreeMap::from([("leader".into(), btc), ("BTC".into(), eth)]),
         )
@@ -2320,7 +2318,7 @@ export default defineStrategy({
     #[tokio::test]
     async fn threaded_cancel_reads_the_id_once_and_delivers_the_nested_trade_first() {
         use crate::driver::spawn_strategy;
-        use velo_command::strategy_step::{StepReply, StepRequest};
+        use velo_strategy_step::{StepReply, StepRequest};
 
         async fn start(options: &str) -> Vec<StrategyTradeAction> {
             let dir = tempfile::tempdir().unwrap();

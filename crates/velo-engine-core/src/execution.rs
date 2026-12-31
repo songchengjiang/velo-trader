@@ -25,10 +25,8 @@ use nautilus_model::{
 };
 use nautilus_trading::strategy::{BatchModifyOrder, StrategyCore};
 use std::{io, sync::Arc};
-use velo_command::{
-    protocol::CommandError,
-    strategy::{MarkFundingEvent, StrategyExecutionEvent},
-};
+use velo_command::protocol::CommandError;
+use velo_strategy_step::{MarkFundingEvent, StrategyExecutionEvent};
 
 pub struct DriverContext<'a> {
     pub core: &'a StrategyCore,
@@ -61,7 +59,7 @@ pub enum MarketPreparation {
 pub trait TsExecutionDriver {
     fn step(
         &mut self,
-        frame: velo_command::strategy_step::StrategyStepEnvelope,
+        frame: velo_strategy_step::StrategyStepEnvelope,
     ) -> impl Future<Output = io::Result<crate::StrategyStepOutcome>>;
 }
 

@@ -8,11 +8,11 @@ use std::{
     rc::Rc,
     sync::{Arc, atomic::AtomicBool},
 };
-use velo_command::strategy::{BookSnapshot, MarkFundingEvent, StrategyExecutionEvent};
 use velo_engine_core::{
     bridge::BridgeSubscriptions,
     execution::{BufferedStrategyCommand, CommandRejection},
 };
+use velo_strategy_step::{BookSnapshot, MarkFundingEvent, StrategyExecutionEvent};
 #[derive(Clone, Debug)]
 pub struct BacktestStepInput {
     pub ts_event_ns: u64,

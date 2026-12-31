@@ -21,10 +21,11 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
 use velo_command::{
-    command::{Amount, Command, Side, Tif},
+    command::{Amount, Command, Tif},
     protocol::CommandError,
-    strategy::{MAX_STRATEGY_BATCH_ORDERS, StrategyBatchOrder, StrategyTimeInForce, StrategyTrade},
+    strategy::{MAX_STRATEGY_BATCH_ORDERS, StrategyTimeInForce},
 };
+use velo_strategy_step::{StrategyBatchOrder, StrategyTrade};
 
 use crate::{
     params::{
@@ -174,7 +175,7 @@ impl OrderPlanner {
                 };
                 Self::plan_market(
                     ctx,
-                    side_to_nautilus(*side),
+                    velo_strategy_step::to_order_side(*side),
                     *amount,
                     *slippage_bps,
                     *reduce_only,
@@ -210,7 +211,7 @@ impl OrderPlanner {
                 };
                 Self::plan_limit(
                     ctx,
-                    side_to_nautilus(*side),
+                    velo_strategy_step::to_order_side(*side),
                     *amount,
                     *price,
                     (order_tif, po, *reduce_only),
@@ -227,7 +228,7 @@ impl OrderPlanner {
                 ..
             } => Self::plan_trigger(
                 ctx,
-                side_to_nautilus(*side),
+                velo_strategy_step::to_order_side(*side),
                 *amount,
                 (*trigger, *limit, true),
                 *reduce_only,
@@ -244,7 +245,7 @@ impl OrderPlanner {
                 ..
             } => Self::plan_trigger(
                 ctx,
-                side_to_nautilus(*side),
+                velo_strategy_step::to_order_side(*side),
                 *amount,
                 (*trigger, *limit, false),
                 *reduce_only,
@@ -1376,13 +1377,6 @@ fn resolve_client_order_id(
         _ => Ok(ClientOrderId::from(
             format!("{prefix}-{}", UUID4::new()).as_str(),
         )),
-    }
-}
-
-fn side_to_nautilus(side: Side) -> OrderSide {
-    match side {
-        Side::Buy => OrderSide::Buy,
-        Side::Sell => OrderSide::Sell,
     }
 }
 

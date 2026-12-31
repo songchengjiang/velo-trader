@@ -6,11 +6,8 @@ use nautilus_model::{
     identifiers::InstrumentId,
     instruments::{Instrument, InstrumentAny},
 };
-use velo_command::{
-    binding::RolePlan,
-    strategy::{StrategyIndicatorSubscriptions, StrategyMarketCallbacks},
-    strategy_step::{Session, build_bar_type_table},
-};
+use velo_command::strategy::{StrategyIndicatorSubscriptions, StrategyMarketCallbacks};
+use velo_strategy_step::{RolePlan, Session, build_bar_type_table};
 
 use super::{BridgeSubscriptions, RoleGate};
 
@@ -172,7 +169,7 @@ mod tests {
     use super::*;
     use crate::test_support::test_perp_instrument;
     use nautilus_model::types::Currency;
-    use velo_command::strategy_step::InputGap;
+    use velo_strategy_step::InputGap;
 
     #[test]
     fn both_drivers_bind_the_same_role_indices_and_resolved_bar_dependency() {

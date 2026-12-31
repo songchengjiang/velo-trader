@@ -12,7 +12,7 @@ use nautilus_model::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use velo_command::strategy_step::InputGap;
+use velo_strategy_step::InputGap;
 
 mod catalog;
 

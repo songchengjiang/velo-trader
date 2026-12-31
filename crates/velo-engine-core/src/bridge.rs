@@ -31,7 +31,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
-use velo_command::strategy::{BookSnapshot, MarkFundingEvent, StrategyExecutionEvent};
+use velo_strategy_step::{BookSnapshot, MarkFundingEvent, StrategyExecutionEvent};
 
 use crate::{
     execution::{DriverContext, ExecutionNotice, MarketEvent, MarketPreparation, StrategyBinding},
@@ -593,7 +593,7 @@ impl Drop for VeloStrategyBridge {
 fn mark_funding_uses_event_time_for_unstamped_components() {
     use nautilus_model::types::Price;
     use rust_decimal::Decimal;
-    use velo_command::strategy_step::StepBatch;
+    use velo_strategy_step::StepBatch;
 
     let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
     let mut subs = BridgeSubscriptions::single(id, false, false, false, vec![]);

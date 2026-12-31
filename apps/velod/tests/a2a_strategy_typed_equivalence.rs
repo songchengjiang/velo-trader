@@ -57,11 +57,9 @@ use tokio::{
 };
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 use velo_backtest::execution::strategy::plan_backtest_trade;
-use velo_command::{
-    protocol::Environment,
-    strategy::{StrategyBatchOrder, StrategyExecutionEvent, StrategyTimeInForce, StrategyTrade},
-};
+use velo_command::{protocol::Environment, strategy::StrategyTimeInForce};
 use velo_engine_core::{execution::BufferedStrategyCommand, risk_guard::VeloRiskGuard};
+use velo_strategy_step::{StrategyBatchOrder, StrategyExecutionEvent, StrategyTrade};
 use velo_venues::{BookFeedMode, HyperliquidLiveOptions, VenueCredentials, VenueEnvironment};
 use velod::{
     bridge::{BridgeSubscriptions, BridgeTelemetry, MailboxDriver, VeloStrategyBridge},
@@ -1878,9 +1876,7 @@ fn compact_ts_books_clear_on_gap_and_use_the_newest_top_for_admission() {
 
 fn check_ts_depth(paper: bool, deltas: bool, feed: BookFeedMode) {
     use nautilus_model::enums::OrderStatus;
-    use velo_command::strategy_step::{
-        Session, StepBatch, StepReply, StepRequest, StrategyMarketSnapshot,
-    };
+    use velo_strategy_step::{Session, StepBatch, StepReply, StepRequest, StrategyMarketSnapshot};
     use velod::bridge::MarketMailbox;
 
     run_isolated_local_test(move || async move {
@@ -2071,10 +2067,7 @@ fn check_ts_depth(paper: bool, deltas: bool, feed: BookFeedMode) {
                 .expect("compact invalidation must trigger both a reset and resubscription");
                 let mut gap = StepBatch::default();
                 assert!(mailbox.drain_into_batch(&mut gap));
-                assert_eq!(
-                    gap.gaps,
-                    [(id, velo_command::strategy_step::InputGap::BookDeltas)]
-                );
+                assert_eq!(gap.gaps, [(id, velo_strategy_step::InputGap::BookDeltas)]);
                 assert!(gap.book_deltas.is_empty());
                 driver
                     .send(StepRequest::StepBatch(Box::new(gap)), 1, 0)
@@ -2203,8 +2196,8 @@ fn check_ts_depth(paper: bool, deltas: bool, feed: BookFeedMode) {
                 let book = ctx.query_book_from_cache(&instrument, 2).unwrap();
                 let q = ctx.cached_quote(&instrument).unwrap();
                 assert_eq!(q.ts_event.as_u64(), time * 1_000_000);
-                assert_eq!(q.ask_price, book.asks[0].price);
-                assert_eq!(q.bid_price, book.bids[0].price);
+                assert_eq!(q.ask_price.as_decimal(), book.asks[0].price);
+                assert_eq!(q.bid_price.as_decimal(), book.bids[0].price);
                 assert_eq!(ctx.query_quote(&instrument).await.unwrap(), q);
                 ctx.risk_gate()
                     .configure(
@@ -2408,7 +2401,7 @@ fn manual_quote_after_reconnect_hedges_once_without_seeding_order_prices() {
                 .unwrap()
                 .quote
                 .unwrap();
-            assert_eq!(top.ask_price.as_decimal(), Decimal::from(50_000));
+            assert_eq!(top.ask_price, Decimal::from(50_000));
             assert_eq!(state.book_reads.load(Ordering::SeqCst), before + 1);
             assert!(ctx.cached_quote(&btc).is_err());
             assert_eq!(
@@ -2436,7 +2429,7 @@ fn manual_quote_after_reconnect_hedges_once_without_seeding_order_prices() {
                 .unwrap()
                 .quote
                 .unwrap();
-            assert_eq!(fresh.ask_price.as_decimal(), Decimal::from(50_013));
+            assert_eq!(fresh.ask_price, Decimal::from(50_013));
             assert_eq!(state.book_reads.load(Ordering::SeqCst), before + 2);
             Ok(())
         })
@@ -2501,21 +2494,15 @@ fn live_manual_market_queries_follow_websocket_cache_without_http() {
                     panic!("expected position details")
                 };
                 assert_eq!(rows.len(), 1);
-                assert_eq!(
-                    rows[0].mark_price.unwrap().as_decimal(),
-                    Decimal::from(mark)
-                );
-                assert_eq!(
-                    rows[0].unrealized_pnl.unwrap().as_decimal(),
-                    Decimal::from(pnl)
-                );
+                assert_eq!(rows[0].mark_price.unwrap(), Decimal::from(mark));
+                assert_eq!(rows[0].unrealized_pnl.unwrap(), Decimal::from(pnl));
                 let q = ctx
                     .execute_manual_command(&quote, None)
                     .await
                     .unwrap()
                     .quote
                     .unwrap();
-                assert_eq!(q.ask_price.as_decimal(), Decimal::from(ask));
+                assert_eq!(q.ask_price, Decimal::from(ask));
                 let result = ctx
                     .execute_manual_command(&book, Some("BTC"))
                     .await
@@ -2524,7 +2511,7 @@ fn live_manual_market_queries_follow_websocket_cache_without_http() {
                     panic!("expected order book")
                 };
                 assert_eq!(depth.asks.len(), 2);
-                assert_eq!(depth.asks[1].price.as_decimal(), Decimal::from(ask + 1));
+                assert_eq!(depth.asks[1].price, Decimal::from(ask + 1));
             }
             // Simulate the market connection changing with the previous ticks
             // still in cache. A mark may precede BBO, or BBO may stay silent.
@@ -2552,11 +2539,8 @@ fn live_manual_market_queries_follow_websocket_cache_without_http() {
                         panic!("expected positions")
                     };
                     if let Some(mark) = rows[0].mark_price {
-                        assert_eq!(mark.as_decimal(), Decimal::from(52_000));
-                        assert_eq!(
-                            rows[0].unrealized_pnl.unwrap().as_decimal(),
-                            Decimal::from(2)
-                        );
+                        assert_eq!(mark, Decimal::from(52_000));
+                        assert_eq!(rows[0].unrealized_pnl.unwrap(), Decimal::from(2));
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2571,11 +2555,17 @@ fn live_manual_market_queries_follow_websocket_cache_without_http() {
                 .unwrap()
                 .quote
                 .unwrap();
-            assert_eq!(top.ask_price.as_decimal(), Decimal::from(50_012));
-            assert_eq!(top.bid_price.as_decimal(), Decimal::from(50_011));
+            assert_eq!(top.ask_price, Decimal::from(50_012));
+            assert_eq!(top.bid_price, Decimal::from(50_011));
             assert_eq!(
-                top.ts_event,
-                ctx.node.cache.borrow().order_book(&btc).unwrap().ts_last
+                top.ts_event_ms,
+                ctx.node
+                    .cache
+                    .borrow()
+                    .order_book(&btc)
+                    .unwrap()
+                    .ts_last
+                    .as_millis()
             );
             assert_eq!(state.book_reads.load(Ordering::Relaxed), 0);
             drop(second);

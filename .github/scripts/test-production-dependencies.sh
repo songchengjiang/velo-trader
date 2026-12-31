@@ -5,7 +5,7 @@ gate="$(cd "$(dirname "$0")" && pwd)/check-production-dependencies.sh"
 
 # Shadow Cargo in the child Bash so every failure exercises the complete gate.
 cargo() {
-  if [[ $1 != tree || $2 != --locked || $3 != --edges || $4 != normal ||
+  if [[ $1 != tree || $2 != --locked || $3 != --edges || $4 != normal,build ||
         $5 != -p || $7 != --prefix || $8 != depth || $9 != --format ||
         ${10} != ' {p}' || ${11} != --color || ${12} != never ]]; then
     return 99
@@ -23,8 +23,8 @@ cargo() {
   package=${package%-native}
   printf '0 %s v0.1.0 (D:/source with spaces/%s)\r\n' "$package" "$package"
   printf '%s\r\n' '1 3d-model v1.2.3-beta.1+build.5' '2 v8-helper v1.0.0' \
-    '1 3d-model v1.2.3-beta.1+build.5 (*)' '1 nautilus-live-tools v1.0.0' \
-    '1 nautilus-hyperliquid-model v1.0.0' '1 velo-venues-core-model v1.0.0'
+    '1 3d-model v1.2.3-beta.1+build.5 (*)' '1 live-tools v1.0.0' \
+    '1 hyperliquid-model v1.0.0' '1 velo-venues-core-model v1.0.0'
 }
 export -f cargo
 
@@ -98,6 +98,18 @@ for dep in rusqlite smart-orders v8 deno_core velo-ts-runtime velo-venues nautil
     "velo-strategy-bundler -> intermediate -> $dep"
 done
 
+check_case 'CLI cannot reach model via command' velo-cli 0 \
+  $'0 velo-cli v0.1.0\n1 velo-command v0.1.0 (D:/source with spaces/velo-command)\n2 nautilus-model v0.69.0' 1 \
+  'velo-cli -> velo-command -> nautilus-model'
+for pkg in velo-cli velo-command; do
+  for dep in nautilus-core nautilus-new-adapter velo-strategy-step; do
+    check_case "$pkg rejects $dep" "$pkg" 0 \
+      "$(printf '0 %s v0.1.0\n1 intermediate v0.1.0\n2 %s v0.1.0' "$pkg" "$dep")" 1 \
+      "$pkg -> intermediate -> $dep"
+  done
+done
+check_case 'strategy step cannot depend on engine' velo-strategy-step 0 \
+  $'0 velo-strategy-step v0.1.0\n1 velo-engine-core v0.1.0' 1 'velo-strategy-step -> velo-engine-core'
 check_case 'thin CLI' velo-cli 0 $'0 velo-cli v0.1.0\n1 velo-engine-core v0.1.0' 1 'velo-cli -> velo-engine-core'
 check_case 'CLI cannot link the backtest engine' velo-cli 0 \
   $'0 velo-cli v0.1.0\n1 intermediate v0.1.0\n2 nautilus-backtest v0.69.0' 1 \
@@ -106,7 +118,7 @@ check_case 'TS runtime cannot link live' velo-ts-runtime 0 $'0 velo-ts-runtime v
 check_case 'no V8 in protocol' velo-command 0 $'0 velo-command v0.1.0\n1 v8 v1.0.0' 1 'velo-command -> v8'
 check_case 'no direct MessagePack' velo-command 0 $'0 velo-command v0.1.0\n1 rmp-serde v1.3.0' 1 'velo-command -> rmp-serde'
 check_case 'upstream MessagePack is allowed' velo-command 0 \
-  $'0 velo-command v0.1.0\n1 nautilus-core v0.69.0\n2 rmp-serde v1.3.0' 0 'velo-command passed'
+  $'0 velo-command v0.1.0\n1 intermediate v0.1.0\n2 rmp-serde v1.3.0' 0 'velo-command passed'
 
 check_case 'storage can use the protocol and upstream MessagePack' velo-storage 0 \
   $'0 velo-storage v0.1.0\n1 velo-command v0.1.0\n2 nautilus-core v0.69.0\n3 rmp-serde v1.3.1' 0 \

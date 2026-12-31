@@ -846,7 +846,7 @@ fn paper_exit_pair(oco: bool) {
             let Some(ExchangeResult::Order(order)) = result.unwrap().exchange else {
                 panic!("missing close order")
             };
-            assert_eq!(order.quantity.as_decimal(), Decimal::new(1, 2));
+            assert_eq!(order.quantity, Decimal::new(1, 2));
             assert!(order.reduce_only);
             let cache = ctx.node.cache.borrow();
             assert_eq!(
