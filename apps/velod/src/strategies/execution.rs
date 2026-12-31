@@ -16,7 +16,10 @@ use velo_command::{
 };
 use velo_engine_core::{
     bridge::{DEFAULT_BOOK_SNAPSHOT_DEPTH, capture_book_snapshot},
-    projections::{instrument_to_info, validate_order_id, validate_query_range},
+    projections::{
+        account_to_summary, fill_report_to_dto, instrument_to_info, order_report_to_dto,
+        position_report_to_dto, validate_order_id, validate_query_range,
+    },
     role_gate::RoleGate,
 };
 use velo_strategy_step::{
@@ -150,27 +153,41 @@ pub(super) fn execute_strategy_query(
                     }
                     StrategyQuery::Balance { instrument } => {
                         scope(instrument.as_deref())?;
-                        serde_json::to_value(ctx.query_account_from_cache()?)
+                        serde_json::to_value(account_to_summary(&ctx.query_account_from_cache()?)?)
                     }
                     StrategyQuery::Positions { instrument } => serde_json::to_value(
-                        ctx.query_positions_from_cache(scope(instrument.as_deref())?)?,
+                        ctx.query_positions_from_cache(scope(instrument.as_deref())?)?
+                            .iter()
+                            .map(position_report_to_dto)
+                            .collect::<Vec<_>>(),
                     ),
                     StrategyQuery::Orders { instrument } => serde_json::to_value(
-                        ctx.query_open_orders_from_cache(scope(instrument.as_deref())?)?,
+                        ctx.query_open_orders_from_cache(scope(instrument.as_deref())?)?
+                            .iter()
+                            .map(order_report_to_dto)
+                            .collect::<Result<Vec<_>, _>>()?,
                     ),
                     StrategyQuery::Order { id, instrument } => serde_json::to_value(
-                        ctx.query_order_status(&id, scope(instrument.as_deref())?)?,
+                        ctx.query_order_status(&id, scope(instrument.as_deref())?)?
+                            .as_ref()
+                            .map(order_report_to_dto)
+                            .transpose()?,
                     ),
                     StrategyQuery::Fills {
                         instrument,
                         from_ms,
                         to_ms,
-                    } => serde_json::to_value(ctx.query_fills_from_cache(
-                        scope(instrument.as_deref())?,
-                        from_ms,
-                        to_ms,
-                        Some(remaining),
-                    )?),
+                    } => serde_json::to_value(
+                        ctx.query_fills_from_cache(
+                            scope(instrument.as_deref())?,
+                            from_ms,
+                            to_ms,
+                            Some(remaining),
+                        )?
+                        .iter()
+                        .map(fill_report_to_dto)
+                        .collect::<Vec<_>>(),
+                    ),
                     StrategyQuery::Status => serde_json::to_value(ctx.recovery_status()),
                     StrategyQuery::Risk => serde_json::to_value(ctx.execution.risk_gate.status()),
                     _ => unreachable!(),
@@ -305,7 +322,14 @@ pub(super) fn dispatch_strategy_trade_fire_and_forget(
 mod tests {
     use super::*;
     use crate::local::new_shared_live_state;
-    use nautilus_model::{identifiers::Venue, types::Money};
+    use nautilus_core::UUID4;
+    use nautilus_model::{
+        accounts::{AccountAny, MarginAccount},
+        enums::AccountType,
+        events::AccountState,
+        identifiers::Venue,
+        types::{AccountBalance, Money},
+    };
     use velod::live_host::{LIVE_NODE_TEST_LOCK, LiveNodeHost};
 
     #[test]
@@ -367,6 +391,33 @@ mod tests {
             to_ms: Some(2),
         };
         assert_eq!(run(fills.clone()).unwrap(), serde_json::json!([]));
+        // The offline host has no connected adapter to publish the initial balance.
+        let total = Money::from("1000 USDC");
+        let account = AccountState::new(
+            ctx.account_id,
+            AccountType::Margin,
+            vec![AccountBalance::new(total, Money::from("0 USDC"), total)],
+            vec![],
+            true,
+            UUID4::new(),
+            42_999_999.into(),
+            43_000_000.into(),
+            Some(total.currency),
+        );
+        ctx.node
+            .cache
+            .borrow_mut()
+            .add_account(AccountAny::Margin(MarginAccount::new(account, false)))
+            .unwrap();
+        let balance = run(StrategyQuery::Balance { instrument: None }).unwrap();
+        assert_eq!(balance["account_type"], "margin");
+        assert_eq!(balance["ts_event_ms"], 42);
+        assert!(balance.get("ts_init").is_none());
+        assert_eq!(balance["balances"][0]["currency"], "USDC");
+        assert_eq!(
+            balance["balances"][0]["total"],
+            total.as_decimal().to_string()
+        );
         assert_eq!(
             execute_strategy_query(&backend, &instruments, fills.clone(), Duration::ZERO)
                 .unwrap_err()

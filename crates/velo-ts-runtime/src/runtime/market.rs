@@ -231,7 +231,14 @@ impl LocalMarket {
                 if !worker.fresh(Duration::from_nanos(quote.ts_event.as_u64())) {
                     return error("quote_stale", "Strategy quote has expired");
                 }
-                serde_json::to_value(quote)
+                serde_json::to_value(velo_command::protocol::QuoteSnapshot {
+                    instrument_id: quote.instrument_id.to_string(),
+                    bid_price: quote.bid_price.as_decimal(),
+                    ask_price: quote.ask_price.as_decimal(),
+                    bid_size: quote.bid_size.as_decimal(),
+                    ask_size: quote.ask_size.as_decimal(),
+                    ts_event_ms: quote.ts_event.as_millis(),
+                })
             }
             StrategyQuery::Book {
                 instrument_id,

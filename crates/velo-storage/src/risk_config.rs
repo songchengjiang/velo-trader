@@ -30,9 +30,17 @@ pub struct StrategyRiskLimit {
     pub max_consecutive_rejections: Option<u32>,
 }
 
+pub const PERSISTED_RISK_SCHEMA_VERSION: u32 = 1;
+
+fn default_risk_schema_version() -> u32 {
+    PERSISTED_RISK_SCHEMA_VERSION
+}
+
 /// Persisted account-level and per-strategy risk configuration.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PersistedRiskConfig {
+    #[serde(default = "default_risk_schema_version")]
+    pub schema_version: u32,
     #[serde(default)]
     pub paused: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -61,9 +69,36 @@ pub struct PersistedRiskConfig {
     pub per_strategy: BTreeMap<String, StrategyRiskLimit>,
 }
 
+impl Default for PersistedRiskConfig {
+    fn default() -> Self {
+        Self {
+            schema_version: PERSISTED_RISK_SCHEMA_VERSION,
+            paused: false,
+            max_order_notional: None,
+            max_market_exposure: None,
+            max_account_exposure: None,
+            max_adverse_price_bps: None,
+            max_spread_bps: None,
+            min_liquidation_buffer_bps: None,
+            max_daily_loss: None,
+            max_drawdown_pct: None,
+            max_open_orders: None,
+            max_order_submit_rate: None,
+            max_cancel_rate: None,
+            per_strategy: BTreeMap::new(),
+        }
+    }
+}
+
 impl PersistedRiskConfig {
     /// Validates numeric limits fail-closed.
     pub fn validate(&self) -> Result<(), String> {
+        if self.schema_version != PERSISTED_RISK_SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported risk config schema_version {}",
+                self.schema_version
+            ));
+        }
         for (name, val) in [
             ("max_order_notional", self.max_order_notional),
             ("max_market_exposure", self.max_market_exposure),
@@ -312,6 +347,29 @@ impl RiskConfigStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn risk_schema_migrates_legacy_and_rejects_unknown_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RiskConfigStore::new(dir.path().join("risk.json"));
+        assert_eq!(store.load().unwrap().schema_version, 1);
+        fs::write(store.path(), br#"{"paused":true}"#).unwrap();
+        let mut config = store.load().unwrap();
+        assert!(config.paused);
+        assert_eq!(config.schema_version, 1);
+        store.save(&config).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(store.path()).unwrap()).unwrap();
+        assert_eq!(saved["schema_version"], 1);
+        for version in [0, 2] {
+            config.schema_version = version;
+            let bytes = serde_json::to_vec(&config).unwrap();
+            fs::write(store.path(), &bytes).unwrap();
+            assert!(store.load().is_err());
+            assert!(store.save(&config).is_err());
+            assert_eq!(fs::read(store.path()).unwrap(), bytes);
+        }
+    }
 
     #[test]
     fn checkpoints_are_wallet_specific_and_case_insensitive() {

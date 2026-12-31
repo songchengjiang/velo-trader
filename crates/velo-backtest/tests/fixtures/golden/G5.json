@@ -1,0 +1,2297 @@
+[
+  {
+    "ama": null,
+    "aroon": null,
+    "atr": null,
+    "bb": null,
+    "bias": null,
+    "cci": null,
+    "cmo": null,
+    "dc": null,
+    "dema": null,
+    "dm": null,
+    "efficiency_ratio": null,
+    "ema": null,
+    "hma": null,
+    "ichimoku": null,
+    "imbalance": null,
+    "kc": null,
+    "kvo": null,
+    "lr": null,
+    "macd": null,
+    "obv": null,
+    "psl": null,
+    "rma": null,
+    "roc": null,
+    "rsi": null,
+    "rvi": null,
+    "sma": null,
+    "spread_analyzer": null,
+    "stochastics": null,
+    "vhf": null,
+    "vidya": null,
+    "vpin": null,
+    "vr": null,
+    "vwap": null,
+    "wma": null,
+    "zscore": null
+  },
+  {
+    "ama": null,
+    "aroon": null,
+    "atr": null,
+    "bb": null,
+    "bias": null,
+    "cci": null,
+    "cmo": null,
+    "dc": null,
+    "dema": null,
+    "dm": null,
+    "efficiency_ratio": null,
+    "ema": null,
+    "hma": null,
+    "ichimoku": null,
+    "imbalance": {
+      "count": 1,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "0.1250000000"
+    },
+    "kc": null,
+    "kvo": null,
+    "lr": null,
+    "macd": null,
+    "obv": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "0.0000000000"
+    },
+    "psl": null,
+    "rma": null,
+    "roc": null,
+    "rsi": null,
+    "rvi": null,
+    "sma": null,
+    "spread_analyzer": null,
+    "stochastics": null,
+    "vhf": null,
+    "vidya": null,
+    "vpin": null,
+    "vr": null,
+    "vwap": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "103.0000000000"
+    },
+    "wma": null,
+    "zscore": null
+  },
+  {
+    "ama": null,
+    "aroon": null,
+    "atr": null,
+    "bb": null,
+    "bias": null,
+    "cci": null,
+    "cmo": null,
+    "dc": null,
+    "dema": null,
+    "dm": null,
+    "efficiency_ratio": null,
+    "ema": null,
+    "hma": null,
+    "ichimoku": null,
+    "imbalance": {
+      "count": 2,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "0.2500000000"
+    },
+    "kc": null,
+    "kvo": null,
+    "lr": null,
+    "macd": null,
+    "obv": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "52.0000000000"
+    },
+    "psl": null,
+    "rma": null,
+    "roc": null,
+    "rsi": null,
+    "rvi": null,
+    "sma": null,
+    "spread_analyzer": null,
+    "stochastics": null,
+    "vhf": null,
+    "vidya": null,
+    "vpin": {
+      "count": 2,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "1.0000000000"
+    },
+    "vr": null,
+    "vwap": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "103.5048543689"
+    },
+    "wma": null,
+    "zscore": null
+  },
+  {
+    "ama": null,
+    "aroon": null,
+    "atr": {
+      "count": 3,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "4.0000000000"
+    },
+    "bb": {
+      "has_inputs": true,
+      "initialized": true,
+      "lower": "101.3670068381",
+      "middle": "103.0000000000",
+      "stddev": "0.8164965809",
+      "upper": "104.6329931619"
+    },
+    "bias": {
+      "count": 3,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "-0.9708737864"
+    },
+    "cci": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "-100.0000000000"
+    },
+    "cmo": null,
+    "dc": {
+      "has_inputs": true,
+      "initialized": true,
+      "lower": "100.0000000000",
+      "middle": "103.0000000000",
+      "upper": "106.0000000000"
+    },
+    "dema": null,
+    "dm": null,
+    "efficiency_ratio": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "0.3333333333"
+    },
+    "ema": {
+      "alpha": "0.5000000000",
+      "count": 3,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "103.0000000000"
+    },
+    "hma": {
+      "count": 3,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "101.1666666667"
+    },
+    "ichimoku": null,
+    "imbalance": {
+      "count": 3,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "0.3750000000"
+    },
+    "kc": {
+      "has_inputs": true,
+      "initialized": true,
+      "lower": "95.0000000000",
+      "middle": "103.0000000000",
+      "upper": "111.0000000000"
+    },
+    "kvo": null,
+    "lr": {
+      "cfo": "0.4901960784",
+      "degree": "-26.5650511771",
+      "has_inputs": true,
+      "initialized": true,
+      "intercept": "103.5000000000",
+      "r2": "0.2500000000",
+      "slope": "-0.5000000000",
+      "value": "102.5000000000"
+    },
+    "macd": null,
+    "obv": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "-1.0000000000"
+    },
+    "psl": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "33.3333333333"
+    },
+    "rma": {
+      "alpha": "0.3333333333",
+      "count": 3,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "103.0000000000"
+    },
+    "roc": null,
+    "rsi": null,
+    "rvi": null,
+    "sma": {
+      "count": 3,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "103.0000000000"
+    },
+    "spread_analyzer": null,
+    "stochastics": null,
+    "vhf": null,
+    "vidya": {
+      "alpha": "0.5000000000",
+      "cmo_pct": "0.3333333333",
+      "count": 3,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "102.0000000000"
+    },
+    "vpin": {
+      "count": 3,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "1.0000000000"
+    },
+    "vr": null,
+    "vwap": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "102.9935897436"
+    },
+    "wma": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "102.8333333333"
+    },
+    "zscore": {
+      "count": 3,
+      "has_inputs": true,
+      "initialized": true,
+      "mean": "103.0000000000",
+      "std": "0.8164965809",
+      "value": "-1.2247448714"
+    }
+  },
+  {
+    "ama": {
+      "count": 4,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "101.7500000000"
+    },
+    "aroon": {
+      "aroon_down": "100.0000000000",
+      "aroon_up": "33.3333333333",
+      "count": 4,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "-66.6666666667"
+    },
+    "atr": {
+      "count": 4,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "4.0000000000"
+    },
+    "bb": {
+      "has_inputs": true,
+      "initialized": true,
+      "lower": "99.8388950755",
+      "middle": "102.3333333333",
+      "stddev": "1.2472191289",
+      "upper": "104.8277715912"
+    },
+    "bias": {
+      "count": 4,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "-1.3029315961"
+    },
+    "cci": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "-80.0000000000"
+    },
+    "cmo": {
+      "count": 4,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "-50.0000000000"
+    },
+    "dc": {
+      "has_inputs": true,
+      "initialized": true,
+      "lower": "99.0000000000",
+      "middle": "102.5000000000",
+      "upper": "106.0000000000"
+    },
+    "dema": null,
+    "dm": {
+      "has_inputs": true,
+      "initialized": true,
+      "neg": "3.0000000000",
+      "pos": "1.0000000000"
+    },
+    "efficiency_ratio": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "0.5000000000"
+    },
+    "ema": {
+      "alpha": "0.5000000000",
+      "count": 4,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "102.0000000000"
+    },
+    "hma": {
+      "count": 4,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "100.1666666667"
+    },
+    "ichimoku": null,
+    "imbalance": {
+      "count": 4,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "0.5000000000"
+    },
+    "kc": {
+      "has_inputs": true,
+      "initialized": true,
+      "lower": "94.0000000000",
+      "middle": "102.0000000000",
+      "upper": "110.0000000000"
+    },
+    "kvo": null,
+    "lr": {
+      "cfo": "-0.1650165017",
+      "degree": "-56.3099324740",
+      "has_inputs": true,
+      "initialized": true,
+      "intercept": "103.8333333333",
+      "r2": "0.9642857143",
+      "slope": "-1.5000000000",
+      "value": "100.8333333333"
+    },
+    "macd": null,
+    "obv": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "-51.0000000000"
+    },
+    "psl": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "33.3333333333"
+    },
+    "rma": {
+      "alpha": "0.3333333333",
+      "count": 4,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "102.3333333333"
+    },
+    "roc": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "0.9805825243"
+    },
+    "rsi": {
+      "count": 4,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "25.0000000000"
+    },
+    "rvi": null,
+    "sma": {
+      "count": 3,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "102.3333333333"
+    },
+    "spread_analyzer": {
+      "average": "2.3333333333",
+      "current": "2.0000000000",
+      "has_inputs": true,
+      "initialized": true
+    },
+    "stochastics": {
+      "has_inputs": true,
+      "initialized": true,
+      "value_d": "30.9523809524",
+      "value_k": "28.5714285714"
+    },
+    "vhf": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "0.7500000000"
+    },
+    "vidya": {
+      "alpha": "0.5000000000",
+      "cmo_pct": "1.0000000000",
+      "count": 4,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "101.5000000000"
+    },
+    "vpin": {
+      "count": 4,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "1.0000000000"
+    },
+    "vr": null,
+    "vwap": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "102.5097087379"
+    },
+    "wma": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "101.8333333333"
+    },
+    "zscore": {
+      "count": 4,
+      "has_inputs": true,
+      "initialized": true,
+      "mean": "102.3333333333",
+      "std": "1.2472191289",
+      "value": "-1.0690449676"
+    }
+  },
+  {
+    "ama": {
+      "count": 5,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "100.9722222222"
+    },
+    "aroon": {
+      "aroon_down": "100.0000000000",
+      "aroon_up": "0.0000000000",
+      "count": 4,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "-100.0000000000"
+    },
+    "atr": {
+      "count": 5,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "4.0000000000"
+    },
+    "bb": {
+      "has_inputs": true,
+      "initialized": true,
+      "lower": "99.3670068381",
+      "middle": "101.0000000000",
+      "stddev": "0.8164965809",
+      "upper": "102.6329931619"
+    },
+    "bias": {
+      "count": 5,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "-0.9900990099"
+    },
+    "cci": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "-100.0000000000"
+    },
+    "cmo": {
+      "count": 5,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "-100.0000000000"
+    },
+    "dc": {
+      "has_inputs": true,
+      "initialized": true,
+      "lower": "98.0000000000",
+      "middle": "101.0000000000",
+      "upper": "104.0000000000"
+    },
+    "dema": {
+      "count": 5,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "100.0000000000"
+    },
+    "dm": {
+      "has_inputs": true,
+      "initialized": true,
+      "neg": "3.0000000000",
+      "pos": "0.6666666667"
+    },
+    "efficiency_ratio": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "1.0000000000"
+    },
+    "ema": {
+      "alpha": "0.5000000000",
+      "count": 5,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "101.0000000000"
+    },
+    "hma": {
+      "count": 5,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "99.3333333333"
+    },
+    "ichimoku": null,
+    "imbalance": {
+      "count": 5,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "0.6250000000"
+    },
+    "kc": {
+      "has_inputs": true,
+      "initialized": true,
+      "lower": "93.0000000000",
+      "middle": "101.0000000000",
+      "upper": "109.0000000000"
+    },
+    "kvo": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "-2982.8703703704"
+    },
+    "lr": {
+      "cfo": "0.0000000000",
+      "degree": "-45.0000000000",
+      "has_inputs": true,
+      "initialized": true,
+      "intercept": "102.0000000000",
+      "r2": "1.0000000000",
+      "slope": "-1.0000000000",
+      "value": "100.0000000000"
+    },
+    "macd": {
+      "count": 5,
+      "has_inputs": true,
+      "histogram": "0.0000000000",
+      "initialized": true,
+      "signal": "-1.0000000000",
+      "value": "-1.0000000000"
+    },
+    "obv": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "-102.0000000000"
+    },
+    "psl": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "0.0000000000"
+    },
+    "rma": {
+      "alpha": "0.3333333333",
+      "count": 5,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "101.5555555556"
+    },
+    "roc": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "0.9615384615"
+    },
+    "rsi": {
+      "count": 5,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "18.1818181818"
+    },
+    "rvi": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "0.0000000000"
+    },
+    "sma": {
+      "count": 3,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "101.0000000000"
+    },
+    "spread_analyzer": {
+      "average": "2.6666666667",
+      "current": "3.0000000000",
+      "has_inputs": true,
+      "initialized": true
+    },
+    "stochastics": {
+      "has_inputs": true,
+      "initialized": true,
+      "value_d": "30.9523809524",
+      "value_k": "33.3333333333"
+    },
+    "vhf": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "0.5000000000"
+    },
+    "vidya": {
+      "alpha": "0.5000000000",
+      "cmo_pct": "1.0000000000",
+      "count": 5,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "100.7500000000"
+    },
+    "vpin": {
+      "count": 5,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "1.0000000000"
+    },
+    "vr": {
+      "count": 5,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "1.0000000000"
+    },
+    "vwap": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "102.0116731518"
+    },
+    "wma": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "100.6666666667"
+    },
+    "zscore": {
+      "count": 5,
+      "has_inputs": true,
+      "initialized": true,
+      "mean": "101.0000000000",
+      "std": "0.8164965809",
+      "value": "-1.2247448714"
+    }
+  },
+  {
+    "ama": {
+      "count": 6,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "101.2966666667"
+    },
+    "aroon": {
+      "aroon_down": "66.6666666667",
+      "aroon_up": "100.0000000000",
+      "count": 4,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "33.3333333333"
+    },
+    "atr": {
+      "count": 6,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "4.3333333333"
+    },
+    "bb": {
+      "has_inputs": true,
+      "initialized": true,
+      "lower": "98.8388950755",
+      "middle": "101.3333333333",
+      "stddev": "1.2472191289",
+      "upper": "103.8277715912"
+    },
+    "bias": {
+      "count": 6,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "1.6447368421"
+    },
+    "cci": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "100.0000000000"
+    },
+    "cmo": {
+      "count": 6,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "20.0000000000"
+    },
+    "dc": {
+      "has_inputs": true,
+      "initialized": true,
+      "lower": "98.0000000000",
+      "middle": "101.5000000000",
+      "upper": "105.0000000000"
+    },
+    "dema": {
+      "count": 6,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "102.0000000000"
+    },
+    "dm": {
+      "has_inputs": true,
+      "initialized": true,
+      "neg": "2.0000000000",
+      "pos": "3.4444444444"
+    },
+    "efficiency_ratio": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "0.2000000000"
+    },
+    "ema": {
+      "alpha": "0.5000000000",
+      "count": 6,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "102.0000000000"
+    },
+    "hma": {
+      "count": 6,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "104.3333333333"
+    },
+    "ichimoku": {
+      "chikou_span": "100.0000000000",
+      "count": 6,
+      "has_chikou": true,
+      "has_inputs": true,
+      "has_kijun": true,
+      "has_senkou_a": true,
+      "has_senkou_b": true,
+      "has_tenkan": true,
+      "initialized": true,
+      "kijun_sen": "101.5000000000",
+      "senkou_span_a": "100.7500000000",
+      "senkou_span_b": "102.0000000000",
+      "tenkan_sen": "101.5000000000"
+    },
+    "imbalance": {
+      "count": 6,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "0.7500000000"
+    },
+    "kc": {
+      "has_inputs": true,
+      "initialized": true,
+      "lower": "93.3333333333",
+      "middle": "102.0000000000",
+      "upper": "110.6666666667"
+    },
+    "kvo": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "1353.4876543210"
+    },
+    "lr": {
+      "cfo": "-0.6472491909",
+      "degree": "45.0000000000",
+      "has_inputs": true,
+      "initialized": true,
+      "intercept": "100.3333333333",
+      "r2": "0.4285714286",
+      "slope": "1.0000000000",
+      "value": "102.3333333333"
+    },
+    "macd": {
+      "count": 6,
+      "has_inputs": true,
+      "histogram": "0.3555555556",
+      "initialized": true,
+      "signal": "-0.2888888889",
+      "value": "0.0666666667"
+    },
+    "obv": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "-50.0000000000"
+    },
+    "psl": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "33.3333333333"
+    },
+    "rma": {
+      "alpha": "0.3333333333",
+      "count": 6,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "102.0370370370"
+    },
+    "roc": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "1.0098039216"
+    },
+    "rsi": {
+      "count": 6,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "63.2653061224"
+    },
+    "rvi": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "39.3772375280"
+    },
+    "sma": {
+      "count": 3,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "101.3333333333"
+    },
+    "spread_analyzer": {
+      "average": "2.3333333333",
+      "current": "2.0000000000",
+      "has_inputs": true,
+      "initialized": true
+    },
+    "stochastics": {
+      "has_inputs": true,
+      "initialized": true,
+      "value_d": "52.3809523810",
+      "value_k": "71.4285714286"
+    },
+    "vhf": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "0.6000000000"
+    },
+    "vidya": {
+      "alpha": "0.5000000000",
+      "cmo_pct": "0.5000000000",
+      "count": 6,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "101.3125000000"
+    },
+    "vpin": {
+      "count": 6,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "1.0000000000"
+    },
+    "vr": {
+      "count": 6,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "1.2500000000"
+    },
+    "vwap": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "102.1779935275"
+    },
+    "wma": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "101.6666666667"
+    },
+    "zscore": {
+      "count": 6,
+      "has_inputs": true,
+      "initialized": true,
+      "mean": "101.3333333333",
+      "std": "1.2472191289",
+      "value": "1.3363062096"
+    }
+  },
+  {
+    "ama": {
+      "count": 7,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "102.0656148148"
+    },
+    "aroon": {
+      "aroon_down": "33.3333333333",
+      "aroon_up": "100.0000000000",
+      "count": 4,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "66.6666666667"
+    },
+    "atr": {
+      "count": 7,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "4.2222222222"
+    },
+    "bb": {
+      "has_inputs": true,
+      "initialized": true,
+      "lower": "98.9339869909",
+      "middle": "102.3333333333",
+      "stddev": "1.6996731712",
+      "upper": "105.7326796757"
+    },
+    "bias": {
+      "count": 7,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "1.6286644951"
+    },
+    "cci": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "71.4285714286"
+    },
+    "cmo": {
+      "count": 7,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "60.0000000000"
+    },
+    "dc": {
+      "has_inputs": true,
+      "initialized": true,
+      "lower": "98.0000000000",
+      "middle": "102.0000000000",
+      "upper": "106.0000000000"
+    },
+    "dema": {
+      "count": 7,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "103.5000000000"
+    },
+    "dm": {
+      "has_inputs": true,
+      "initialized": true,
+      "neg": "1.3333333333",
+      "pos": "3.2962962963"
+    },
+    "efficiency_ratio": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "0.6000000000"
+    },
+    "ema": {
+      "alpha": "0.5000000000",
+      "count": 7,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "103.0000000000"
+    },
+    "hma": {
+      "count": 7,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "105.0000000000"
+    },
+    "ichimoku": {
+      "chikou_span": "103.0000000000",
+      "count": 7,
+      "has_chikou": true,
+      "has_inputs": true,
+      "has_kijun": true,
+      "has_senkou_a": true,
+      "has_senkou_b": true,
+      "has_tenkan": true,
+      "initialized": true,
+      "kijun_sen": "102.0000000000",
+      "senkou_span_a": "101.5000000000",
+      "senkou_span_b": "102.0000000000",
+      "tenkan_sen": "103.5000000000"
+    },
+    "imbalance": {
+      "count": 7,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "0.8750000000"
+    },
+    "kc": {
+      "has_inputs": true,
+      "initialized": true,
+      "lower": "94.5555555556",
+      "middle": "103.0000000000",
+      "upper": "111.4444444444"
+    },
+    "kvo": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "2357.6069958848"
+    },
+    "lr": {
+      "cfo": "0.3205128205",
+      "degree": "63.4349488229",
+      "has_inputs": true,
+      "initialized": true,
+      "intercept": "100.3333333333",
+      "r2": "0.9230769231",
+      "slope": "2.0000000000",
+      "value": "104.3333333333"
+    },
+    "macd": {
+      "count": 7,
+      "has_inputs": true,
+      "histogram": "0.2725925926",
+      "initialized": true,
+      "signal": "0.2562962963",
+      "value": "0.5288888889"
+    },
+    "obv": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "3.0000000000"
+    },
+    "psl": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "66.6666666667"
+    },
+    "rma": {
+      "alpha": "0.3333333333",
+      "count": 7,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "102.6913580247"
+    },
+    "roc": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "1.0297029703"
+    },
+    "rsi": {
+      "count": 7,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "71.2000000000"
+    },
+    "rvi": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "66.4127155506"
+    },
+    "sma": {
+      "count": 3,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "102.3333333333"
+    },
+    "spread_analyzer": {
+      "average": "2.6666666667",
+      "current": "3.0000000000",
+      "has_inputs": true,
+      "initialized": true
+    },
+    "stochastics": {
+      "has_inputs": true,
+      "initialized": true,
+      "value_d": "73.2142857143",
+      "value_k": "75.0000000000"
+    },
+    "vhf": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "0.8000000000"
+    },
+    "vidya": {
+      "alpha": "0.5000000000",
+      "cmo_pct": "1.0000000000",
+      "count": 7,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "102.6562500000"
+    },
+    "vpin": {
+      "count": 7,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "1.0000000000"
+    },
+    "vr": {
+      "count": 7,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "0.8888888889"
+    },
+    "vwap": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "102.4447513812"
+    },
+    "wma": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "103.0000000000"
+    },
+    "zscore": {
+      "count": 7,
+      "has_inputs": true,
+      "initialized": true,
+      "mean": "102.3333333333",
+      "std": "1.6996731712",
+      "value": "0.9805806757"
+    }
+  },
+  {
+    "ama": {
+      "count": 8,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "102.0526538637"
+    },
+    "aroon": {
+      "aroon_down": "0.0000000000",
+      "aroon_up": "66.6666666667",
+      "count": 4,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "66.6666666667"
+    },
+    "atr": {
+      "count": 8,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "4.1481481481"
+    },
+    "bb": {
+      "has_inputs": true,
+      "initialized": true,
+      "lower": "101.3670068381",
+      "middle": "103.0000000000",
+      "stddev": "0.8164965809",
+      "upper": "104.6329931619"
+    },
+    "bias": {
+      "count": 8,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "-0.9708737864"
+    },
+    "cci": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "-100.0000000000"
+    },
+    "cmo": {
+      "count": 8,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "33.3333333333"
+    },
+    "dc": {
+      "has_inputs": true,
+      "initialized": true,
+      "lower": "100.0000000000",
+      "middle": "103.0000000000",
+      "upper": "106.0000000000"
+    },
+    "dema": {
+      "count": 8,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "102.5000000000"
+    },
+    "dm": {
+      "has_inputs": true,
+      "initialized": true,
+      "neg": "2.8888888889",
+      "pos": "2.1975308642"
+    },
+    "efficiency_ratio": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "0.3333333333"
+    },
+    "ema": {
+      "alpha": "0.5000000000",
+      "count": 8,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "102.5000000000"
+    },
+    "hma": {
+      "count": 8,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "101.1666666667"
+    },
+    "ichimoku": {
+      "chikou_span": "104.0000000000",
+      "count": 8,
+      "has_chikou": true,
+      "has_inputs": true,
+      "has_kijun": true,
+      "has_senkou_a": true,
+      "has_senkou_b": true,
+      "has_tenkan": true,
+      "initialized": true,
+      "kijun_sen": "103.0000000000",
+      "senkou_span_a": "102.7500000000",
+      "senkou_span_b": "102.0000000000",
+      "tenkan_sen": "103.0000000000"
+    },
+    "imbalance": {
+      "count": 8,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "1.0000000000"
+    },
+    "kc": {
+      "has_inputs": true,
+      "initialized": true,
+      "lower": "94.2037037037",
+      "middle": "102.5000000000",
+      "upper": "110.7962962963"
+    },
+    "kvo": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "-1288.0421124829"
+    },
+    "lr": {
+      "cfo": "0.4901960784",
+      "degree": "-26.5650511771",
+      "has_inputs": true,
+      "initialized": true,
+      "intercept": "103.5000000000",
+      "r2": "0.2500000000",
+      "slope": "-0.5000000000",
+      "value": "102.5000000000"
+    },
+    "macd": {
+      "count": 8,
+      "has_inputs": true,
+      "histogram": "-0.1031111111",
+      "initialized": true,
+      "signal": "0.0500740741",
+      "value": "-0.0530370370"
+    },
+    "obv": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "-47.0000000000"
+    },
+    "psl": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "66.6666666667"
+    },
+    "rma": {
+      "alpha": "0.3333333333",
+      "count": 8,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "102.4609053498"
+    },
+    "roc": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "1.0200000000"
+    },
+    "rsi": {
+      "count": 8,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "43.2038834951"
+    },
+    "rvi": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "50.2612530819"
+    },
+    "sma": {
+      "count": 3,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "103.0000000000"
+    },
+    "spread_analyzer": {
+      "average": "2.3333333333",
+      "current": "2.0000000000",
+      "has_inputs": true,
+      "initialized": true
+    },
+    "stochastics": {
+      "has_inputs": true,
+      "initialized": true,
+      "value_d": "54.1666666667",
+      "value_k": "33.3333333333"
+    },
+    "vhf": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "0.3333333333"
+    },
+    "vidya": {
+      "alpha": "0.5000000000",
+      "cmo_pct": "0.3333333333",
+      "count": 8,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "102.5468750000"
+    },
+    "vpin": {
+      "count": 8,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "1.0000000000"
+    },
+    "vr": {
+      "count": 8,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "0.9411764706"
+    },
+    "vwap": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "102.3907766990"
+    },
+    "wma": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "102.8333333333"
+    },
+    "zscore": {
+      "count": 8,
+      "has_inputs": true,
+      "initialized": true,
+      "mean": "103.0000000000",
+      "std": "0.8164965809",
+      "value": "-1.2247448714"
+    }
+  },
+  {
+    "ama": {
+      "count": 9,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "101.7894903978"
+    },
+    "aroon": {
+      "aroon_down": "100.0000000000",
+      "aroon_up": "33.3333333333",
+      "count": 4,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "-66.6666666667"
+    },
+    "atr": {
+      "count": 9,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "4.0987654321"
+    },
+    "bb": {
+      "has_inputs": true,
+      "initialized": true,
+      "lower": "99.8388950755",
+      "middle": "102.3333333333",
+      "stddev": "1.2472191289",
+      "upper": "104.8277715912"
+    },
+    "bias": {
+      "count": 9,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "-1.3029315961"
+    },
+    "cci": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "-80.0000000000"
+    },
+    "cmo": {
+      "count": 9,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "-50.0000000000"
+    },
+    "dc": {
+      "has_inputs": true,
+      "initialized": true,
+      "lower": "99.0000000000",
+      "middle": "102.5000000000",
+      "upper": "106.0000000000"
+    },
+    "dema": {
+      "count": 9,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "101.3750000000"
+    },
+    "dm": {
+      "has_inputs": true,
+      "initialized": true,
+      "neg": "2.9259259259",
+      "pos": "1.4650205761"
+    },
+    "efficiency_ratio": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "0.5000000000"
+    },
+    "ema": {
+      "alpha": "0.5000000000",
+      "count": 9,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "101.7500000000"
+    },
+    "hma": {
+      "count": 9,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "100.1666666667"
+    },
+    "ichimoku": {
+      "chikou_span": "102.0000000000",
+      "count": 9,
+      "has_chikou": true,
+      "has_inputs": true,
+      "has_kijun": true,
+      "has_senkou_a": true,
+      "has_senkou_b": true,
+      "has_tenkan": true,
+      "initialized": true,
+      "kijun_sen": "102.5000000000",
+      "senkou_span_a": "103.0000000000",
+      "senkou_span_b": "102.0000000000",
+      "tenkan_sen": "101.5000000000"
+    },
+    "imbalance": {
+      "count": 9,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "0.8888888889"
+    },
+    "kc": {
+      "has_inputs": true,
+      "initialized": true,
+      "lower": "93.5524691358",
+      "middle": "101.7500000000",
+      "upper": "109.9475308642"
+    },
+    "kvo": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "-2153.6940374943"
+    },
+    "lr": {
+      "cfo": "-0.1650165017",
+      "degree": "-56.3099324740",
+      "has_inputs": true,
+      "initialized": true,
+      "intercept": "103.8333333333",
+      "r2": "0.9642857143",
+      "slope": "-1.5000000000",
+      "value": "100.8333333333"
+    },
+    "macd": {
+      "count": 9,
+      "has_inputs": true,
+      "histogram": "-0.1573399177",
+      "initialized": true,
+      "signal": "-0.2646057613",
+      "value": "-0.4219456790"
+    },
+    "obv": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "-98.0000000000"
+    },
+    "psl": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "33.3333333333"
+    },
+    "rma": {
+      "alpha": "0.3333333333",
+      "count": 9,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "101.9739368999"
+    },
+    "roc": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "0.9805825243"
+    },
+    "rsi": {
+      "count": 9,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "33.3645735708"
+    },
+    "rvi": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "32.2759090718"
+    },
+    "sma": {
+      "count": 3,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "102.3333333333"
+    },
+    "spread_analyzer": {
+      "average": "2.6666666667",
+      "current": "3.0000000000",
+      "has_inputs": true,
+      "initialized": true
+    },
+    "stochastics": {
+      "has_inputs": true,
+      "initialized": true,
+      "value_d": "30.9523809524",
+      "value_k": "28.5714285714"
+    },
+    "vhf": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "0.7500000000"
+    },
+    "vidya": {
+      "alpha": "0.5000000000",
+      "cmo_pct": "1.0000000000",
+      "count": 9,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "101.7734375000"
+    },
+    "vpin": {
+      "count": 9,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "1.0000000000"
+    },
+    "vr": {
+      "count": 9,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "0.9696969697"
+    },
+    "vwap": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "102.2375809935"
+    },
+    "wma": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "101.8333333333"
+    },
+    "zscore": {
+      "count": 9,
+      "has_inputs": true,
+      "initialized": true,
+      "mean": "102.3333333333",
+      "std": "1.2472191289",
+      "value": "-1.0690449676"
+    }
+  },
+  {
+    "ama": {
+      "count": 10,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "100.9941613321"
+    },
+    "aroon": {
+      "aroon_down": "100.0000000000",
+      "aroon_up": "0.0000000000",
+      "count": 4,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "-100.0000000000"
+    },
+    "atr": {
+      "count": 10,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "4.0658436214"
+    },
+    "bb": {
+      "has_inputs": true,
+      "initialized": true,
+      "lower": "99.3670068381",
+      "middle": "101.0000000000",
+      "stddev": "0.8164965809",
+      "upper": "102.6329931619"
+    },
+    "bias": {
+      "count": 10,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "-0.9900990099"
+    },
+    "cci": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "-100.0000000000"
+    },
+    "cmo": {
+      "count": 10,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "-100.0000000000"
+    },
+    "dc": {
+      "has_inputs": true,
+      "initialized": true,
+      "lower": "98.0000000000",
+      "middle": "101.0000000000",
+      "upper": "104.0000000000"
+    },
+    "dema": {
+      "count": 10,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "100.2500000000"
+    },
+    "dm": {
+      "has_inputs": true,
+      "initialized": true,
+      "neg": "2.9506172840",
+      "pos": "0.9766803841"
+    },
+    "efficiency_ratio": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "1.0000000000"
+    },
+    "ema": {
+      "alpha": "0.5000000000",
+      "count": 10,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "100.8750000000"
+    },
+    "hma": {
+      "count": 10,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "99.3333333333"
+    },
+    "ichimoku": {
+      "chikou_span": "101.0000000000",
+      "count": 10,
+      "has_chikou": true,
+      "has_inputs": true,
+      "has_kijun": true,
+      "has_senkou_a": true,
+      "has_senkou_b": true,
+      "has_tenkan": true,
+      "initialized": true,
+      "kijun_sen": "101.0000000000",
+      "senkou_span_a": "102.0000000000",
+      "senkou_span_b": "102.0000000000",
+      "tenkan_sen": "100.5000000000"
+    },
+    "imbalance": {
+      "count": 10,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "0.8000000000"
+    },
+    "kc": {
+      "has_inputs": true,
+      "initialized": true,
+      "lower": "92.7433127572",
+      "middle": "100.8750000000",
+      "upper": "109.0066872428"
+    },
+    "kvo": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "-2019.1726791648"
+    },
+    "lr": {
+      "cfo": "0.0000000000",
+      "degree": "-45.0000000000",
+      "has_inputs": true,
+      "initialized": true,
+      "intercept": "102.0000000000",
+      "r2": "1.0000000000",
+      "slope": "-1.0000000000",
+      "value": "100.0000000000"
+    },
+    "macd": {
+      "count": 10,
+      "has_inputs": true,
+      "histogram": "-0.1284231550",
+      "initialized": true,
+      "signal": "-0.5214520713",
+      "value": "-0.6498752263"
+    },
+    "obv": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "-150.0000000000"
+    },
+    "psl": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "0.0000000000"
+    },
+    "rma": {
+      "alpha": "0.3333333333",
+      "count": 10,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "101.3159579332"
+    },
+    "roc": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "0.9615384615"
+    },
+    "rsi": {
+      "count": 10,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "24.8690185121"
+    },
+    "rvi": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "23.8835052955"
+    },
+    "sma": {
+      "count": 3,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "101.0000000000"
+    },
+    "spread_analyzer": {
+      "average": "2.3333333333",
+      "current": "2.0000000000",
+      "has_inputs": true,
+      "initialized": true
+    },
+    "stochastics": {
+      "has_inputs": true,
+      "initialized": true,
+      "value_d": "30.9523809524",
+      "value_k": "33.3333333333"
+    },
+    "vhf": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "0.5000000000"
+    },
+    "vidya": {
+      "alpha": "0.5000000000",
+      "cmo_pct": "1.0000000000",
+      "count": 10,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "100.8867187500"
+    },
+    "vpin": {
+      "count": 10,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "1.0000000000"
+    },
+    "vr": {
+      "count": 10,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "0.9846153846"
+    },
+    "vwap": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "102.0116504854"
+    },
+    "wma": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "100.6666666667"
+    },
+    "zscore": {
+      "count": 10,
+      "has_inputs": true,
+      "initialized": true,
+      "mean": "101.0000000000",
+      "std": "0.8164965809",
+      "value": "-1.2247448714"
+    }
+  },
+  {
+    "ama": {
+      "count": 11,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "101.3150955190"
+    },
+    "aroon": {
+      "aroon_down": "66.6666666667",
+      "aroon_up": "100.0000000000",
+      "count": 4,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "33.3333333333"
+    },
+    "atr": {
+      "count": 11,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "4.3772290809"
+    },
+    "bb": {
+      "has_inputs": true,
+      "initialized": true,
+      "lower": "98.8388950755",
+      "middle": "101.3333333333",
+      "stddev": "1.2472191289",
+      "upper": "103.8277715912"
+    },
+    "bias": {
+      "count": 11,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "1.6447368421"
+    },
+    "cci": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "100.0000000000"
+    },
+    "cmo": {
+      "count": 11,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "20.0000000000"
+    },
+    "dc": {
+      "has_inputs": true,
+      "initialized": true,
+      "lower": "98.0000000000",
+      "middle": "101.5000000000",
+      "upper": "105.0000000000"
+    },
+    "dema": {
+      "count": 11,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "102.1562500000"
+    },
+    "dm": {
+      "has_inputs": true,
+      "initialized": true,
+      "neg": "1.9670781893",
+      "pos": "3.6511202561"
+    },
+    "efficiency_ratio": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "0.2000000000"
+    },
+    "ema": {
+      "alpha": "0.5000000000",
+      "count": 11,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "101.9375000000"
+    },
+    "hma": {
+      "count": 11,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "104.3333333333"
+    },
+    "ichimoku": {
+      "chikou_span": "100.0000000000",
+      "count": 11,
+      "has_chikou": true,
+      "has_inputs": true,
+      "has_kijun": true,
+      "has_senkou_a": true,
+      "has_senkou_b": true,
+      "has_tenkan": true,
+      "initialized": true,
+      "kijun_sen": "101.5000000000",
+      "senkou_span_a": "100.7500000000",
+      "senkou_span_b": "102.0000000000",
+      "tenkan_sen": "101.5000000000"
+    },
+    "imbalance": {
+      "count": 11,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "0.7272727273"
+    },
+    "kc": {
+      "has_inputs": true,
+      "initialized": true,
+      "lower": "93.1830418381",
+      "middle": "101.9375000000",
+      "upper": "110.6919581619"
+    },
+    "kvo": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "2039.5109736117"
+    },
+    "lr": {
+      "cfo": "-0.6472491909",
+      "degree": "45.0000000000",
+      "has_inputs": true,
+      "initialized": true,
+      "intercept": "100.3333333333",
+      "r2": "0.4285714286",
+      "slope": "1.0000000000",
+      "value": "102.3333333333"
+    },
+    "macd": {
+      "count": 11,
+      "has_inputs": true,
+      "histogram": "0.2664303320",
+      "initialized": true,
+      "signal": "0.0114085926",
+      "value": "0.2778389246"
+    },
+    "obv": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "-97.0000000000"
+    },
+    "psl": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "33.3333333333"
+    },
+    "rma": {
+      "alpha": "0.3333333333",
+      "count": 11,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "101.8773052888"
+    },
+    "roc": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "1.0098039216"
+    },
+    "rsi": {
+      "count": 11,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "64.9873850411"
+    },
+    "rvi": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "52.3014520939"
+    },
+    "sma": {
+      "count": 3,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "101.3333333333"
+    },
+    "spread_analyzer": {
+      "average": "2.6666666667",
+      "current": "3.0000000000",
+      "has_inputs": true,
+      "initialized": true
+    },
+    "stochastics": {
+      "has_inputs": true,
+      "initialized": true,
+      "value_d": "52.3809523810",
+      "value_k": "71.4285714286"
+    },
+    "vhf": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "0.6000000000"
+    },
+    "vidya": {
+      "alpha": "0.5000000000",
+      "cmo_pct": "0.5000000000",
+      "count": 11,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "101.4150390625"
+    },
+    "vpin": {
+      "count": 11,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "1.0000000000"
+    },
+    "vr": {
+      "count": 11,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "1.2403100775"
+    },
+    "vwap": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "102.1038732394"
+    },
+    "wma": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "101.6666666667"
+    },
+    "zscore": {
+      "count": 11,
+      "has_inputs": true,
+      "initialized": true,
+      "mean": "101.3333333333",
+      "std": "1.2472191289",
+      "value": "1.3363062096"
+    }
+  },
+  {
+    "ama": {
+      "count": 12,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "102.0788016825"
+    },
+    "aroon": {
+      "aroon_down": "33.3333333333",
+      "aroon_up": "100.0000000000",
+      "count": 4,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "66.6666666667"
+    },
+    "atr": {
+      "count": 12,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "4.2514860540"
+    },
+    "bb": {
+      "has_inputs": true,
+      "initialized": true,
+      "lower": "98.9339869909",
+      "middle": "102.3333333333",
+      "stddev": "1.6996731712",
+      "upper": "105.7326796757"
+    },
+    "bias": {
+      "count": 12,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "1.6286644951"
+    },
+    "cci": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "71.4285714286"
+    },
+    "cmo": {
+      "count": 12,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "60.0000000000"
+    },
+    "dc": {
+      "has_inputs": true,
+      "initialized": true,
+      "lower": "98.0000000000",
+      "middle": "102.0000000000",
+      "upper": "106.0000000000"
+    },
+    "dema": {
+      "count": 12,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "103.5937500000"
+    },
+    "dm": {
+      "has_inputs": true,
+      "initialized": true,
+      "neg": "1.3113854595",
+      "pos": "3.4340801707"
+    },
+    "efficiency_ratio": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "0.6000000000"
+    },
+    "ema": {
+      "alpha": "0.5000000000",
+      "count": 12,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "102.9687500000"
+    },
+    "hma": {
+      "count": 12,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "105.0000000000"
+    },
+    "ichimoku": {
+      "chikou_span": "103.0000000000",
+      "count": 12,
+      "has_chikou": true,
+      "has_inputs": true,
+      "has_kijun": true,
+      "has_senkou_a": true,
+      "has_senkou_b": true,
+      "has_tenkan": true,
+      "initialized": true,
+      "kijun_sen": "102.0000000000",
+      "senkou_span_a": "101.5000000000",
+      "senkou_span_b": "102.0000000000",
+      "tenkan_sen": "103.5000000000"
+    },
+    "imbalance": {
+      "count": 12,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "0.6666666667"
+    },
+    "kc": {
+      "has_inputs": true,
+      "initialized": true,
+      "lower": "94.4657778921",
+      "middle": "102.9687500000",
+      "upper": "111.4717221079"
+    },
+    "kvo": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "2671.8225556484"
+    },
+    "lr": {
+      "cfo": "0.3205128205",
+      "degree": "63.4349488229",
+      "has_inputs": true,
+      "initialized": true,
+      "intercept": "100.3333333333",
+      "r2": "0.9230769231",
+      "slope": "2.0000000000",
+      "value": "104.3333333333"
+    },
+    "macd": {
+      "count": 12,
+      "has_inputs": true,
+      "histogram": "0.2148498163",
+      "initialized": true,
+      "signal": "0.4411082252",
+      "value": "0.6559580415"
+    },
+    "obv": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "-47.0000000000"
+    },
+    "psl": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "66.6666666667"
+    },
+    "rma": {
+      "alpha": "0.3333333333",
+      "count": 12,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "102.5848701926"
+    },
+    "roc": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "1.0297029703"
+    },
+    "rsi": {
+      "count": 12,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "72.3655050586"
+    },
+    "rvi": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "72.9474543529"
+    },
+    "sma": {
+      "count": 3,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "102.3333333333"
+    },
+    "spread_analyzer": {
+      "average": "2.3333333333",
+      "current": "2.0000000000",
+      "has_inputs": true,
+      "initialized": true
+    },
+    "stochastics": {
+      "has_inputs": true,
+      "initialized": true,
+      "value_d": "73.2142857143",
+      "value_k": "75.0000000000"
+    },
+    "vhf": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "0.8000000000"
+    },
+    "vidya": {
+      "alpha": "0.5000000000",
+      "cmo_pct": "1.0000000000",
+      "count": 12,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "102.7075195312"
+    },
+    "vpin": {
+      "count": 12,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "1.0000000000"
+    },
+    "vr": {
+      "count": 12,
+      "has_inputs": true,
+      "initialized": true,
+      "value": "0.8858131488"
+    },
+    "vwap": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "102.2572815534"
+    },
+    "wma": {
+      "has_inputs": true,
+      "initialized": true,
+      "value": "103.0000000000"
+    },
+    "zscore": {
+      "count": 12,
+      "has_inputs": true,
+      "initialized": true,
+      "mean": "102.3333333333",
+      "std": "1.6996731712",
+      "value": "0.9805806757"
+    }
+  }
+]

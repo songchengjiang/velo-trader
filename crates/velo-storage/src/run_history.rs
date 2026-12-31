@@ -17,10 +17,24 @@ use velo_command::{
 
 pub const MAX_FINISHED_RUNS: usize = 32;
 
+pub const RUN_HISTORY_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Serialize, Deserialize)]
+struct HistoryFile<T> {
+    schema_version: u32,
+    runs: T,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum HistoryInput {
+    Versioned(HistoryFile<VecDeque<RunRecord>>),
+    Legacy(VecDeque<RunRecord>),
+}
+
 // Explicit allowlist. Never serialize StrategyStatus, which also carries user
 // parameters, logs, schemas, and exception text.
 #[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RunRecord {
     run_id: String,
     strategy_id: String,
@@ -66,8 +80,19 @@ impl RunHistory {
         let scope = namespace_hash(&account.trim().to_ascii_lowercase())?;
         let path = base.with_extension(format!("{scope}.json"));
         let runs = match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .with_context(|| format!("invalid strategy history {}", path.display()))?,
+            Ok(bytes) => match serde_json::from_slice(&bytes)
+                .with_context(|| format!("invalid strategy history {}", path.display()))?
+            {
+                HistoryInput::Legacy(runs) => runs,
+                HistoryInput::Versioned(file) => {
+                    anyhow::ensure!(
+                        file.schema_version == RUN_HISTORY_SCHEMA_VERSION,
+                        "unsupported strategy history schema_version {}",
+                        file.schema_version
+                    );
+                    file.runs
+                }
+            },
             Err(e) if e.kind() == io::ErrorKind::NotFound => VecDeque::new(),
             Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
         };
@@ -151,7 +176,13 @@ impl RunHistory {
     }
 
     pub fn save(&self) -> Result<()> {
-        write_atomic(&self.path, &self.runs)
+        write_atomic(
+            &self.path,
+            &HistoryFile {
+                schema_version: RUN_HISTORY_SCHEMA_VERSION,
+                runs: &self.runs,
+            },
+        )
     }
 }
 
@@ -168,6 +199,39 @@ mod tests {
             "params":{"secret":"SECRET_PARAM"}, "param_version":1
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn migrate_legacy_records_without_copying_unknown_fields_or_overwriting_future_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("history.json");
+        let open = || RunHistory::open(base.clone(), "test");
+        let mut history = open().unwrap();
+        history.start(
+            &starting("old"),
+            "strategy".into(),
+            BTreeMap::new(),
+            BarSource::Auto,
+        );
+        let mut records = serde_json::to_value(&history.runs).unwrap();
+        records[0]["params"] = json!({"private": true});
+        records[0]["extra"] = json!(42);
+        for version in [0, 2] {
+            let bytes =
+                serde_json::to_vec(&json!({"schema_version": version, "runs":records})).unwrap();
+            fs::write(&history.path, &bytes).unwrap();
+            assert!(open().is_err());
+            assert_eq!(fs::read(&history.path).unwrap(), bytes);
+        }
+        fs::write(&history.path, serde_json::to_vec(&records).unwrap()).unwrap();
+        let migrated = open().unwrap();
+        assert!(migrated.runs[0].interrupted);
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(history.path).unwrap()).unwrap();
+        assert_eq!(saved["schema_version"], 1);
+        assert_eq!(saved["runs"][0]["run_id"], "old");
+        assert!(saved["runs"][0].get("params").is_none());
+        assert!(saved["runs"][0].get("extra").is_none());
     }
 
     #[test]

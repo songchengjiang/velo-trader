@@ -35,7 +35,7 @@ export default {
   on_quote(ctx, q) {
     const quote = ctx.query.quote("btc");
     const book = ctx.query.book("leader", 1);
-    if (typeof quote.ts_event !== "string") throw Error("unsafe quote timestamp");
+    if (!Number.isSafeInteger(quote.ts_event_ms) || "ts_init" in quote || "ts_event" in quote || typeof quote.bid_price !== "string") throw Error("unsafe quote timestamp");
     ctx.log([q.bid_price, quote.bid_price, book.bids[0][0], ctx.book("btc").bids[0][0]].join("/"));
   },
   on_stop(ctx) {

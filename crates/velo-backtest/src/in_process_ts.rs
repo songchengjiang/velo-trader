@@ -1389,7 +1389,7 @@ mod receipt_tests {
             ("bogus(c);bogus(c)", "bogus(c)", ["1", "2", "3"], [p, p, p]),
             (batch, "bogus(c)", ["1-0", "1-1", "2"], [r, r, p]),
         ] {
-            for (start, ts) in [("1", "1704083260000000000"), ("4", "1704083260100000000")] {
+            for (start, ts) in [("1", "1704083260000"), ("4", "1704083260100")] {
                 let src = script
                     .replace("FIRST", first)
                     .replace("NEXT", next)
@@ -1423,7 +1423,7 @@ mod receipt_tests {
                         on_start(c){bad(c);c.trade.limit({side:"BUY",amount:"0.01000",price:"PRICE"})},
                         on_order_event(c,e){
                             if(e.type!=="OrderDenied")return;
-                            if(e.client_order_id!==cid || String(e.ts_event)!=="1704083260000000000")
+                            if(e.client_order_id!==cid || e.ts_event!==1704083260000)
                                 throw Error("wrong denial");
                             if(++d>=32)c.log("D"+d);
                             if(d<LIMIT){
@@ -1557,7 +1557,7 @@ mod receipt_tests {
                 assert_eq!(code, 0, "{r}");
                 assert_eq!(r["summary"]["fill_count"], fills, "{r}");
                 let logs = &r["strategies"][0]["recent_logs"];
-                assert_eq!(logs[1], format!("{next}:1704083260050000000"), "{r}");
+                assert_eq!(logs[1], format!("{next}:1704083260050"), "{r}");
                 if fills == 1 {
                     assert_eq!(logs[2], "canceled");
                 }
@@ -1568,8 +1568,8 @@ mod receipt_tests {
     #[test]
     fn repeated_local_denials_keep_event_time_and_are_bounded() {
         for (n, when, count) in [
-            (1, "1704083260000000000@100.5", 1),
-            (4, "1704083260100000000@99.5", 0),
+            (1, "1704083260000@100.5", 1),
+            (4, "1704083260100@99.5", 0),
             (0, "", 0),
         ] {
             let script = r#"

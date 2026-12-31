@@ -245,7 +245,7 @@ fn startup_cancel_precedes_the_first_trade_of_each_role() {
         ]);
         assert_eq!(run["strategies"][0]["trades_processed"], ticks, "{run}");
         let logs = if cancel == over_limit {
-            json!(["risk_order_limit 60000000000"])
+            json!(["risk_order_limit 60000"])
         } else {
             json!([])
         };
@@ -297,10 +297,10 @@ fn reentrant_cancel_withdraws_the_unsent_submit_on_dispatch_denial() {
     let mut failures = Vec::new();
     // At 65000 only the first lease has expired. The second submit is
     // exactly due, still 1 ms away, or already due on that same quote.
-    for (latency, second, fill_ns) in [
-        ("3000", 62000, 65_000_000_000_u64),
-        ("3000", 62001, 65_100_000_000),
-        ("1000", 60001, 65_000_000_000),
+    for (latency, second, fill_ms) in [
+        ("3000", 62000, 65_000_u64),
+        ("3000", 62001, 65_100),
+        ("1000", 60001, 65_000),
     ] {
         write_btc_trades_eth_quotes(root, &[60000, second, 65000, 65100]);
         for cancel in [
@@ -333,9 +333,9 @@ fn reentrant_cancel_withdraws_the_unsent_submit_on_dispatch_denial() {
             )
             .unwrap();
             let expected = usize::from(cancel.is_empty());
-            let mut logs = vec!["stale_dependency 65000000000".to_owned()];
+            let mut logs = vec!["stale_dependency 65000".to_owned()];
             if cancel.is_empty() {
-                logs.push(format!("fill {fill_ns}"));
+                logs.push(format!("fill {fill_ms}"));
             }
             for chunk in ["1", "3", "8"] {
                 let run = run_headless_backtest_json(&[
@@ -650,8 +650,8 @@ fn triggered_exit_uses_the_resting_limit_for_self_trade_prevention() {
                         if (n === 3) ctx.trade.stop({side:"EXIT", trigger:"TRIG", limit_price:"LIMIT_PX",
                             amount:"0.01", reduce_only:true});
                         if (n === 6) {
-                            const stop = ctx.query.orders().find(o => o.order_type === "STOP_LIMIT");
-                            ctx.log(stop.order_status + " " + Number(stop.price));
+                            const stop = ctx.query.orders().find(o => o.order_type === "stop_limit");
+                            ctx.log(stop.status + " " + Number(stop.price));
                             ctx.trade.limit({side:"ENTRY", price:"NEXT", amount:"0.01", tif:"gtc"});
                         }
                     },
@@ -681,7 +681,7 @@ fn triggered_exit_uses_the_resting_limit_for_self_trade_prevention() {
                 json!([
                     "accepted",
                     "accepted",
-                    format!("TRIGGERED {limit}"),
+                    format!("triggered {limit}"),
                     decision
                 ]),
                 "{entry} {price} {result}"
@@ -715,8 +715,8 @@ fn replay_trigger_blocks_a_later_amend_at_the_limit_but_allows_a_safe_price() {
                         bid = ctx.trade.limit({side:"BUY",amount:"0.01",price:"49989",tif:"gtc"});
                     }
                     if (n === 6) {
-                        const stop = ctx.query.orders().find(o => o.order_type === "STOP_LIMIT");
-                        ctx.log(stop.order_status + " " + Number(stop.price));
+                        const stop = ctx.query.orders().find(o => o.order_type === "stop_limit");
+                        ctx.log(stop.status + " " + Number(stop.price));
                         ctx.trade.amend({order_id:bid,price:"NEXT"});
                     }
                 },
@@ -732,7 +732,7 @@ fn replay_trigger_blocks_a_later_amend_at_the_limit_but_allows_a_safe_price() {
         assert_eq!(result["summary"]["fill_count"], 1, "{price} {result}");
         assert_eq!(
             result["strategies"][0]["recent_logs"],
-            json!(["TRIGGERED 49994", expected]),
+            json!(["triggered 49994", expected]),
             "{price} {result}"
         );
     }

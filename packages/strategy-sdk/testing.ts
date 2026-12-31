@@ -1,5 +1,5 @@
 /** Synchronous tests shared between the Velo isolate and an editor's JS runner. */
-import type { LogLevel, StrategyModule } from "./index";
+import type { LogLevel, OrderEvent, PositionEvent, StrategyModule } from "./index";
 
 type Row = Record<string, any>;
 type Options<P> = ({ instrument: string } | { roles: Record<string, string> }) & {
@@ -75,7 +75,7 @@ export function createTestHarness<P extends Record<string, unknown>>(strategy: S
   };
   const bindings = Object.fromEntries(roles.map((r,i) => [r.name, ids[i]]));
   const trades: Row[] = [], logs: string[] = [];
-  const fixtures: Row = { positions:[], orders:[], ...options.fixtures };
+  const fixtures: Row = { positions:[], orders:[], order:null, fills:[], ...options.fixtures };
   const quotes = new Map<string, Row>();
   const books = new Map<string, Row>();
   function resolve(selector?: string) {
@@ -123,20 +123,25 @@ export function createTestHarness<P extends Record<string, unknown>>(strategy: S
     return b ? {...b, bids:b.bids.slice(0,depth), asks:b.asks.slice(0,depth)} : null;
   }
   function query(key:string, selector?:string, depth?:number) {
-    if (key === "book") return book(selector,depth);
+    if (key === "book") {
+      const snapshot = book(selector,depth);
+      if (!snapshot) throw new Error("market_data_unavailable");
+      return snapshot;
+    }
     const fixture = fixtures[key];
     if (!["quote","instrument","funding","leverage"].includes(key)) return fixture;
     const id = resolve(selector);
-    if (key === "quote" && quotes.has(id)) return quotes.get(id);
+    if (key === "quote" && quotes.has(id)) return {...quotes.get(id)};
     // Funding fixtures are payment history, independent of mark/rate callbacks.
     const matches = (row:Row) => {
       const target = row.instrument_id ?? row.instrument;
       return target === undefined ? !roles.length : resolve(target) === id;
     };
-    if (Array.isArray(fixture)) {
-      return key === "funding" ? fixture.filter(matches) : fixture.find(matches);
-    }
-    return fixture && matches(fixture) ? fixture : undefined;
+    if (key === "funding" && Array.isArray(fixture)) return fixture.filter(matches);
+    const result = Array.isArray(fixture) ? fixture.find(matches) :
+      fixture && matches(fixture) ? fixture : undefined;
+    if (key === "quote" && !result) throw new Error("quote_unavailable");
+    return result;
   }
   let invoke: (name:string, event?:any, details?:any)=>any;
   const minLevel = ["debug","info","warn","error"].indexOf(options.logLevel ?? "info");
@@ -207,9 +212,16 @@ export function createTestHarness<P extends Record<string, unknown>>(strategy: S
     const ts=event.ts_ms ?? event.ts_event ?? 0;
     const data={ts_event:ts,ts_init:ts,...event,instrument_id};
     if (host) host.market(slot,kind,JSON.stringify(data));
-    if (kind==="quote") quotes.set(instrument_id,data);
+    if (kind==="quote") quotes.set(instrument_id,{
+      instrument_id, ts_event_ms:ts,
+      bid_price:String(event.bid_price), ask_price:String(event.ask_price),
+      bid_size:String(event.bid_size), ask_size:String(event.ask_size),
+    });
     invoke("on_"+kind,data);
   };
+  function execution(event: Partial<OrderEvent> | Partial<PositionEvent>) {
+    return { ...event, instrument_id:resolve(event.instrument_id), ts_event:event.ts_event ?? 0 };
+  }
   return {
     trades,logs,
     get params(){return {...params};},
@@ -221,11 +233,15 @@ export function createTestHarness<P extends Record<string, unknown>>(strategy: S
     emitQuote:(e:Row)=>emit("quote",{bid_size:1,ask_size:1,...e}),
     emitTrade:(e:Row)=>emit("trade",{aggressor_side:"NO_AGGRESSOR",trade_id:"1",...e}),
     emitBookDeltas:(e:Row)=>emit("book_deltas",e),
-    emitBar:(e:Row)=>emit("bar",{bar_type:barType(resolve(e.instrument_id ?? e.instrument),e.timeframe ?? interval),...e}),
+    emitBar:(e:Row)=>{
+      const timeframe = e.timeframe ?? interval;
+      const bar_type = e.bar_type ?? barType(resolve(e.instrument_id ?? e.instrument),timeframe);
+      emit("bar",{...e,type:"Bar",timeframe,bar_type});
+    },
     emitTimer:(ms:number)=>invoke("on_timer",ms),
     emitMarkFunding:(e:Row)=>invoke("on_mark_funding",{...e,instrument_id:resolve(e.instrument_id ?? e.instrument)}),
-    emitOrderEvent:(e:Row)=>invoke("on_order_event",e),
-    emitPositionEvent:(e:Row)=>invoke("on_position_event",e),
+    emitOrderEvent:(e:Partial<OrderEvent>)=>invoke("on_order_event",execution(e)),
+    emitPositionEvent:(e:Partial<PositionEvent>)=>invoke("on_position_event",execution(e)),
     updateParams(patch:Partial<P>){
       let next={...params,...patch};
       if(host) next=host.params(slot,JSON.stringify(next));

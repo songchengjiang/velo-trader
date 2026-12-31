@@ -2253,7 +2253,7 @@ export default VeloStrategy({
   on_order_event(ctx, ev) {
     if (ev.type === "OrderFilled") {
       const rep = ctx.query.order(ev.venue_order_id);
-      ctx.log(`fill:${ev.order_side}:${ev.last_qty}@${ev.last_px}:${rep?.order_status}`);
+      ctx.log(`fill:${ev.order_side}:${ev.last_qty}@${ev.last_px}:${rep?.status}`);
       if (ev.order_side === "BUY") {
         batchFills++;
         if (batchFills === 2) {

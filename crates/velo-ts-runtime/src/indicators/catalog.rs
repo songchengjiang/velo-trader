@@ -7,7 +7,6 @@ use nautilus_indicators::{
     },
     book::imbalance::BookImbalanceRatio,
     momentum::{
-        amat::ArcherMovingAveragesTrends,
         aroon::AroonOscillator,
         bb::BollingerBands,
         bias::Bias,
@@ -18,18 +17,16 @@ use nautilus_indicators::{
         kvo::KlingerVolumeOscillator,
         macd::MovingAverageConvergenceDivergence,
         obv::OnBalanceVolume,
-        pressure::Pressure,
         psl::PsychologicalLine,
         roc::{RateOfChange, RateOfChangeMode},
         rsi::RelativeStrengthIndex,
         stochastics::{Stochastics, StochasticsDMethod},
-        swings::Swings,
         vhf::VerticalHorizontalFilter,
     },
     ratio::{efficiency_ratio::EfficiencyRatio, spread_analyzer::SpreadAnalyzer},
     volatility::{
-        atr::AverageTrueRange, dc::DonchianChannel, fuzzy::FuzzyCandlesticks, kc::KeltnerChannel,
-        kp::KeltnerPosition, rvi::RelativeVolatilityIndex, vpin::Vpin, vr::VolatilityRatio,
+        atr::AverageTrueRange, dc::DonchianChannel, kc::KeltnerChannel,
+        rvi::RelativeVolatilityIndex, vpin::Vpin, vr::VolatilityRatio,
     },
 };
 use nautilus_model::{enums::PriceType, identifiers::InstrumentId};
@@ -195,12 +192,6 @@ pub(super) fn build(
             options.window("period")?, options.price_type(input)?,
         ).map_err(|error| error.to_string())?; value, mean, std, count),
         "imbalance" => snapshot!(BookImbalanceRatio::new(); value, count),
-        "amat" => snapshot!(ArcherMovingAveragesTrends::new(
-            options.window("fastPeriod")?,
-            options.window("slowPeriod")?,
-            options.window("signalPeriod")?,
-            options.average("maType")?,
-        ); long_run, short_run),
         "aroon" => snapshot!(AroonOscillator::new(options.window("period")?);
             value, aroon_up, aroon_down, count),
         "bb" => snapshot!(BollingerBands::new(
@@ -233,9 +224,6 @@ pub(super) fn build(
             options.price_type(input)?,
         ); value, signal, histogram, count),
         "obv" => snapshot!(OnBalanceVolume::new(); value),
-        "pressure" => snapshot!(Pressure::new(
-            options.window("period")?, options.average("maType")?, options.optional("atrFloor")?,
-        ); value, value_cumulative),
         "psl" => {
             snapshot!(PsychologicalLine::new(options.window("period")?, options.average("maType")?);
             value)
@@ -245,9 +233,6 @@ pub(super) fn build(
             options.window("period")?, options.average("maType")?,
         ); value, count),
         "stochastics" => snapshot!(stochastics(options)?; value_k, value_d),
-        "swings" => snapshot!(Swings::new(options.window("period")?);
-            direction, changed, high_datetime, low_datetime, high_price, low_price, length,
-            duration, since_high, since_low),
         "vhf" => snapshot!(VerticalHorizontalFilter::new(
             options.window("period")?, options.average("maType")?,
         ); value),
@@ -265,27 +250,6 @@ pub(super) fn build(
             options.optional("valueFloor")?,
         ); value, count),
         "dc" => snapshot!(DonchianChannel::new(options.window("period")?); upper, middle, lower),
-        "fuzzy" => Box::new(Native {
-            indicator: FuzzyCandlesticks::new(
-                options.window("period")?,
-                options.required("threshold1")?,
-                options.required("threshold2")?,
-                options.required("threshold3")?,
-                options.required("threshold4")?,
-            ),
-            output: |native| {
-                json!({
-                    "vector": native.vector,
-                    "value": {
-                        "direction": native.value.direction.to_string(),
-                        "size": native.value.size.to_string(),
-                        "body_size": native.value.body_size.to_string(),
-                        "upper_wick_size": native.value.upper_wick_size.to_string(),
-                        "lower_wick_size": native.value.lower_wick_size.to_string(),
-                    }
-                })
-            },
-        }),
         "kc" => snapshot!(KeltnerChannel::new(
             options.window("period")?,
             options.required("kMultiplier")?,
@@ -295,14 +259,6 @@ pub(super) fn build(
             options.optional("usePrevious")?,
             options.optional("atrFloor")?,
         ); upper, middle, lower),
-        "kp" => snapshot!(KeltnerPosition::new(
-            options.window("period")?,
-            options.required("kMultiplier")?,
-            options.average("maType")?,
-            options.average("maTypeAtr")?,
-            options.optional("usePrevious")?,
-            options.optional("atrFloor")?,
-        ); value),
         "rvi" => snapshot!(RelativeVolatilityIndex::new(
             options.window("period")?, options.optional("scalar")?, options.average("maType")?,
         ); value),

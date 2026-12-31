@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod bundle_tests;
 mod entered;
+mod execution;
 mod market;
 mod sourcemap;
 pub mod testing;
@@ -20,7 +21,7 @@ use entered::GuardedJsRuntime;
 use market::LocalMarket;
 use nautilus_model::{
     data::{Bar, BarType, OrderBookDeltas, QuoteTick, TradeTick},
-    enums::{AggressorSide, BookAction, OrderSide},
+    enums::{AggressorSide, BarAggregation, BookAction, OrderSide},
     identifiers::InstrumentId,
 };
 use oxc::{
@@ -353,7 +354,7 @@ v8_keys! {
     k_ts_event => "ts_event", k_ts_init => "ts_init", k_price => "price", k_size => "size",
     k_aggressor_side => "aggressor_side", k_trade_id => "trade_id", k_deltas => "deltas",
     k_flags => "flags", k_sequence => "sequence", k_action => "action", k_order => "order",
-    k_side => "side", k_order_id => "order_id", k_bar_type => "bar_type", k_open => "open",
+    k_side => "side", k_order_id => "order_id", k_bar_type => "bar_type", k_timeframe => "timeframe", k_open => "open",
     k_high => "high", k_low => "low", k_close => "close", k_volume => "volume",
     k_mark_price => "mark_price", k_index_price => "index_price",
     k_funding_rate => "funding_rate", k_next_funding_ts_ms => "next_funding_ts_ms",
@@ -365,11 +366,17 @@ v8_keys! {
     hook_bar => "on_bar", hook_timer => "on_timer", hook_mark_funding => "on_mark_funding", hook_execution => "execution",
 }
 
+struct BarStrings {
+    bar_type: v8::Global<v8::String>,
+    instrument_id: v8::Global<v8::String>,
+    timeframe: v8::Global<v8::String>,
+}
+
 /// Pre-interned V8 property keys, enum literals, and multi-instrument string caches.
 struct V8MarketCache {
     k: V8Keys,
     instrument_strs: HashMap<InstrumentId, v8::Global<v8::String>>,
-    bar_type_strs: HashMap<BarType, v8::Global<v8::String>>,
+    bar_type_strs: HashMap<BarType, BarStrings>,
 }
 
 impl V8MarketCache {
@@ -515,16 +522,49 @@ impl V8MarketCache {
         ).into())
     }
 
+    fn prepare_bars(
+        &mut self,
+        scope: &mut v8::PinScope<'_, '_>,
+        bars: &[BarType],
+    ) -> Result<(), String> {
+        for &bar in bars {
+            let spec = bar.spec();
+            let unit = match spec.aggregation {
+                BarAggregation::Second => "s",
+                BarAggregation::Minute => "m",
+                BarAggregation::Hour => "h",
+                BarAggregation::Day => "d",
+                BarAggregation::Week => "w",
+                _ => return Err(format!("Unsupported bar timeframe: {bar}")),
+            };
+            self.bar_type_strs.insert(
+                bar,
+                BarStrings {
+                    bar_type: v8_interned(scope, &bar.to_string())?,
+                    instrument_id: v8_interned(scope, &bar.instrument_id().to_string())?,
+                    timeframe: v8_interned(scope, &format!("{}{unit}", spec.step))?,
+                },
+            );
+        }
+        Ok(())
+    }
+
     #[inline]
     fn build_bar<'s>(
         &mut self,
         scope: &mut v8::PinScope<'s, '_>,
         bar: &Bar,
     ) -> Result<v8::Local<'s, v8::Value>, String> {
-        let bar_type = Self::intern_cached(&mut self.bar_type_strs, scope, bar.bar_type)?;
+        let strings = self
+            .bar_type_strs
+            .get(&bar.bar_type)
+            .ok_or("Unbound bar type")?;
+        let bar_type = v8::Local::new(scope, &strings.bar_type);
+        let instrument_id = v8::Local::new(scope, &strings.instrument_id);
+        let timeframe = v8::Local::new(scope, &strings.timeframe);
         let ty = v8::Local::new(scope, &self.k.v_bar);
         Ok(v8_record!(scope, self.k,
-            k_type: ty, k_bar_type: bar_type,
+            k_type: ty, k_bar_type: bar_type, k_instrument_id: instrument_id, k_timeframe: timeframe,
             k_open: v8_num(scope, bar.open.as_f64()), k_high: v8_num(scope, bar.high.as_f64()),
             k_low: v8_num(scope, bar.low.as_f64()), k_close: v8_num(scope, bar.close.as_f64()),
             k_volume: v8_num(scope, bar.volume.as_f64()),
@@ -1086,7 +1126,12 @@ impl TsStrategyCore {
         self.params = resolved_params;
         self.param_version = 1;
         let invoke = self.invoke.as_ref().ok_or("Missing dispatcher")?;
+        let cache = self.market_cache.as_mut().ok_or("Missing market cache")?;
         let res = self.runtime.run(true, async |js| {
+            {
+                deno_core::scope!(scope, js);
+                cache.prepare_bars(scope, &bars)?;
+            }
             {
                 let state = js.op_state();
                 let mut state = state.borrow_mut();
@@ -1335,7 +1380,8 @@ impl TsStrategyCore {
                             ),
                             FastCall::Execution(ev) => (
                                 v8::Local::new(scope, &cache.k.hook_execution).into(),
-                                serde_v8::to_v8(scope, ev).map_err(|e| e.to_string())?,
+                                serde_v8::to_v8(scope, execution::ExecutionPayload(ev))
+                                    .map_err(|e| e.to_string())?,
                             ),
                         };
                     let func = v8::Local::new(scope, invoke_global);
@@ -2193,6 +2239,7 @@ export default defineStrategy({
     ctx.trade.cancelAll();
   },
   on_order_event(ctx, ev) {
+    if (ev.ts_event !== 0 || "ts_init" in ev || "trader_id" in ev) throw Error("execution payload");
     ctx.log(`ev:${ev.type}:${ev.client_order_id}`);
   },
 });

@@ -880,8 +880,10 @@ export default VeloStrategy({
     );
     assert!(analytics["costs"]["taker_slippage_usdc"].is_string());
     assert!(payload.get("return_stats").is_none());
-    let package: Value =
-        serde_json::from_slice(&fs::read(report.join("summary.json")).unwrap()).unwrap();
+    let text = fs::read_to_string(report.join("summary.json")).unwrap();
+    assert!(!text.contains(" USDC"));
+    let package: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(package["summary"]["currency"], "USDC");
     assert!(package.get("data").is_none() && package.get("ok").is_none());
     assert_eq!(package["analytics_version"], 1);
     assert_eq!(package["analytics"], *analytics);
@@ -993,8 +995,10 @@ export default VeloStrategy({
         String::from_utf8_lossy(&out.stderr)
     );
     let payload: Value = velo_command::test_project::bt_report(&out);
-    let native: Value =
-        serde_json::from_slice(&fs::read(dir.path().join("summary.json")).unwrap()).unwrap();
+    let text = fs::read_to_string(dir.path().join("summary.json")).unwrap();
+    assert!(!text.contains(" USDC"));
+    let native: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(native["summary"]["currency"], "USDC");
     assert!(native.get("data").is_none() && native.get("ok").is_none());
     assert_eq!(native["analytics_version"], 1);
     assert_eq!(native["summary"], payload["summary"]);

@@ -1,0 +1,152 @@
+{
+  "bracket": [
+    {
+      "id": "parent",
+      "ts_event": 2000,
+      "type": "OrderAccepted"
+    },
+    {
+      "commission": "0.25001000",
+      "currency": "USDC",
+      "id": "parent",
+      "last_px": "50002.0",
+      "last_qty": "0.01000",
+      "liquidity_side": "TAKER",
+      "order_side": "BUY",
+      "ts_event": 2000,
+      "type": "OrderFilled"
+    },
+    {
+      "currency": "USDC",
+      "quantity": "0.01000",
+      "realized_pnl": "-0.25001000",
+      "side": "LONG",
+      "ts_event": 2000,
+      "type": "PositionOpened"
+    },
+    {
+      "id": "parent-tp",
+      "ts_event": 2000,
+      "type": "OrderAccepted"
+    },
+    {
+      "id": "parent-sl",
+      "ts_event": 2000,
+      "type": "OrderAccepted"
+    },
+    {
+      "commission": "0.25010000",
+      "currency": "USDC",
+      "id": "parent-tp",
+      "last_px": "50020.0",
+      "last_qty": "0.01000",
+      "liquidity_side": "TAKER",
+      "order_side": "SELL",
+      "ts_event": 4000,
+      "type": "OrderFilled"
+    },
+    {
+      "currency": "USDC",
+      "duration_ms": 2000,
+      "quantity": "0.00000",
+      "realized_pnl": "-0.32011000",
+      "side": "FLAT",
+      "ts_closed": 4000,
+      "ts_event": 4000,
+      "ts_opened": 2000,
+      "type": "PositionClosed",
+      "unrealized_pnl": "0.00000000"
+    },
+    {
+      "id": "parent-sl",
+      "ts_event": 4000,
+      "type": "OrderCanceled"
+    }
+  ],
+  "independent": [
+    {
+      "id": "parent",
+      "ts_event": 2000,
+      "type": "OrderAccepted"
+    },
+    {
+      "commission": "0.25001000",
+      "currency": "USDC",
+      "id": "parent",
+      "last_px": "50002.0",
+      "last_qty": "0.01000",
+      "liquidity_side": "TAKER",
+      "order_side": "BUY",
+      "ts_event": 2000,
+      "type": "OrderFilled"
+    },
+    {
+      "currency": "USDC",
+      "quantity": "0.01000",
+      "realized_pnl": "-0.25001000",
+      "side": "LONG",
+      "ts_event": 2000,
+      "type": "PositionOpened"
+    },
+    {
+      "id": "take",
+      "ts_event": 3000,
+      "type": "OrderAccepted"
+    },
+    {
+      "commission": "0.10004000",
+      "currency": "USDC",
+      "id": "take",
+      "last_px": "50020.0",
+      "last_qty": "0.00400",
+      "liquidity_side": "TAKER",
+      "order_side": "SELL",
+      "ts_event": 4000,
+      "type": "OrderFilled"
+    },
+    {
+      "currency": "USDC",
+      "quantity": "0.00600",
+      "realized_pnl": "-0.27805000",
+      "side": "LONG",
+      "ts_event": 4000,
+      "ts_opened": 2000,
+      "type": "PositionChanged",
+      "unrealized_pnl": "0.00000000"
+    },
+    {
+      "id": "stop",
+      "rejection": "invalid_input",
+      "ts_event": 5000,
+      "type": "OrderDenied"
+    },
+    {
+      "id": "stop",
+      "ts_event": 7000,
+      "type": "OrderAccepted"
+    },
+    {
+      "commission": "0.14994000",
+      "currency": "USDC",
+      "id": "stop",
+      "last_px": "49980.0",
+      "last_qty": "0.00600",
+      "liquidity_side": "TAKER",
+      "order_side": "SELL",
+      "ts_event": 8000,
+      "type": "OrderFilled"
+    },
+    {
+      "currency": "USDC",
+      "duration_ms": 6000,
+      "quantity": "0.00000",
+      "realized_pnl": "-0.55999000",
+      "side": "FLAT",
+      "ts_closed": 8000,
+      "ts_event": 8000,
+      "ts_opened": 2000,
+      "type": "PositionClosed",
+      "unrealized_pnl": "0.00000000"
+    }
+  ]
+}

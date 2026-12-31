@@ -11,14 +11,14 @@ for (const reverse of [false, true]) {
       roles: [leader, maker],
       on_timer(ctx) {
         const q = [ctx.query.quote("leader"), ctx.query.quote(eth)];
-        assert.deepEqual(q.map((tick: any) => [tick.instrument_id, tick.bid_price]),
-          [[btc, 50000], [eth, 2000]]);
+        assert.deepEqual(q.map(tick => [tick.instrument_id, tick.bid_price, tick.ts_event_ms]),
+          [[btc, "50000", 7], [eth, "2000", 8]]);
       },
     }, { roles });
     h.start();
     const ticks = [
-      { instrument: "leader", bid_price: 50000, ask_price: 50001 },
-      { instrument_id: eth, bid_price: 2000, ask_price: 2001 },
+      { instrument: "leader", bid_price: 50000, ask_price: 50001, ts_ms: 7 },
+      { instrument_id: eth, bid_price: 2000, ask_price: 2001, ts_ms: 8 },
     ];
     for (const tick of reverse ? ticks.reverse() : ticks) h.emitQuote(tick);
     h.emitTimer(10);
@@ -30,7 +30,11 @@ for (const reverse of [false, true]) {
     const closes: number[] = [];
     const h = createTestHarness({
       roles: reverse ? [maker, bars] : [bars, maker],
-      on_bar(_ctx, b) { closes.push(b.close); },
+      on_bar(_ctx, b) {
+        assert.equal(b.instrument_id, btc);
+        assert.equal(b.timeframe, b.close === 12 ? "1m" : "5m");
+        closes.push(b.close);
+      },
     }, { roles });
     h.start();
     h.emitBar({ instrument: "maker", close: 1 });

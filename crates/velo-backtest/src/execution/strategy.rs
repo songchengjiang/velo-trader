@@ -36,7 +36,10 @@ use velo_engine_core::{
         OrderPlanner, PlanContext, PlannedStrategyTrade, PlannedSubmission, StrategySizing,
     },
     params::approved_order_price,
-    projections::{AccountScope, instrument_to_info, validate_query_range},
+    projections::{
+        AccountScope, account_to_summary, fill_report_to_dto, instrument_to_info,
+        order_report_to_dto, position_report_to_dto, quote_to_snapshot, validate_query_range,
+    },
     risk_guard::OrderBookFreshness,
     role_gate::RoleGate,
     strategy_status::{publish_strategy_status, push_recent_logs, synthetic_order_denied},
@@ -647,7 +650,7 @@ pub fn answer_backtest_query_with_risk(
                         "No historical quote available yet",
                     )
                 })?;
-            serde_json::to_value(q)
+            serde_json::to_value(quote_to_snapshot(&q))
         }
         StrategyQuery::Book { depth, .. } => {
             let d = depth.map_or(DEFAULT_BOOK_SNAPSHOT_DEPTH, usize::from);
@@ -686,7 +689,7 @@ pub fn answer_backtest_query_with_risk(
                     account.base_currency(),
                 )
             });
-            serde_json::to_value(state)
+            serde_json::to_value(account_to_summary(&state)?)
         }
         StrategyQuery::Positions { .. } => {
             let positions: Vec<PositionStatusReport> = cache
@@ -710,17 +713,27 @@ pub fn answer_backtest_query_with_risk(
                         .collect()
                 })
                 .unwrap_or_default();
-            serde_json::to_value(positions)
+            serde_json::to_value(
+                positions
+                    .iter()
+                    .map(position_report_to_dto)
+                    .collect::<Vec<_>>(),
+            )
         }
-        StrategyQuery::Orders { .. } => {
-            serde_json::to_value(cache.map(|c| scope().open_orders(c)).unwrap_or_default())
-        }
+        StrategyQuery::Orders { .. } => serde_json::to_value(
+            cache
+                .map(|c| scope().open_orders(c))
+                .unwrap_or_default()
+                .iter()
+                .map(order_report_to_dto)
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
         StrategyQuery::Order { id, .. } => {
             let found = cache
                 .map(|c| scope().order(c, &id, None))
                 .transpose()?
                 .flatten();
-            serde_json::to_value(found)
+            serde_json::to_value(found.as_ref().map(order_report_to_dto).transpose()?)
         }
         StrategyQuery::Fills { from_ms, to_ms, .. } => {
             validate_query_range(from_ms, to_ms)?;
@@ -728,7 +741,7 @@ pub fn answer_backtest_query_with_risk(
                 .map(|c| scope().fills(c, from_ms, to_ms, None))
                 .transpose()?
                 .unwrap_or_default();
-            serde_json::to_value(fills)
+            serde_json::to_value(fills.iter().map(fill_report_to_dto).collect::<Vec<_>>())
         }
         StrategyQuery::Status => serde_json::to_value(RecoveryStatus {
             state: RecoveryState::Ready,

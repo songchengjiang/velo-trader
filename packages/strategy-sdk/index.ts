@@ -4,14 +4,8 @@ export type DecimalInput = number | string;
 /** Decimal text returned by account/query reports. */
 export type DecimalString = string;
 
-/** A decimal amount and its currency code, separated by a space. */
-export type MoneyString = string;
-
 /** A Unix timestamp in milliseconds (exact IEEE-754 integer). */
 export type UnixMillis = number;
-
-/** A Unix timestamp in nanoseconds as string (used in execution/query reports). */
-export type UnixNanos = string;
 
 export type OrderSide = "BUY" | "SELL";
 export type OrderType =
@@ -21,14 +15,14 @@ export type OrderType =
   | "STOP_LIMIT"
   | "MARKET_TO_LIMIT"
   | "MARKET_IF_TOUCHED"
-  | "LIMIT_IF_TOUCHED";
+  | "LIMIT_IF_TOUCHED"
+  | "TRAILING_STOP_MARKET"
+  | "TRAILING_STOP_LIMIT";
 export type TimeInForce = "GTC" | "IOC" | "FOK" | "GTD" | "DAY";
 export type StrategyTimeInForce = "gtc" | "ioc" | "alo";
 export type OrderStatus =
   | "INITIALIZED"
   | "DENIED"
-  | "EMULATED"
-  | "RELEASED"
   | "SUBMITTED"
   | "ACCEPTED"
   | "REJECTED"
@@ -38,20 +32,17 @@ export type OrderStatus =
   | "PENDING_UPDATE"
   | "PENDING_CANCEL"
   | "PARTIALLY_FILLED"
-  | "FILLED"
-  | "VOIDED";
+  | "FILLED";
 export type PositionSide = "FLAT" | "LONG" | "SHORT";
 export type MarginMode = "cross" | "isolated";
 export type AggressorSide = "NO_AGGRESSOR" | "BUY" | "SELL";
 export type BookAction = "ADD" | "UPDATE" | "DELETE" | "CLEAR";
 
 interface ExecutionEvent {
-  readonly trader_id: string;
   readonly strategy_id: string;
   readonly instrument_id: string;
   readonly event_id: string;
-  readonly ts_event: UnixNanos;
-  readonly ts_init: UnixNanos;
+  readonly ts_event: UnixMillis;
 }
 
 interface OrderEventFields extends ExecutionEvent {
@@ -103,9 +94,9 @@ export interface OrderFilled extends OrderEventFields {
   readonly last_qty: DecimalString;
   readonly last_px: DecimalString;
   readonly currency: string;
-  readonly liquidity_side: "NO_LIQUIDITY_SIDE" | "MAKER" | "TAKER";
+  readonly liquidity_side: "UNKNOWN" | "MAKER" | "TAKER";
   readonly position_id: string | null;
-  readonly commission: MoneyString | null;
+  readonly commission: DecimalString | null;
   readonly info: Readonly<Record<string, string>> | null;
 }
 
@@ -178,15 +169,15 @@ interface PositionEventFields extends ExecutionEvent {
   readonly last_px: DecimalString;
   readonly currency: string;
   readonly avg_px_open: DecimalString;
-  readonly realized_pnl: MoneyString | null;
+  readonly realized_pnl: DecimalString | null;
 }
 
 interface PositionAfterOpen extends PositionEventFields {
   readonly peak_quantity: DecimalString;
   readonly avg_px_close: DecimalString | null;
   readonly realized_return: number;
-  readonly unrealized_pnl: MoneyString;
-  readonly ts_opened: UnixNanos;
+  readonly unrealized_pnl: DecimalString;
+  readonly ts_opened: UnixMillis;
 }
 
 export interface PositionOpened extends PositionEventFields {
@@ -200,8 +191,8 @@ export interface PositionChanged extends PositionAfterOpen {
 export interface PositionClosed extends PositionAfterOpen {
   readonly type: "PositionClosed";
   readonly closing_order_id: string | null;
-  readonly duration: string;
-  readonly ts_closed: UnixNanos | null;
+  readonly duration_ms: number;
+  readonly ts_closed: UnixMillis | null;
 }
 
 export type PositionEvent = PositionOpened | PositionChanged | PositionClosed;
@@ -237,6 +228,7 @@ export interface BookOrder {
   readonly order_id: number;
 }
 
+/** @experimental Prefer ctx.book(instrument?, depth?) for a local snapshot. */
 export interface OrderBookDelta {
   readonly type: "OrderBookDelta";
   readonly instrument_id: string;
@@ -248,6 +240,7 @@ export interface OrderBookDelta {
   readonly ts_init: UnixMillis;
 }
 
+/** @experimental Prefer ctx.book(instrument?, depth?) for a local snapshot. */
 export interface OrderBookDeltas {
   readonly instrument_id: string;
   readonly deltas: readonly OrderBookDelta[];
@@ -280,6 +273,9 @@ export type BarType = string;
 /** Numeric closed OHLCV bar (timestamps in milliseconds). */
 export interface Bar {
   readonly type: "Bar";
+  readonly instrument_id: string;
+  readonly timeframe: string;
+  /** Opaque routing key for subscriptions and multi-timeframe indicators. */
   readonly bar_type: BarType;
   readonly open: number;
   readonly high: number;
@@ -435,30 +431,207 @@ export interface StrategyTradeApi {
   close(options?: CloseTradeOptions): string;
 }
 
+export interface QuoteSnapshot {
+  readonly instrument_id: string;
+  readonly bid_price: DecimalString;
+  readonly ask_price: DecimalString;
+  readonly bid_size: DecimalString;
+  readonly ask_size: DecimalString;
+  readonly ts_event_ms: UnixMillis;
+}
+
+export interface AccountSummary {
+  readonly account_id: string;
+  readonly account_type: "cash" | "margin";
+  readonly base_currency: string | null;
+  readonly balances: readonly AccountBalanceEntry[];
+  readonly margins: readonly MarginBalanceEntry[];
+  readonly ts_event_ms: UnixMillis;
+}
+
+export interface AccountBalanceEntry {
+  readonly currency: string;
+  readonly total: DecimalString;
+  readonly locked: DecimalString;
+  readonly free: DecimalString;
+}
+
+export interface MarginBalanceEntry {
+  readonly currency: string;
+  readonly initial: DecimalString;
+  readonly maintenance: DecimalString;
+  readonly instrument_id?: string;
+}
+
+export interface OrderReport {
+  readonly account_id: string;
+  readonly instrument_id: string;
+  readonly client_order_id?: string;
+  readonly venue_order_id: string;
+  readonly side: Lowercase<OrderSide>;
+  readonly order_type: Lowercase<OrderType>;
+  readonly time_in_force: Lowercase<TimeInForce>;
+  readonly status: Lowercase<OrderStatus>;
+  readonly quantity: DecimalString;
+  readonly filled_qty: DecimalString;
+  readonly price?: DecimalString;
+  readonly trigger_price?: DecimalString;
+  readonly avg_px?: DecimalString;
+  readonly post_only: boolean;
+  readonly reduce_only: boolean;
+  readonly cancel_reason?: string;
+  readonly ts_accepted_ms: UnixMillis;
+  readonly ts_last_ms: UnixMillis;
+}
+
+export interface FillRecord {
+  readonly account_id: string;
+  readonly instrument_id: string;
+  readonly client_order_id?: string;
+  readonly venue_order_id: string;
+  readonly trade_id: string;
+  readonly side: Lowercase<OrderSide>;
+  readonly last_qty: DecimalString;
+  readonly last_px: DecimalString;
+  readonly commission: DecimalString;
+  readonly commission_currency: string;
+  readonly liquidity_side: "maker" | "taker" | "unknown";
+  readonly ts_event_ms: UnixMillis;
+}
+
+export interface PositionReport {
+  readonly account_id: string;
+  readonly instrument_id: string;
+  readonly side: Lowercase<PositionSide>;
+  readonly quantity: DecimalString;
+  readonly signed_qty: DecimalString;
+  readonly avg_px_open?: DecimalString;
+  readonly ts_last_ms: UnixMillis;
+}
+
+export interface InstrumentInfo {
+  readonly symbol: string;
+  readonly instrument: string;
+  readonly product: "perpetual" | "hip3" | "spot" | "outcome";
+  readonly price_increment: DecimalString;
+  readonly size_increment: DecimalString;
+}
+
+export interface InstrumentPage {
+  readonly instruments: readonly InstrumentInfo[];
+  readonly page: number;
+  readonly page_size: number;
+  readonly total: number;
+}
+
+export interface FundingPayment {
+  readonly ts_ms: UnixMillis;
+  readonly instrument_id?: string;
+  readonly currency: string;
+  readonly amount: DecimalString;
+  readonly position_size: DecimalString;
+  readonly funding_rate: DecimalString;
+}
+
+export interface MarginSettings {
+  readonly leverage: number;
+  readonly mode: MarginMode;
+}
+
+export interface RecoveryStatus {
+  readonly state: "disabled" | "initializing" | "ready" | "waiting_for_reconciliation";
+  readonly pending_count: number;
+  readonly native_unconfirmed_count: number;
+  readonly orphan_open_order_count: number;
+  readonly unverified_fault_orders: number;
+  readonly account_configured: boolean;
+  readonly funding_unsettled?: boolean;
+  readonly execution_connected: boolean;
+  readonly execution_health?: Readonly<Record<string, unknown>>;
+  readonly last_error?: string;
+  readonly nuke_task?: NukeStatusSummary;
+}
+
+export interface NukeStatusSummary {
+  readonly position_verification: "not_applicable" | "unverified" | "verified_flat" | "verified_with_residuals";
+  readonly task_id: string;
+  readonly state:
+    | "latched"
+    | "freezing_participants"
+    | "canceling"
+    | "reconciling_fills"
+    | "reducing"
+    | "verifying"
+    | "completed_latched"
+    | "halted_for_manual_review";
+  readonly force_close_all: boolean;
+  readonly latched: boolean;
+  readonly updated_at_ms: UnixMillis;
+  readonly residual_position_count: number;
+  readonly failure_reasons?: readonly string[];
+}
+
+export interface RiskStatus {
+  readonly halt_reason?: string;
+  readonly recovering: boolean;
+  readonly min_liquidation_buffer_bps?: number;
+  readonly paused: boolean;
+  readonly max_order_notional: DecimalString | null;
+  readonly max_market_exposure: DecimalString | null;
+  readonly max_account_exposure?: DecimalString;
+  readonly max_adverse_price_bps?: number;
+  readonly max_spread_bps?: number;
+  readonly max_daily_loss?: DecimalString;
+  readonly max_drawdown_pct?: DecimalString;
+  readonly max_open_orders?: number;
+  readonly max_order_submit_rate?: string;
+  readonly max_cancel_rate?: string;
+  readonly open_orders_count: number;
+  readonly total_open_notional: DecimalString;
+  readonly current_equity?: DecimalString;
+  readonly peak_equity?: DecimalString;
+  readonly day_start_equity?: DecimalString;
+  readonly audit_dropped: number | string;
+  readonly per_strategy?: Readonly<Record<string, StrategyRiskStatus>>;
+}
+
+export interface StrategyRiskStatus {
+  readonly halt_reason?: string;
+  readonly max_daily_loss?: DecimalString;
+  readonly max_consecutive_rejections?: number;
+  readonly daily_pnl: DecimalString;
+  readonly consecutive_rejections: number;
+  readonly paused: boolean;
+  readonly max_order_notional?: DecimalString;
+  readonly max_market_exposure?: DecimalString;
+  readonly max_open_orders?: number;
+  readonly open_notional: DecimalString;
+}
+
 export interface StrategyQueryApi {
   /** Reads the latest quote visible in this callback. Missing or stale live quotes throw. */
-  quote(instrument?: string): unknown;
+  quote(instrument?: string): QuoteSnapshot;
   /** In live and paper, reads the same local depth as ctx.book and throws if unavailable. */
   book(instrument?: string, depth?: number): BookSnapshot;
   /** Reads immutable metadata for a bound market, role or unambiguous symbol alias. */
-  instrument(instrument?: string): unknown;
-  instruments(page?: number): unknown;
-  balance(instrument?: string): unknown;
-  positions(instrument?: string): unknown;
-  orders(instrument?: string): unknown;
-  order(id: string, instrument?: string): unknown;
+  instrument(instrument?: string): InstrumentInfo;
+  instruments(page?: number): InstrumentPage;
+  balance(instrument?: string): AccountSummary;
+  positions(instrument?: string): readonly PositionReport[];
+  orders(instrument?: string): readonly OrderReport[];
+  order(id: string, instrument?: string): OrderReport | null;
   /** Account fills observed in this node's cache within the inclusive interval.
    * A restart can truncate this history. No exchange history request is made.
    * Live/Paper reject scans above 16,384 orders and events, results above
    * 512 fills, and scans exceeding 10 ms or the remaining query budget. */
-  fills(options?: { instrument?: string; from_ms?: number; to_ms?: number } | string): unknown;
+  fills(options?: { instrument?: string; from_ms?: number; to_ms?: number } | string): readonly FillRecord[];
   /** Throws unsupported_query when no local funding payment history is available.
    * on_mark_funding reports rate updates only. */
-  funding(options?: { instrument?: string; from_ms?: number; to_ms?: number }): unknown;
+  funding(options?: { instrument?: string; from_ms?: number; to_ms?: number }): readonly FundingPayment[];
   /** Throws unsupported_query when no local leverage settings are available. */
-  leverage(instrument?: string): unknown;
-  status(): unknown;
-  risk(): unknown;
+  leverage(instrument?: string): MarginSettings;
+  status(): RecoveryStatus;
+  risk(): RiskStatus;
 }
 
 export interface IndicatorHandle<T = unknown> {
@@ -524,6 +697,7 @@ export interface StrategyModule<
   on_param_change?(ctx: StrategyContext<P, I>, next: Readonly<P>, version: number): void;
   on_quote?(ctx: StrategyContext<P, I>, tick: QuoteTick): void;
   on_trade?(ctx: StrategyContext<P, I>, tick: TradeTick): void;
+  /** @experimental Prefer ctx.book(instrument?, depth?) for a local snapshot. */
   on_book_deltas?(ctx: StrategyContext<P, I>, deltas: OrderBookDeltas): void;
   on_bar?(ctx: StrategyContext<P, I>, bar: Bar): void;
   on_timer?(ctx: StrategyContext<P, I>, now_ms: UnixMillis): void;
@@ -576,7 +750,6 @@ export const Indicators = Object.freeze({
   wma: nativeIndicator("wma", "bar"),
   zscore: nativeIndicator("zscore", "bar"),
   imbalance: nativeIndicator("imbalance", "book_deltas"),
-  amat: nativeIndicator("amat", "bar"),
   aroon: nativeIndicator("aroon", "bar"),
   bb: nativeIndicator("bb", "bar"),
   bias: nativeIndicator("bias", "bar"),
@@ -587,20 +760,16 @@ export const Indicators = Object.freeze({
   kvo: nativeIndicator("kvo", "bar"),
   macd: nativeIndicator("macd", "bar"),
   obv: nativeIndicator("obv", "bar"),
-  pressure: nativeIndicator("pressure", "bar"),
   psl: nativeIndicator("psl", "bar"),
   roc: nativeIndicator("roc", "bar"),
   rsi: nativeIndicator("rsi", "bar"),
   stochastics: nativeIndicator("stochastics", "bar"),
-  swings: nativeIndicator("swings", "bar"),
   vhf: nativeIndicator("vhf", "bar"),
   efficiency_ratio: nativeIndicator("efficiency_ratio", "bar"),
   spread_analyzer: nativeIndicator("spread_analyzer", "quote"),
   atr: nativeIndicator("atr", "bar"),
   dc: nativeIndicator("dc", "bar"),
-  fuzzy: nativeIndicator("fuzzy", "bar"),
   kc: nativeIndicator("kc", "bar"),
-  kp: nativeIndicator("kp", "bar"),
   rvi: nativeIndicator("rvi", "bar"),
   vpin: nativeIndicator("vpin", "bar"),
   vr: nativeIndicator("vr", "bar"),

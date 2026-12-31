@@ -1,0 +1,85 @@
+{
+  "costs": {
+    "fee_to_gross_profit_ratio": null,
+    "fee_to_gross_profit_ratio_unavailable_reason": "no_gross_profit",
+    "funding_cashflow": "0",
+    "funding_disabled": true,
+    "funding_paid": "0",
+    "funding_received": "0",
+    "maker_fees": "0",
+    "maker_price_improvement_usdc": "0",
+    "slippage_bases": [
+      "arrival_bbo_touch_vs_fill_px"
+    ],
+    "slippage_basis": "arrival_bbo_touch_vs_fill_px",
+    "slippage_unavailable_reason": null,
+    "taker_avg_slippage_bps": "0.8000079974402911701789990000",
+    "taker_avg_slippage_bps_unavailable_reason": null,
+    "taker_fees": "0.6250625",
+    "taker_half_spread_and_slippage_usdc": "0.112500",
+    "taker_slippage_usdc": "0.100000",
+    "total_cost_drag_usdc": "0.72506250",
+    "total_fees": "0.6250625"
+  },
+  "events": [
+    {
+      "id": "parent",
+      "ts_event": 2000,
+      "type": "OrderAccepted"
+    },
+    {
+      "commission": "0.25001000",
+      "currency": "USDC",
+      "id": "parent",
+      "last_px": "50002.0",
+      "last_qty": "0.01000",
+      "liquidity_side": "TAKER",
+      "order_side": "BUY",
+      "ts_event": 2000,
+      "type": "OrderFilled"
+    },
+    {
+      "currency": "USDC",
+      "quantity": "0.01000",
+      "realized_pnl": "-0.25001000",
+      "side": "LONG",
+      "ts_event": 2000,
+      "type": "PositionOpened"
+    },
+    {
+      "commission": "0.37505250",
+      "currency": "USDC",
+      "id": "parent",
+      "last_px": "50007.0",
+      "last_qty": "0.01500",
+      "liquidity_side": "TAKER",
+      "order_side": "BUY",
+      "ts_event": 2000,
+      "type": "OrderFilled"
+    },
+    {
+      "currency": "USDC",
+      "quantity": "0.02500",
+      "realized_pnl": "-0.62506250",
+      "side": "LONG",
+      "ts_event": 2000,
+      "ts_opened": 2000,
+      "type": "PositionChanged",
+      "unrealized_pnl": "0.00000000"
+    }
+  ],
+  "limits": [
+    [
+      "50086",
+      "49916"
+    ],
+    [
+      "123.7",
+      "123.2"
+    ],
+    [
+      "0.1237",
+      "0.1232"
+    ]
+  ]
+}

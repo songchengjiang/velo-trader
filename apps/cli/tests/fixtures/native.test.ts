@@ -15,7 +15,6 @@ test("all native indicator outputs", () => {
     [{"kind": "wma", "period": 3, "weights": [1, 2, 3], "input": "bar"}, "value"],
     [{"kind": "zscore", "period": 3, "input": "bar"}, "std"],
     [{"kind": "imbalance", "input": "book_deltas"}, "value"],
-    [{"kind": "amat", "fastPeriod": 2, "slowPeriod": 4, "signalPeriod": 2, "input": "bar"}, "short_run"],
     [{"kind": "aroon", "period": 3, "input": "bar"}, "aroon_down"],
     [{"kind": "bb", "period": 3, "k": 2, "input": "bar"}, "upper"],
     [{"kind": "bias", "period": 3, "input": "bar"}, "value"],
@@ -26,27 +25,24 @@ test("all native indicator outputs", () => {
     [{"kind": "kvo", "fastPeriod": 2, "slowPeriod": 4, "input": "bar"}, "value"],
     [{"kind": "macd", "fastPeriod": 2, "slowPeriod": 4, "signalPeriod": 2, "input": "bar"}, "histogram"],
     [{"kind": "obv", "input": "bar"}, "value"],
-    [{"kind": "pressure", "period": 3, "input": "bar"}, "value_cumulative"],
     [{"kind": "psl", "period": 3, "input": "bar"}, "value"],
     [{"kind": "roc", "period": 3, "mode": "RATIO", "input": "bar"}, "value"],
     [{"kind": "rsi", "period": 3, "input": "bar"}, "value"],
     [{"kind": "stochastics", "periodK": 3, "periodD": 2, "dMethod": "MOVING_AVERAGE", "input": "bar"}, "value_k"],
-    [{"kind": "swings", "period": 3, "input": "bar"}, "direction"],
     [{"kind": "vhf", "period": 3, "input": "bar"}, "value"],
     [{"kind": "efficiency_ratio", "period": 3, "input": "bar"}, "value"],
     [{"kind": "spread_analyzer", "input": "quote", "capacity": 3}, "average"],
     [{"kind": "atr", "period": 3, "input": "bar"}, "value"],
     [{"kind": "dc", "period": 3, "input": "bar"}, "middle"],
-    [{"kind": "fuzzy", "period": 3, "threshold1": 0.5, "threshold2": 1, "threshold3": 2, "threshold4": 3, "input": "bar"}, "vector"],
     [{"kind": "kc", "period": 3, "kMultiplier": 2, "input": "bar"}, "upper"],
-    [{"kind": "kp", "period": 3, "kMultiplier": 2, "input": "bar"}, "value"],
     [{"kind": "rvi", "period": 3, "input": "bar"}, "value"],
     [{"kind": "vpin", "input": "trade", "bucketVolume": 2, "window": 2}, "value"],
     [{"kind": "vr", "period": 3, "input": "bar"}, "value"],
   ] as const;
   const indicators = Object.fromEntries(configs.map(([{kind, ...opts}]) =>
     [kind, Indicators[kind](opts as never)]));
-  assert.equal(Object.keys(indicators).length, 40);
+  assert.equal(Object.keys(indicators).length, 35);
+  assert.deepEqual(Object.keys(Indicators).sort(), Object.keys(indicators).sort());
   const h = createTestHarness({
     indicators,
     on_stop(ctx) {

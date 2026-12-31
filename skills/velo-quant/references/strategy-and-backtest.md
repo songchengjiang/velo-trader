@@ -24,6 +24,9 @@ velo strat test ./demo/tests/strategy.test.ts --filter momentum --timeout-ms 100
 
 默认导出 `defineStrategy({...})`。用 `on_start` 初始化，在 `on_quote`、`on_trade`、`on_book_deltas`、`on_bar` 或 `on_timer` 更新状态。通过 `ctx.query` 读取快照，通过 `ctx.trade` 提交意图，用 `on_order_event`、`on_position_event` 对账。`on_param_change` 处理参数版本切换。不要把提交当作成交。
 
+- 行情与执行事件的 `ts_event` 均为毫秒数。持仓的 `ts_opened`、`ts_closed`、`duration_ms` 也以毫秒为单位。手续费和盈亏均用十进制字符串，单独读取 `currency`。查询成交的手续费币种为 `commission_currency`。
+- 行情回调的价格和数量是数字。`ctx.query.quote()` 返回 `QuoteSnapshot`，使用十进制字符串和 `ts_event_ms`。`ctx.query.order(id)` 找不到订单时返回 `null`，成交状态为 `status === "filled"`。
+- 用 `bar.instrument_id` 和 `bar.timeframe` 区分品种和周期，`bar_type` 保留用于路由。常规盘口读取优先使用 `ctx.book(instrument?, depth?)`，`on_book_deltas` 是实验性回调。
 - Form A 不声明 roles，绑定单标的。Form B 为每个角色声明 name、permission 和 inputs。角色绑定不同标的，observe 只观察，trade 才可交易。用 `ctx.roles` 解析，依赖写入 `depends_on`。回测目录模式用 `--bind leader=BTC,maker=ETH` 替代 `--symbols`，确保各标的时间窗相交。
 - 原生 `Indicators.*` 在 indicators 中按别名声明，如 `Indicators.ema({period: 20})`。核对 input、timeframe 和多角色的 instrument。用 `ctx.indicators.fast.read()` 读别名 fast，预热返回 undefined 时跳过信号。
 - 自定义指标放在 `indicators/<name>.ts`，从 `@velo/indicators/<name>` 静态导入。用 `VeloIndicator` 声明输入，指标定义对象的 `create` 方法同步返回有 update 方法的对象。单输入接收事件，多输入接收别名和事件。每实例独立保存状态。
