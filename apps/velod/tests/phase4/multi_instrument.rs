@@ -935,6 +935,23 @@ fn stdin_controls_one_strategy_through_its_lifecycle() {
         stopped["exchange"]["data"][0]["state"], "stopped",
         "{stopped}"
     );
+    // Stop queues the final record but doesn't join the writer. The wildcard
+    // also works before the writer has created this run's file.
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let page = send("strat logs * --offline --source runtime --tail 1");
+        if let Some(row) = page["entries"].as_array().unwrap().first() {
+            assert_eq!(&row["run_id"], id, "{page}");
+            if row["msg"] == "stopped" {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "stop not flushed for {id}: {page}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
     let offline = send(&format!(
         "strat logs {} --offline --source strategy --grep session-ready",
         id.as_str().unwrap()

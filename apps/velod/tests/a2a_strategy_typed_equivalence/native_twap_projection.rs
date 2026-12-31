@@ -399,7 +399,7 @@ fn a_real_partial_replaces_only_the_order_projection_and_survives_reconnect() {
             if pass == 2 {
                 query_account_twaps(&ctx).await;
             }
-            ctx.reconcile_account_recovery().await.unwrap();
+            recover_when_stable(&ctx).await.unwrap();
             let cache = ctx.node.cache.borrow();
             let order = cache.order(&cid).unwrap();
             assert_eq!(order.filled_qty().as_decimal(), Decimal::new(1, 3));
