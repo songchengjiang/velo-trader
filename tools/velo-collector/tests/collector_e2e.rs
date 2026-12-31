@@ -657,6 +657,7 @@ async fn funding_poller_and_http_v1_server_range_etag_auth_and_rate_limit() {
         max_concurrent_downloads: 32,
         per_ip_max_conns: 16,
         per_ip_rps: 20,
+        trust_loopback_forwarded_ip: true,
         expose_metrics: true,
     };
     let bound = spawn_http_server(
@@ -853,6 +854,83 @@ async fn funding_poller_and_http_v1_server_range_etag_auth_and_rate_limit() {
 
     let _ = sd_tx.send(true);
     let _ = bound.task.await;
+}
+
+#[tokio::test]
+async fn loopback_proxy_isolates_client_limits() {
+    check_loopback_limits(true).await;
+}
+
+#[tokio::test]
+async fn direct_loopback_clients_share_limits_when_forwarding_is_disabled() {
+    check_loopback_limits(false).await;
+}
+
+async fn check_loopback_limits(trust_loopback_forwarded_ip: bool) {
+    const A: &str = "198.51.100.1";
+    const B: &str = "198.51.100.2";
+    const C: &str = "2001:db8::1";
+    const SHARD: &str = "data/funding/BTC-USD-PERP.HYPERLIQUID/part.json";
+    const MANIFEST: &str = "manifest.json";
+
+    let dir = tempdir().unwrap();
+    fs::create_dir_all(dir.path().join(SHARD).parent().unwrap()).unwrap();
+    fs::write(dir.path().join(SHARD), b"[]").unwrap();
+    fs::write(dir.path().join(MANIFEST), b"{}").unwrap();
+    let (tx, rx) = watch::channel(false);
+    let bound = spawn_http_server(
+        dir.path().to_owned(),
+        HttpConfig {
+            listen: Some("127.0.0.1:0".parse().unwrap()),
+            per_ip_max_conns: 1,
+            per_ip_rps: 2,
+            trust_loopback_forwarded_ip,
+            ..Default::default()
+        },
+        None,
+        Arc::new(Metrics::new()),
+        rx,
+    )
+    .await
+    .unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let get = async |ip: &str, path: &str, expected: StatusCode| {
+        let request = Request::get(format!("http://{}/v1/{path}", bound.local_addr))
+            .header("X-Real-IP", ip)
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let response = client.request(request).await.unwrap();
+        assert_eq!(response.status(), expected, "{ip} {path}");
+        if expected == StatusCode::TOO_MANY_REQUESTS {
+            assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+        }
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        if expected == StatusCode::OK {
+            assert_eq!(body, if path == SHARD { "[]" } else { "{}" });
+        }
+    };
+    let pull = async |ip: &str| {
+        get(ip, SHARD, StatusCode::OK).await;
+        // With a one-connection limit this also checks that the stream released its own IP.
+        get(ip, MANIFEST, StatusCode::OK).await;
+    };
+
+    pull(A).await;
+    if trust_loopback_forwarded_ip {
+        tokio::join!(
+            get(A, MANIFEST, StatusCode::TOO_MANY_REQUESTS),
+            pull(B),
+            pull(C)
+        );
+    } else {
+        tokio::join!(
+            get(B, MANIFEST, StatusCode::TOO_MANY_REQUESTS),
+            get(C, SHARD, StatusCode::TOO_MANY_REQUESTS)
+        );
+    }
+
+    tx.send(true).unwrap();
+    bound.task.await.unwrap();
 }
 
 #[tokio::test]

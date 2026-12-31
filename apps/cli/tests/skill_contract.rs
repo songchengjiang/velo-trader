@@ -88,11 +88,30 @@ fn skill_files(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-fn documents() -> Vec<PathBuf> {
+fn public_documents() -> impl Iterator<Item = PathBuf> {
     skill_files(&root().join(SKILL))
         .into_iter()
         .filter(|path| path.extension().is_some_and(|ext| ext == "md"))
-        .chain(["README.md", "doc/design/README.md", DESIGN].map(|name| root().join(name)))
+        .chain([root().join("README.md")])
+}
+
+#[test]
+fn public_guides_exclude_internal_paths_and_names() {
+    for file in public_documents() {
+        let text = read(&file).to_ascii_lowercase().replace('\\', "/");
+        for forbidden in ["doc/", "nautilus"] {
+            assert!(
+                !text.contains(forbidden),
+                "{} contains {forbidden}",
+                file.display()
+            );
+        }
+    }
+}
+
+fn documents() -> Vec<PathBuf> {
+    public_documents()
+        .chain(["doc/design/README.md", DESIGN].map(|name| root().join(name)))
         .collect()
 }
 
@@ -112,11 +131,19 @@ fn check_link(file: &Path, dest: &str) {
     } else {
         file.parent().unwrap().join(path.replace("%20", " "))
     };
-    assert!(
-        target.canonicalize().is_ok_and(|p| p.starts_with(root())),
-        "{} -> {dest}",
-        file.display()
-    );
+    let resolved = target
+        .canonicalize()
+        .unwrap_or_else(|err| panic!("{} -> {dest}: {err}", file.display()));
+    let repo = root();
+    assert!(resolved.starts_with(&repo), "{} -> {dest}", file.display());
+    let internal = repo.join("doc");
+    if !file.starts_with(&internal) {
+        assert!(
+            !resolved.starts_with(&internal),
+            "{} -> {dest}",
+            file.display()
+        );
+    }
     if !fragment.is_empty() {
         assert!(
             read(&target).lines().any(|s| {
