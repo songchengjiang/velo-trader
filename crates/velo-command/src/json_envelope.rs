@@ -67,6 +67,7 @@ pub fn classify_command_error(code: &str) -> (ErrorCategory, bool) {
         | "account_not_configured"
         | "read_only"
         | "unauthorized_instrument" => PolicyDenied,
+        "daemon_version_mismatch" => return (DaemonUnavailable, false),
         "daemon_not_running"
         | "daemon_unavailable"
         | "ipc_timeout"

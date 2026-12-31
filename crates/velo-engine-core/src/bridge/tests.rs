@@ -3,7 +3,7 @@ use crate::execution::BufferedStrategyCommand;
 use nautilus_model::data::BarType;
 
 use nautilus_model::types::{Price, Quantity};
-use velo_command::strategy_step::StepBatch;
+use velo_strategy_step::StepBatch;
 
 fn sample_quote(inst: InstrumentId, ts: u64) -> QuoteTick {
     QuoteTick::new(
@@ -327,7 +327,8 @@ fn schedule_can_consume_a_frame_before_event_delivery() {
 #[test]
 fn split_cancellations_recheck_the_original_lease_on_each_dispatch() {
     use crate::role_gate::RoleGate;
-    use velo_command::{binding::RolePlan, strategy::StrategyIndicatorSubscriptions};
+    use velo_command::strategy::StrategyIndicatorSubscriptions;
+    use velo_strategy_step::RolePlan;
 
     let btc = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
     let eth = InstrumentId::from("ETH-USD-PERP.HYPERLIQUID");

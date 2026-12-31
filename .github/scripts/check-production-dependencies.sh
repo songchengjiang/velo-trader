@@ -12,7 +12,7 @@ collect_tree() {
     shift 2
   fi
   # Keep depth for dependency paths, and a separator for names beginning with a digit.
-  tree=$(cargo tree --locked --edges normal -p "$package" --prefix depth --format ' {p}' --color never "$@") || {
+  tree=$(cargo tree --locked --edges normal,build -p "$package" --prefix depth --format ' {p}' --color never "$@") || {
     status=$?
     printf '::error::Cargo could not list normal dependencies for %s\n' "$package" >&2
     return "$status"
@@ -34,14 +34,16 @@ live_adapters='velo-venues nautilus-hyperliquid nautilus-live nautilus-network'
 v8='v8 deno_core velo-ts-runtime'
 removed='rusqlite smart-orders'
 network='hyper hyper-util hyper-rustls reqwest sockudo-ws tokio-tungstenite tungstenite'
-collect_tree velo-cli "$removed $v8 $live_adapters parquet nautilus-backtest velo-engine-core velo-backtest"
+thin="$removed $v8 $live_adapters parquet nautilus-* velo-engine-core velo-backtest velo-strategy-step"
+collect_tree velo-cli "$thin"
 collect_tree velo-strategy-bundler "$removed $v8 $live_adapters $network parquet nautilus-core nautilus-model nautilus-backtest velo-engine-core velo-backtest"
 collect_tree velod "$removed"
 collect_tree velo-venues-core "$removed $live_adapters $network $v8"
 collect_tree velo-engine-core "$removed $live_adapters $v8 velo-backtest nautilus-backtest velo-venues-core parquet"
 collect_tree velo-backtest "$removed $live_adapters $v8" --no-default-features
 collect_tree velo-backtest "$removed $live_adapters"
-collect_tree velo-command "$removed $live_adapters $v8 velo-engine-core"
+collect_tree velo-command "$thin"
+collect_tree velo-strategy-step "$removed $live_adapters $v8 velo-engine-core velo-backtest parquet"
 collect_tree velo-ts-runtime "$removed $live_adapters"
 collect_tree velo-storage "$removed $live_adapters $v8 velo-backtest nautilus-backtest"
 # The live adapter shares simulation types via velo-venues-core -> nautilus-backtest.
@@ -124,6 +126,7 @@ for index in "${!trees[@]}"; do
           dep = child[node, j]
           path = paths[owner, node] " -> " label[dep]
           if ((rule, label[dep]) in forbidden ||
+              ((rule, "nautilus-*") in forbidden && label[dep] ~ /^nautilus-/) ||
               (node == owner && (rule, label[dep]) in forbidden_direct))
             fail("Forbidden normal dependency: " path)
           enqueue(owner, dep, path)

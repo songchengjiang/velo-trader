@@ -19,7 +19,7 @@ use nautilus_model::{
 use nautilus_trading::strategy::BatchModifyOrder;
 use std::rc::{Rc, Weak};
 use tokio::sync::oneshot;
-use velo_command::strategy::StrategyExecutionEvent;
+use velo_strategy_step::StrategyExecutionEvent;
 
 struct AckSink {
     strategy_id: StrategyId,

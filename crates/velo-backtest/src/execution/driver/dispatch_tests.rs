@@ -1,8 +1,9 @@
 use super::*;
 use rust_decimal::Decimal;
 use std::sync::atomic::AtomicUsize;
-use velo_command::{binding::RolePlan, strategy::StrategyIndicatorSubscriptions};
+use velo_command::strategy::StrategyIndicatorSubscriptions;
 use velo_engine_core::role_gate::RoleGate;
+use velo_strategy_step::RolePlan;
 
 #[test]
 fn native_callback_fault_cannot_suppress_a_later_healthy_run() {

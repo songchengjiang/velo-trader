@@ -32,6 +32,7 @@ sysinfo = { version = "0.40", default-features = false, features = ["system"], o
 tokio = { workspace = true, features = ["rt", "signal", "sync"] }
 ustr.workspace = true
 velo-command.workspace = true
+velo-strategy-step.workspace = true
 velo-engine-core.workspace = true
 velo-ts-runtime = { workspace = true, optional = true }
 velo-venues-core.workspace = true

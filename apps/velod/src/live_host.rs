@@ -206,7 +206,9 @@ fn ack_to_exchange_result(ack: ManualOrderAck) -> Result<ExchangeResult, Command
         }
         | ManualOrderAck::Canceled {
             report: Some(r), ..
-        } => Ok(ExchangeResult::Order(r)),
+        } => Ok(ExchangeResult::Order(
+            velo_engine_core::projections::order_report_to_dto(&r)?,
+        )),
         ManualOrderAck::Accepted {
             client_order_id,
             venue_order_id,

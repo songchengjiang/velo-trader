@@ -706,12 +706,9 @@ fn build_window_metrics(
     let peak_dd = stats
         .and_then(|r| r.peak_drawdown_pct)
         .ok_or("missing peak_drawdown_pct in backtest return_stats")?;
-    let init_bal = summary
-        .initial_balance
-        .map(|m| m.as_decimal())
-        .unwrap_or(fallback_bal);
+    let init_bal = summary.initial_balance.unwrap_or(fallback_bal);
     let net_pnl = match (summary.final_equity, summary.initial_balance) {
-        (Some(eq), Some(init)) => norm_decimal(eq.as_decimal() - init.as_decimal()),
+        (Some(eq), Some(init)) => norm_decimal(eq - init),
         _ => return Err("missing final or initial equity for funding-inclusive ranking".into()),
     };
     let return_pct = if init_bal > Decimal::ZERO {
@@ -1149,14 +1146,14 @@ fn run_in_memory_window(
             .iter()
             .map(|(_, targets)| match targets {
                 velo_command::binding::Targets::Single(id) => {
-                    let primary = ds.instrument_by_id(*id).map_err(|e| e.to_string())?.clone();
+                    let primary = ds.resolve(id).map_err(|e| e.to_string())?.clone();
                     Ok((primary, None))
                 }
                 velo_command::binding::Targets::Roles(role_map) => {
                     let pairs: Vec<(String, InstrumentAny)> = role_map
                         .iter()
                         .map(|(r, rid)| {
-                            ds.instrument_by_id(*rid)
+                            ds.resolve(rid)
                                 .map(|i| (r.clone(), i.clone()))
                                 .map_err(|e| e.to_string())
                         })
@@ -1188,7 +1185,7 @@ fn run_in_memory_window(
         let (status_tx, status_rx) = watch::channel(StrategyStatus {
             metrics: None,
             name: ctx.strategy_name.clone(),
-            instrument_id: Some(instrument.id()),
+            instrument_id: Some(instrument.id().to_string()),
             run_id: format!("opt-{trial_id}-{ordinal}"),
             version: ctx.strategy_hash.clone(),
             state: StrategyState::Starting,

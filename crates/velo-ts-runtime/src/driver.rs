@@ -20,14 +20,12 @@ use std::{
     time::Instant,
 };
 use tokio::sync::{Semaphore, mpsc as output, oneshot};
-use velo_command::{
-    strategy::{
-        StrategyIndicatorSubscriptions, StrategyMarketCallbacks, StrategyParamSpec, StrategyQuery,
-        StrategyQueryResult,
-    },
-    strategy_step::{
-        StepReply, StepRequest, StepStamp as Stamp, StrategyStepEnvelope, StrategyTradeAction,
-    },
+use velo_command::strategy::{
+    StrategyIndicatorSubscriptions, StrategyMarketCallbacks, StrategyParamSpec, StrategyQueryResult,
+};
+use velo_strategy_step::{
+    StepReply, StepRequest, StepStamp as Stamp, StrategyQuery, StrategyStepEnvelope,
+    StrategyTradeAction,
 };
 
 const MAX_ERROR_CHARS: usize = 2048;
@@ -377,7 +375,7 @@ async fn run_loop(
     })?;
 
     let (mut bound, mut stopping, mut warming_up) =
-        (None::<velo_command::strategy_step::Session>, false, false);
+        (None::<velo_strategy_step::Session>, false, false);
     let mut last_warmed: Vec<String> = Vec::new();
     let track_warmed = runtime.has_indicator_deps();
     loop {

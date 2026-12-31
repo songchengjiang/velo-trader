@@ -14,17 +14,15 @@ use serde_json::Value;
 use tokio::time::{Instant, timeout, timeout_at};
 use velo_command::{
     protocol::CommandError,
-    strategy::{
-        StrategyExecutionEvent, StrategyQuery, StrategyQueryResult, StrategyTrade,
-        normalize_strategy_data,
-    },
-    strategy_step::{
-        Session, StepBatch, StepReply, StepRequest, StrategyStepEnvelope, StrategyTradeAction,
-    },
+    strategy::{StrategyQueryResult, normalize_strategy_data},
 };
 use velo_engine_core::{
     StrategyStepOutcome, TsExecutionDriver, bridge::VeloStrategyBridge,
     projections::order_to_status_report, role_gate::RoleGate,
+};
+use velo_strategy_step::{
+    Session, StepBatch, StepReply, StepRequest, StrategyExecutionEvent, StrategyQuery,
+    StrategyStepEnvelope, StrategyTrade, StrategyTradeAction,
 };
 use velo_venues::{OrderGate, OrderGateState};
 

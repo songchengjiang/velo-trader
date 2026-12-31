@@ -140,11 +140,8 @@ fn seeded_run_and_opt_replay_the_same_fills_and_reports() {
         assert_eq!(trades, fills(&train["ledger"]));
         assert_eq!(summary["taker_fills"], 16);
         assert!(summary["maker_fills"].as_u64().unwrap() > 0);
-        let equity = summary["final_equity"]
-            .as_str()
-            .unwrap()
-            .strip_suffix(" USDC")
-            .unwrap();
+        assert_eq!(summary["currency"], "USDC");
+        let equity = summary["final_equity"].as_str().unwrap();
         assert_eq!(
             Decimal::from_str_exact(equity).unwrap() - Decimal::from(10_000),
             Decimal::from_str_exact(train["net_pnl"].as_str().unwrap()).unwrap()
@@ -748,7 +745,7 @@ fn paper_manual_trigger_reaches_the_account_order_subscription() {
     use nautilus_model::{
         enums::OrderSide,
         events::{OrderEventAny, OrderTriggered},
-        identifiers::{AccountId, InstrumentId, TraderId},
+        identifiers::{AccountId, ClientOrderId, InstrumentId, TraderId, VenueOrderId},
         orders::Order,
         types::Money,
     };
@@ -796,7 +793,7 @@ fn paper_manual_trigger_reaches_the_account_order_subscription() {
             let Some(ExchangeResult::Order(report)) = result.exchange else {
                 panic!("expected stop limit acknowledgement")
             };
-            let cid = report.client_order_id.unwrap();
+            let cid = ClientOrderId::from(report.client_order_id.as_deref().unwrap());
             let sid = ctx.node.cache.borrow().order(&cid).unwrap().strategy_id();
             let ts = get_atomic_clock_realtime().get_time_ns();
             let event = OrderTriggered::new(
@@ -808,7 +805,7 @@ fn paper_manual_trigger_reaches_the_account_order_subscription() {
                 ts,
                 ts,
                 false,
-                Some(report.venue_order_id),
+                Some(VenueOrderId::from(report.venue_order_id.as_str())),
                 Some(ctx.account_id),
             );
             // Inject just the venue transition. The manual desk has no strategy bridge.
@@ -845,18 +842,17 @@ mod paper_stp {
     use nautilus_core::{UUID4, time::get_atomic_clock_realtime};
     use nautilus_model::{
         data::{Data, QuoteTick},
-        enums::{LiquiditySide, OrderSide, OrderType},
+        enums::{LiquiditySide, OrderSide, OrderStatus, OrderType},
         events::{OrderEventAny, OrderFilled, OrderTriggered},
         identifiers::{ClientOrderId, InstrumentId, StrategyId, TradeId, TraderId},
         orders::Order,
-        types::{Currency, Money},
+        types::{Currency, Money, Price, Quantity},
     };
     use velo_command::{
         command::Command as TradeCommand,
-        strategy::{
-            StrategyBatchModifyLeg, StrategyBatchOrder, StrategyTimeInForce, StrategyTrade,
-        },
+        strategy::{StrategyBatchModifyLeg, StrategyTimeInForce},
     };
+    use velo_strategy_step::{StrategyBatchOrder, StrategyTrade};
     use velod::{
         bridge::{
             BridgeSubscriptions, BridgeTelemetry, MailboxDriver, MarketMailbox, VeloStrategyBridge,
@@ -912,7 +908,13 @@ mod paper_stp {
         });
     }
 
-    async fn submit(ctx: &LiveNodeContext, line: &str) -> OrderStatusReport {
+    struct Receipt {
+        client_order_id: ClientOrderId,
+        venue_order_id: nautilus_model::identifiers::VenueOrderId,
+        status: velo_command::protocol::VeloOrderStatus,
+    }
+
+    async fn submit(ctx: &LiveNodeContext, line: &str) -> Receipt {
         let result = ctx
             .execute_manual_command(&TradeCommand::parse_repl(line).unwrap(), Some("BTC"))
             .await
@@ -920,7 +922,13 @@ mod paper_stp {
         let Some(ExchangeResult::Order(report)) = result.exchange else {
             panic!("expected order for {line}")
         };
-        report
+        Receipt {
+            client_order_id: ClientOrderId::from(report.client_order_id.as_deref().unwrap()),
+            venue_order_id: nautilus_model::identifiers::VenueOrderId::from(
+                report.venue_order_id.as_str(),
+            ),
+            status: report.status,
+        }
     }
 
     async fn denied(ctx: &LiveNodeContext, line: &str) {
@@ -990,7 +998,7 @@ mod paper_stp {
             run(move |ctx, id| async move {
                 account_limit(&ctx, 504);
                 let report = submit(&ctx, "stop buy 50100 -a 0.01").await;
-                let cid = report.client_order_id.unwrap();
+                let cid = report.client_order_id;
                 let gate = &ctx.execution.risk_gate;
                 let sync = || {
                     gate.sync_account_from_cache(
@@ -1047,10 +1055,7 @@ mod paper_stp {
 
         run(|ctx, id| async move {
             account_limit(&ctx, 1001);
-            let cid = submit(&ctx, "stop buy 50100 -a 0.01")
-                .await
-                .client_order_id
-                .unwrap();
+            let cid = submit(&ctx, "stop buy 50100 -a 0.01").await.client_order_id;
             let next = "limit buy 0.01 49900";
             let gate = &ctx.execution.risk_gate;
             rejected(&ctx, next, "risk_limit_exceeded").await;
@@ -1079,7 +1084,10 @@ mod paper_stp {
             }
             account_limit(&ctx, 1004);
             reject_trigger_price(&ctx, cid, "--price 51000").await;
-            assert_eq!(submit(&ctx, next).await.order_status, OrderStatus::Accepted);
+            assert_eq!(
+                submit(&ctx, next).await.status,
+                velo_command::protocol::VeloOrderStatus::Accepted
+            );
             assert_eq!(gate.status().total_open_notional, Decimal::new(100250, 2));
         });
     }
@@ -1090,8 +1098,7 @@ mod paper_stp {
             quote(&ctx, id, "99990.0", "99991.0");
             let cid = submit(&ctx, "stop buy 100006 -a 0.01")
                 .await
-                .client_order_id
-                .unwrap();
+                .client_order_id;
             let gate = &ctx.execution.risk_gate;
             for bound in [false, true] {
                 if bound {
@@ -1110,10 +1117,7 @@ mod paper_stp {
             }
         });
         run(|ctx, _| async move {
-            let cid = submit(&ctx, "take buy 49900 -a 0.01")
-                .await
-                .client_order_id
-                .unwrap();
+            let cid = submit(&ctx, "take buy 49900 -a 0.01").await.client_order_id;
             assert_eq!(
                 ctx.node.cache.borrow().order(&cid).unwrap().order_type(),
                 OrderType::MarketIfTouched
@@ -1133,7 +1137,7 @@ mod paper_stp {
                     Some(Price::from("50100")),
                 ),
             ] {
-                let cid = submit(&ctx, command).await.client_order_id.unwrap();
+                let cid = submit(&ctx, command).await.client_order_id;
                 amended(&ctx, cid, &format!("--price {new_price}")).await;
                 let cache = ctx.node.cache.borrow();
                 let order = cache.order(&cid).unwrap();
@@ -1319,18 +1323,13 @@ mod paper_stp {
                         )
                     };
                     let entry_report = submit(&ctx, &format!("{entry} 0.02")).await;
-                    wait_status(
-                        &ctx,
-                        entry_report.client_order_id.unwrap(),
-                        OrderStatus::Filled,
-                    )
-                    .await;
+                    wait_status(&ctx, entry_report.client_order_id, OrderStatus::Filled).await;
                     let exit_report = submit(
                         &ctx,
                         &format!("stop {exit} {trigger} -a 0.01 --limit {limit} --reduce-only"),
                     )
                     .await;
-                    let cid = exit_report.client_order_id.unwrap();
+                    let cid = exit_report.client_order_id;
                     let gate = &ctx.execution.risk_gate;
                     let exit_side = if long {
                         OrderSide::Sell
@@ -1440,7 +1439,10 @@ mod paper_stp {
                     assert!(resting(), "{long} {route:?}");
                     denied(&ctx, &format!("limit {entry} 0.01 {trigger}")).await;
                     let allowed = submit(&ctx, &format!("limit {entry} 0.01 {safe}")).await;
-                    assert_eq!(allowed.order_status, OrderStatus::Accepted);
+                    assert_eq!(
+                        allowed.status,
+                        velo_command::protocol::VeloOrderStatus::Accepted
+                    );
                     denied(
                         &ctx,
                         &format!("amend {} --price {limit}", allowed.venue_order_id),
@@ -1461,10 +1463,10 @@ mod paper_stp {
         for fill_first in [true, false] {
             run(move |ctx, id| async move {
                 let entry = submit(&ctx, "buy 0.02").await;
-                wait_status(&ctx, entry.client_order_id.unwrap(), OrderStatus::Filled).await;
+                wait_status(&ctx, entry.client_order_id, OrderStatus::Filled).await;
                 let stop =
                     submit(&ctx, "stop sell 49000 -a 0.01 --limit 48999 --reduce-only").await;
-                let cid = stop.client_order_id.unwrap();
+                let cid = stop.client_order_id;
                 let sid = ctx.node.cache.borrow().order(&cid).unwrap().strategy_id();
                 let ts = get_atomic_clock_realtime().get_time_ns();
                 let trigger = OrderEventAny::Triggered(OrderTriggered::new(

@@ -16,11 +16,8 @@ use nautilus_model::{
     identifiers::InstrumentId,
     instruments::InstrumentAny,
 };
-use velo_command::{
-    binding::{Feed, RolePlan},
-    protocol::CommandError,
-    strategy_step::{InputGap, StepBatch},
-};
+use velo_command::protocol::CommandError;
+use velo_strategy_step::{Feed, InputGap, RolePlan, StepBatch};
 
 use crate::bridge::BridgeSubscriptions;
 

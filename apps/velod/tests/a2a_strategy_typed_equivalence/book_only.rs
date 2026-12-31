@@ -4,8 +4,8 @@ use nautilus_model::enums::{AggregationSource, OrderStatus};
 use velo_command::{
     command::Command as Manual,
     protocol::{ExchangeResult, NukeTaskState},
-    strategy_step::{Session, StepBatch, StepReply, StepRequest, StrategyMarketSnapshot},
 };
+use velo_strategy_step::{Session, StepBatch, StepReply, StepRequest, StrategyMarketSnapshot};
 use velod::{bridge::MarketMailbox, live_host::LiveNodeContext};
 
 #[derive(Debug, Clone, Copy)]

@@ -8,7 +8,8 @@ use nautilus_model::{
     types::{Price, Quantity},
 };
 use serde_json::{Map, Value, json};
-use velo_command::{protocol::CommandError, strategy::StrategyTrade};
+use velo_command::protocol::CommandError;
+use velo_strategy_step::StrategyTrade;
 
 use crate::{
     bridge::VeloStrategyBridge,

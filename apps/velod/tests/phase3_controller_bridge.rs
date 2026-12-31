@@ -40,7 +40,7 @@ use tokio::{
     time::timeout,
 };
 use tokio_tungstenite::{accept_async, tungstenite::Message};
-use velo_command::strategy::StrategyExecutionEvent;
+use velo_strategy_step::StrategyExecutionEvent;
 use velo_venues::{BookFeedMode, HyperliquidLiveOptions, VenueCredentials, VenueEnvironment};
 use velod::{
     bridge::{
@@ -554,7 +554,7 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
             // Both BTC strategies AND ETH strategy receive their respective quotes!
             let recv_quote = |mb: std::sync::Arc<velod::bridge::MarketMailbox>| async move {
                 loop {
-                    let mut batch = velo_command::strategy_step::StepBatch::default();
+                    let mut batch = velo_strategy_step::StepBatch::default();
                     if mb.drain_into_batch(&mut batch) && !batch.quotes.is_empty() {
                         return batch.quotes.pop().unwrap();
                     }

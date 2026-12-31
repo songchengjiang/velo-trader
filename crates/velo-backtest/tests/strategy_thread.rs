@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use velo_command::strategy_step::{Session, StepReply, StepRequest};
+use velo_strategy_step::{Session, StepReply, StepRequest};
 use velo_ts_runtime::driver::spawn_strategy;
 
 #[tokio::test]
@@ -10,10 +10,8 @@ async fn worker_market_queries_never_send_host_requests_or_read_future_ticks() {
         types::{Price, Quantity},
     };
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
-    use velo_command::{
-        protocol::{InstrumentInfo, MarketProduct},
-        strategy_step::{InputGap, StepBatch, StrategyMarketSnapshot},
-    };
+    use velo_command::protocol::{InstrumentInfo, MarketProduct};
+    use velo_strategy_step::{InputGap, StepBatch, StrategyMarketSnapshot};
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("local");
     velo_command::test_project::write_test_strategy_project(
@@ -53,7 +51,7 @@ export default {
         .unwrap();
     let btc = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
     let eth = InstrumentId::from("ETH-USD-PERP.HYPERLIQUID");
-    let session = velo_command::binding::RolePlan::compile(
+    let session = velo_strategy_step::RolePlan::compile(
         &ready.indicators,
         &BTreeMap::from([("leader".into(), btc), ("BTC".into(), eth)]),
     )
@@ -75,11 +73,11 @@ export default {
         instruments: [(btc, "BTC"), (eth, "ETH")]
             .into_iter()
             .map(|(instrument, symbol)| InstrumentInfo {
-                instrument,
+                instrument: instrument.to_string(),
                 symbol: symbol.into(),
                 product: MarketProduct::Perpetual,
-                price_increment: Price::from("0.1"),
-                size_increment: Quantity::from("0.001"),
+                price_increment: Price::from("0.1").as_decimal(),
+                size_increment: Quantity::from("0.001").as_decimal(),
             })
             .collect(),
         quotes: vec![quote("100.0", 1)],
@@ -142,7 +140,7 @@ async fn timer_only_worker_reads_current_prices_without_a_quote_hook() {
         identifiers::InstrumentId,
         types::{Price, Quantity},
     };
-    use velo_command::strategy_step::StepBatch;
+    use velo_strategy_step::StepBatch;
 
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("timer");

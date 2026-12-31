@@ -358,7 +358,7 @@ impl LiveNodeContext {
 
     async fn sync_reconciled_account(&self, observation: &mut u64) -> Result<(), String> {
         if !self.is_running() {
-            return Err("Waiting for Nautilus startup reconciliation".into());
+            return Err("Waiting for startup execution reconciliation".into());
         }
         let handle = self
             .venue
@@ -605,7 +605,7 @@ impl LiveNodeContext {
                 .account(&self.account_id)
                 .is_none_or(|a| a.balances().is_empty())
             {
-                return Err("Waiting for Nautilus account balances".into());
+                return Err("Waiting for initial account balances".into());
             }
             if !current() || !self.twap_snapshot_current(&twaps) {
                 return Err("Account changed during risk initialization".into());

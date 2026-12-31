@@ -274,13 +274,12 @@ impl LiveNodeContext {
         if let Some(book) = cache.order_book(&id)
             && prefer_book(book, quote)
         {
-            let prec = instrument.size_precision();
-            let to_lvl = |price, sz| BookLevel {
-                price,
-                size: Quantity::from_decimal_dp(sz, prec).unwrap_or_else(|_| Quantity::zero(prec)),
+            let to_lvl = |price: nautilus_model::types::Price, size| BookLevel {
+                price: price.as_decimal(),
+                size,
             };
             return Ok(BookSnapshotResult {
-                instrument: id,
+                instrument: id.to_string(),
                 bids: book
                     .bids(Some(depth))
                     .map(|l| to_lvl(l.price.value, l.size_decimal()))
@@ -289,21 +288,21 @@ impl LiveNodeContext {
                     .asks(Some(depth))
                     .map(|l| to_lvl(l.price.value, l.size_decimal()))
                     .collect(),
-                ts_event: book.ts_last.as_u64(),
+                ts_event_ms: book.ts_last.as_millis(),
             });
         }
         if let Some(q) = quote {
             return Ok(BookSnapshotResult {
-                instrument: id,
+                instrument: id.to_string(),
                 bids: vec![BookLevel {
-                    price: q.bid_price,
-                    size: q.bid_size,
+                    price: q.bid_price.as_decimal(),
+                    size: q.bid_size.as_decimal(),
                 }],
                 asks: vec![BookLevel {
-                    price: q.ask_price,
-                    size: q.ask_size,
+                    price: q.ask_price.as_decimal(),
+                    size: q.ask_size.as_decimal(),
                 }],
-                ts_event: q.ts_event.as_u64(),
+                ts_event_ms: q.ts_event.as_millis(),
             });
         }
         Err(CommandError::new(
@@ -452,10 +451,13 @@ impl LiveNodeContext {
             None
         };
         PositionDetails {
-            position,
-            mark_price,
-            unrealized_pnl,
-            margin_used,
+            position: velo_engine_core::projections::position_report_to_dto(&position),
+            mark_price: mark_price.map(|v| v.as_decimal()),
+            unrealized_pnl: unrealized_pnl.map(|v| v.as_decimal()),
+            margin_used: margin_used.map(|v| v.as_decimal()),
+            currency: unrealized_pnl
+                .or(margin_used)
+                .map_or_else(|| "USDC".into(), |v| v.currency.to_string()),
             leverage,
             mode: None,
         }
@@ -545,7 +547,9 @@ impl LiveNodeContext {
             .into_iter()
             .map(|r| velo_command::protocol::FundingPayment {
                 ts_ms: r.ts_ms,
-                amount: r.amount,
+                instrument_id: r.instrument_id.map(|id| id.to_string()),
+                amount: r.amount.as_decimal(),
+                currency: r.amount.currency.to_string(),
                 position_size: r.position_size,
                 funding_rate: r.funding_rate,
             })

@@ -31,9 +31,12 @@ use velo_command::{
         AmendResult, CANCEL_BATCH_CONFIRM_TIMEOUT, CLOSE_UNSUBMITTED_DEADLINE_CODE,
         CLOSE_UNSUBMITTED_DISCONNECTED_CODE, CancelBatchItem, CancelBatchResult, CancelBatchStatus,
         CancelResult, CloseBatchItem, CloseBatchOutcome, CloseBatchResult, CommandError,
-        CommandResult, ExchangeResult, FundingPayment, MarginSettings, MarginSettingsChange,
-        RiskStatus,
+        CommandResult, ExchangeResult, MarginSettings, MarginSettingsChange, RiskStatus,
     },
+};
+use velo_engine_core::projections::{
+    account_to_summary, fill_report_to_dto, order_report_to_dto, position_report_to_dto,
+    quote_to_snapshot,
 };
 use velo_engine_core::risk_guard::RiskLimitUpdate;
 
@@ -499,7 +502,7 @@ impl LiveNodeContext {
                         }
                         | ManualOrderAck::Canceled {
                             report: Some(r), ..
-                        } => reports.push(r),
+                        } => reports.push(order_report_to_dto(&r)?),
                         ManualOrderAck::Denied { reason, .. } => {
                             return Err(denial_reason_to_cmd(&reason));
                         }
@@ -642,7 +645,7 @@ impl LiveNodeContext {
             }
             QueryTarget::Quote { .. } => {
                 let inst = self.resolve_instrument(effective.unwrap_or("BTC"))?;
-                result.quote = Some(self.manual_quote(&inst).await?);
+                result.quote = Some(quote_to_snapshot(&self.manual_quote(&inst).await?));
             }
             QueryTarget::Book { depth, .. } => {
                 let inst = self.resolve_instrument(effective.unwrap_or("BTC"))?;
@@ -650,7 +653,9 @@ impl LiveNodeContext {
                     Some(ExchangeResult::Book(self.manual_book(&inst, *depth).await?));
             }
             QueryTarget::Balance => {
-                result.exchange = Some(ExchangeResult::Account(self.query_account_from_cache()?))
+                result.exchange = Some(ExchangeResult::Account(account_to_summary(
+                    &self.query_account_from_cache()?,
+                )?))
             }
             QueryTarget::Positions { .. } => {
                 let id = self.resolve_opt_instrument(effective)?.map(|i| i.id());
@@ -663,25 +668,37 @@ impl LiveNodeContext {
                             .collect(),
                     )
                 } else {
-                    ExchangeResult::Positions(positions)
+                    ExchangeResult::Positions(
+                        positions.iter().map(position_report_to_dto).collect(),
+                    )
                 });
             }
             QueryTarget::Orders { .. } => {
                 let id = self.resolve_opt_instrument(effective)?.map(|i| i.id());
                 result.exchange = Some(ExchangeResult::Orders(
-                    self.query_open_orders_from_cache(id)?,
+                    self.query_open_orders_from_cache(id)?
+                        .iter()
+                        .map(order_report_to_dto)
+                        .collect::<Result<_, _>>()?,
                 ));
             }
             QueryTarget::Order { order_id } => {
                 let id = self.resolve_opt_instrument(effective)?.map(|i| i.id());
                 result.exchange = Some(ExchangeResult::OrderStatus(
-                    self.query_order_status(order_id, id)?,
+                    self.query_order_status(order_id, id)?
+                        .as_ref()
+                        .map(order_report_to_dto)
+                        .transpose()?,
                 ));
             }
             QueryTarget::Fills { .. } => {
                 let id = self.resolve_opt_instrument(effective)?.map(|i| i.id());
                 result.exchange = Some(ExchangeResult::Fills(
-                    self.query_fills(id, None, None).await?,
+                    self.query_fills(id, None, None)
+                        .await?
+                        .iter()
+                        .map(fill_report_to_dto)
+                        .collect(),
                 ));
             }
             QueryTarget::Twap { twap_id, .. } => {
@@ -698,23 +715,9 @@ impl LiveNodeContext {
             }
             QueryTarget::Funding { .. } => {
                 let inst = self.resolve_opt_instrument(effective)?;
-                let rows = venue_query(
-                    self.venue
-                        .require_adapter(self.primary_venue)?
-                        .query_funding_history(inst.as_ref(), None, None),
-                    "exchange_query_timeout",
-                    "Funding query timed out",
-                )
-                .await?;
                 result.exchange = Some(ExchangeResult::Funding(
-                    rows.into_iter()
-                        .map(|r| FundingPayment {
-                            ts_ms: r.ts_ms,
-                            amount: r.amount,
-                            position_size: r.position_size,
-                            funding_rate: r.funding_rate,
-                        })
-                        .collect(),
+                    self.query_funding_history(inst.as_ref(), None, None)
+                        .await?,
                 ));
             }
         }
@@ -1186,8 +1189,8 @@ impl LiveNodeContext {
                 Ok(AmendResult {
                     order_id: venue_id.map_or_else(|| amend_cid.to_string(), |v| v.to_string()),
                     cloid: amend_cid.to_string(),
-                    limit_price: eff_px,
-                    quantity: remaining.map(|_| plan.total),
+                    limit_price: eff_px.as_decimal(),
+                    quantity: remaining.map(|_| plan.total.as_decimal()),
                 })
             }
             ManualActionAck::Rejected(reason) => Err(CommandError::new("amend_rejected", reason)),
@@ -1749,7 +1752,7 @@ impl LiveNodeContext {
                 .then(|| {
                     let residual: Decimal = legs.iter().map(|t| t.qty).sum();
                     CloseBatchItem {
-                        instrument: id,
+                        instrument: id.to_string(),
                         outcome: CloseBatchOutcome::Failed(CommandError::new(
                             "invalid_close_target",
                             format!("{id}: unverified venue TWAP; residual net={residual}"),
@@ -1788,7 +1791,7 @@ impl LiveNodeContext {
         let (net, orders) = venue.map(|v| (Some(v.net), v.orders)).unwrap_or_default();
         for (id, group) in self.close_targets(scope, net.as_ref(), false) {
             let failed = |e| CloseBatchItem {
-                instrument: id,
+                instrument: id.to_string(),
                 outcome: CloseBatchOutcome::Failed(e),
             };
             let mut legs = match group {
@@ -1900,7 +1903,10 @@ impl LiveNodeContext {
                     }
                 };
                 let outcome = match result {
-                    Ok(report) => CloseBatchOutcome::Submitted(report),
+                    Ok(report) => match order_report_to_dto(&report) {
+                        Ok(receipt) => CloseBatchOutcome::Submitted(receipt),
+                        Err(error) => CloseBatchOutcome::Unknown(error),
+                    },
                     Err(mut e) => {
                         let unknown = e.code == "order_outcome_unknown";
                         let label = if unknown { "unconfirmed" } else { "residual" };
@@ -1916,7 +1922,7 @@ impl LiveNodeContext {
                     }
                 };
                 items.push(CloseBatchItem {
-                    instrument: id,
+                    instrument: id.to_string(),
                     outcome,
                 });
             }

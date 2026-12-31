@@ -22,9 +22,8 @@ use std::{
     },
 };
 use tokio::sync::Notify;
-use velo_command::{
-    strategy::{BookSnapshot, MarkFundingEvent, StrategyExecutionEvent},
-    strategy_step::{InputGap, StepBatch},
+use velo_strategy_step::{
+    BookSnapshot, InputGap, MarkFundingEvent, StepBatch, StrategyExecutionEvent,
 };
 
 pub const DEFAULT_MAILBOX_TRADE_CAPACITY: usize = 1_024;

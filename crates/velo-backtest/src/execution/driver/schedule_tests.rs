@@ -11,11 +11,11 @@ use nautilus_model::{
     types::{Currency, Price, Quantity},
 };
 use velo_command::protocol::BacktestState;
-use velo_command::strategy::StrategyTrade;
 use velo_engine_core::bridge::{
     BridgeSubscriptions, BridgeTelemetry, MarketInputs, VeloStrategyBridge,
 };
 use velo_engine_core::test_support::test_perp_instrument;
+use velo_strategy_step::StrategyTrade;
 
 #[path = "dispatch_tests.rs"]
 mod dispatch_tests;
@@ -269,8 +269,9 @@ fn cold_first_price_flush_and_target_withdrawal_visit_only_btc() {
 }
 
 fn quote_role_gate() -> velo_engine_core::role_gate::RoleGate {
-    use velo_command::{binding::RolePlan, strategy::StrategyIndicatorSubscriptions};
+    use velo_command::strategy::StrategyIndicatorSubscriptions;
     use velo_engine_core::role_gate::RoleGate;
+    use velo_strategy_step::RolePlan;
 
     let decl = StrategyIndicatorSubscriptions {
         roles: serde_json::from_str(r#"[{"name":"btc","permission":"trade","inputs":["quote"]},{"name":"eth","permission":"trade","inputs":["quote"]}]"#).unwrap(),

@@ -56,16 +56,18 @@ use velo_backtest::{
 use velo_command::{
     protocol::BacktestState,
     strategy::{
-        SIMULATED_PENDING_TRADES, StrategyExecutionEvent, StrategyMarketCallbacks,
-        StrategyQueryResult, StrategyState, StrategyStatus,
+        SIMULATED_PENDING_TRADES, StrategyMarketCallbacks, StrategyQueryResult, StrategyState,
+        StrategyStatus,
     },
-    strategy_step::{StepBatch, StepReply, StepRequest, build_bar_type_table},
 };
 use velo_engine_core::execution::CommandRejection;
 use velo_engine_core::{
     bridge::{BridgeSubscriptions, BridgeTelemetry, VeloStrategyBridge},
     risk_guard::VeloRiskGuard,
     strategy_staging::stage,
+};
+use velo_strategy_step::{
+    StepBatch, StepReply, StepRequest, StrategyExecutionEvent, build_bar_type_table,
 };
 use velo_ts_runtime::RuntimeGuardConfig;
 
@@ -766,7 +768,7 @@ export default {
     let (status_tx, status_rx) = watch::channel(StrategyStatus {
         metrics: None,
         name: "slow_loop".into(),
-        instrument_id: Some(instrument.id()),
+        instrument_id: Some(instrument.id().to_string()),
         run_id: "bt-cancel-1".into(),
         version: hash,
         state: StrategyState::Starting,
@@ -1042,7 +1044,7 @@ export default VeloStrategy({
     let (status_tx, status_rx) = watch::channel(StrategyStatus {
         metrics: None,
         name: "all_callbacks_query".into(),
-        instrument_id: Some(inst_id),
+        instrument_id: Some(inst_id.to_string()),
         run_id: "bt-all-cb".into(),
         version: hash,
         state: StrategyState::Starting,
@@ -1318,7 +1320,7 @@ export default VeloStrategy({
     let (status_tx, status_rx) = watch::channel(StrategyStatus {
         metrics: None,
         name: "all_callbacks_query".into(),
-        instrument_id: Some(inst_id),
+        instrument_id: Some(inst_id.to_string()),
         run_id: "sub-all-cb".into(),
         version: hash,
         state: StrategyState::Running,
@@ -1354,7 +1356,7 @@ export default VeloStrategy({
     let start_logs = handler.exchange_frame(
         StepRequest::Start {
             market: Box::default(),
-            session: velo_command::strategy_step::Session::all(inst_id),
+            session: velo_strategy_step::Session::all(inst_id),
             bar_type: Some(bar_type),
             indicator_bars: BTreeMap::new(),
             bar_type_table: bar_type_table.clone(),
@@ -1513,7 +1515,7 @@ fn initial_status(
     watch::channel(StrategyStatus {
         metrics: None,
         name: name.into(),
-        instrument_id: Some(inst_id),
+        instrument_id: Some(inst_id.to_string()),
         run_id: run_id.into(),
         version: hash,
         state: StrategyState::Starting,
@@ -2057,7 +2059,7 @@ fn check_order_action(
             );
         }
         if n == 1 {
-            let trade = velo_command::strategy::StrategyTrade::Limit {
+            let trade = velo_strategy_step::StrategyTrade::Limit {
                 instrument_id: inst_id,
                 side: OrderSide::Buy,
                 amount: "1".into(),

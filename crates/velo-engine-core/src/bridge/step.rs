@@ -2,7 +2,7 @@ use std::io;
 
 use super::VeloStrategyBridge;
 use crate::{StrategyStepOutcome, TsExecutionDriver};
-use velo_command::strategy_step::StrategyStepEnvelope;
+use velo_strategy_step::StrategyStepEnvelope;
 
 impl VeloStrategyBridge {
     /// Run one owned frame after the host has fixed its visible state. The
@@ -26,10 +26,7 @@ impl VeloStrategyBridge {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use velo_command::{
-        strategy::StrategyTrade,
-        strategy_step::{StepBatch, StepStamp, StrategyTradeAction},
-    };
+    use velo_strategy_step::{StepBatch, StepStamp, StrategyTrade, StrategyTradeAction};
 
     const STAMP: StepStamp = StepStamp {
         run_id: 2,

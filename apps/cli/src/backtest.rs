@@ -228,8 +228,16 @@ async fn submit(
     )
     .await
     .map_err(io::Error::other)??;
+    let peer = crate::daemon::handshake(&mut stream).await?;
+    if peer.environment != Environment::Backtest
+        || peer.execute_enabled
+        || peer.server_instance_id.as_ref() != Some(&server_instance_id)
+        || !peer.capabilities.iter().any(|c| c == CAPABILITY)
+    {
+        return Err(invalid());
+    }
     let connected = ipc_start.map(|t| t.elapsed());
-    output.check_capabilities(info.capabilities.iter().any(|c| c == CAPABILITY_V2))?;
+    output.check_capabilities(peer.capabilities.iter().any(|c| c == CAPABILITY_V2))?;
     let session_id = format!(
         "{}-{}",
         std::process::id(),

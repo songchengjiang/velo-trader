@@ -7,6 +7,7 @@ members = [
     "crates/velo-engine-core",
     "crates/velo-storage",
     "crates/velo-strategy-bundler",
+    "crates/velo-strategy-step",
     "crates/velo-ts-runtime",
     "crates/velo-venues",
     "crates/velo-venues-core",
@@ -26,7 +27,6 @@ async-trait = "0.1"
 bytes = "1"
 clap = { version = "4.6", features = ["derive"] }
 futures = "0.3"
-nautilus-analysis = { version = "=0.69.0", default-features = false }
 nautilus-backtest = { version = "=0.69.0", default-features = false }
 nautilus-common = { version = "=0.69.0", default-features = false }
 nautilus-core = { version = "=0.69.0", default-features = false }
@@ -52,6 +52,7 @@ velo-backtest = { path = "crates/velo-backtest" }
 velo-command = { path = "crates/velo-command" }
 velo-engine-core = { path = "crates/velo-engine-core" }
 velo-strategy-bundler = { path = "crates/velo-strategy-bundler" }
+velo-strategy-step = { path = "crates/velo-strategy-step" }
 velo-storage = { path = "crates/velo-storage" }
 velo-ts-runtime = { path = "crates/velo-ts-runtime" }
 velo-venues = { path = "crates/velo-venues" }

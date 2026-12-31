@@ -409,7 +409,7 @@ impl VeloStrategySupervisor {
                     .map_err(|e| error("invalid_strategy_parameters", e))?;
         }
         let role_map: BTreeMap<String, InstrumentId> = roles.iter().cloned().collect();
-        let plan = velo_command::binding::RolePlan::compile(&probe.indicators, &role_map)
+        let plan = velo_strategy_step::RolePlan::compile(&probe.indicators, &role_map)
             .map_err(|e| error("invalid_binding", e))?;
         if plan.is_some() {
             if bar.is_some() {
@@ -498,7 +498,7 @@ impl VeloStrategySupervisor {
         let initial = StrategyStatus {
             metrics: None,
             name: name.to_owned(),
-            instrument_id: Some(instrument_id),
+            instrument_id: Some(instrument_id.to_string()),
             run_id: run.id.clone(),
             version: hash,
             state: StrategyState::Starting,

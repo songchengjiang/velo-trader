@@ -280,7 +280,7 @@ fn dispatch(
                     }
                     let info = cancellable(interrupt, daemon::ensure_daemon_started(&args))
                         .await?
-                        .map_err(|e| Failure::new("daemon_unavailable", e))?;
+                        .map_err(Failure::daemon)?;
                     daemon::show_info(&info, output)?;
                     if !output.json
                         && !args.detach
@@ -444,7 +444,7 @@ impl Session {
         if !offline && self.needs_start {
             daemon::ensure_daemon_running(env)
                 .await
-                .map_err(|e| Failure::new("daemon_unavailable", e))?;
+                .map_err(Failure::daemon)?;
             self.needs_start = false;
         }
         if let Command::Strat {

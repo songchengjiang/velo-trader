@@ -100,14 +100,21 @@ async fn repeated_ctrl_c_waits_for_the_terminal_frame() {
             );
             return;
         }
-        let info = serde_json::from_value(serde_json::json!({
-            "environment":"backtest", "pid":std::process::id(), "execute_enabled":false,
+        let info: velo_command::protocol::DaemonInfo = serde_json::from_value(serde_json::json!({
+            "daemon_version":"fixture", "ipc_schema_version":1,"environment":"backtest", "pid":std::process::id(), "execute_enabled":false,
             "offline":true, "book_feed":"historical", "capabilities":[CAPABILITY], "server_instance_id":"private"
         })).unwrap();
-        write_frame(&mut probe, &Reply::DaemonInfo { info })
+        write_frame(&mut probe, &Reply::DaemonInfo { info: info.clone() })
             .await
             .unwrap();
         let mut peer = listener.accept().await.unwrap();
+        assert!(matches!(
+            read_frame(&mut peer).await.unwrap(),
+            Some(IpcRequest::Control(ControlRequest::DaemonInfo))
+        ));
+        write_frame(&mut peer, &Reply::DaemonInfo { info })
+            .await
+            .unwrap();
         let Some(IpcRequest::Backtest(job)) = read_frame(&mut peer).await.unwrap() else {
             panic!("missing job");
         };

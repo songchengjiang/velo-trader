@@ -1,10 +1,10 @@
 //! Observe execution callbacks without changing the production delivery path.
 
 use tokio::sync::mpsc;
-use velo_command::strategy::StrategyExecutionEvent;
 use velo_engine_core::execution::{
     DriverContext, ExecutionNotice, MailboxDriver, MarketEvent, StrategyEventSink,
 };
+use velo_strategy_step::StrategyExecutionEvent;
 
 pub fn observe(
     driver: MailboxDriver,

@@ -19,6 +19,13 @@ pub struct Failure {
     data: Option<Value>,
 }
 
+pub fn is_version_mismatch(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<CommandError>())
+        .is_some_and(|e| e.code == "daemon_version_mismatch")
+}
+
 impl Failure {
     pub fn new(code: &str, message: impl Display) -> Self {
         CommandError::new(code, message.to_string()).into()
@@ -36,7 +43,17 @@ impl Failure {
         self
     }
 
+    pub fn daemon(err: io::Error) -> Self {
+        if is_version_mismatch(&err) {
+            return Self::ipc(err);
+        }
+        Self::new("daemon_unavailable", err)
+    }
+
     pub fn ipc(err: io::Error) -> Self {
+        if is_version_mismatch(&err) {
+            return Self::new("daemon_version_mismatch", err);
+        }
         let code = match err.kind() {
             io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => "daemon_not_running",
             io::ErrorKind::TimedOut => "ipc_timeout",

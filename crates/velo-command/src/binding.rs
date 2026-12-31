@@ -1,12 +1,33 @@
 //! Normalize manifest and shorthand inputs through the same path.
 //! Keep duplicate-bearing inputs as lists until validation is complete.
-mod plan;
-pub use plan::*;
 use std::collections::{BTreeMap, BTreeSet};
 
-use nautilus_model::identifiers::InstrumentId;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Permission {
+    Observe,
+    Trade,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RoleSpec {
+    pub name: String,
+    pub permission: Permission,
+    pub inputs: Vec<String>,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct IndicatorInput {
+    pub role: String,
+    pub input: String,
+}
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -33,8 +54,8 @@ pub struct BindingInput {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub enum Targets {
-    Single(InstrumentId),
-    Roles(BTreeMap<String, InstrumentId>),
+    Single(String),
+    Roles(BTreeMap<String, String>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,7 +63,7 @@ pub struct Binding {
     pub binding_id: String,
     pub strategy: String,
     pub targets: Targets,
-    pub tradable: BTreeSet<InstrumentId>,
+    pub tradable: BTreeSet<String>,
 }
 fn valid(s: &str) -> bool {
     !s.is_empty()
@@ -99,7 +120,7 @@ impl BindingSpec {
     }
 }
 
-fn validate_roles(roles: &[Role]) -> Result<(), String> {
+pub fn validate_roles(roles: &[Role]) -> Result<(), String> {
     let mut remaining = BTreeMap::new();
     for role in roles {
         let deps = role.depends_on.iter().collect::<BTreeSet<_>>();
@@ -125,8 +146,16 @@ fn validate_roles(roles: &[Role]) -> Result<(), String> {
 pub fn normalize_bindings(
     inputs: Vec<BindingInput>,
     declarations: &BTreeMap<String, Vec<Role>>,
-    resolve: impl Fn(&str) -> Result<InstrumentId, String>,
+    resolve: impl Fn(&str) -> Result<String, String>,
 ) -> Result<Vec<Binding>, String> {
+    let resolve = |name: &str| {
+        let id = resolve(name)?;
+        if is_canonical_instrument_id(&id) {
+            Ok(id)
+        } else {
+            Err(format!("invalid canonical instrument id: {id}"))
+        }
+    };
     let mut bindings = BTreeMap::new();
     if inputs.is_empty() {
         return Err("missing bindings".into());
@@ -146,7 +175,7 @@ pub fn normalize_bindings(
         let targets = match spec {
             BindingSpec::Single(name) if roles.is_empty() => {
                 let id = resolve(&name)?;
-                tradable.insert(id);
+                tradable.insert(id.clone());
                 Targets::Single(id)
             }
             BindingSpec::Roles(pairs) if !roles.is_empty() && pairs.len() == roles.len() => {
@@ -158,7 +187,7 @@ pub fn normalize_bindings(
                         .find(|r| r.name == name)
                         .ok_or("unknown role")?;
                     let id = resolve(&alias)?;
-                    if map.insert(name, id).is_some() || !seen.insert(id) {
+                    if map.insert(name, id.clone()).is_some() || !seen.insert(id.clone()) {
                         return Err("duplicate role or instrument".into());
                     }
                     if role.trade {
@@ -195,12 +224,10 @@ pub fn normalize_bindings(
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn resolve(name: &str) -> Result<InstrumentId, String> {
+    fn resolve(name: &str) -> Result<String, String> {
         match name {
-            "BTC" | "BTC-USD-PERP.HYPERLIQUID" => {
-                Ok(InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"))
-            }
-            "ETH" => Ok(InstrumentId::from("ETH-USD-PERP.HYPERLIQUID")),
+            "BTC" | "BTC-USD-PERP.HYPERLIQUID" => Ok(String::from("BTC-USD-PERP.HYPERLIQUID")),
+            "ETH" => Ok(String::from("ETH-USD-PERP.HYPERLIQUID")),
             _ => Err("unknown".into()),
         }
     }
@@ -214,6 +241,7 @@ mod tests {
     #[test]
     fn symbols_and_manifest() {
         let d = BTreeMap::from([("sma".into(), vec![])]);
+        assert!(normalize_bindings(vec![single("BTC")], &d, |_| Ok("BTC".into())).is_err());
         let run = |v| normalize_bindings(v, &d, resolve);
         let a = run(vec![single("BTC"), single("ETH")]).unwrap();
         assert_eq!(a, run(vec![single("ETH"), single("BTC")]).unwrap());

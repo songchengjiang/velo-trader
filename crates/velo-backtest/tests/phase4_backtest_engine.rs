@@ -38,15 +38,13 @@ use velo_backtest::{
     },
     replay::{ReplayBacktestSource, hyperliquid_simulated_venue_spec},
 };
-use velo_command::{
-    protocol::{BacktestState, BacktestSummary},
-    strategy::StrategyExecutionEvent,
-};
+use velo_command::protocol::{BacktestState, BacktestSummary};
 use velo_engine_core::{
     bridge::{BridgeSubscriptions, BridgeTelemetry},
     execution::BufferedStrategyCommand,
     risk_guard::{ProposedRiskOrder, VeloRiskGuard},
 };
+use velo_strategy_step::StrategyExecutionEvent;
 use velo_venues_core::{HistoricalDataDecoder, HyperliquidL2ParquetDecoder};
 
 /// Writes a Hyperliquid-format L2 Parquet fixture:
@@ -582,8 +580,9 @@ fn run_drawdown_fixture(
 fn backtest_engine_executes_batch_submit_order_list_isomorphically() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use velo_command::strategy::{StrategyBatchOrder, StrategyTimeInForce};
+    use velo_command::strategy::StrategyTimeInForce;
     use velo_engine_core::order_planner::{OrderPlanner, PlanContext, PlannedSubmission};
+    use velo_strategy_step::StrategyBatchOrder;
 
     let dir = TempDir::new().unwrap();
     let parquet_path = write_l2_parquet(
@@ -745,10 +744,11 @@ fn backtest_engine_executes_batch_submit_order_list_isomorphically() {
 #[test]
 fn backtest_engine_executes_native_normal_tpsl_bracket_and_cancels_sibling() {
     use nautilus_model::{enums::OrderSide, identifiers::StrategyId};
-    use velo_command::strategy::{StrategyTimeInForce, StrategyTrade};
+    use velo_command::strategy::StrategyTimeInForce;
     use velo_engine_core::order_planner::{
         OrderPlanner, PlanContext, PlannedStrategyTrade, PlannedSubmission,
     };
+    use velo_strategy_step::StrategyTrade;
 
     let dir = TempDir::new().unwrap();
     // Entry Buy limit @ 50001 -> price rises to 50500 (TP @ 50400 triggers!) -> drops to 49000 (SL @ 49500 must already be canceled!)

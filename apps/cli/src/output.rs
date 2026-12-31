@@ -1,17 +1,13 @@
 use std::io::{self, Write};
 
-use nautilus_model::{
-    data::QuoteTick,
-    events::AccountState,
-    reports::{FillReport, OrderStatusReport, PositionStatusReport},
-};
 use velo_command::{
     protocol::{
-        BookSnapshotResult, CancelBatchResult, CancelBatchStatus, CloseBatchOutcome,
-        CloseBatchResult, CommandResult, DaemonExecutionMode, DaemonInfo, ExchangeResult,
-        FundingPayment, InstrumentInfo, InstrumentPage, LimitResult, MarginSettings,
-        MarketEstimate, MarketProduct, NukeReport, OrderBatchOutcome, OrderBatchResult,
-        PositionDetails, RecoveryStatus, RiskStatus, TwapHistoryEntry,
+        AccountSummary, BookSnapshotResult, CancelBatchResult, CancelBatchStatus,
+        CloseBatchOutcome, CloseBatchResult, CommandResult, DaemonExecutionMode, DaemonInfo,
+        ExchangeResult, FillRecord, FundingPayment, InstrumentInfo, InstrumentPage, LimitResult,
+        MarginSettings, MarketEstimate, MarketProduct, NukeReport, OrderBatchOutcome,
+        OrderBatchResult, OrderReport, PositionDetails, PositionReport, QuoteSnapshot,
+        RecoveryStatus, RiskStatus, TwapHistoryEntry,
     },
     strategy::StrategyStatus,
 };
@@ -74,7 +70,7 @@ pub fn write_result(out: &mut impl Write, result: &CommandResult) -> io::Result<
     Ok(())
 }
 
-fn write_quote(out: &mut impl Write, q: &QuoteTick) -> io::Result<()> {
+fn write_quote(out: &mut impl Write, q: &QuoteSnapshot) -> io::Result<()> {
     writeln!(
         out,
         "quote {} | bid={} ({}) | ask={} ({})",
@@ -84,15 +80,15 @@ fn write_quote(out: &mut impl Write, q: &QuoteTick) -> io::Result<()> {
 fn write_limit(out: &mut impl Write, l: &LimitResult) -> io::Result<()> {
     writeln!(
         out,
-        "limit {} | qty={} @ {} | notional={}",
-        l.instrument, l.quantity, l.limit_price, l.notional
+        "limit {} | qty={} @ {} | notional={} {}",
+        l.instrument, l.quantity, l.limit_price, l.notional, l.currency
     )
 }
 fn write_market_estimate(out: &mut impl Write, e: &MarketEstimate) -> io::Result<()> {
     writeln!(
         out,
-        "market_estimate | ref_price={} | qty={} | notional={}",
-        e.reference_price, e.quantity, e.notional
+        "market_estimate | ref_price={} | qty={} | notional={} {}",
+        e.reference_price, e.quantity, e.notional, e.currency
     )
 }
 
@@ -123,8 +119,10 @@ fn write_exchange(out: &mut impl Write, ex: &ExchangeResult) -> io::Result<()> {
         ExchangeResult::OrderBatch(b) => write_order_batch(out, b),
         ExchangeResult::Amend(a) => writeln!(
             out,
-            "amended order_id={} | price={:?} | qty={:?}",
-            a.order_id, a.limit_price, a.quantity
+            "amended order_id={} | price={} | qty={}",
+            a.order_id,
+            a.limit_price,
+            a.quantity.map_or_else(|| "-".into(), |q| q.to_string())
         ),
         ExchangeResult::Cancel(c) => writeln!(out, "canceled order_id={}", c.order_id),
         ExchangeResult::CancelBatch(b) => write_cancel_batch(out, b),
@@ -178,7 +176,7 @@ fn write_instruments(out: &mut impl Write, page: &InstrumentPage) -> io::Result<
 }
 
 fn write_book(out: &mut impl Write, book: &BookSnapshotResult) -> io::Result<()> {
-    writeln!(out, "book {} (ts_ns={})", book.instrument, book.ts_event)?;
+    writeln!(out, "book {} (ts_ms={})", book.instrument, book.ts_event_ms)?;
     writeln!(
         out,
         "  {:>14} {:>12} | {:<14} {:<12}",
@@ -202,7 +200,7 @@ fn write_book(out: &mut impl Write, book: &BookSnapshotResult) -> io::Result<()>
     Ok(())
 }
 
-fn write_account(out: &mut impl Write, acc: &AccountState) -> io::Result<()> {
+fn write_account(out: &mut impl Write, acc: &AccountSummary) -> io::Result<()> {
     writeln!(out, "account {}", acc.account_id)?;
     for b in &acc.balances {
         writeln!(
@@ -214,7 +212,7 @@ fn write_account(out: &mut impl Write, acc: &AccountState) -> io::Result<()> {
     Ok(())
 }
 
-fn write_positions(out: &mut impl Write, positions: &[PositionStatusReport]) -> io::Result<()> {
+fn write_positions(out: &mut impl Write, positions: &[PositionReport]) -> io::Result<()> {
     if positions.is_empty() {
         return writeln!(out, "No open positions.");
     }
@@ -225,7 +223,7 @@ fn write_positions(out: &mut impl Write, positions: &[PositionStatusReport]) -> 
         writeln!(
             out,
             "  {} | {:?} | qty={} | avg_px={avg}",
-            p.instrument_id, p.position_side, p.quantity
+            p.instrument_id, p.side, p.quantity
         )?;
     }
     Ok(())
@@ -242,38 +240,30 @@ fn write_position_details(out: &mut impl Write, details: &[PositionDetails]) -> 
             .map_or_else(|| "-".to_owned(), |m| m.to_string());
         let upnl = d
             .unrealized_pnl
-            .map_or_else(|| "-".to_owned(), |m| m.to_string());
+            .map_or_else(|| "-".to_owned(), |m| format!("{m} {}", d.currency));
         let lev = d
             .leverage
             .map_or_else(|| "-".to_owned(), |l| format!("{l}x"));
         writeln!(
             out,
             "  {} | {:?} | qty={} | mark={mark} | upnl={upnl} | lev={lev}",
-            p.instrument_id, p.position_side, p.quantity
+            p.instrument_id, p.side, p.quantity
         )?;
     }
     Ok(())
 }
 
-fn write_order(out: &mut impl Write, o: &OrderStatusReport) -> io::Result<()> {
-    let cid = o
-        .client_order_id
-        .map_or_else(|| "-".to_owned(), |c| c.to_string());
+fn write_order(out: &mut impl Write, o: &OrderReport) -> io::Result<()> {
+    let cid = o.client_order_id.as_deref().unwrap_or("-");
     let px = o.price.map_or_else(|| "MKT".to_owned(), |p| p.to_string());
     writeln!(
         out,
         "  {} | cid={cid} | vid={} | {:?} {:?} qty={} filled={} @ {px} | {:?}",
-        o.instrument_id,
-        o.venue_order_id,
-        o.order_side,
-        o.order_type,
-        o.quantity,
-        o.filled_qty,
-        o.order_status
+        o.instrument_id, o.venue_order_id, o.side, o.order_type, o.quantity, o.filled_qty, o.status
     )
 }
 
-fn write_orders(out: &mut impl Write, orders: &[OrderStatusReport]) -> io::Result<()> {
+fn write_orders(out: &mut impl Write, orders: &[OrderReport]) -> io::Result<()> {
     if orders.is_empty() {
         return writeln!(out, "No orders.");
     }
@@ -373,15 +363,21 @@ fn write_close_batch(out: &mut impl Write, b: &CloseBatchResult) -> io::Result<(
     Ok(())
 }
 
-fn write_fills(out: &mut impl Write, fills: &[FillReport]) -> io::Result<()> {
+fn write_fills(out: &mut impl Write, fills: &[FillRecord]) -> io::Result<()> {
     if fills.is_empty() {
         return writeln!(out, "No fills.");
     }
     for f in fills {
         writeln!(
             out,
-            "  {} | {:?} qty={} @ {} | fee={} | vid={}",
-            f.instrument_id, f.order_side, f.last_qty, f.last_px, f.commission, f.venue_order_id
+            "  {} | {:?} qty={} @ {} | fee={} {} | vid={}",
+            f.instrument_id,
+            f.side,
+            f.last_qty,
+            f.last_px,
+            f.commission,
+            f.commission_currency,
+            f.venue_order_id
         )?;
     }
     Ok(())
@@ -394,8 +390,8 @@ fn write_funding(out: &mut impl Write, rows: &[FundingPayment]) -> io::Result<()
     for r in rows {
         writeln!(
             out,
-            "  ts_ms={} | amount={} | pos={} | rate={}",
-            r.ts_ms, r.amount, r.position_size, r.funding_rate
+            "  ts_ms={} | amount={} {} | pos={} | rate={}",
+            r.ts_ms, r.amount, r.currency, r.position_size, r.funding_rate
         )?;
     }
     Ok(())
@@ -572,9 +568,7 @@ fn write_strategy_runs(out: &mut impl Write, runs: &[StrategyStatus]) -> io::Res
         return writeln!(out, "No strategies running.");
     }
     for s in runs {
-        let inst = s
-            .instrument_id
-            .map_or_else(|| "-".to_owned(), |id| id.to_string());
+        let inst = s.instrument_id.as_deref().unwrap_or("-");
         let dropped = if s.bars_dropped > 0 {
             format!("{} ({} bars)", s.market_events_dropped, s.bars_dropped)
         } else {
@@ -622,7 +616,6 @@ fn write_strategy_runs(out: &mut impl Write, runs: &[StrategyStatus]) -> io::Res
 
 #[cfg(test)]
 mod tests {
-    use nautilus_model::identifiers::InstrumentId;
     use rust_decimal::Decimal;
     use velo_command::{
         command::Side,
@@ -650,16 +643,37 @@ mod tests {
     }
 
     #[test]
+    fn amendment_prints_plain_decimals_or_a_dash() {
+        for (quantity, expected) in [(Some(Decimal::new(25, 2)), "0.25"), (None, "-")] {
+            let mut text = Vec::new();
+            write_exchange(
+                &mut text,
+                &ExchangeResult::Amend(velo_command::protocol::AmendResult {
+                    order_id: "42".into(),
+                    cloid: "c1".into(),
+                    limit_price: Decimal::new(12345, 2),
+                    quantity,
+                }),
+            )
+            .unwrap();
+            assert_eq!(
+                String::from_utf8(text).unwrap().trim_end(),
+                format!("amended order_id=42 | price=123.45 | qty={expected}")
+            );
+        }
+    }
+
+    #[test]
     fn twap_output_distinguishes_acknowledgments_from_execution() {
         let render = |reply| {
             let mut text = Vec::new();
             write_exchange(&mut text, &reply).unwrap();
             String::from_utf8(text).unwrap()
         };
-        let instrument = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let instrument = String::from("BTC-USD-PERP.HYPERLIQUID");
         let placed = render(ExchangeResult::TwapPlaced(TwapPlaced {
             twap_id: 42,
-            instrument,
+            instrument: instrument.clone(),
             side: Side::Sell,
             size: Decimal::ONE,
             minutes: 5,

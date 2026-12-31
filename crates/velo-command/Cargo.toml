@@ -3,6 +3,7 @@ name = "velo-command"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license = "MIT OR Apache-2.0"
 
 [features]
 test-support = []
@@ -11,11 +12,8 @@ test-support = []
 tempfile.workspace = true
 velo-strategy-bundler.workspace = true
 clap.workspace = true
-nautilus-model.workspace = true
-nautilus-core.workspace = true
 indexmap = "2"
-ustr.workspace = true
-rust_decimal.workspace = true
+rust_decimal = { workspace = true, features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"

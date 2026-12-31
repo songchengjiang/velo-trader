@@ -25,16 +25,9 @@ use nautilus_model::{
 };
 use serde_json::Value;
 use tokio::sync::watch;
-use velo_command::{
-    binding::RolePlan,
-    strategy::{
-        StrategyExecutionEvent, StrategyIndicatorSubscriptions, StrategyMarketCallbacks,
-        StrategyQuery, StrategyQueryResult, StrategyState, StrategyStatus, StrategyTrade,
-        coerce_cli_params,
-    },
-    strategy_step::{
-        InputGap, Session, StepBatch, StepStamp, StrategyStepEnvelope, StrategyTradeAction,
-    },
+use velo_command::strategy::{
+    StrategyIndicatorSubscriptions, StrategyMarketCallbacks, StrategyQueryResult, StrategyState,
+    StrategyStatus, coerce_cli_params,
 };
 use velo_engine_core::execution::{BufferedStrategyCommand, CommandRejection};
 use velo_engine_core::{
@@ -45,6 +38,10 @@ use velo_engine_core::{
     },
     strategy_staging::StagedStrategy,
     strategy_status::bounded_message,
+};
+use velo_strategy_step::{
+    InputGap, RolePlan, Session, StepBatch, StepStamp, StrategyExecutionEvent, StrategyQuery,
+    StrategyStepEnvelope, StrategyTrade, StrategyTradeAction,
 };
 use velo_ts_runtime::runtime::PreparedStrategy;
 use velo_ts_runtime::{

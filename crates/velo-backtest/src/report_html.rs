@@ -141,10 +141,7 @@ pub(crate) fn write(
 ) -> io::Result<()> {
     let points = bundle.series.equity_curve;
     let cycles = bundle.series.closed_positions;
-    let initial = bundle
-        .summary
-        .initial_balance
-        .map_or(Decimal::ZERO, |m| m.as_decimal());
+    let initial = bundle.summary.initial_balance.unwrap_or_default();
     let mut histogram = [0u64; 21];
     let extent = cycles
         .iter()

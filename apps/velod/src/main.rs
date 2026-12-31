@@ -71,7 +71,7 @@ struct Args {
     /// Maximum order submission rate counted per order leg as `<limit>/<HH:MM:SS>` (default 100/00:00:01; env: VELO_MAX_ORDER_SUBMIT_RATE).
     #[arg(long, value_parser = validate_order_rate_limit)]
     max_order_submit_rate: Option<String>,
-    /// Maximum Nautilus RiskEngine order modification rate as `<limit>/<HH:MM:SS>` (default 100/00:00:01; env: VELO_MAX_ORDER_MODIFY_RATE).
+    /// Maximum order modification rate as `<limit>/<HH:MM:SS>` (default 100/00:00:01; env: VELO_MAX_ORDER_MODIFY_RATE).
     #[arg(long, value_parser = validate_order_rate_limit)]
     max_order_modify_rate: Option<String>,
     /// Order book feed (compact `l2` updates or `l2Book` snapshots).
@@ -577,6 +577,12 @@ fn run(args: Args) -> Result<(), RunError> {
         live_exec.then_some(args.dms_timeout_secs.unwrap_or(DEFAULT_DMS_TIMEOUT_SECS));
 
     let daemon_info = DaemonInfo {
+        daemon_kind: velo_command::protocol::DaemonKind::Velod,
+        daemon_version: env!("CARGO_PKG_VERSION").into(),
+        ipc_schema_version: velo_command::protocol::IPC_SCHEMA_VERSION,
+        engine_parity_version: velo_command::protocol::ENGINE_PARITY_VERSION,
+        sdk_version: velo_command::sdk_assets::SDK_VERSION.into(),
+        sdk_sha256: velo_command::sdk_assets::SDK_SHA256.clone(),
         capabilities: Vec::new(),
         server_instance_id: None,
         pid: std::process::id(),

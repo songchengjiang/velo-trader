@@ -15,9 +15,9 @@ use nautilus_model::{
 use velo_command::{
     binding::{BindingInput, BindingSpec, Role, Targets, normalize_bindings},
     manifest::{BarSource, FundingMode, RunFile},
-    strategy_step::InputGap,
 };
 use velo_engine_core::bridge::BridgeSubscriptions;
+use velo_strategy_step::InputGap;
 use velo_venues_core::funding::FundingPlan;
 
 use super::batch::DataBatch;
@@ -235,17 +235,22 @@ impl Dataset {
                 .collect();
             let normalized =
                 normalize_bindings(inputs, &BTreeMap::from([(strategy, roles)]), |s| {
-                    catalog.resolve(s).map_err(|e| e.to_string())
+                    catalog
+                        .resolve(s)
+                        .map(|id| id.to_string())
+                        .map_err(|e| e.to_string())
                 })
                 .map_err(InvalidInput)?;
             let mut all_ids = BTreeSet::new();
             for b in normalized {
                 match &b.targets {
                     Targets::Single(id) => {
-                        all_ids.insert(*id);
+                        all_ids.insert(catalog.resolve(id)?);
                     }
                     Targets::Roles(role_map) => {
-                        all_ids.extend(role_map.values().copied());
+                        for id in role_map.values() {
+                            all_ids.insert(catalog.resolve(id)?);
+                        }
                     }
                 }
                 bindings.push((b.binding_id, b.targets));

@@ -23,7 +23,8 @@ use tokio::{
     sync::{Mutex, mpsc},
     time::timeout,
 };
-use velo_command::{command::Command, protocol::ExchangeResult, strategy::StrategyExecutionEvent};
+use velo_command::{command::Command, protocol::ExchangeResult};
+use velo_strategy_step::StrategyExecutionEvent;
 use velod::{
     bridge::{BridgeSubscriptions, BridgeTelemetry, MailboxDriver, VeloStrategyBridge},
     live_host::{LiveNodeContext, LiveNodeHost},
@@ -139,7 +140,7 @@ fn paper_live_node_executes_manual_and_strategy_orders_through_simulated_exec_cl
                     // Strategy receives live fixture quote stream
                     let q = timeout(Duration::from_secs(3), async {
                         loop {
-                            let mut batch = velo_command::strategy_step::StepBatch::default();
+                            let mut batch = velo_strategy_step::StepBatch::default();
                             if mb.drain_into_batch(&mut batch) && !batch.quotes.is_empty() {
                                 return batch.quotes.pop().unwrap();
                             }
@@ -230,7 +231,8 @@ fn paper_live_node_executes_manual_and_strategy_orders_through_simulated_exec_cl
 }
 
 async fn check_paper_batch_quote_lifetime(ctx: &LiveNodeContext, btc_id: InstrumentId) {
-    use velo_command::strategy::{StrategyBatchOrder, StrategyTimeInForce, StrategyTrade};
+    use velo_command::strategy::StrategyTimeInForce;
+    use velo_strategy_step::{StrategyBatchOrder, StrategyTrade};
 
     let eth = ctx.resolve_instrument("ETH").unwrap();
     let eth_id = eth.id();
@@ -309,7 +311,7 @@ async fn check_paper_batch_quote_lifetime(ctx: &LiveNodeContext, btc_id: Instrum
     .await
     .expect("Paper batch legs were not accepted");
     assert_eq!(msgbus::exact_subscriber_count_quotes(eth_topic), 1);
-    let mut empty_batch = velo_command::strategy_step::StepBatch::default();
+    let mut empty_batch = velo_strategy_step::StepBatch::default();
     assert!(!market_mb.drain_into_batch(&mut empty_batch));
 
     ctx.remove_strategy(&batch_id).unwrap();
@@ -373,7 +375,7 @@ async fn check_paper_batch_quote_lifetime(ctx: &LiveNodeContext, btc_id: Instrum
     assert_eq!(msgbus::exact_subscriber_count_quotes(eth_topic), 1);
     let update = timeout(Duration::from_secs(3), async {
         loop {
-            let mut batch = velo_command::strategy_step::StepBatch::default();
+            let mut batch = velo_strategy_step::StepBatch::default();
             if observer_mb.drain_into_batch(&mut batch) && !batch.quotes.is_empty() {
                 return batch.quotes.pop().unwrap();
             }
@@ -405,7 +407,8 @@ async fn check_paper_batch_quote_lifetime(ctx: &LiveNodeContext, btc_id: Instrum
 fn paper_live_node_with_max_market_exposure_allows_within_limit_and_rejects_over_limit() {
     let _guard = PAPER_NODE_LOCK.blocking_lock();
     use rust_decimal::Decimal;
-    use velo_command::strategy::{StrategyBatchOrder, StrategyTimeInForce, StrategyTrade};
+    use velo_command::strategy::StrategyTimeInForce;
+    use velo_strategy_step::{StrategyBatchOrder, StrategyTrade};
 
     let (tx, mut rx) = mpsc::channel::<Result<(), String>>(1);
     std::thread::spawn(move || {
@@ -612,7 +615,10 @@ async fn paper_manual_only_confirms_empty_ask_and_fills_on_a_fresh_quote() {
                     order
                 };
                 let resting = submit("limit buy 6 2900 --tif gtc").await;
-                assert_eq!(resting.order_status, OrderStatus::Accepted);
+                assert_eq!(
+                    resting.status,
+                    velo_command::protocol::VeloOrderStatus::Accepted
+                );
                 let deadline = std::time::Instant::now() + Duration::from_secs(2);
                 let current = loop {
                     let quote = *ctx.node.cache.borrow().quote(&eth).unwrap();
@@ -656,13 +662,16 @@ async fn paper_manual_only_confirms_empty_ask_and_fills_on_a_fresh_quote() {
                     );
                     let order = read_order().await;
                     assert_eq!(
-                        report.order_status,
-                        OrderStatus::Canceled,
+                        report.status,
+                        velo_command::protocol::VeloOrderStatus::Canceled,
                         "IOC receipt: {report:?}; resting order: {order:?}"
                     );
                     assert!(report.filled_qty.is_zero(), "{report:?}");
-                    assert_eq!(order.order_status, OrderStatus::PartiallyFilled);
-                    assert_eq!(order.filled_qty, Quantity::from("5.0000"));
+                    assert_eq!(
+                        order.status,
+                        velo_command::protocol::VeloOrderStatus::PartiallyFilled
+                    );
+                    assert_eq!(order.filled_qty, Quantity::from("5.0000").as_decimal());
                 };
                 assert_empty().await;
 
@@ -701,7 +710,7 @@ async fn paper_manual_only_confirms_empty_ask_and_fills_on_a_fresh_quote() {
                     let deadline = std::time::Instant::now() + Duration::from_secs(2);
                     loop {
                         let order = read_order().await;
-                        if order.filled_qty == Quantity::from(expected) {
+                        if order.filled_qty == Quantity::from(expected).as_decimal() {
                             break;
                         }
                         assert!(
@@ -719,14 +728,16 @@ async fn paper_manual_only_confirms_empty_ask_and_fills_on_a_fresh_quote() {
                 clock_hold.await.unwrap().unwrap();
                 tokio::time::resume();
                 timeout(Duration::from_secs(3), async {
-                    while read_order().await.order_status != OrderStatus::Filled {
+                    while read_order().await.status
+                        != velo_command::protocol::VeloOrderStatus::Filled
+                    {
                         tokio::time::sleep(Duration::from_millis(10)).await;
                     }
                 })
                 .await
                 .expect("Fresh manual ETH quote did not fill the remainder");
                 let filled = read_order().await;
-                assert_eq!(filled.filled_qty, Quantity::from("6.0000"));
+                assert_eq!(filled.filled_qty, Quantity::from("6.0000").as_decimal());
                 let fills_query = Command::parse_repl("query fills").unwrap();
                 let reply = ctx
                     .execute_manual_command(&fills_query, Some("ETH"))
@@ -740,8 +751,8 @@ async fn paper_manual_only_confirms_empty_ask_and_fills_on_a_fresh_quote() {
                     .iter()
                     .filter(|f| f.venue_order_id == resting.venue_order_id)
                 {
-                    assert_eq!(fill.last_px, current.ask_price);
-                    sizes.push(fill.last_qty.as_decimal());
+                    assert_eq!(fill.last_px, current.ask_price.as_decimal());
+                    sizes.push(fill.last_qty);
                 }
                 sizes.sort_unstable();
                 assert_eq!(
@@ -764,7 +775,8 @@ async fn paper_manual_only_confirms_empty_ask_and_fills_on_a_fresh_quote() {
 #[test]
 fn paper_multi_instrument_hft_mm_batch_modify_and_modify_chain_fire_and_forget() {
     let _guard = PAPER_NODE_LOCK.blocking_lock();
-    use velo_command::strategy::{StrategyBatchModifyLeg, StrategyTimeInForce, StrategyTrade};
+    use velo_command::strategy::{StrategyBatchModifyLeg, StrategyTimeInForce};
+    use velo_strategy_step::StrategyTrade;
 
     let (tx, mut rx) = mpsc::channel::<Result<(), String>>(1);
     std::thread::spawn(move || {
@@ -822,7 +834,7 @@ fn paper_multi_instrument_hft_mm_batch_modify_and_modify_chain_fire_and_forget()
                     let mut seen_snap = false;
                     timeout(Duration::from_secs(3), async {
                         while !(seen_btc && seen_eth && seen_snap) {
-                            let mut batch = velo_command::strategy_step::StepBatch::default();
+                            let mut batch = velo_strategy_step::StepBatch::default();
                             if mb.drain_into_batch(&mut batch) {
                                 for q in &batch.quotes {
                                     if q.instrument_id == btc_id {

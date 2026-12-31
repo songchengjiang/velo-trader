@@ -23,7 +23,6 @@ use std::{
     rc::{Rc, Weak},
     sync::{Arc, atomic::Ordering},
 };
-use velo_command::strategy::{MarkFundingEvent, StrategyExecutionEvent};
 use velo_engine_core::{
     bridge::capture_book_snapshot,
     execution::{
@@ -33,6 +32,7 @@ use velo_engine_core::{
     },
     risk_guard::VeloRiskGuard,
 };
+use velo_strategy_step::{MarkFundingEvent, StrategyExecutionEvent};
 
 pub(crate) const MAX_DENIAL_CALLBACKS: usize = 32;
 
@@ -741,8 +741,8 @@ mod tests {
             instruments::InstrumentAny,
             types::{Currency, Quantity},
         };
-        use velo_command::strategy::StrategyTrade;
         use velo_engine_core::test_support::test_perp_instrument;
+        use velo_strategy_step::StrategyTrade;
 
         let btc = test_perp_instrument("BTC-USD-PERP.HYPERLIQUID", Currency::USDC());
         let eth = test_perp_instrument("ETH-USD-PERP.HYPERLIQUID", Currency::USDC());

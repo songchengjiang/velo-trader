@@ -26,11 +26,7 @@ use tokio::{
 };
 use velo_command::{
     manifest::BarSource,
-    strategy::{
-        BookSnapshot, StrategyExecutionEvent, StrategyMarketCallbacks, StrategyState,
-        StrategyStatus,
-    },
-    strategy_step::{InputGap, StepBatch, StepRequest, StrategyTradeAction},
+    strategy::{StrategyMarketCallbacks, StrategyState, StrategyStatus},
 };
 use velo_engine_core::{
     bridge::{
@@ -40,6 +36,9 @@ use velo_engine_core::{
     role_gate::{PendingProgress, RoleGate},
     strategy_staging::StagedStrategy,
     strategy_status::{bounded_message, publish_strategy_status, synthetic_order_denied},
+};
+use velo_strategy_step::{
+    BookSnapshot, InputGap, StepBatch, StepRequest, StrategyExecutionEvent, StrategyTradeAction,
 };
 use velod::paper_sim::{offline_paper_fixture_ticks, parse_candle_bar_type_with_source};
 
@@ -936,10 +935,10 @@ impl MarketFeedStream {
 mod market_tests {
     use super::*;
     use velo_command::{
-        binding::{Permission, RolePlan, RoleSpec},
-        strategy::{MarkFundingEvent, StrategyIndicatorSubscriptions},
-        strategy_step::build_bar_type_table,
+        binding::{Permission, RoleSpec},
+        strategy::StrategyIndicatorSubscriptions,
     };
+    use velo_strategy_step::{MarkFundingEvent, RolePlan, build_bar_type_table};
     use velo_venues::{OrderDenial, OrderGate};
 
     fn mark_role_gate(id: InstrumentId, market: &OrderGate) -> RoleGate {

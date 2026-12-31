@@ -6,10 +6,8 @@ use nautilus_model::{
 };
 use std::collections::VecDeque;
 use tokio::sync::watch;
-use velo_command::{
-    protocol::CommandError,
-    strategy::{StrategyExecutionEvent, StrategyStatus},
-};
+use velo_command::{protocol::CommandError, strategy::StrategyStatus};
+use velo_strategy_step::StrategyExecutionEvent;
 
 pub const MAX_LOGS: usize = 16;
 pub const MAX_MESSAGE_CHARS: usize = 256;

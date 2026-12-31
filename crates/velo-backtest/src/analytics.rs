@@ -213,8 +213,8 @@ pub(crate) fn performance(
         .end_time_ms
         .unwrap_or_default()
         .saturating_sub(s.start_time_ms.unwrap_or_default());
-    let initial = s.initial_balance.map_or(D::ZERO, |m| m.as_decimal());
-    let net = s.final_equity.map(|m| m.as_decimal() - initial);
+    let initial = s.initial_balance.unwrap_or_default();
+    let net = s.final_equity.map(|m| m - initial);
     let total = net
         .and_then(|p| ratio(p, initial))
         .and_then(|x| x.checked_mul(D::ONE_HUNDRED));

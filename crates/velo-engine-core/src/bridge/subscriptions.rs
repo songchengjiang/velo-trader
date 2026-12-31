@@ -236,7 +236,8 @@ impl SubscriptionPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use velo_command::{binding::RolePlan, strategy::StrategyIndicatorSubscriptions};
+    use velo_command::strategy::StrategyIndicatorSubscriptions;
+    use velo_strategy_step::RolePlan;
 
     #[test]
     fn internal_feeds_do_not_leak_into_bound_inputs() {

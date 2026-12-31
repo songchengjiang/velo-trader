@@ -29,13 +29,11 @@ use arrow_array::{
     builder::{Int32Builder, ListBuilder, StringBuilder, StructBuilder},
 };
 use arrow_schema::{DataType, Field};
-use nautilus_model::{
-    enums::{OrderStatus, TimeInForce},
-    reports::{FillReport, OrderStatusReport},
-    types::{Price, Quantity},
-};
 use parquet::arrow::ArrowWriter;
 use serde_json::Value;
+use velo_command::protocol::{
+    FillRecord, OrderReport, QuoteSnapshot, VeloOrderStatus, VeloTimeInForce,
+};
 use velo_command::{
     ipc::{Endpoint, connect, read_frame, write_frame},
     protocol::{Environment, ExchangeResult, Reply, Request},
@@ -748,7 +746,7 @@ fn e2e_paper_cancel_all_confirms_only_the_selected_market() {
     assert_eq!(cancel["result"]["exchange"]["data"]["order_id"], order_id);
     let (_, order) = daemon.cli(&format!("query order {order_id}"));
     assert_eq!(
-        order["result"]["exchange"]["data"]["order_status"], "CANCELED",
+        order["result"]["exchange"]["data"]["status"], "canceled",
         "{order}"
     );
     daemon.stop();
@@ -786,7 +784,7 @@ fn check_paper_cancel_all_bounded_details(count: usize) {
             let mut stream = connect(&endpoint).await.unwrap();
             write_frame(&mut stream, &request).await.unwrap();
             let reply: Reply = read_frame(&mut stream).await.unwrap().unwrap();
-            assert!(matches!(&reply, Reply::CommandResult { result, .. } if matches!(&result.exchange, Some(ExchangeResult::Order(report)) if report.order_status == nautilus_model::enums::OrderStatus::Accepted)), "order {index} was not accepted: {reply:?}");
+            assert!(matches!(&reply, Reply::CommandResult { result, .. } if matches!(&result.exchange, Some(ExchangeResult::Order(report)) if report.status == VeloOrderStatus::Accepted)), "order {index} was not accepted: {reply:?}");
             daemon.event("command_result");
         }
     });
@@ -871,38 +869,56 @@ fn e2e_paper_limit_ioc_receipts_are_submission_snapshots() {
         .unwrap();
     assert!(output.status.success(), "{output:?}");
     let quote = daemon.event("command_result");
-    let quote: nautilus_model::data::QuoteTick =
-        serde_json::from_value(quote["result"]["quote"].clone()).unwrap();
-    assert_eq!(quote.bid_price, Price::from("50000.0"));
-    assert_eq!(quote.ask_price, Price::from("50001.0"));
-    assert_eq!(quote.bid_size, Quantity::from("2.00000"));
-    assert_eq!(quote.ask_size, Quantity::from("2.00000"));
+    let quote: QuoteSnapshot = serde_json::from_value(quote["result"]["quote"].clone()).unwrap();
+    assert!(quote.ts_event_ms > 0);
+    assert_eq!(
+        quote.bid_price,
+        "50000.0".parse::<rust_decimal::Decimal>().unwrap()
+    );
+    assert_eq!(
+        quote.ask_price,
+        "50001.0".parse::<rust_decimal::Decimal>().unwrap()
+    );
+    assert_eq!(
+        quote.bid_size,
+        "2.00000".parse::<rust_decimal::Decimal>().unwrap()
+    );
+    assert_eq!(
+        quote.ask_size,
+        "2.00000".parse::<rust_decimal::Decimal>().unwrap()
+    );
 
     let mut order_ids = Vec::new();
     for (limit, status, filled) in [
-        (50000, OrderStatus::Canceled, "0.00000"),
-        (50010, OrderStatus::Filled, "0.00100"),
+        (50000, VeloOrderStatus::Canceled, "0.00000"),
+        (50010, VeloOrderStatus::Filled, "0.00100"),
     ] {
         let (output, event) =
             daemon.cli(&format!("limit buy 0.001 {limit} --tif ioc --symbol BTC"));
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(stdout.contains("Accepted"), "{stdout}");
-        let receipt: OrderStatusReport =
+        let receipt: OrderReport =
             serde_json::from_value(event["result"]["exchange"]["data"].clone()).unwrap();
-        assert_eq!(receipt.order_status, OrderStatus::Accepted);
-        assert_eq!(receipt.time_in_force, TimeInForce::Ioc);
-        assert_eq!(receipt.quantity, Quantity::from("0.00100"));
+        assert_eq!(receipt.status, VeloOrderStatus::Accepted);
+        assert_eq!(receipt.time_in_force, VeloTimeInForce::Ioc);
+        assert_eq!(
+            receipt.quantity,
+            "0.00100".parse::<rust_decimal::Decimal>().unwrap()
+        );
         assert!(receipt.filled_qty.is_zero());
 
         let (output, event) = daemon.cli(&format!("query order {}", receipt.venue_order_id));
         assert!(String::from_utf8_lossy(&output.stdout).contains(receipt.venue_order_id.as_str()));
-        let latest: OrderStatusReport =
+        let latest: OrderReport =
             serde_json::from_value(event["result"]["exchange"]["data"].clone()).unwrap();
         assert_eq!(latest.venue_order_id, receipt.venue_order_id);
         assert_eq!(latest.client_order_id, receipt.client_order_id);
-        assert_eq!(latest.order_status, status);
+        assert_eq!(latest.status, status);
         assert_eq!(latest.quantity, receipt.quantity);
-        assert_eq!(latest.filled_qty, Quantity::from(filled));
+        assert_eq!(
+            latest.filled_qty,
+            filled.parse::<rust_decimal::Decimal>().unwrap()
+        );
         order_ids.push(receipt.venue_order_id);
     }
 
@@ -910,11 +926,14 @@ fn e2e_paper_limit_ioc_receipts_are_submission_snapshots() {
     assert!(String::from_utf8_lossy(&output.stdout).contains("No orders."));
     assert_eq!(open["result"]["exchange"]["data"], serde_json::json!([]));
     let (_, fills) = daemon.cli("query fills");
-    let fills: Vec<FillReport> =
+    let fills: Vec<FillRecord> =
         serde_json::from_value(fills["result"]["exchange"]["data"].clone()).unwrap();
     assert_eq!(fills.len(), 1);
     assert_eq!(fills[0].venue_order_id, order_ids[1]);
-    assert_eq!(fills[0].last_qty, Quantity::from("0.00100"));
+    assert_eq!(
+        fills[0].last_qty,
+        "0.00100".parse::<rust_decimal::Decimal>().unwrap()
+    );
     assert_eq!(fills[0].last_px, quote.ask_price);
     daemon.stop();
 }
@@ -932,7 +951,7 @@ fn e2e_paper_zero_fill_market_ioc_returns_its_canceled_order_receipt() {
     );
     let (_, first) = daemon.cli("buy 5 --symbol eth");
     let first = &first["result"]["exchange"]["data"];
-    assert_eq!(first["order_status"], "FILLED", "{first}");
+    assert_eq!(first["status"], "filled", "{first}");
     assert_eq!(first["filled_qty"], "5.0000", "{first}");
 
     let output = daemon
@@ -954,15 +973,12 @@ fn e2e_paper_zero_fill_market_ioc_returns_its_canceled_order_receipt() {
     };
     let report = &receipt["result"]["exchange"]["data"];
     assert_eq!(receipt["simulated"], true, "{receipt}");
-    assert_eq!(report["order_status"], "CANCELED", "{report}");
+    assert_eq!(report["status"], "canceled", "{report}");
     assert_eq!(report["quantity"], "0.0100", "{report}");
     assert_eq!(report["filled_qty"], "0.0000", "{report}");
     let vid = report["venue_order_id"].as_str().unwrap();
     let (_, queried) = daemon.cli(&format!("query order {vid}"));
-    assert_eq!(
-        queried["result"]["exchange"]["data"]["order_status"],
-        "CANCELED"
-    );
+    assert_eq!(queried["result"]["exchange"]["data"]["status"], "canceled");
     let (_, pos_ev) = daemon.cli("query positions --symbol eth");
     let positions = pos_ev["result"]["exchange"]["data"].as_array().unwrap();
     assert_eq!(positions.len(), 1);
@@ -987,7 +1003,7 @@ fn e2e_paper_manual_order_receives_fresh_quotes_without_a_strategy() {
     loop {
         let (_, readback) = daemon.cli(&query);
         let order = &readback["result"]["exchange"]["data"];
-        if order["order_status"] == "FILLED" {
+        if order["status"] == "filled" {
             assert_eq!(order["filled_qty"], "6.0000", "{order}");
             break;
         }
@@ -1105,7 +1121,7 @@ export default {
     loop {
         let (_, readback) = daemon.cli(&format!("query order {order_id}"));
         let order = &readback["result"]["exchange"]["data"];
-        if order["order_status"] == "FILLED" {
+        if order["status"] == "filled" {
             assert_eq!(order["filled_qty"], "0.0200", "{order}");
             break;
         }
@@ -1153,7 +1169,7 @@ fn e2e_paper_amend_does_not_refill_a_consumed_quote() {
         let (_, after) = daemon.cli(&query);
         let order = &after["result"]["exchange"]["data"];
         assert_eq!(order["venue_order_id"], order_id, "{order}");
-        assert_eq!(order["order_status"], "PARTIALLY_FILLED", "{order}");
+        assert_eq!(order["status"], "partially_filled", "{order}");
         assert_eq!(order["price"], price, "{order}");
         assert_eq!(order["quantity"], total, "{order}");
         assert_eq!(order["filled_qty"], "5.0000", "{order}");
@@ -1194,7 +1210,7 @@ fn e2e_paper_amend_only_matches_available_quote_liquidity() {
     let (_, after_amend) = daemon.cli(&query);
     let order = &after_amend["result"]["exchange"]["data"];
     assert_eq!(order["price"], "3001.00", "{order}");
-    assert_eq!(order["order_status"], "PARTIALLY_FILLED", "{order}");
+    assert_eq!(order["status"], "partially_filled", "{order}");
     assert_eq!(order["filled_qty"], "5.0000", "{order}");
 
     daemon.cli(&format!("amend {competing_id} -p 3001 --symbol eth"));

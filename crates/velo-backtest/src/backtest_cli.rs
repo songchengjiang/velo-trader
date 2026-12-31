@@ -810,14 +810,14 @@ fn execute_run(
             .iter()
             .map(|(_, targets)| match targets {
                 velo_command::binding::Targets::Single(id) => {
-                    let primary = ds.instrument_by_id(*id).map_err(|e| e.to_string())?.clone();
+                    let primary = ds.resolve(id).map_err(|e| e.to_string())?.clone();
                     Ok((&args.strategies[0], primary, None))
                 }
                 velo_command::binding::Targets::Roles(role_map) => {
                     let pairs: Vec<(String, InstrumentAny)> = role_map
                         .iter()
                         .map(|(r, rid)| {
-                            ds.instrument_by_id(*rid)
+                            ds.resolve(rid)
                                 .map(|i| (r.clone(), i.clone()))
                                 .map_err(|e| e.to_string())
                         })
@@ -888,7 +888,7 @@ fn execute_run(
         let (status_tx, status_rx) = watch::channel(StrategyStatus {
             metrics: None,
             name,
-            instrument_id: Some(inst.id()),
+            instrument_id: Some(inst.id().to_string()),
             run_id: format!("bt-{ordinal}"),
             version: hash,
             state: StrategyState::Starting,
@@ -1198,7 +1198,8 @@ fn write_human_summary(
     strategies: &[StrategyStatus],
 ) -> io::Result<()> {
     let opt_u = |v: Option<u64>| v.map_or_else(|| "-".to_owned(), |n| n.to_string());
-    let opt_m = |v: Option<Money>| v.map_or_else(|| "-".to_owned(), |m| m.to_string());
+    let opt_m =
+        |v: Option<Decimal>| v.map_or_else(|| "-".to_owned(), |m| format!("{m} {}", s.currency));
     writeln!(out, "Backtest Summary ({status})")?;
     writeln!(out, "  {:<28} {}", "Frames", s.frames)?;
     writeln!(

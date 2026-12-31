@@ -12,8 +12,8 @@ use nautilus_model::{
     enums::BookAction,
     types::{Price, Quantity},
 };
-use velo_command::strategy::StrategyTrade;
 use velo_engine_core::risk_guard::ProposedRiskOrder;
+use velo_strategy_step::StrategyTrade;
 fn budget_available(gate: &VeloRiskGuard, market: &str) -> bool {
     let probe = ProposedRiskOrder {
         client_order_id: ClientOrderId::from("TEST-BUDGET"),
@@ -189,7 +189,7 @@ fn duplicate_registration_finishes_every_handler_exactly_once() {
         fn on_step(&mut self, _: BacktestStepInput) -> BacktestStepOutput {
             panic!("an aborted startup cannot deliver a market event");
         }
-        fn on_finish(&mut self, _: Vec<velo_command::strategy::StrategyExecutionEvent>) {
+        fn on_finish(&mut self, _: Vec<velo_strategy_step::StrategyExecutionEvent>) {
             self.0.fetch_add(1, Ordering::SeqCst);
         }
     }
@@ -481,12 +481,12 @@ fn same_market_bindings_only_charge_the_actual_net_and_keep_residual() {
         assert_eq!(s.total_fees, fees);
         assert_eq!(s.funding_cashflow, funding);
         let cash = balance.as_decimal() - fees + funding;
-        assert_eq!(s.final_balance.unwrap().as_decimal(), cash);
+        assert_eq!(s.final_balance.unwrap(), cash);
         // Existing portfolio marks each open strategy lot at its executable
         // exit side. The 0.20 spread per unit is unrealized, never a cash debit.
         let marked = (Decimal::TWO - amount) * Decimal::new(-2, 1);
         assert_eq!(s.unrealized_pnl, marked);
-        assert_eq!(s.final_equity.unwrap().as_decimal(), cash + marked);
+        assert_eq!(s.final_equity.unwrap(), cash + marked);
         let entries: Vec<_> = snap
             .ledger
             .iter()

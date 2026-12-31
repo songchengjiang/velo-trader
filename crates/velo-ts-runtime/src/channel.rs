@@ -3,10 +3,8 @@
 
 use std::{cell::RefCell, io, rc::Rc};
 
-use velo_command::{
-    strategy::{StrategyQuery, StrategyQueryResult},
-    strategy_step::{Session, StrategyTradeAction},
-};
+use velo_command::strategy::StrategyQueryResult;
+use velo_strategy_step::{Session, StrategyQuery, StrategyTradeAction};
 
 /// Counts the encoded bytes at the V8 boundary before retaining an action.
 #[derive(Default)]

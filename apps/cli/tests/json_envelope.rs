@@ -603,7 +603,7 @@ fn command_reply(command: TradingCommand) -> Reply {
 // Serve the real IPC grammar without opening an exchange connection or reading credentials.
 async fn serve(mut listener: LocalListener, environment: Environment, live: bool) {
     let info: DaemonInfo = serde_json::from_value(json!({
-        "environment":environment, "pid":42, "execute_enabled":live,
+        "daemon_version":"fixture", "ipc_schema_version":1,"environment":environment, "pid":42, "execute_enabled":live,
         "offline":environment == Environment::Backtest, "book_feed":"l2Book",
         "capabilities":[velo_command::jobs::CAPABILITY], "server_instance_id":"fixture"
     }))
@@ -672,6 +672,156 @@ async fn daemon_modes_partial_execution_business_errors_and_cancellation() {
             assert_eq!(
                 stop["data"],
                 json!({"environment":env,"running":false,"was_running":true,"stopped":true})
+            );
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn incompatible_daemons_only_receive_control_frames() {
+    // Raw JSON here deliberately omits all new fields in the legacy case.
+    for (name, version, schema) in [("old", "", 0), ("new", "future", 2), ("empty", "", 1)] {
+        let f = Fixture::new(name);
+        let endpoint = Endpoint::with_namespace(Environment::Paper, &f.namespace).unwrap();
+        let mut listener = LocalListener::bind(&endpoint).unwrap();
+        let server = tokio::spawn(async move {
+            let mut reply = serde_json::to_value(Reply::DaemonInfo {
+                info: serde_json::from_value(json!({
+                    "pid":42, "environment":"paper", "execute_enabled":false,
+                    "offline":false, "book_feed":"l2Book"
+                }))
+                .unwrap(),
+            })
+            .unwrap();
+            let info = reply["info"].as_object_mut().unwrap();
+            for field in [
+                "daemon_kind",
+                "daemon_version",
+                "ipc_schema_version",
+                "engine_parity_version",
+                "sdk_version",
+                "sdk_sha256",
+            ] {
+                info.remove(field);
+            }
+            if schema != 0 {
+                info.insert("daemon_version".into(), json!(version));
+                info.insert("ipc_schema_version".into(), json!(schema));
+            }
+            loop {
+                let mut stream = listener.accept().await.unwrap();
+                while let Some(req) = read_frame::<_, IpcRequest>(&mut stream).await.unwrap() {
+                    match req {
+                        IpcRequest::Control(ControlRequest::DaemonInfo) => {
+                            write_frame(&mut stream, &reply).await.unwrap()
+                        }
+                        IpcRequest::Control(ControlRequest::Shutdown) => {
+                            write_frame(&mut stream, &Reply::ShutdownAck).await.unwrap();
+                            return;
+                        }
+                        _ => panic!("business frame before compatible handshake"),
+                    }
+                }
+            }
+        });
+        tokio::task::spawn_blocking(move || {
+            let status = f.one(&["--json", "status", "--environment", "paper"], 0);
+            assert_eq!(status["data"]["ipc_schema_version"], schema);
+            let mut replies = vec![
+                f.one(
+                    &["--json", "start", "--environment", "paper", "--detach"],
+                    1,
+                ),
+                f.one(&["--json", "query", "balance"], 1),
+                f.one(&["--json", "--no-autostart", "close", "--all"], 1),
+            ];
+            let batch = f.batch("paper", "query balance\nhalt\n", 1);
+            assert_eq!(batch.len(), 2);
+            replies.extend(batch);
+            for row in replies {
+                let error = &row["error"];
+                assert_eq!(error["code"], "daemon_version_mismatch", "{row}");
+                assert_eq!(error["category"], "daemon_unavailable");
+                assert_eq!(error["retryable"], false);
+                assert!(
+                    error["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("velo stop --environment paper")
+                );
+            }
+            f.one(&["--json", "stop", "--environment", "paper"], 0);
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn backtest_checks_the_job_connection_before_sending_bundles() {
+    for command in ["run", "opt"] {
+        let f = Fixture::new(&format!("bt-version-{command}"));
+        let endpoint = Endpoint::with_namespace(Environment::Backtest, &f.namespace).unwrap();
+        let mut listener = LocalListener::bind(&endpoint).unwrap();
+        let server = tokio::spawn(async move {
+            // The launch probe succeeds but the instance on the job pipe is incompatible.
+            for version in [1, 2] {
+                let mut peer = listener.accept().await.unwrap();
+                assert!(matches!(
+                    read_frame(&mut peer).await.unwrap(),
+                    Some(IpcRequest::Control(ControlRequest::DaemonInfo))
+                ));
+                let info = serde_json::from_value(json!({
+                    "pid":42, "environment":"backtest", "execute_enabled":false,
+                    "offline":true, "book_feed":"historical", "server_instance_id":"fixture",
+                    "capabilities":[velo_command::jobs::CAPABILITY],
+                    "daemon_version":"fixture", "ipc_schema_version":version
+                }))
+                .unwrap();
+                write_frame(&mut peer, &Reply::DaemonInfo { info })
+                    .await
+                    .unwrap();
+                assert!(
+                    read_frame::<_, IpcRequest>(&mut peer)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+            }
+        });
+        tokio::task::spawn_blocking(move || {
+            let reply = f.one(
+                &[
+                    "strat",
+                    "bt",
+                    command,
+                    "--json",
+                    "--strategy",
+                    concat!(
+                        env!("CARGO_MANIFEST_DIR"),
+                        "/../../examples/strategies/observe-btc"
+                    ),
+                ],
+                1,
+            );
+            let error = &reply["error"];
+            assert_eq!(error["code"], "daemon_version_mismatch", "{reply}");
+            assert_eq!(error["retryable"], false);
+            assert!(
+                error["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("velo stop --environment backtest")
             );
         })
         .await

@@ -446,7 +446,7 @@ pub(super) fn active_by_name<'a>(
                 format!(
                     "{} ({})",
                     s.run_id,
-                    s.instrument_id.map(|id| id.to_string()).unwrap_or_default()
+                    s.instrument_id.as_deref().unwrap_or_default()
                 )
             })
             .collect::<Vec<_>>()

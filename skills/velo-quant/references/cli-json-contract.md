@@ -20,6 +20,19 @@
 - `ok: true` 必含 `data`，省略 `error`。`ok: false` 必含 `error`，若有 `data` 则保留完整结果一起处理。拒绝不支持的版本和缺失的必需字段。
 - `CliError` 必含字符串 `code`、`category`、`message` 与布尔 `retryable`。保留底层错误码，`details` 可省略。若 `CommandError.offset` 存在，读 `details.offset`。
 
+## 价格、金额和时间
+
+价格、数量、手续费、余额和盈亏按十进制字符串读取。币种单独读 `currency`，成交手续费使用 `commission_currency`。时间戳是整数毫秒。保留完整的品种 ID 和订单 ID 字符串。
+
+```json
+{"schema_version":1,"ok":true,"command":"query.quote","environment":"paper","data":{"command":{"kind":"query","target":{"target":"quote","symbol":"BTC","positional":null}},"simulated":true,"quote":{"instrument_id":"BTC-USD-PERP.HYPERLIQUID","bid_price":"50000.0","ask_price":"50001.0","bid_size":"2.00000","ask_size":"2.00000","ts_event_ms":1700000000123}}}
+```
+
+- 盘口和报价读 `ts_event_ms`。账户按 `balances[].currency` 区分 `total`、`locked` 和 `free`，按 `margins[]` 读取初始和维持保证金。
+- 订单读 `side`、`status`、`quantity`、`filled_qty`、`ts_accepted_ms` 和 `ts_last_ms`。状态采用小写下划线格式，如 `partially_filled`。仅当状态为 `filled` 且累计成交量达到订单数量时，才算全部成交。
+- 成交读 `last_qty`、`last_px`、`commission` 和 `ts_event_ms`。持仓读 `side`（`long`、`short`、`flat`）、`signed_qty` 和 `ts_last_ms`。
+- 回测摘要中的 `initial_balance`、`final_balance`、`final_available_balance` 和 `final_equity` 共用 `currency`，例如 `"final_equity":"100000.00","currency":"USDC"`。缺失的余额不能当作零。
+
 ## 规范命令名
 
 解析成功的交易与会话命令由 `canonical_command_name` 决定。`buy`、`sell` 均为 `market`，`query balances` 对应 `query.balance`，`query recovery` 对应 `query.status`。别名展开后取规范名。
@@ -70,7 +83,15 @@
 `strategy_control_unavailable` 归 `strategy_error`，`retryable: false`。例如改参应答丢失，先查实例和参数版本。
 `retryable: true` 只表示故障可能消退。只读请求可在恢复后有限重查，写操作按[运行手册](paper-testnet-mainnet-ops.md)对账、汇报、确认。
 
+守护进程版本不兼容时，`daemon_version_mismatch` 归 `daemon_unavailable`，但 `retryable: false`。先用 `velo status --environment paper` 查看版本，确认环境和在途订单后执行 `velo stop --environment paper` 并以匹配版本重启。其他环境请替换示例中的 `paper`。
+
 ## 载荷与部分失败
+
+- 运行中的实例报告 `daemon_kind`、`daemon_version`、`ipc_schema_version`、`engine_parity_version`、`sdk_version` 和 `sdk_sha256`。业务命令要求 IPC 版本为 1 且守护进程版本非空。旧实例仍可查询状态和停止。
+
+```json
+{"schema_version":1,"ok":false,"command":"query.balance","environment":"paper","error":{"code":"daemon_version_mismatch","category":"daemon_unavailable","message":"Incompatible IPC schema. Run 'velo stop --environment paper' and restart.","retryable":false}}
+```
 
 - `status` 运行中和 `start --detach` 的 `data` 展开 `DaemonInfo`，附 `running: true` 及 `mode`（`live`、`read_only`、`simulated`、`offline`）。停机时 `status` 仍成功，仅返回 `running: false` 和 `environment`。停止成功另有 `was_running` 和 `stopped: true`。
 - 常规 `CommandResult` 展开至 `data`，附 `simulated`。`data.command` 为类型化命令对象。按需读取 `limit`、`quote`、`market_estimate`、`exchange.kind` 和 `exchange.data`。`use --clear` 返回 `command` 和 `cleared: true`。

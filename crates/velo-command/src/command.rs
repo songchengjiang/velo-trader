@@ -3,7 +3,6 @@
 use std::{collections::BTreeMap, fmt, str::FromStr};
 
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
-use nautilus_model::enums::OrderSide;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -18,15 +17,6 @@ use crate::protocol::{
 pub enum Side {
     Buy,
     Sell,
-}
-
-impl From<Side> for OrderSide {
-    fn from(side: Side) -> Self {
-        match side {
-            Side::Buy => Self::Buy,
-            Side::Sell => Self::Sell,
-        }
-    }
 }
 
 impl fmt::Display for Side {

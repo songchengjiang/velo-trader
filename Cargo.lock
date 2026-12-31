@@ -7101,6 +7101,7 @@ dependencies = [
  "velo-command",
  "velo-engine-core",
  "velo-storage",
+ "velo-strategy-step",
  "velo-ts-runtime",
  "velo-venues-core",
 ]
@@ -7118,7 +7119,6 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "libc",
- "nautilus-model",
  "rust_decimal",
  "rustls",
  "same-file",
@@ -7142,8 +7142,6 @@ dependencies = [
  "clap",
  "indexmap 2.14.2",
  "libc",
- "nautilus-core",
- "nautilus-model",
  "rust_decimal",
  "serde",
  "serde_json",
@@ -7151,7 +7149,6 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
- "ustr",
  "velo-strategy-bundler",
  "windows-sys 0.61.2",
 ]
@@ -7175,6 +7172,7 @@ dependencies = [
  "velo-command",
  "velo-storage",
  "velo-strategy-bundler",
+ "velo-strategy-step",
 ]
 
 [[package]]
@@ -7203,6 +7201,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "velo-strategy-step"
+version = "0.1.0"
+dependencies = [
+ "nautilus-model",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "velo-command",
+]
+
+[[package]]
 name = "velo-ts-runtime"
 version = "0.1.0"
 dependencies = [
@@ -7219,6 +7228,7 @@ dependencies = [
  "tokio",
  "velo-command",
  "velo-strategy-bundler",
+ "velo-strategy-step",
 ]
 
 [[package]]
@@ -7275,7 +7285,6 @@ dependencies = [
  "clap",
  "futures",
  "futures-util",
- "nautilus-analysis",
  "nautilus-backtest",
  "nautilus-common",
  "nautilus-core",
@@ -7301,6 +7310,7 @@ dependencies = [
  "velo-command",
  "velo-engine-core",
  "velo-storage",
+ "velo-strategy-step",
  "velo-ts-runtime",
  "velo-venues",
  "velo-venues-core",
