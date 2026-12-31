@@ -35,7 +35,7 @@ echo "strat status --all" | ./target/debug/velo --environment paper --no-autosta
 
 `--json` 可前置或后置。每条命令在 stdout 返回一行 `CliEnvelope`。检查 `schema_version: 1`、`command` 和 `ok`，成功读 `data`，失败读 `error` 和可能共存的 `data`。退出码为 0（成功）、1（执行或部分失败）、2（用法错误）、130（中断）。帮助和版本标志仍输出文本。
 
-`--stdin --json` 每条命令对应一个信封，跳过空行和注释行，`exit`、`quit` 结束且无输出。`--no-autostart` 只附着已有服务。详见 [JSON 契约](skills/velo-quant/references/cli-json-contract.md)和[设计说明](doc/design/cli-json-and-agent-skill.md)。
+`--stdin --json` 每条命令对应一个信封，跳过空行和注释行，`exit`、`quit` 结束且无输出。`--no-autostart` 只附着已有服务。详见 [JSON 契约](skills/velo-quant/references/cli-json-contract.md)。
 
 ## 运行 TypeScript 策略
 
@@ -159,4 +159,4 @@ strat logs <run-id> --offline
 
 ## 详细文档
 
-[架构概览](doc/design/README.md) · [策略回调](doc/implementation/09-strategies-algos.md#回调与事件) · [行情采集与分发](doc/design/realtime-market-data-collector.md) · [行情聚合与模拟撮合](doc/design/market-data-and-execution.md) · [测试网验收](doc/implementation/07-hyperliquid-testnet.md#当前版本在线验收) · [实盘风控与恢复](doc/implementation/live-risk-replay.md)
+[量化工作流总览](skills/velo-quant/SKILL.md) · [策略开发与回测指南](skills/velo-quant/references/strategy-and-backtest.md) · [守护进程与实盘运行手册](skills/velo-quant/references/paper-testnet-mainnet-ops.md) · [CLI JSON 契约](skills/velo-quant/references/cli-json-contract.md) · [策略示例集](examples/strategies)

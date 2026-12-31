@@ -34,10 +34,7 @@ use sha2::{Digest, Sha256};
 use std::process::ExitCode;
 use tokio::{fs::OpenOptions, io::AsyncWriteExt, sync::Semaphore};
 use velo_command::binding::is_canonical_instrument_id;
-
-// Share the interval audit without linking the collector's Parquet/WS stack.
-#[path = "../../../tools/velo-collector/src/coverage.rs"]
-mod coverage;
+use velo_command::coverage;
 
 const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DAILY_INDEX_BYTES: usize = 16 * 1024 * 1024;

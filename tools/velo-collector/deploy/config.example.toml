@@ -36,4 +36,7 @@ max_connections = 256
 max_concurrent_downloads = 64
 per_ip_max_conns = 8
 per_ip_rps = 30
+# The loopback proxy must overwrite X-Real-IP or set a trusted first X-Forwarded-For
+# address and strip X-Real-IP. Disable for untrusted local clients.
+trust_loopback_forwarded_ip = true
 expose_metrics = false

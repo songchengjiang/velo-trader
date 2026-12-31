@@ -245,6 +245,30 @@ pub async fn spawn_http_server(
     Ok(BoundHttpServer { local_addr, task })
 }
 
+fn effective_client_ip(
+    peer_ip: IpAddr,
+    headers: &hyper::HeaderMap,
+    trust_loopback: bool,
+) -> IpAddr {
+    let peer = peer_ip.to_canonical();
+    if !trust_loopback || !peer.is_loopback() {
+        return peer;
+    }
+
+    // A malformed proxy-supplied X-Real-IP must never expose a client-supplied XFF.
+    let forwarded = match headers.get("x-real-ip") {
+        Some(value) => value.to_str().ok(),
+        None => headers
+            .get("x-forwarded-for")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|chain| chain.split(',').next()),
+    };
+    forwarded
+        .and_then(|s| s.trim().parse::<IpAddr>().ok())
+        .map(|ip| ip.to_canonical())
+        .unwrap_or(peer)
+}
+
 async fn handle_request(
     state: Arc<ServerState>,
     peer_ip: IpAddr,
@@ -314,7 +338,12 @@ async fn handle_request(
             .unwrap();
     }
 
-    if !state.ip_limiter.try_admit(peer_ip) {
+    let client_ip = effective_client_ip(
+        peer_ip,
+        req.headers(),
+        state.cfg.trust_loopback_forwarded_ip,
+    );
+    if !state.ip_limiter.try_admit(client_ip) {
         state
             .metrics
             .http_rate_limited
@@ -327,7 +356,7 @@ async fn handle_request(
     }
     let ip_guard = IpGuard {
         limiter: Arc::clone(&state.ip_limiter),
-        ip: peer_ip,
+        ip: client_ip,
     };
 
     let wants_gzip = req
@@ -814,4 +843,80 @@ fn json_simple_response(
             full_body(Bytes::copy_from_slice(body.as_bytes()))
         })
         .unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hyper::{HeaderMap, header::HeaderValue};
+
+    #[test]
+    fn loopback_prefers_real_ip_and_normalizes_mapped_addresses() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", "192.0.2.1".parse().unwrap());
+        for peer in ["127.0.0.1", "127.0.0.2", "::1", "::ffff:127.0.0.1"] {
+            for (value, expected) in [
+                (" 198.51.100.7 ", "198.51.100.7"),
+                ("::ffff:198.51.100.7", "198.51.100.7"),
+                ("2001:db8::1", "2001:db8::1"),
+            ] {
+                headers.insert("x-real-ip", value.parse().unwrap());
+                assert_eq!(
+                    effective_client_ip(peer.parse().unwrap(), &headers, true),
+                    expected.parse::<IpAddr>().unwrap()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_missing_real_ip_allows_the_first_forwarded_address() {
+        let peer = "::ffff:127.0.0.1".parse().unwrap();
+        let local = "127.0.0.1".parse::<IpAddr>().unwrap();
+        let mut headers = HeaderMap::new();
+        assert_eq!(effective_client_ip(peer, &headers, true), local);
+        for (chain, expected) in [
+            (" 198.51.100.7 , 192.0.2.1", "198.51.100.7"),
+            ("::ffff:198.51.100.7, 192.0.2.1", "198.51.100.7"),
+            ("bad, 198.51.100.7", "127.0.0.1"),
+            (", 198.51.100.7", "127.0.0.1"),
+        ] {
+            headers.insert("x-forwarded-for", chain.parse().unwrap());
+            assert_eq!(
+                effective_client_ip(peer, &headers, true),
+                expected.parse::<IpAddr>().unwrap()
+            );
+        }
+
+        headers.insert("x-forwarded-for", "198.51.100.7".parse().unwrap());
+        for invalid in [b"".as_slice(), b" ", b"bad", b"192.0.2.1:80", b"\xff"] {
+            headers.insert("x-real-ip", HeaderValue::from_bytes(invalid).unwrap());
+            assert_eq!(effective_client_ip(peer, &headers, true), local);
+        }
+    }
+
+    #[test]
+    fn untrusted_peers_cannot_choose_a_bucket() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", "198.51.100.7".parse().unwrap());
+        for real_ip in [false, true] {
+            if real_ip {
+                headers.insert("x-real-ip", "198.51.100.8".parse().unwrap());
+            }
+            for (peer, trust) in [
+                ("127.0.0.1", false),
+                ("::1", false),
+                ("::ffff:127.0.0.1", false),
+                ("203.0.113.9", true),
+                ("::ffff:203.0.113.9", true),
+                ("2001:db8::9", true),
+            ] {
+                let peer: IpAddr = peer.parse().unwrap();
+                assert_eq!(
+                    effective_client_ip(peer, &headers, trust),
+                    peer.to_canonical()
+                );
+            }
+        }
+    }
 }

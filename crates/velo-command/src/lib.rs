@@ -2,6 +2,7 @@
 
 pub mod binding;
 pub mod command;
+pub mod coverage;
 pub mod data_dir;
 pub mod ipc;
 pub mod jobs;

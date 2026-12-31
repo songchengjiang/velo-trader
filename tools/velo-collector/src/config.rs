@@ -159,6 +159,8 @@ pub struct HttpConfig {
     pub max_concurrent_downloads: usize,
     pub per_ip_max_conns: usize,
     pub per_ip_rps: u32,
+    /// Accept client IP headers only from a reverse proxy on loopback.
+    pub trust_loopback_forwarded_ip: bool,
     pub expose_metrics: bool,
 }
 
@@ -170,6 +172,7 @@ impl Default for HttpConfig {
             max_concurrent_downloads: DEFAULT_HTTP_MAX_DOWNLOADS,
             per_ip_max_conns: DEFAULT_HTTP_PER_IP_MAX_CONNS,
             per_ip_rps: DEFAULT_HTTP_PER_IP_RPS,
+            trust_loopback_forwarded_ip: true,
             expose_metrics: false,
         }
     }
@@ -396,6 +399,15 @@ pub fn parse_coins_arg(raw: &str) -> Result<CoinSelection> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn existing_http_configs_trust_loopback_unless_disabled() {
+        let old: FileConfig = toml::from_str("[http]\nper_ip_rps = 2").unwrap();
+        assert!(old.http.trust_loopback_forwarded_ip);
+        let direct: FileConfig =
+            toml::from_str("[http]\ntrust_loopback_forwarded_ip = false").unwrap();
+        assert!(!direct.http.trust_loopback_forwarded_ip);
+    }
 
     #[test]
     fn rotate_secs_must_divide_hour() {
