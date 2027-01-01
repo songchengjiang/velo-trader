@@ -169,7 +169,11 @@ fn pipe_name(endpoint: &Endpoint, owner_sid: &str, container: bool) -> String {
     } else {
         r"\\.\pipe"
     };
-    format!(r"{prefix}\velo-{:x}", digest.finalize())
+    let tag = match endpoint.name().strip_prefix(super::VELOT_ENDPOINT_PREFIX) {
+        Some(rest) if rest.is_empty() || rest.starts_with('-') => super::VELOT_ENDPOINT_PREFIX,
+        _ => "velo",
+    };
+    format!(r"{prefix}\{tag}-{:x}", digest.finalize())
 }
 
 fn create_pipe(

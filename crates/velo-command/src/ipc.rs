@@ -29,11 +29,28 @@ pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 #[derive(Debug)]
 pub struct Endpoint(String);
 
+pub const VELOT_ENDPOINT_PREFIX: &str = "velot-v1";
+
+const fn endpoint_prefix(environment: Environment) -> &'static str {
+    match environment {
+        Environment::Backtest => VELOT_ENDPOINT_PREFIX,
+        _ => environment.as_str(),
+    }
+}
+
 impl Endpoint {
+    pub fn velot() -> io::Result<Self> {
+        Self::for_environment(Environment::Backtest)
+    }
+
+    pub fn velot_with_namespace(namespace: &str) -> io::Result<Self> {
+        Self::with_namespace(Environment::Backtest, namespace)
+    }
+
     pub fn for_environment(environment: Environment) -> io::Result<Self> {
         match env::var("VELO_IPC_NAMESPACE") {
             Ok(namespace) => Self::with_namespace(environment, &namespace),
-            Err(env::VarError::NotPresent) => Ok(Self(environment.as_str().to_owned())),
+            Err(env::VarError::NotPresent) => Ok(Self(endpoint_prefix(environment).to_owned())),
             Err(env::VarError::NotUnicode(_)) => Err(invalid_namespace()),
         }
     }
@@ -41,7 +58,7 @@ impl Endpoint {
     /// Isolates an IPC endpoint for subprocess tests or another local run.
     pub fn with_namespace(environment: Environment, namespace: &str) -> io::Result<Self> {
         let hash = namespace_hash(namespace)?;
-        Ok(Self(format!("{environment}-{hash}")))
+        Ok(Self(format!("{}-{hash}", endpoint_prefix(environment))))
     }
 
     /// Reconstructs an endpoint from its exact validated wire name without re-prefixing or hashing.
@@ -195,6 +212,47 @@ fn frame_header(length: usize) -> Result<[u8; FRAME_HEADER_BYTES], FrameError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn historical_endpoint_is_versioned_and_isolated() {
+        // Use private processes to cover the real environment lookup without
+        // mutating the namespace of concurrently executing tests.
+        if let Ok(expected) = env::var("VELO_TEST_EXPECT_ENDPOINT") {
+            assert_eq!(Endpoint::velot().unwrap().name(), expected);
+            return;
+        }
+        let name = "velot-v1-8ed3f6ad685b959e";
+        assert_eq!(
+            Endpoint::velot_with_namespace("alpha").unwrap().name(),
+            name
+        );
+        for environment in [
+            Environment::Paper,
+            Environment::Testnet,
+            Environment::Mainnet,
+        ] {
+            assert_ne!(
+                Endpoint::with_namespace(environment, "alpha")
+                    .unwrap()
+                    .name(),
+                name
+            );
+        }
+        for expected in ["velot-v1", name] {
+            let mut child = std::process::Command::new(env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "ipc::tests::historical_endpoint_is_versioned_and_isolated",
+                ])
+                .env("VELO_TEST_EXPECT_ENDPOINT", expected)
+                .env_remove("VELO_IPC_NAMESPACE");
+            if expected == name {
+                child.env("VELO_IPC_NAMESPACE", "alpha");
+            }
+            assert!(child.status().unwrap().success());
+        }
+    }
+
     use super::*;
 
     #[test]

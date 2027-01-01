@@ -162,8 +162,7 @@ mod platform {
                 let mut fields = line.split_whitespace();
                 let pid = fields.next()?.parse().ok()?;
                 let parent = fields.next()?.parse::<u32>().ok()?;
-                (parent == cli && line.contains("velod --run-strategy-tests --jsonl"))
-                    .then_some(pid)
+                (parent == cli && line.contains("velot test --jsonl")).then_some(pid)
             })
     }
 
@@ -262,7 +261,7 @@ mod platform {
         fn from_entry(entry: &PROCESSENTRY32W, cli_created: u64) -> Option<Self> {
             let len = entry.szExeFile.iter().position(|&c| c == 0)?;
             let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-            if !name.eq_ignore_ascii_case("velod.exe") {
+            if !name.eq_ignore_ascii_case("velot.exe") {
                 return None;
             }
             let pid = entry.th32ProcessID;
@@ -336,7 +335,7 @@ mod platform {
                 if entry.th32ParentProcessID == cli
                     && let Some(runner) = Runner::from_entry(&entry, cli_created)
                 {
-                    assert!(child.is_none(), "multiple live velod children of {cli}");
+                    assert!(child.is_none(), "multiple live velot children of {cli}");
                     child = Some(runner);
                 }
                 found = Process32NextW(snapshot.as_raw_handle(), &mut entry);
@@ -416,10 +415,10 @@ mod platform {
     #[test]
     fn stale_snapshot_entries_and_incomplete_consoles_are_rejected() {
         // Exercise the filters and cleanup without broadcasting a signal.
-        let binary = std::path::Path::new(env!("CARGO_BIN_EXE_velo")).with_file_name("velod.exe");
+        let binary = std::path::Path::new(env!("CARGO_BIN_EXE_velo")).with_file_name("velot.exe");
         let mut guard = CliGuard(
             Command::new(binary)
-                .args(["--run-strategy-tests", "--jsonl"])
+                .args(["test", "--jsonl"])
                 .stdin(Stdio::piped())
                 .spawn()
                 .unwrap(),
@@ -437,9 +436,9 @@ mod platform {
             entry
         };
         assert!(Runner::from_entry(&entry("vctip.exe"), time).is_none());
-        let velod = entry("VELOD.EXE");
-        assert!(Runner::from_entry(&velod, time + 1).is_none());
-        let child = Runner::from_entry(&velod, time).unwrap();
+        let velot = entry("VELOT.EXE");
+        assert!(Runner::from_entry(&velot, time + 1).is_none());
+        let child = Runner::from_entry(&velot, time).unwrap();
         let driver = std::process::id();
         let cli = u32::MAX; // synthetic CLI in the membership samples below
         assert!(ready(&[driver, cli], cli, None));
@@ -450,6 +449,6 @@ mod platform {
         assert!(ready(&[pid, cli, driver], cli, Some(&child)));
         drop(child);
         assert!(guard.0.try_wait().unwrap().is_some());
-        assert!(Runner::from_entry(&velod, time).is_none());
+        assert!(Runner::from_entry(&velot, time).is_none());
     }
 }

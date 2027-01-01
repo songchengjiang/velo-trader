@@ -3,6 +3,7 @@
 Velo 是面向 Hyperliquid 的低延迟量化交易终端。你可以在命令行查看行情、下单和管理风险，也可以用同一份 TypeScript 策略做历史回测、模拟交易和实盘交易。
 
 - [`velo`](apps/cli) 提供命令行和交互终端。
+- [`velot`](apps/velot) 在本机运行策略单测、历史回测和参数寻优。
 - [`velod`](apps/velod) 在后台接收行情、运行策略并执行订单。
 - [`velo-collector`](tools/velo-collector) 采集 Hyperliquid 实时行情，通过只读 HTTP 接口分发历史数据。
 - [`velo-backtest`](crates/velo-backtest) 负责历史回放、模拟撮合和参数寻优。
@@ -63,7 +64,7 @@ echo "strat status --all" | ./target/debug/velo --environment paper --stdin
 
 ## 独立策略工程
 
-每个工程用 `velo.strategy.json` 指定唯一入口。系统终端的 `velo strat` 只提供 `init`、`test`、`build`、`bt run` 和 `bt opt`。初始化和构建时会按需同步 `.velo/sdk`，缺失或过期的文件会自动修复。测试用一次性 `velod` 进程和内置 SDK 运行，无需启动服务或安装 Node。
+每个工程用 `velo.strategy.json` 指定唯一入口。系统终端的 `velo strat` 只提供 `init`、`test`、`build`、`bt run` 和 `bt opt`。初始化和构建时会按需同步 `.velo/sdk`，缺失或过期的文件会自动修复。测试用一次性 `velot test` 进程和内置 SDK 运行，无需启动服务或安装 Node。
 
 ```sh
 ./target/debug/velo strat init my-strategy
@@ -99,6 +100,10 @@ strat logs <run-id> --offline
 回测 `velo strat bt run` 支持 `--log-level debug --export-logs run.jsonl`，可与 `--export-trades` 同用。传 `--log-level off` 关闭策略日志。参数寻优默认关闭日志。
 
 ## 历史回测
+
+`velo strat bt run` 和 `velo strat bt opt` 会按需启动同目录的 `velot serve`。默认空闲 300 秒后自动退出。可用 `VELO_VELOT_BIN` 指定程序路径，或手动运行 `velot serve --help` 查看并发作业数和内存预算的设置方法。
+
+也可以直接执行 `velot run` 或 `velot opt`，参数分别见 `velot run --help` 和 `velot opt --help`。直接运行时 `--json` 输出引擎报告，省去 CLI 信封。寻优的 `--report-dir` 会发布包含全部试验和排名的 `summary.json`，也可用 `--export-json` 指定文件名。
 
 ### 离线验证
 

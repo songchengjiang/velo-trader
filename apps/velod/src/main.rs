@@ -1,4 +1,3 @@
-mod backtest_service;
 mod command;
 mod local;
 mod reporting;
@@ -6,7 +5,7 @@ mod strategies;
 
 use std::{io, process::ExitCode, time::Duration};
 
-use clap::{CommandFactory, FromArgMatches, Parser, parser::ValueSource};
+use clap::Parser;
 use nautilus_model::{
     identifiers::{AccountId, TraderId},
     types::Money,
@@ -50,12 +49,9 @@ struct Args {
     /// Print the compiled transport policy as JSON and exit without starting a service.
     #[arg(long, exclusive = true)]
     build_info: bool,
-    /// Select the isolated environment (backtest, paper, testnet, or mainnet).
-    #[arg(long, default_value_t)]
+    /// Select the isolated environment (paper, testnet, or mainnet).
+    #[arg(long, default_value_t, value_parser = service_environment)]
     environment: Environment,
-    /// Stop the backtest service after this many idle seconds (0 disables).
-    #[arg(long, default_value_t = 300)]
-    idle_timeout_secs: u64,
     /// Enable live order execution on testnet or mainnet (omit for read-only market data).
     #[arg(long, conflicts_with = "offline")]
     live: bool,
@@ -121,36 +117,13 @@ struct Args {
     shutdown_on_stdin_eof: bool,
 }
 
-fn parse_service_args(
-    input: impl IntoIterator<Item = impl Into<std::ffi::OsString> + Clone>,
-) -> Result<Args, clap::Error> {
-    let mut command = Args::command();
-    let matches = command.try_get_matches_from_mut(input)?;
-    let args = Args::from_arg_matches(&matches)?;
-    if args.environment == Environment::Backtest {
-        // The CLI starts this service with null stdin and manages it by IPC.
-        // Only accept options consumed by the backtest branch. In particular,
-        // an explicit --book-feed l2 is different from clap's implicit default.
-        let unsupported = command
-            .get_arguments()
-            .filter(|arg| {
-                matches.value_source(arg.get_id().as_str()) == Some(ValueSource::CommandLine)
-            })
-            .filter_map(|arg| arg.get_long())
-            .filter(|name| !matches!(*name, "environment" | "idle-timeout-secs"))
-            .map(|name| format!("--{name}"))
-            .collect::<Vec<_>>();
-        if !unsupported.is_empty() {
-            return Err(command.error(
-                clap::error::ErrorKind::ArgumentConflict,
-                format!(
-                    "{} cannot be used with --environment backtest. Use --idle-timeout-secs or `velo stop --environment backtest` for shutdown.",
-                    unsupported.join(", ")
-                ),
-            ));
-        }
+fn service_environment(value: &str) -> Result<Environment, &'static str> {
+    match value {
+        "paper" => Ok(Environment::Paper),
+        "testnet" => Ok(Environment::Testnet),
+        "mainnet" => Ok(Environment::Mainnet),
+        _ => Err("expected paper, testnet or mainnet"),
     }
-    Ok(args)
 }
 
 fn positive_drawdown_pct(input: &str) -> Result<Decimal, String> {
@@ -274,7 +247,8 @@ fn venue_env(environment: Environment) -> Option<VenueEnvironment> {
     match environment {
         Environment::Testnet => Some(VenueEnvironment::Testnet),
         Environment::Mainnet => Some(VenueEnvironment::Mainnet),
-        Environment::Paper | Environment::Backtest => None,
+        Environment::Backtest => unreachable!("velod only runs paper, testnet or mainnet"),
+        Environment::Paper => None,
     }
 }
 
@@ -397,53 +371,8 @@ fn resolve_testnet_override_url(
         .transpose()
 }
 
-// Keep one Tokio runtime for this command. Each request creates and drops its
-// own guarded V8 isolate before replying, including after a timeout or OOM.
-fn run_strategy_tests(stream: bool) -> io::Result<()> {
-    use std::io::{BufRead, Read, Write};
-    let runtime = Builder::new_current_thread().enable_all().build()?;
-    let mut stdin = io::stdin().lock();
-    let mut stdout = io::stdout().lock();
-    if !stream {
-        let input = serde_json::from_reader(stdin.take(32 << 20))?;
-        let results = runtime
-            .block_on(velo_ts_runtime::runtime::testing::run(input))
-            .map_err(io::Error::other)?;
-        return writeln!(stdout, "{}", serde_json::json!(results));
-    }
-    loop {
-        let mut line = Vec::new();
-        if stdin.by_ref().take(32 << 20).read_until(b'\n', &mut line)? == 0 {
-            return Ok(());
-        }
-        if line.last() != Some(&b'\n') {
-            return Err(io::Error::other(
-                "oversized or truncated strategy test input",
-            ));
-        }
-        let input = serde_json::from_slice(&line)?;
-        let result = runtime.block_on(velo_ts_runtime::runtime::testing::run(input));
-        serde_json::to_writer(&mut stdout, &result)?;
-        writeln!(stdout)?;
-        stdout.flush()?;
-    }
-}
-
 fn main() -> ExitCode {
-    let stream = std::env::args_os()
-        .skip(1)
-        .eq(["--run-strategy-tests", "--jsonl"]);
-    if stream || std::env::args_os().skip(1).eq(["--run-strategy-tests"]) {
-        return match run_strategy_tests(stream) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("{e}");
-                ExitCode::FAILURE
-            }
-        };
-    }
-
-    let args = match parse_service_args(std::env::args_os()) {
+    let args = match Args::try_parse() {
         Ok(args) => args,
         Err(err) => {
             if !matches!(
@@ -542,9 +471,6 @@ fn run(args: Args) -> Result<(), RunError> {
         venue_env(args.environment).is_some() && !args.offline,
     )
     .map_err(RunError::InvalidConfig)?;
-    if args.environment == Environment::Backtest {
-        return backtest_service::run(args.idle_timeout_secs).map_err(RunError::IpcSetup);
-    }
     let primary_venue = HyperliquidAdapter::venue_id();
     let live_env = venue_env(args.environment);
     if args.live && live_env.is_none() {
@@ -569,7 +495,8 @@ fn run(args: Args) -> Result<(), RunError> {
     let paper_fixture_sim = std::env::var_os("VELO_PAPER_SIM")
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let uses_live_node = match args.environment {
-        Environment::Paper | Environment::Backtest => !args.offline || paper_fixture_sim,
+        Environment::Backtest => unreachable!("velod only runs paper, testnet or mainnet"),
+        Environment::Paper => !args.offline || paper_fixture_sim,
         Environment::Testnet | Environment::Mainnet => !args.offline,
     };
     let live_exec = live_env.is_some() && !args.offline && args.live;
@@ -935,6 +862,7 @@ fn received_signal(event: Option<()>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::CommandFactory;
 
     #[test]
     fn final_audit_record_is_flushed_before_ipc_release_on_every_exit() {
@@ -1019,60 +947,31 @@ mod tests {
     }
 
     #[test]
-    fn backtest_rejects_each_unconsumed_option_before_run() {
-        let cases = [
-            "--live",
-            "--offline",
-            "--ws-action-inflight=64",
-            "--max-order-submit-rate=100/00:00:01",
-            "--max-order-modify-rate=100/00:00:01",
-            "--book-feed=l2",
-            "--max-order-notional=10",
-            "--max-market-exposure=10",
-            "--max-account-exposure=10",
-            "--max-adverse-price-bps=500",
-            "--max-spread-bps=200",
-            "--clear-risk-limits",
-            "--dms-timeout-secs=0",
-            "--max-daily-loss=10",
-            "--max-drawdown-pct=10",
-            "--max-open-orders=1",
-            "--max-cancel-rate=100/00:00:01",
-            "--default-order-ttl-ms=0",
-            "--mainnet-data",
-            "--shutdown-on-stdin-eof",
-        ];
-        for option in cases {
-            let Err(err) = parse_service_args(["velod", "--environment", "backtest", option])
+    fn rejects_historical_entry_points() {
+        for args in [
+            &["--environment", "backtest"][..],
+            &["--environment=backtest", "--offline"],
+            &["--idle-timeout-secs", "60"],
+            &["--run-strategy-tests"],
+            &["--run-strategy-tests", "--jsonl"],
+        ] {
+            let Err(error) =
+                Args::try_parse_from(["velod"].into_iter().chain(args.iter().copied()))
             else {
-                panic!("unexpectedly accepted {option}");
+                panic!("unexpectedly accepted {args:?}");
             };
-            assert_ne!(err.exit_code(), 0);
-            let message = err.to_string();
-            assert!(
-                message.contains(option.split('=').next().unwrap()),
-                "{message}"
-            );
-            assert!(
-                message.contains("cannot be used with --environment backtest"),
-                "{message}"
-            );
+            assert_eq!(error.exit_code(), 2);
         }
     }
 
     #[test]
-    fn backtest_accepts_implicit_defaults_and_explicit_idle_timeout() {
-        let base = ["velod", "--environment=backtest"];
-        assert_eq!(parse_service_args(base).unwrap().idle_timeout_secs, 300);
-        for seconds in ["0", "17", "300"] {
-            let args = parse_service_args(base.into_iter().chain(["--idle-timeout-secs", seconds]))
-                .unwrap();
-            assert_eq!(args.environment, Environment::Backtest);
-            assert_eq!(args.idle_timeout_secs, seconds.parse::<u64>().unwrap());
+    fn supports_only_trading_environments() {
+        for env in ["paper", "testnet", "mainnet"] {
+            let args =
+                Args::try_parse_from(["velod", "--environment", env, "--shutdown-on-stdin-eof"])
+                    .unwrap();
+            assert_eq!(args.environment.as_str(), env);
         }
-        assert!(
-            parse_service_args(["velod", "--environment=paper", "--shutdown-on-stdin-eof"]).is_ok()
-        );
     }
 
     #[test]

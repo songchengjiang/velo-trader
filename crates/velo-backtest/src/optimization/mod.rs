@@ -88,6 +88,12 @@ impl OptMetric {
 
 #[derive(Clone, Debug, Args)]
 pub struct OptArgs {
+    /// Publish the complete optimization report as JSON.
+    #[arg(long, value_name = "PATH", conflicts_with = "report_dir")]
+    pub export_json: Option<PathBuf>,
+    /// Publish summary.json in a new or empty directory.
+    #[arg(long, value_name = "DIR")]
+    pub report_dir: Option<PathBuf>,
     #[arg(long, conflicts_with = "manifest", default_value = "required")]
     pub funding: FundingMode,
     #[arg(long, value_name = "PATH")]
@@ -178,8 +184,23 @@ pub struct WorkerBudget {
 
 impl WorkerBudget {
     pub fn for_host(max_jobs: usize) -> Self {
+        Self::for_host_with_memory_limit_mib(max_jobs, None)
+    }
+
+    pub fn for_host_with_memory_limit_mib(
+        max_jobs: usize,
+        memory_limit_mib: Option<usize>,
+    ) -> Self {
         let cpus = thread::available_parallelism().map_or(2, usize::from);
-        Self::new(cpus, max_jobs, HostMemory::for_host())
+        let memory = match memory_limit_mib {
+            Some(mib) => HostMemory::new(
+                mib.max(1)
+                    .saturating_mul(crate::budget::MIB)
+                    .min(isize::MAX as usize),
+            ),
+            None => HostMemory::for_host(),
+        };
+        Self::new(cpus, max_jobs, memory)
     }
     fn new(cpus: usize, max_jobs: usize, memory: Arc<HostMemory>) -> Self {
         // Leave one CPU for realtime work even on small hosts when possible.
@@ -1488,6 +1509,7 @@ pub(crate) fn run_opt(
     stop_flag: Arc<AtomicBool>,
     out: &mut dyn Write,
     workers: &WorkerBudget,
+    diagnostics: &mut crate::JobDiagnostics,
 ) -> Result<u8, JobError> {
     workers.validate_jobs(args.jobs).map_err(InvalidInput)?;
     if let Some(path) = &args.manifest {
@@ -1851,6 +1873,12 @@ pub(crate) fn run_opt(
         trials: &trials,
         top_trials,
     };
+    if args.export_json.is_some() || args.report_dir.is_some() {
+        diagnostics.spool(velo_command::jobs::StreamKind::AnalyticsJson, |writer| {
+            serde_json::to_writer(&mut *writer, &report)?;
+            writeln!(writer)
+        })?;
+    }
     if args.json {
         serde_json::to_writer(&mut *out, &report).map_err(|e| e.to_string())?;
         writeln!(out).map_err(|e| e.to_string())?;
@@ -1866,6 +1894,22 @@ mod isolation;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn explicit_host_limit_also_bounds_window_cache() {
+        use crate::budget::MIB;
+        let pool = WorkerBudget::for_host_with_memory_limit_mib(1, Some(64));
+        assert_eq!(pool.memory.free(), 64 * MIB);
+        assert_eq!(pool.memory.cache_limit(), 16 * MIB);
+        let _lease = pool.memory.reserve(64 * MIB).unwrap();
+        assert!(
+            pool.memory
+                .reserve(1)
+                .err()
+                .unwrap()
+                .starts_with("Backtest host memory budget exceeded")
+        );
+    }
+
     use super::*;
 
     #[test]

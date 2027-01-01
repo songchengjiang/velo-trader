@@ -9,6 +9,7 @@ license = "MIT OR Apache-2.0"
 test-support = []
 
 [dependencies]
+same-file = "1"
 tempfile.workspace = true
 velo-strategy-bundler.workspace = true
 clap.workspace = true

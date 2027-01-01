@@ -94,6 +94,16 @@ fn ns_suffix(ns: Option<&str>) -> io::Result<String> {
     }
 }
 
+pub fn velot_log_path() -> io::Result<PathBuf> {
+    with_env_ctx(velot_log_path_in)
+}
+
+pub fn velot_log_path_in(data_dir: &Path, namespace: Option<&str>) -> io::Result<PathBuf> {
+    Ok(data_dir
+        .join("logs")
+        .join(format!("velot{}.log", ns_suffix(namespace)?)))
+}
+
 pub fn daemon_log_path(environment: Environment) -> io::Result<PathBuf> {
     with_env_ctx(|d, ns| daemon_log_path_in(d, environment, ns))
 }
@@ -102,10 +112,23 @@ pub fn daemon_log_path_in(
     environment: Environment,
     namespace: Option<&str>,
 ) -> io::Result<PathBuf> {
+    if environment == Environment::Backtest {
+        return velot_log_path_in(data_dir, namespace);
+    }
     Ok(data_dir
         .join("logs")
         .join(format!("velod-{environment}{}.log", ns_suffix(namespace)?)))
 }
+pub fn velot_lock_path() -> io::Result<PathBuf> {
+    with_env_ctx(velot_lock_path_in)
+}
+
+pub fn velot_lock_path_in(data_dir: &Path, namespace: Option<&str>) -> io::Result<PathBuf> {
+    Ok(data_dir
+        .join("locks")
+        .join(format!("velot{}.lock", ns_suffix(namespace)?)))
+}
+
 pub fn daemon_lock_path(environment: Environment) -> io::Result<PathBuf> {
     with_env_ctx(|d, ns| daemon_lock_path_in(d, environment, ns))
 }
@@ -114,6 +137,9 @@ pub fn daemon_lock_path_in(
     environment: Environment,
     namespace: Option<&str>,
 ) -> io::Result<PathBuf> {
+    if environment == Environment::Backtest {
+        return velot_lock_path_in(data_dir, namespace);
+    }
     Ok(data_dir.join("logs").join(format!(
         ".velod-{environment}{}.lock",
         ns_suffix(namespace)?
@@ -398,6 +424,35 @@ pub fn rotated_log_path(log_path: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn historical_launch_paths_are_separate_and_namespace_sensitive() {
+        let root = Path::new("root");
+        assert_eq!(
+            velot_log_path_in(root, None).unwrap(),
+            root.join("logs/velot.log")
+        );
+        assert_eq!(
+            velot_lock_path_in(root, None).unwrap(),
+            root.join("locks/velot.lock")
+        );
+        for ns in [None, Some("Alpha"), Some("alpha")] {
+            assert_eq!(
+                daemon_lock_path_in(root, Environment::Backtest, ns).unwrap(),
+                velot_lock_path_in(root, ns).unwrap()
+            );
+            assert_eq!(
+                daemon_log_path_in(root, Environment::Backtest, ns).unwrap(),
+                velot_log_path_in(root, ns).unwrap()
+            );
+        }
+        for path in [velot_log_path_in, velot_lock_path_in] {
+            assert_ne!(
+                path(root, Some("Alpha")).unwrap(),
+                path(root, Some("alpha")).unwrap()
+            );
+        }
+    }
+
     use super::*;
 
     #[test]

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Validate the complete set of client-side destinations before publishing.
 use super::{JobOutput, StreamKind, invalid, target};
 use same_file::Handle;

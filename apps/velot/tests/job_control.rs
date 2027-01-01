@@ -1,6 +1,14 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Cancel a real export while the reader is paused, then disconnect a second
 //! exporter mid-stream. A separate client must still be able to complete work.
-use super::write_l2_parquet;
+use arrow_array::{
+    Int64Array, RecordBatch,
+    builder::{Int32Builder, ListBuilder, StringBuilder, StructBuilder},
+};
+use arrow_schema::{DataType, Field};
+use parquet::arrow::ArrowWriter;
+use std::{fs, path::Path, sync::Arc};
+
 use std::{process::Stdio, time::Duration};
 use tokio::{
     process::Command,
@@ -11,6 +19,48 @@ use velo_command::{
     jobs::*,
     protocol::{ControlRequest, Environment, IpcRequest, Reply},
 };
+
+fn write_l2_parquet(path: &Path, rows: &[(i64, &str, &str)]) {
+    let times: Vec<i64> = rows.iter().map(|(t, _, _)| *t).collect();
+    let mut levels = ListBuilder::new(ListBuilder::new(StructBuilder::from_fields(
+        vec![
+            Field::new("px", DataType::Utf8, false),
+            Field::new("sz", DataType::Utf8, false),
+            Field::new("n", DataType::Int32, false),
+        ],
+        rows.len() * 2,
+    )));
+    for &(_, bid, ask) in rows {
+        for px in [bid, ask] {
+            let sides = levels.values();
+            let level = sides.values();
+            level
+                .field_builder::<StringBuilder>(0)
+                .unwrap()
+                .append_value(px);
+            level
+                .field_builder::<StringBuilder>(1)
+                .unwrap()
+                .append_value("2.00000");
+            level
+                .field_builder::<Int32Builder>(2)
+                .unwrap()
+                .append_value(1);
+            level.append(true);
+            sides.append(true);
+        }
+        levels.append(true);
+    }
+    let batch = RecordBatch::try_from_iter([
+        ("time", Arc::new(Int64Array::from(times)) as _),
+        ("levels", Arc::new(levels.finish()) as _),
+    ])
+    .unwrap();
+    let mut writer =
+        ArrowWriter::try_new(fs::File::create(path).unwrap(), batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+}
 
 async fn read_first_chunk(
     pipe: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
@@ -59,10 +109,10 @@ export default VeloStrategy({
     .unwrap();
     let namespace = format!("export-audit-{}", std::process::id());
     let endpoint = Endpoint::with_namespace(Environment::Backtest, &namespace).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_velod"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_velot"))
         .env("VELO_IPC_NAMESPACE", &namespace)
         .env("VELO_DATA_DIR", temp.path())
-        .args(["--environment", "backtest", "--idle-timeout-secs", "60"])
+        .args(["serve", "--idle-timeout-secs", "60"])
         .stdin(Stdio::null())
         .kill_on_drop(true)
         .spawn()

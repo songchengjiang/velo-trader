@@ -70,8 +70,8 @@ jobs:
       - name: Test historical data and native backtests without V8
         run: cargo test --locked --offline -p velo-backtest --no-default-features
 
-      - name: Build velo and velod
-        run: cargo build --locked -p velo-cli -p velod --bins
+      - name: Build velo, velot, and velod
+        run: cargo build --locked -p velo-cli -p velot -p velod --bins
 
       - name: Check standalone velo-collector (fmt, clippy, zero engine deps, offline tests)
         env:
@@ -83,7 +83,7 @@ jobs:
           cargo fmt --manifest-path tools/velo-collector/Cargo.toml --all -- --check
           cargo clippy --manifest-path tools/velo-collector/Cargo.toml --locked --offline --all-targets -- -D warnings
           tree=$(cargo tree --manifest-path tools/velo-collector/Cargo.toml --locked --offline --edges normal --format '{p}')
-          if printf '%s\n' "$tree" | grep -Eq '^(velo-(command|engine-core|storage|ts-runtime|backtest|venues|venues-core|cli)|velod|nautilus-|v8 |deno_core |rusqlite |rmp-serde )'; then
+          if printf '%s\n' "$tree" | grep -Eq '^(velo-(command|engine-core|storage|ts-runtime|backtest|venues|venues-core|cli|live-core|strategy-step|strategy-bundler)|velod|velot|nautilus-|v8 |deno_core |rusqlite |rmp-serde )'; then
             echo "::error::velo-collector must remain strictly independent of Velo engine, Nautilus, and V8 crates" >&2
             exit 1
           fi
