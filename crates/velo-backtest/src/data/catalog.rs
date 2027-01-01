@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Catalog v1. Coverage is in UTC milliseconds, including warm-up.
 
 use std::{

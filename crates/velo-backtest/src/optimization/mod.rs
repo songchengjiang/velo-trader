@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! In-process shared-memory parallel parameter optimizer (`velo strat bt opt ...`).
 
 use std::{

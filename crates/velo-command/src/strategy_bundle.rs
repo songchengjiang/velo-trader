@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Client-side compilation and the immutable identity sent over IPC.
 use crate::{
     manifest::RunFile,

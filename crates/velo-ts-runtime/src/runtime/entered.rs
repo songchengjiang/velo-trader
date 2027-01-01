@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! JsRuntime creates an entered OwnedIsolate and needs it current at drop.
 //! Park it between calls, including when the local executor switches tasks.
 use crate::{

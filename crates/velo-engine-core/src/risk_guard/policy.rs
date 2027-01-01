@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Stateless checks shared by order and amendment admission. Callers retain
 //! the gate lock until every leg has passed and the reservation is committed.
 use super::*;

@@ -78,3 +78,12 @@ jobs:
 
       - name: Build velo, velot, and velod
         run: cargo build --locked -p velo-cli -p velot -p velod --bins
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Verify clean-room velot Open Core export (Gates C & D)
+        run: |
+          bash scripts/verify-velot-oss-export.sh --self-test
+          bash scripts/verify-velot-oss-export.sh

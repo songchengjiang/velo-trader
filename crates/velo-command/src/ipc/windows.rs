@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 use super::Endpoint;
 use sha2::{Digest, Sha256};
 use std::{ffi::c_void, io, os::windows::io::AsRawHandle, ptr::null_mut, time::Duration};

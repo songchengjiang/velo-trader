@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 use super::*;
 use oxc_resolver::{
     ResolveOptions, Resolver, TsconfigDiscovery, TsconfigOptions, TsconfigReferences,
@@ -256,11 +257,13 @@ pub fn build(project: &Project) -> Result<Artifact, String> {
     if project.test_mode {
         code.push_str(&format!("import * as {p}testing from \"{TESTING}\";\n"))
     }
-    code.push_str(
-        &include_str!("registry.js")
-            .replace("\r\n", "\n")
-            .replace("__velo_registry", &format!("{p}registry")),
-    );
+    // The file header applies to the registry source, not the whole user
+    // strategy. Keep the emitted bytes and source-map offsets stable.
+    let registry = include_str!("registry.js").replace("\r\n", "\n");
+    let registry = registry
+        .strip_prefix("// SPDX-License-Identifier: MIT OR Apache-2.0\n")
+        .expect("registry.js source license");
+    code.push_str(&registry.replace("__velo_registry", &format!("{p}registry")));
     for (id, name) in [(SDK_IMPORT, "sdk"), (TESTING, "testing")] {
         if id == SDK_IMPORT || project.test_mode {
             code.push_str(&format!(

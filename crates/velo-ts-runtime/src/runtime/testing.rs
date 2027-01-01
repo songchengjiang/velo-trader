@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! One ephemeral guarded isolate per test file. Only the test loader exposes the harness.
 use super::*;
 use serde::Deserialize;

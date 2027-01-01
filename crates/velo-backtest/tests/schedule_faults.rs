@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 #![cfg(feature = "ts")]
 
 use arrow_array::{

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Prepare historical inputs and stream ordered batches to the backtest host.
 
 mod batch;

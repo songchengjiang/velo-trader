@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Project native positions and orders into risk aggregates. Both fill refreshes
 //! and complete rebuilds use the same ownership proof and exposure arithmetic.
 use super::*;

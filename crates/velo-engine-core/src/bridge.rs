@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Single Nautilus actor for every strategy. Host-specific scheduling,
 //! transport and execution state belong to the host.
 use nautilus_common::{

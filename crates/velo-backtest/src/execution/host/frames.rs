@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Pair native L2 deltas with the quotes produced by the same replay frames.
 use std::collections::{HashMap, VecDeque};
 

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Merge historical market events by visibility across instruments and sources.
 
 use super::{DecodedFrame, ReplayError, decode::SourceStream};

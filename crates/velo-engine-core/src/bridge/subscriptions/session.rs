@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Bind a strategy once, before either driver delivers its first frame.
 use std::{collections::BTreeMap, io};
 

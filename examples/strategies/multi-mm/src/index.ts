@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 import { defineStrategy, type OrderEvent } from "@velo/strategy-sdk";
 
 /**

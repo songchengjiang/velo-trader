@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Venue-agnostic order parameter keys and market-order slippage price derivation helpers.
 //!
 //! Kept in `velo-engine-core` so order planning and smart-order planning remain strictly

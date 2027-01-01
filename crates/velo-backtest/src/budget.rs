@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! One reservation pool for the daemon's queued and running jobs and window cache.
 //! Reservations bound admitted work. They do not intercept native allocator calls.
 use std::sync::{

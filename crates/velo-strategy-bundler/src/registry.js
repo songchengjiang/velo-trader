@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 const __velo_registry = (() => {
   const modules = Object.create(null);
   const records = new Map();

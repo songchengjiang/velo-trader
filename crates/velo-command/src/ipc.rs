@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Bounded JSON frames (IPC v8.0, 4 MiB single frame) and current-user local transport.
 
 use std::{env, io};

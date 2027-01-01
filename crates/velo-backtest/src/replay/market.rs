@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! A raw feed may drive matching and several signal bars. A derived bar
 //! never becomes a source of liquidity or creates another quote.
 use anyhow::{Result, ensure};

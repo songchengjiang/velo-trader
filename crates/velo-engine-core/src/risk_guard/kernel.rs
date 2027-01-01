@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Low-level host integration. Keep the handle returned at construction private.
 //! All state callbacks run under the projection lock. They must not re-enter the guard.
 use super::*;

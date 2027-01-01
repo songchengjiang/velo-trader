@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Normalize manifest and shorthand inputs through the same path.
 //! Keep duplicate-bearing inputs as lists until validation is complete.
 use std::collections::{BTreeMap, BTreeSet};

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 import { VeloIndicator, type Bar } from "@velo/strategy-sdk";
 
 /** Percentage change from the previous valid closing price. */

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 #[cfg(test)]
 mod bundle_tests;
 mod entered;

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Separate submit and cancel budgets. A simulation advances in event time.
 use std::time::Instant;
 use velo_command::PersistedRiskConfig;

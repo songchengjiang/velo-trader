@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Typed `clap`-backed command schema shared across CLI, REPL, IPC v8.0, Paper and Live.
 
 use std::{collections::BTreeMap, fmt, str::FromStr};

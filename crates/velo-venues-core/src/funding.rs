@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Hourly funding is a venue event. The portfolio's account remains the only
 //! balance authority. The order journal supplies attribution, never exposure.
 use std::{

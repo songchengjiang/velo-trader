@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Batch-only Nautilus backtest host with cooperative cancellation at batch boundaries.
 
 use std::{

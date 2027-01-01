@@ -166,4 +166,6 @@ strat logs <run-id> --offline
 
 ## 详细文档
 
+[开发者指南](scripts/README.md)介绍如何导出独立的 `velot` 源码树，以及如何打包和安装本地客户端与引擎。
+
 [量化工作流总览](skills/velo-quant/SKILL.md) · [策略开发与回测指南](skills/velo-quant/references/strategy-and-backtest.md) · [守护进程与实盘运行手册](skills/velo-quant/references/paper-testnet-mainnet-ops.md) · [CLI JSON 契约](skills/velo-quant/references/cli-json-contract.md) · [策略示例集](examples/strategies)

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Shared cache reads at strategy decision time. Dispatch and risk admission
 //! recheck their own invariants when the command actually becomes eligible.
 use nautilus_common::cache::{Cache, OrderRef};

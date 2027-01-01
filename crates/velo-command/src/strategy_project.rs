@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! The portable, single-entry strategy project contract. No daemon or runtime dependencies.
 pub fn valid_strategy_name(name: &str) -> bool {
     !name.is_empty()

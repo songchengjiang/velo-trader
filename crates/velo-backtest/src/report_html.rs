@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Standalone report. Only data crosses the template boundary, never executable text.
 use crate::{analytics::Point, backtest_cli::Package};
 use base64::{Engine, engine::general_purpose::STANDARD};

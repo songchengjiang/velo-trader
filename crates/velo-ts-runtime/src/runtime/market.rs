@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! The worker only sees its startup seed and frames already delivered to it.
 use std::{
     collections::{HashMap, HashSet},

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Cross-platform persistent data directory helpers for Velo state and daemon logs.
 
 use crate::{

@@ -1,5 +1,5 @@
-// Copyright (C) 2026 Velo contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (C) 2026 Velo contributors.
 
 //! Audit index intervals without loading Parquet or changing published metadata.
 

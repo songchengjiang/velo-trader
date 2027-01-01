@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Authoritative SDK shared by the offline CLI mirror and the runtime module loader.
 use sha2::{Digest, Sha256};
 use std::sync::LazyLock;

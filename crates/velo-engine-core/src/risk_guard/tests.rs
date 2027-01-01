@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 use super::*;
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::types::Quantity;

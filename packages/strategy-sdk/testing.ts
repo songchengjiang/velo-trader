@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /** Synchronous tests shared between the Velo isolate and an editor's JS runner. */
 import type { LogLevel, OrderEvent, PositionEvent, StrategyModule } from "./index";
 

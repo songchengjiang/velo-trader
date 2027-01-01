@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Local account projections shared by the real-time and historical hosts.
 //! The caller checks freshness and supplies its account and instrument scope.
 use nautilus_common::cache::Cache;

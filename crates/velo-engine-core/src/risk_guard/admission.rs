@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Admission, reservation and dispatch of new orders and cancellations.
 use super::policy::{
     check_batch_cross, check_market_exposure, check_opening_price_and_spread,

@@ -31,7 +31,7 @@ velo strat test ./demo/tests/strategy.test.ts --filter momentum --timeout-ms 100
 - 原生 `Indicators.*` 在 indicators 中按别名声明，如 `Indicators.ema({period: 20})`。核对 input、timeframe 和多角色的 instrument。用 `ctx.indicators.fast.read()` 读别名 fast，预热返回 undefined 时跳过信号。
 - 自定义指标放在 `indicators/<name>.ts`，从 `@velo/indicators/<name>` 静态导入。用 `VeloIndicator` 声明输入，指标定义对象的 `create` 方法同步返回有 update 方法的对象。单输入接收事件，多输入接收别名和事件。每实例独立保存状态。
 - OXC 打包并审查模块。使用工程内静态导入和 SDK。保持同步和确定性，避免 async、Promise、动态导入、eval、文件网络、系统时钟与随机数。`sandbox.deterministic_clock` 只允许 deny。时间取自事件。构建后另做单测，打包通过不能证明逻辑正确。
-- 测试用一次性 velod，每文件独立 V8 isolate。`createTestHarness` 传 instrument 或 roles，驱动事件并检查交易意图、日志、参数和异常。至少覆盖预热、相反方向、重复事件、无行情和拒单。检查 `data.tests`，无匹配也算失败。
+- 测试用一次性 velot，每文件独立 V8 isolate。`createTestHarness` 传 instrument 或 roles，驱动事件并检查交易意图、日志、参数和异常。至少覆盖预热、相反方向、重复事件、无行情和拒单。检查 `data.tests`，无匹配也算失败。
 
 | bundle.tier | 产物上限 | V8 堆 / 缓冲 | 实时 / 回测启动超时 |
 | --- | --- | --- | --- |

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Streaming contract for files, catalogs and cached optimization windows.
 use std::{path::Path, sync::Arc};
 

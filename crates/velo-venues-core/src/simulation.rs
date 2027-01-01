@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Simulated exchange parameters for backtest, replay, and paper trading.
 
 use nautilus_model::{

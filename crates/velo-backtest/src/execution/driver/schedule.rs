@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Decision-time risk reservation and release at an eligible market event.
 //! No native order is submitted here. The bridge checks the lease and halt
 //! epoch again for every released command at the native send boundary.

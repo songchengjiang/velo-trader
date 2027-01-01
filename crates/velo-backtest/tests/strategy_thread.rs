@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 use std::collections::BTreeMap;
 use velo_strategy_step::{Session, StepReply, StepRequest};
 use velo_ts_runtime::driver::spawn_strategy;

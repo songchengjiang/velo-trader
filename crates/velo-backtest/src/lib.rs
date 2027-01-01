@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Historical market data, streaming playback and native backtest execution.
 //! The default `ts` feature adds TypeScript strategies and daemon jobs.
 

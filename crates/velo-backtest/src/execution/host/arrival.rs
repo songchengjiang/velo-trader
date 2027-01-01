@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! A native timer settles delayed exchange commands even when only another
 //! instrument has market data. StaticLatencyModel remains the sole delay owner.
 

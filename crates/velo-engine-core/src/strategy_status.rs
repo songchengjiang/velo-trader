@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Bounded status updates and local order denials for both strategy drivers.
 use nautilus_core::UUID4;
 use nautilus_model::{

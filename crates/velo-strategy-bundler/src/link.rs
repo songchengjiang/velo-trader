@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Lower ESM syntax while retaining original spans on the body handed to OXC.
 //! Namespace objects exist before evaluation. Getters precede dependency
 //! execution, and imported bindings are read from those objects, never copied.
