@@ -40,7 +40,7 @@ use velo_venues::{
 
 use crate::{
     manual_desk::ManualOrderAck,
-    risk_guard::{ProposedRiskOrder, VeloRiskGuard},
+    risk_guard::{LiveRiskSupervisor, ProposedRiskOrder},
 };
 
 pub(crate) use actors::with_manual_desk;
@@ -150,7 +150,7 @@ impl ReconcileLock {
 /// The same risk gate, revision and recovery controls are shared by every actor on this node.
 #[derive(Clone)]
 pub struct ExecutionControls {
-    pub risk_gate: VeloRiskGuard,
+    pub risk_gate: LiveRiskSupervisor,
     pub audit_log: velo_storage::AuditLog,
     pub quote_audit: Rc<tokio::sync::OnceCell<velo_storage::AuditLog>>,
     reconcile_lock: Rc<ReconcileLock>,
@@ -264,7 +264,7 @@ async fn venue_query<T>(
         .map_err(venue_err_to_cmd)
 }
 
-fn release_risk_orders(gate: &VeloRiskGuard, risk: &[ProposedRiskOrder]) {
+fn release_risk_orders(gate: &LiveRiskSupervisor, risk: &[ProposedRiskOrder]) {
     for r in risk {
         gate.release(&r.client_order_id);
     }

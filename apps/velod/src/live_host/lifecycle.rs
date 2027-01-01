@@ -17,7 +17,7 @@ use tokio::{
 use velo_storage::{AuditEvent, AuditRecord};
 use velo_venues::hyperliquid::{StartupPhase, StartupProgress};
 
-use crate::{manual_desk::MANUAL_DESK_STRATEGY_ID, risk_guard::VeloRiskGuard};
+use crate::{manual_desk::MANUAL_DESK_STRATEGY_ID, risk_guard::LiveRiskSupervisor};
 
 use super::{
     LiveNodeContext, LiveNodeHost, ORDER_EVENT_PATTERN, OrderEventSubscription,
@@ -41,7 +41,7 @@ const QUOTES: &str = "data.quotes.*";
 const MARKS: &str = "data.mark_prices.*";
 const BOOKS: &str = "data.book.deltas.*";
 struct RiskSyncGuard(
-    VeloRiskGuard,
+    LiveRiskSupervisor,
     TypedHandler<QuoteTick>,
     TypedHandler<MarkPriceUpdate>,
     TypedHandler<OrderBookDeltas>,
@@ -391,7 +391,7 @@ impl WatcherGuard {
     fn spawn(
         run: impl Future<Output = ()> + 'static,
         mut cancelled: watch::Receiver<bool>,
-        gate: VeloRiskGuard,
+        gate: LiveRiskSupervisor,
     ) -> Self {
         Self::new(tokio::task::spawn_local(async move {
             // Fence openings in the failing task's own poll, before another
@@ -690,7 +690,7 @@ async fn monitor_live_account(
 
 const NODE_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
-struct FailureFence(Option<VeloRiskGuard>);
+struct FailureFence(Option<LiveRiskSupervisor>);
 
 impl Drop for FailureFence {
     fn drop(&mut self) {
@@ -713,7 +713,7 @@ enum HostPhase {
 // Construct before spawn so even cancellation before the first poll closes
 // admission and wakes the service. Only an explicit stop can disarm this.
 struct ExitSentinel {
-    gate: VeloRiskGuard,
+    gate: LiveRiskSupervisor,
     stop: LiveNodeHandle,
     phase: Rc<Cell<HostPhase>>,
     tx: Option<ExitSender>,
@@ -752,7 +752,7 @@ impl Drop for ExitSentinel {
 // The request owns cancellation before commit. After commit the terminal
 // observer and its sentinel belong to the service, even on requester abort.
 struct StopWait {
-    gate: VeloRiskGuard,
+    gate: LiveRiskSupervisor,
     cancel: Option<tokio::task::AbortHandle>,
 }
 
@@ -768,7 +768,7 @@ impl Drop for StopWait {
 
 pub struct HostedLiveNode {
     stop_handle: LiveNodeHandle,
-    gate: VeloRiskGuard,
+    gate: LiveRiskSupervisor,
     shutdown: watch::Sender<bool>,
     initial_ready_rx: watch::Receiver<bool>,
     startup_rx: watch::Receiver<StartupPhase>,

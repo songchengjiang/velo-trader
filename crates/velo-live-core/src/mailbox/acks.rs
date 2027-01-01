@@ -1,12 +1,9 @@
 //! Optional order acknowledgements owned by one mailbox registration.
 //! A host handle cannot keep a detached instance or its pending replies alive.
 use super::{DriverContext, ExecutionNotice, MarketEvent, StrategyEventSink};
-use crate::execution::StrategyBinding;
-use crate::{
-    bridge::VeloStrategyBridge,
-    manual_desk::{ManualActionAck, ManualDeskWaiters, ManualOrderAck},
-    projections::order_to_status_report,
-};
+#[cfg(test)]
+use crate::mailbox::{MailboxDriver, MarketMailbox};
+use crate::manual_desk::{ManualActionAck, ManualDeskWaiters, ManualOrderAck};
 use nautilus_common::actor::DataActorNative;
 use nautilus_core::Params;
 use nautilus_model::{
@@ -19,6 +16,8 @@ use nautilus_model::{
 use nautilus_trading::strategy::BatchModifyOrder;
 use std::rc::{Rc, Weak};
 use tokio::sync::oneshot;
+use velo_engine_core::execution::{BindingIdentity, StrategyBinding};
+use velo_engine_core::{bridge::VeloStrategyBridge, projections::order_to_status_report};
 use velo_strategy_step::StrategyExecutionEvent;
 
 struct AckSink {
@@ -30,7 +29,7 @@ struct AckSink {
 #[derive(Clone)]
 pub struct StrategyOrderAcks {
     sink: Weak<AckSink>,
-    identity: Rc<()>,
+    identity: BindingIdentity,
 }
 
 struct Acknowledging<S> {
@@ -69,7 +68,7 @@ impl StrategyOrderAcks {
         let binding = StrategyBinding::from(Acknowledging { events, sink });
         let handle = Self {
             sink: channel,
-            identity: binding.identity.clone(),
+            identity: binding.identity(),
         };
         (binding, handle)
     }
@@ -337,12 +336,11 @@ impl AckState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
+    use tokio::sync::oneshot::error::TryRecvError;
+    use velo_engine_core::{
         bridge::{BridgeSubscriptions, BridgeTelemetry},
-        execution::{MailboxDriver, MarketMailbox},
         risk_guard::VeloRiskGuard,
     };
-    use tokio::sync::oneshot::error::TryRecvError;
 
     #[test]
     fn keeping_ack_handles_does_not_keep_an_old_registration_alive() {

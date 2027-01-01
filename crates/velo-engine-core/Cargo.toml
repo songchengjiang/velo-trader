@@ -3,6 +3,7 @@ name = "velo-engine-core"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license = "LGPL-3.0-or-later"
 
 [features]
 test-support = []
@@ -12,7 +13,6 @@ anyhow.workspace = true
 nautilus-common.workspace = true
 nautilus-core.workspace = true
 nautilus-model.workspace = true
-nautilus-risk.workspace = true
 nautilus-trading.workspace = true
 rust_decimal.workspace = true
 serde.workspace = true
@@ -23,7 +23,6 @@ tokio = { workspace = true, features = ["sync", "time", "macros"] }
 velo-command.workspace = true
 velo-strategy-step.workspace = true
 velo-strategy-bundler.workspace = true
-velo-storage.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "time", "net"] }

@@ -27,7 +27,7 @@ pub(super) fn execution_fee(fill: &OrderFilled) -> Decimal {
 }
 
 impl ExposureView {
-    pub(super) fn remember_reset_basis(&mut self) {
+    pub fn remember_reset_basis(&mut self) {
         self.reset = self.day_utc_index.map(|reset_day| projection::ResetBasis {
             reset_day,
             pending: false,
@@ -36,11 +36,11 @@ impl ExposureView {
         });
     }
 
-    pub(super) fn pending_reset(&self) -> bool {
+    pub fn pending_reset(&self) -> bool {
         !self.batches.is_empty() || self.reset.as_ref().is_some_and(|reset| reset.pending)
     }
 
-    fn observe_reset_day(&mut self, day: u64) {
+    pub fn observe_reset_day(&mut self, day: u64) {
         if let Some(reset) = &mut self.reset
             && reset.pending
             && day > reset.reset_day
@@ -56,13 +56,13 @@ impl ExposureView {
         }
     }
 
-    pub(super) fn has_unsettled_trades(&self) -> bool {
+    pub fn has_unsettled_trades(&self) -> bool {
         self.reset
             .as_ref()
             .is_some_and(|reset| !reset.affected.is_empty())
     }
 
-    pub(super) fn settlement_marks(
+    pub fn settlement_marks(
         &self,
         marks: Option<&HashMap<InstrumentId, Decimal>>,
     ) -> HashMap<InstrumentId, Decimal> {
@@ -171,17 +171,14 @@ impl VeloRiskGuard {
         )
     }
 
-    pub fn on_mark(&self, id: InstrumentId, price: Decimal, ts_ns: u64) -> bool {
-        self.on_price(id, price, ts_ns, true)
-    }
-
     /// A historical execution price can revalue positions, but it is not
     /// the venue's liquidation mark.
     pub fn on_historical_price(&self, id: InstrumentId, price: Decimal, ts_ns: u64) -> bool {
         self.on_price(id, price, ts_ns, false)
     }
 
-    fn on_price(&self, id: InstrumentId, price: Decimal, ts_ns: u64, venue_mark: bool) -> bool {
+    #[doc(hidden)]
+    pub fn on_price(&self, id: InstrumentId, price: Decimal, ts_ns: u64, venue_mark: bool) -> bool {
         if !self.has_positions() {
             return false;
         }
@@ -222,12 +219,8 @@ impl VeloRiskGuard {
             }
             return false;
         }
-        if venue_mark {
-            let clear = inner.liquidation.clear();
-            inner.liquidation_mark(id, price, ts_ns);
-            if clear != inner.liquidation.clear() {
-                self.publish_change();
-            }
+        if venue_mark && let Some(r) = &self.observer {
+            r.on_mark(inner, id, price, ts_ns);
         }
         let view = &inner.ledger;
         if !view.accepts_mark(id, price, ts_ns) {
@@ -408,7 +401,7 @@ impl VeloRiskGuard {
         }
     }
 
-    pub(super) fn verify_reset(&self, inner: &mut GateInner, event_ms: u64) -> bool {
+    pub fn verify_reset(&self, inner: &mut GateInner, event_ms: u64) -> bool {
         if !inner.ledger.pending_reset() {
             return true;
         }
@@ -450,7 +443,8 @@ impl VeloRiskGuard {
         self.publish_change();
     }
 
-    fn publish_reset(&self, inner: &mut GateInner, event_ms: u64) -> bool {
+    #[doc(hidden)]
+    pub fn publish_reset(&self, inner: &mut GateInner, event_ms: u64) -> bool {
         let view = &mut inner.ledger;
         if event_ms < view.last_valuation_ms {
             return false;
@@ -486,138 +480,7 @@ impl VeloRiskGuard {
         true
     }
 
-    /// Called only after the live venue has published the complete image.
-    /// Completion time is evidence for review, not the account event time.
-    pub fn confirm_reset_publication(&self, sample_ms: u64, published_ms: u64) {
-        let mut inner = self.inner.lock().unwrap();
-        inner
-            .ledger
-            .observe_reset_day(published_ms / 1000 / SECS_PER_DAY);
-        if let Some(candidate) = inner.ledger.reset_candidate.as_ref() {
-            if candidate.sample_ms == sample_ms {
-                self.publish_reset_candidate(&mut inner);
-            } else {
-                // A receipt for a different read cannot certify this candidate,
-                // even if a later call releases an unrelated recovery gate.
-                inner.ledger.reset_candidate = None;
-            }
-        }
-    }
-
-    // Synchronous callers use the end of the reconciliation as their receipt.
-    // Never read a venue snapshot under the risk lock (publication takes
-    // those locks in the opposite order).
-    pub(super) fn finish_reset_before_open<'a>(
-        &'a self,
-        mut inner: std::sync::MutexGuard<'a, GateInner>,
-    ) -> Option<std::sync::MutexGuard<'a, GateInner>> {
-        if let Some(source) = inner.account_snapshot.clone() {
-            let epoch = inner.signals.recovery_epoch.load(Ordering::Acquire);
-            drop(inner);
-            let current = (source.read)().is_some();
-            inner = self.inner.lock().unwrap();
-            if inner.signals.recovery_epoch.load(Ordering::Acquire) != epoch {
-                return None;
-            }
-            if !current {
-                inner.ledger.reset_candidate = None;
-            }
-        }
-        self.publish_reset_candidate(&mut inner);
-        Some(inner)
-    }
-
-    fn publish_reset_candidate(&self, inner: &mut GateInner) {
-        let Some(candidate) = inner.ledger.reset_candidate.take() else {
-            return;
-        };
-        if candidate.epoch != inner.signals.recovery_epoch.load(Ordering::Acquire) {
-            return;
-        }
-        if self.publish_reset(inner, candidate.sample_ms) {
-            let day = candidate.sample_ms / 1000 / SECS_PER_DAY;
-            // A holding first seen in a late batch may have no current
-            // price. Establish its basis only at publication. Ownership
-            // and quantity must still match in the strategy check below.
-            for &(id, _, px) in &candidate.positions {
-                inner.ledger.position_mark_px.entry(id).or_insert(px);
-            }
-            candidate
-                .ownership
-                .install(self, inner, &candidate.positions, Some(day));
-            self.signals.refresh_positions(&inner.ledger);
-            inner.install_liquidation_snapshot(candidate.liquidation);
-            self.replace_equity_sample(inner, candidate.equity, candidate.sample_ms);
-        }
-    }
-
-    /// The adapter has verified these quantities against Cache. A later
-    /// quote must not discard account-only changes such as funding debits.
-    /// Carry the report forward to each newer mark without replaying fills.
-    pub fn on_account_valuation(
-        &self,
-        equity: Decimal,
-        event_ns: u64,
-        marks: &HashMap<InstrumentId, Decimal>,
-    ) -> bool {
-        let mut inner = self.inner.lock().unwrap();
-        let event_ms = event_ns / 1_000_000;
-        let day = event_ms / 1000 / SECS_PER_DAY;
-        let view = &inner.ledger;
-        if inner.reconcile_pending()
-            || inner.shutting_down
-            || (inner.awaiting_equity && !view.pending_reset())
-            || event_ms < view.account_sample_ms.max(view.last_fill_ms)
-            || view.day_utc_index.is_some_and(|d| d > day)
-        {
-            return false;
-        }
-        let mut adjusted = equity;
-        for (id, qty) in &view.net_position_qty {
-            let Some(&basis) = marks.get(id).filter(|&&p| p > Decimal::ZERO) else {
-                return false;
-            };
-            if view
-                .last_valuation_price_ns(id)
-                .is_some_and(|t| t > event_ns)
-            {
-                let Some(&latest) = view.position_mark_px.get(id) else {
-                    return false;
-                };
-                adjusted += *qty * (latest - basis);
-            }
-        }
-        // Collateral can change without advancing the venue's position stamp.
-        // On a tied stamp behind a newer valuation, apply debits but never
-        // restore headroom from a possible replay of the earlier balance.
-        if event_ms == view.account_sample_ms
-            && event_ms < view.last_valuation_ms
-            && view
-                .current_equity
-                .is_some_and(|current| adjusted >= current)
-        {
-            return false;
-        }
-        if !self.verify_reset(&mut inner, event_ms) {
-            return false;
-        }
-        self.apply_valuation_step(&mut inner, day, Some(adjusted), |inner| {
-            // Exclude stale marks for net-flat strategy pairs as well. An
-            // older price must never settle PnL without moving its basis.
-            self.mark_strategy_snapshot(inner, day, marks, None, Some(event_ns));
-            let view = &mut inner.ledger;
-            for (&id, &price) in marks {
-                if view.accepts_mark(id, price, event_ns) {
-                    view.mark_market(id, price, event_ns);
-                }
-            }
-            view.record_sample_time(event_ms);
-        });
-        true
-    }
-
-    /// For a portfolio already marked by the caller (simulation). A live
-    /// private report must use on_account_valuation.
+    /// For a portfolio already marked by the caller.
     pub fn on_equity_at(&self, equity: Decimal, event_ms: u64) {
         let mut inner = self.inner.lock().unwrap();
         if inner.ledger.pending_reset()
@@ -629,12 +492,7 @@ impl VeloRiskGuard {
         self.replace_equity_sample(&mut inner, equity, event_ms);
     }
 
-    pub(super) fn replace_equity_sample(
-        &self,
-        inner: &mut GateInner,
-        equity: Decimal,
-        event_ms: u64,
-    ) {
+    pub fn replace_equity_sample(&self, inner: &mut GateInner, equity: Decimal, event_ms: u64) {
         if !self.verify_reset(inner, event_ms) {
             return;
         }
@@ -652,7 +510,7 @@ impl VeloRiskGuard {
     // All paths run under the projection lock. A strategy-only step (e.g.
     // a cached fill or recovery before rebuilding positions) can arrive
     // before the authoritative account sample for the very same instant.
-    pub(super) fn apply_valuation_step(
+    pub fn apply_valuation_step(
         &self,
         inner: &mut GateInner,
         day: u64,

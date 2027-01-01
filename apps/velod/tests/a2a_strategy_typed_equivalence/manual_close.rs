@@ -225,7 +225,7 @@ pub(super) fn open_strategy(
         }
         .with_quote_depth(),
         MailboxDriver::new(MarketMailbox::new(vec![id])),
-        ctx.risk_gate(),
+        ctx.risk_gate().into_guard(),
         BridgeTelemetry::default(),
     ))
     .unwrap();

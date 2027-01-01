@@ -11,11 +11,11 @@ use nautilus_model::{
 };
 use rust_decimal::Decimal;
 use velo_command::protocol::{CommandError, RecoveryState, RecoveryStatus, RiskStatus};
-use velo_engine_core::risk_guard::{PreparedResume, ResumeEpoch};
+use velo_live_core::risk_supervisor::{PreparedResume, ResumeEpoch};
 use velo_storage::{AuditEvent, AuditRecord};
 use velo_venues::HyperliquidAdapter;
 
-use crate::{manual_desk::MANUAL_DESK_STRATEGY_ID, risk_guard::VeloRiskGuard};
+use crate::{manual_desk::MANUAL_DESK_STRATEGY_ID, risk_guard::LiveRiskSupervisor};
 
 use super::LiveNodeContext;
 
@@ -215,7 +215,7 @@ impl LiveNodeContext {
     }
 
     #[must_use]
-    pub fn risk_gate(&self) -> VeloRiskGuard {
+    pub fn risk_gate(&self) -> LiveRiskSupervisor {
         self.execution.risk_gate.clone()
     }
 

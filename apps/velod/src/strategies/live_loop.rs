@@ -1,3 +1,4 @@
+use super::registry::RunTelemetry;
 use super::{
     FIXTURE_INTERVAL,
     async_host::AsyncHost,
@@ -30,13 +31,13 @@ use velo_command::{
 };
 use velo_engine_core::{
     bridge::{
-        BridgeMarketEvent, BridgeTelemetry, CompiledSession, MailboxDriver, MarketMailbox,
-        SessionConfig, SessionDelivery, VeloStrategyBridge,
+        BridgeMarketEvent, CompiledSession, SessionConfig, SessionDelivery, VeloStrategyBridge,
     },
     role_gate::{PendingProgress, RoleGate},
     strategy_staging::StagedStrategy,
     strategy_status::{bounded_message, publish_strategy_status, synthetic_order_denied},
 };
+use velo_live_core::{MailboxDriver, MarketMailbox};
 use velo_strategy_step::{
     BookSnapshot, InputGap, StepBatch, StepRequest, StrategyExecutionEvent, StrategyTradeAction,
 };
@@ -76,7 +77,7 @@ pub(super) async fn supervise_async(
     bar_source: BarSource,
     backend: SupervisorBackend,
     task: &RunTask,
-    telemetry: BridgeTelemetry,
+    telemetry: RunTelemetry,
     counters: Arc<RunCounters>,
     pre_handshake: Option<ReadyStrategy>,
     mut stopping: oneshot::Receiver<()>,
@@ -257,8 +258,8 @@ pub(super) async fn supervise_async(
                             strategy_id,
                             live_subs.with_quote_depth(),
                             MailboxDriver::new(Arc::clone(&mailbox)),
-                            slot.ctx.risk_gate(),
-                            telemetry.clone(),
+                            slot.ctx.risk_gate().into_guard(),
+                            telemetry.bridge.clone(),
                         );
                         if let Some(gate) = slot.ctx.venue.market_gate.clone() {
                             bridge.bind_mark_funding_feed(market_clock(gate));
@@ -544,7 +545,7 @@ fn retain_current_feed(batch: &mut StepBatch, reset: bool, accept: impl Fn(u64) 
 // batch, using the oldest receive time when the batch contains multiple ticks.
 fn receive_lag(
     batch: &StepBatch,
-    metrics: &velo_engine_core::strategy_metrics::RunMetrics,
+    metrics: &velo_live_core::strategy_metrics::RunMetrics,
     now_ns: u64,
 ) -> Option<Duration> {
     let elapsed = |received: u64| {
@@ -589,7 +590,7 @@ struct LiveLoop<'a> {
     processes_quotes: bool,
     strategy_id: StrategyId,
     feed: MarketFeedStream,
-    telemetry: BridgeTelemetry,
+    telemetry: RunTelemetry,
     counters: Arc<RunCounters>,
     status: &'a watch::Sender<StrategyStatus>,
     logs: VecDeque<String>,
@@ -1053,7 +1054,7 @@ mod market_tests {
                 subs.with_quote_depth(),
                 MailboxDriver::new(mailbox.clone()),
                 VeloRiskGuard::in_memory(),
-                BridgeTelemetry::default(),
+                velo_engine_core::bridge::BridgeTelemetry::default(),
             );
             bridge.bind_mark_funding_feed(market_clock(market.clone()));
             let mut drain = || {
@@ -1298,7 +1299,7 @@ mod market_tests {
     fn receive_metrics_use_local_times_and_skip_missing_or_future_stamps() {
         use nautilus_model::data::{OrderBookDelta, OrderBookDeltas};
         let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
-        let metrics = velo_engine_core::strategy_metrics::RunMetrics::default();
+        let metrics = velo_live_core::strategy_metrics::RunMetrics::default();
         let mut batch = StepBatch::default();
         let mut q = super::super::execution::offline_paper_fixture_default_quote(id);
         for t in [0_u64, 60_000] {

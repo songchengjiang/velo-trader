@@ -128,7 +128,7 @@ fn cached_open_orders(
 pub(super) struct AsyncHost {
     snapshots: AccountSnapshots,
     paper_run: Result<Option<velod::paper_sim::PaperRun>, CommandError>,
-    metrics: Arc<velo_engine_core::strategy_metrics::RunMetrics>,
+    metrics: Arc<velo_live_core::strategy_metrics::RunMetrics>,
     pub(super) ingress: Option<std::time::Instant>,
     pub(super) driver: ThreadIsolatedDriver,
     session: Option<Session>,
@@ -151,7 +151,7 @@ impl AsyncHost {
         backend: SupervisorBackend,
         run_epoch: u64,
         epoch_gate: Arc<AtomicU64>,
-        metrics: Arc<velo_engine_core::strategy_metrics::RunMetrics>,
+        metrics: Arc<velo_live_core::strategy_metrics::RunMetrics>,
     ) -> Self {
         let paper_run = match &backend {
             SupervisorBackend::Live {

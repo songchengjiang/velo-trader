@@ -4,6 +4,18 @@ pub mod nuke_manager;
 pub mod paper_sim;
 
 pub use velo_engine_core::*;
+pub use velo_live_core::{manual_desk, strategy_metrics};
+pub mod bridge {
+    pub use velo_engine_core::bridge::*;
+    pub use velo_live_core::mailbox::{
+        DEFAULT_MAILBOX_BAR_CAPACITY, DEFAULT_MAILBOX_TRADE_CAPACITY, MailboxDriver, MarketMailbox,
+    };
+}
+pub mod risk_guard {
+    pub use velo_live_core::LiveRiskSupervisor as VeloRiskGuard;
+    pub use velo_live_core::risk_supervisor::*;
+}
+
 pub use velo_storage::{
     AuditEvent, AuditLog, AuditRecord, PersistedRiskConfig, RiskConfigStore, StrategyRiskLimit,
 };

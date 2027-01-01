@@ -34,10 +34,8 @@ use velo_command::{
         NukeTaskState,
     },
 };
-use velo_engine_core::{
-    manual_desk::MANUAL_DESK_STRATEGY_ID,
-    order_planner::{OrderPlanner, PlanContext, PlannedSubmission},
-};
+use velo_engine_core::order_planner::{OrderPlanner, PlanContext, PlannedSubmission};
+use velo_live_core::manual_desk::MANUAL_DESK_STRATEGY_ID;
 use velo_storage::{AuditEvent, AuditRecord};
 use velo_venues::{
     HyperliquidAdapter, VenueTwap,
@@ -1702,7 +1700,7 @@ pub(crate) fn allocate_close_target(
         cache,
         p,
         remaining,
-        velo_engine_core::risk_guard::verified_position_owner(cache, p),
+        velo_live_core::risk_supervisor::verified_position_owner(cache, p),
     )
 }
 

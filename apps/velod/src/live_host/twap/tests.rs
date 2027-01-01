@@ -1,6 +1,6 @@
 use super::*;
 use nautilus_model::types::{Price, Quantity};
-use velo_engine_core::risk_guard::VeloRiskGuard;
+use velo_live_core::LiveRiskSupervisor;
 use velo_venues::HyperliquidAdapter;
 
 fn quote(id: InstrumentId) -> QuoteTick {
@@ -63,7 +63,7 @@ fn twap_reserves_the_entire_schedule_once_even_when_restored() {
         reduce_only: false,
         randomize: false,
     };
-    let guard = VeloRiskGuard::in_memory_with_config(velo_storage::PersistedRiskConfig {
+    let guard = LiveRiskSupervisor::in_memory_with_config(velo_storage::PersistedRiskConfig {
         max_market_exposure: Some(Decimal::from(125)),
         ..Default::default()
     })
@@ -915,7 +915,7 @@ fn recovery_does_not_merge_distinct_or_ambiguous_requests() {
 fn assert_twap_mark_halt(daily: bool) {
     use nautilus_common::msgbus;
     use nautilus_model::{data::MarkPriceUpdate, enums::TradingState};
-    use velo_engine_core::risk_guard::RiskLimitUpdate;
+    use velo_live_core::risk_supervisor::RiskLimitUpdate;
     let _lock = crate::live_host::LIVE_NODE_TEST_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -4444,7 +4444,7 @@ fn position_proof_is_atomic_bound_to_opening_and_survives_archive() {
         ctx.apply_twap_snapshot(archive);
         assert!(ctx.execution.twaps.borrow().progress[&1].archived);
         assert!(verified(&p));
-        assert!(!velo_engine_core::risk_guard::verified_position_owner(
+        assert!(!velo_live_core::risk_supervisor::verified_position_owner(
             &ctx.node.cache.borrow(),
             &p
         ));
@@ -4589,7 +4589,8 @@ fn repair_history_links_local_ordinary_prefix_and_uncached_suffix() {
 async fn verified_local_retirement_commits_book_and_reservation_together() {
     let mut book = TwapBook::default();
     let guard =
-        VeloRiskGuard::in_memory_with_config(velo_storage::PersistedRiskConfig::default()).unwrap();
+        LiveRiskSupervisor::in_memory_with_config(velo_storage::PersistedRiskConfig::default())
+            .unwrap();
     let hold = pending(InstrumentId::from("BTC-USD-PERP.HYPERLIQUID")).hold;
     guard.admit(std::slice::from_ref(&hold.order)).unwrap();
     let row = completed(1);

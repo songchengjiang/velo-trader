@@ -10,10 +10,8 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use velo_engine_core::{
-    RiskConfigStore,
-    risk_guard::{ProposedRiskOrder, RiskLimitUpdate, VeloRiskGuard},
-};
+use velo_live_core::risk_supervisor::{LiveRiskSupervisor, ProposedRiskOrder, RiskLimitUpdate};
+use velo_storage::RiskConfigStore;
 
 const S: &str = "STRAT-1";
 
@@ -32,9 +30,9 @@ fn order(id: &str) -> ProposedRiskOrder {
     }
 }
 
-fn fixture() -> (tempfile::TempDir, VeloRiskGuard) {
+fn fixture() -> (tempfile::TempDir, LiveRiskSupervisor) {
     let dir = tempfile::tempdir().unwrap();
-    let gate = VeloRiskGuard::with_store(
+    let gate = LiveRiskSupervisor::with_store(
         Arc::new(RiskConfigStore::new(dir.path().join("risk.json"))),
         None,
     )
@@ -62,7 +60,7 @@ fn intent() -> RiskLimitUpdate {
     }
 }
 
-fn reject(g: &VeloRiskGuard) {
+fn reject(g: &LiveRiskSupervisor) {
     g.on_order_rejected(&ClientOrderId::from("before"));
     let s = g.status().per_strategy[S].clone();
     assert!(s.paused && s.halt_reason.is_some() && s.consecutive_rejections == 1);
@@ -72,7 +70,7 @@ fn reject(g: &VeloRiskGuard) {
     );
 }
 
-fn expect_still_paused(g: &VeloRiskGuard, dir: &tempfile::TempDir, count: u32) {
+fn expect_still_paused(g: &LiveRiskSupervisor, dir: &tempfile::TempDir, count: u32) {
     let s = &g.status().per_strategy[S];
     assert!(s.paused && s.halt_reason.is_some());
     assert_eq!(s.consecutive_rejections, count);
@@ -88,7 +86,7 @@ fn expect_still_paused(g: &VeloRiskGuard, dir: &tempfile::TempDir, count: u32) {
     std::fs::copy(store.path(), copy.path()).unwrap();
     std::fs::copy(store.checkpoint_path(), copy.checkpoint_path()).unwrap();
     assert!(!copy.load_checkpoint().unwrap().unwrap().clean_shutdown);
-    let restarted = VeloRiskGuard::with_store(copy, None).unwrap();
+    let restarted = LiveRiskSupervisor::with_store(copy, None).unwrap();
     restarted.on_equity_update(100.into());
     restarted.set_paused(false, None).unwrap();
     let s = &restarted.status().per_strategy[S];
@@ -171,7 +169,7 @@ fn control_new_global_pause_wins() {
     assert!(g.admit(&[order("after_global")]).is_err());
 }
 
-fn block_retirement(g: &VeloRiskGuard, after: bool) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+fn block_retirement(g: &LiveRiskSupervisor, after: bool) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
     let (signal, started) = mpsc::channel();
     let (release, wait) = mpsc::channel();
     let wait = Mutex::new(wait);
@@ -366,7 +364,7 @@ fn failed_json_repair_after_unlink_reinstates_restart_veto() {
             "risk_persist_failed"
         );
         let restart =
-            VeloRiskGuard::with_store(Arc::new(RiskConfigStore::new(path)), None).unwrap();
+            LiveRiskSupervisor::with_store(Arc::new(RiskConfigStore::new(path)), None).unwrap();
         assert_eq!(restart.config(), previous);
     }
 }
@@ -425,7 +423,7 @@ fn dirty_checkpoint_fences_a_crash_after_unlink_before_resume_receipt() {
 
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(RiskConfigStore::new(dir.path().join("risk.json")));
-    let gate = VeloRiskGuard::with_store(store.clone(), None).unwrap();
+    let gate = LiveRiskSupervisor::with_store(store.clone(), None).unwrap();
     gate.on_equity_update(100.into());
     gate.set_paused(true, None).unwrap();
     let image = tempfile::tempdir().unwrap();
@@ -457,7 +455,7 @@ fn dirty_checkpoint_fences_a_crash_after_unlink_before_resume_receipt() {
     assert!(!copy.load().unwrap().paused);
     let checkpoint = copy.load_checkpoint().unwrap().unwrap();
     assert!(!checkpoint.clean_shutdown && checkpoint.breach.is_none());
-    let restarted = VeloRiskGuard::with_store(copy, None).unwrap();
+    let restarted = LiveRiskSupervisor::with_store(copy, None).unwrap();
     restarted.on_equity_update(100.into());
     assert!(restarted.is_paused());
     assert!(
@@ -571,7 +569,7 @@ mod clear_crash {
         let circuit = &checkpoint.per_strategy[S];
         assert!(!checkpoint.clean_shutdown);
         assert!(circuit.breach.is_some() && circuit.consecutive_rejections == 1);
-        let restarted = VeloRiskGuard::with_store(copy.clone(), None).unwrap();
+        let restarted = LiveRiskSupervisor::with_store(copy.clone(), None).unwrap();
         let boot = copy.load_checkpoint().unwrap().unwrap();
         restarted.on_equity_update(100.into());
         assert!(restarted.is_paused());
@@ -604,9 +602,9 @@ mod clear_crash {
         assert_eq!(s.max_consecutive_rejections, Some(1));
     }
 
-    fn active_strategies() -> (tempfile::TempDir, VeloRiskGuard) {
+    fn active_strategies() -> (tempfile::TempDir, LiveRiskSupervisor) {
         let dir = tempfile::tempdir().unwrap();
-        let gate = VeloRiskGuard::with_store(store(&dir), None).unwrap();
+        let gate = LiveRiskSupervisor::with_store(store(&dir), None).unwrap();
         gate.on_equity_update(100.into());
         for sid in [S, OTHER] {
             gate.configure(
@@ -774,7 +772,7 @@ mod clear_crash {
             let epoch = gate.resume_epoch_for(target).unwrap();
             gate.clear_at(target, epoch).unwrap();
             let image = snapshot(&dir);
-            let restart = VeloRiskGuard::with_store(store(&image), None).unwrap();
+            let restart = LiveRiskSupervisor::with_store(store(&image), None).unwrap();
             restart.on_equity_update(100.into());
             assert!(restart.is_paused());
             restart.set_paused(false, None).unwrap();
@@ -828,11 +826,11 @@ fn epochs_do_not_transfer_between_guard_instances() {
     let mut accepted = 0;
     let mut receipts = 0;
     for _ in 0..512 {
-        let previous = VeloRiskGuard::in_memory();
+        let previous = LiveRiskSupervisor::in_memory();
         let old = previous.resume_epoch_for(Some("STRAT-2")).unwrap();
         let global = previous.resume_epoch().unwrap();
         drop(previous);
-        let gate = VeloRiskGuard::in_memory();
+        let gate = LiveRiskSupervisor::in_memory();
         gate.configure(
             RiskLimitUpdate {
                 strategy: Some(S.into()),
@@ -869,7 +867,7 @@ fn installing_a_first_loss_limit_compares_with_the_restored_pnl() {
     state.day_utc_index = Some(watermarks.day_utc_index);
     state.daily_pnl = (-4).into();
     store.save_checkpoint(&checkpoint).unwrap();
-    let fresh = VeloRiskGuard::with_store(store, None).unwrap();
+    let fresh = LiveRiskSupervisor::with_store(store, None).unwrap();
     fresh.on_equity_at(100.into(), (watermarks.day_utc_index + 1) * 86_400_000 - 1);
     assert_eq!(fresh.status().per_strategy[S].daily_pnl, (-4).into());
     let old = fresh.resume_epoch_for(Some(S)).unwrap();
@@ -895,7 +893,7 @@ fn installing_a_first_loss_limit_compares_with_the_restored_pnl() {
 
 #[test]
 fn tightening_rejection_limit_after_another_breach_expires_only_affected_decisions() {
-    let gate = VeloRiskGuard::in_memory();
+    let gate = LiveRiskSupervisor::in_memory();
     gate.on_equity_at(100.into(), 1);
     gate.configure(
         RiskLimitUpdate {
@@ -960,7 +958,7 @@ fn rejection_limit(n: u32) -> RiskLimitUpdate {
 
 #[test]
 fn mixed_rejection_limit_only_vetoes_a_new_crossing() {
-    let gate = VeloRiskGuard::in_memory();
+    let gate = LiveRiskSupervisor::in_memory();
     gate.on_equity_at(100.into(), 1);
     let resume = |update| {
         let apply = gate
@@ -1009,7 +1007,7 @@ fn mixed_rejection_limit_only_vetoes_a_new_crossing() {
 fn a_first_rejection_limit_respects_a_restored_streak() {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(RiskConfigStore::new(dir.path().join("risk.json")));
-    let gate = VeloRiskGuard::with_store(store.clone(), None).unwrap();
+    let gate = LiveRiskSupervisor::with_store(store.clone(), None).unwrap();
     gate.on_equity_at(100.into(), 1);
     gate.configure(
         RiskLimitUpdate {
@@ -1029,7 +1027,7 @@ fn a_first_rejection_limit_respects_a_restored_streak() {
         .unwrap()
         .max_consecutive_rejections = None;
     store.save(&cfg).unwrap();
-    let restarted = VeloRiskGuard::with_store(store.clone(), None).unwrap();
+    let restarted = LiveRiskSupervisor::with_store(store.clone(), None).unwrap();
     restarted.on_equity_at(100.into(), 2);
     let mixed = restarted
         .clone()

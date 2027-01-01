@@ -198,7 +198,7 @@ fn check_denial_chain(scope: &str, active: bool, denials: u32) {
     let root = dir.path();
     let end = if active { 60250 } else { 60050 };
     let dataset = staggered_trades(root, end);
-    let risk = VeloRiskGuard::in_memory_with_config(velo_storage::PersistedRiskConfig {
+    let risk = VeloRiskGuard::in_memory_with_config(velo_command::PersistedRiskConfig {
         max_cancel_rate: Some("1/00:00:10".into()),
         ..Default::default()
     })
@@ -346,7 +346,7 @@ fn check_risk(warm: bool) {
     // On a warm start the three withdrawn legs were already charged.
     // Cold starts only charge the two surviving submissions.
     let tokens = if warm { 5 } else { 2 };
-    let risk = VeloRiskGuard::in_memory_with_config(velo_storage::PersistedRiskConfig {
+    let risk = VeloRiskGuard::in_memory_with_config(velo_command::PersistedRiskConfig {
         max_order_notional: Some(10.into()),
         max_order_submit_rate: Some(format!("{tokens}/00:00:10")),
         max_cancel_rate: Some("2/00:00:10".into()),

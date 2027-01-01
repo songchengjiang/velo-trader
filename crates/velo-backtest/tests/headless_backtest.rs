@@ -1799,12 +1799,12 @@ fn check_buffered_cancel(all_owned: bool) {
 }
 
 #[test]
-fn cancel_all_owned_preserves_other_instance_and_manual_desk() {
+fn cancel_all_owned_preserves_other_instance_and_direct_owner() {
     check_cancel_scope("{ all_owned: true }", DispatchCase::Current);
 }
 
 #[test]
-fn cancel_all_instrument_preserves_other_instance_and_manual_desk() {
+fn cancel_all_instrument_preserves_other_instance_and_direct_owner() {
     check_cancel_scope(
         r#"{ instrument: "BTC-USD-PERP.HYPERLIQUID" }"#,
         DispatchCase::Absent,
@@ -1831,8 +1831,8 @@ fn check_cancel_scope(scope: &str, case: DispatchCase) {
 
 #[test]
 fn order_action_fire_and_forget_enforces_ownership_and_targets() {
-    // Attempting to cancel or amend peer/manual orders must emit OrderDenied (`order_not_owned`)
-    // and never modify or cancel peer or manual desk orders.
+    // Attempting to cancel or amend peer/direct orders must emit OrderDenied (`order_not_owned`)
+    // and never modify or cancel peer or direct owner orders.
     let source = r#"
         const others=ctx.query.orders().filter(o => Number(o.price)!==90);
         for (const o of others) {
@@ -1845,7 +1845,7 @@ fn order_action_fire_and_forget_enforces_ownership_and_targets() {
         check_order_action(source, epochs, false, 90, 0, &["order_not_owned"; 4]);
     }
 
-    // Owned cancel succeeds without affecting peer/manual orders.
+    // Owned cancel succeeds without affecting peer/direct orders.
     check_order_action(
         r#"ctx.trade.cancel({order_id});"#,
         DispatchCase::Current,
@@ -1899,9 +1899,19 @@ fn check_order_action(
     use nautilus_model::{enums::OrderStatus, orders::Order};
     use velo_backtest::execution::strategy::plan_backtest_trade;
     use velo_engine_core::{
-        execution::BufferedStrategyCommand,
-        manual_desk::{MANUAL_DESK_STRATEGY_ID, ManualDeskWaiters, VeloManualDesk},
+        bridge::BridgeSubscriptions,
+        execution::{
+            BufferedStrategyCommand, DriverContext, ExecutionNotice, MarketEvent, StrategyEventSink,
+        },
     };
+    // A third independent owner submits directly, with no strategy callback.
+    struct DirectOwner;
+    impl StrategyEventSink for DirectOwner {
+        fn on_market(&mut self, _: &DriverContext<'_>, _: MarketEvent<'_>) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn on_execution(&mut self, _: &DriverContext<'_>, _: ExecutionNotice) {}
+    }
     let tmp = tempfile::tempdir().unwrap();
     let instrument = HyperliquidL2ParquetDecoder::default_btc_perp()
         .unwrap()
@@ -1910,10 +1920,16 @@ fn check_order_action(
     let inst_id = instrument.id();
     let mut engine = l2_engine(&instrument);
     let gate = VeloRiskGuard::in_memory();
+    let direct = StrategyId::from("VELO-EXTERNAL-103");
     engine
-        .add_strategy(VeloManualDesk::new(ManualDeskWaiters::new(), gate.clone()))
+        .add_strategy(VeloStrategyBridge::new(
+            direct,
+            BridgeSubscriptions::single(inst_id, false, false, false, vec![]).with_l2_frames(),
+            DirectOwner,
+            gate.clone(),
+            BridgeTelemetry::default(),
+        ))
         .unwrap();
-    let manual = StrategyId::from(MANUAL_DESK_STRATEGY_ID);
     let caller = StrategyId::from("VELO-CALLER-101");
     let peer = StrategyId::from("VELO-PEER-102");
     let mut statuses = Vec::new();
@@ -2019,21 +2035,23 @@ fn check_order_action(
                 client_order_id: None,
             };
             let BufferedStrategyCommand::SubmitOrder { order, params, .. } = plan_backtest_trade(
-                manual,
+                direct,
                 &instrument,
                 trade,
                 Some(&engine.kernel().cache.borrow()),
                 ts,
             )
             .unwrap() else {
-                panic!("expected a single manual limit")
+                panic!("expected a single direct limit")
             };
-            let mut desk = try_get_actor_unchecked::<VeloManualDesk>(&manual.inner()).unwrap();
-            drop(desk.submit_manual_order(order, None, None, params).unwrap());
+            let mut actor = try_get_actor_unchecked::<VeloStrategyBridge>(&direct.inner()).unwrap();
+            actor
+                .submit_strategy_order_ff(order, None, None, params)
+                .unwrap();
         }
         if n == 3 {
             let cache = engine.kernel().cache.borrow();
-            for sid in [caller, peer, manual] {
+            for sid in [caller, peer, direct] {
                 let open = cache.orders_open(None, Some(&inst_id), Some(&sid), None, None);
                 assert_eq!(open.len(), 1, "expected one resting order for {sid}");
                 assert_eq!(open[0].status(), OrderStatus::Accepted);
@@ -2064,7 +2082,7 @@ fn check_order_action(
             OrderStatus::Accepted
         };
         assert_eq!(order.status(), expected, "{sid} {cid} scope={scope}");
-        let price = if sid == manual {
+        let price = if sid == direct {
             91
         } else if sid == peer {
             92

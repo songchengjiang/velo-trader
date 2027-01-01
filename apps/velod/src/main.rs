@@ -34,7 +34,7 @@ use velo_venues::{
 use velod::{
     Environment, Service, ServiceError,
     live_host::{LiveNodeHost, LiveNodeHostConfig},
-    risk_guard::{RiskLimitUpdate, VeloRiskGuard},
+    risk_guard::{LiveRiskSupervisor, RiskLimitUpdate},
 };
 
 use crate::{
@@ -791,7 +791,8 @@ fn run_service<L>(
     // CheckpointRuntime drains the runtime and joins checkpoint writers before
     // dropping its resources in tuple order. The final AuditLog joins its
     // writer before the listener can drop, including during unwind.
-    let mut writers = VeloRiskGuard::own_checkpoint_writers(runtime, (service_audit, listener));
+    let mut writers =
+        LiveRiskSupervisor::own_checkpoint_writers(runtime, (service_audit, listener));
     let (runtime, (service_audit, listener)) = writers.parts();
     let local_set = LocalSet::new();
     let result = runtime.block_on(local_set.run_until(serve(listener, service_audit)));

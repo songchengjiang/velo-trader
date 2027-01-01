@@ -87,9 +87,42 @@ for dep in rusqlite smart-orders velo-venues nautilus-live nautilus-network naut
 done
 
 for pkg in velo-engine-core velo-backtest; do
-  check_case "allow storage in $pkg" "$pkg" 0 \
-    "$(printf '0 %s v0.1.0\n1 velo-storage v0.1.0' "$pkg")" 0 "$pkg passed"
+  check_case "reject storage in $pkg" "$pkg" 0 \
+    "$(printf '0 %s v0.1.0\n1 velo-storage v0.1.0' "$pkg")" 1 "$pkg -> velo-storage"
 done
+reject_transitive() {
+  local pkg=$1 dep root=${1%-native}
+  shift
+  for dep in "$@"; do
+    check_case "$pkg rejects transitive $dep" "$pkg" 0 \
+      "$(printf '0 %s v0.1.0\n1 intermediate v0.1.0\n2 %s v0.69.0' "$root" "$dep")" 1 \
+      "$root -> intermediate -> $dep"
+  done
+}
+for pkg in velo-venues-core velo-engine-core velo-command velo-strategy-bundler velo-strategy-step velo-ts-runtime; do
+  reject_transitive "$pkg" velo-storage velo-live-core parquet arrow arrow-array arrow-schema
+done
+reject_transitive velo-engine-core nautilus-risk
+reject_transitive velo-cli arrow arrow-buffer velo-live-core
+reject_transitive velo-storage nautilus-core nautilus-risk parquet arrow-array velo-live-core
+reject_transitive velo-venues arrow-array parquet velo-live-core
+reject_transitive velo-live-core velo-backtest nautilus-backtest parquet arrow-array v8 velo-venues
+check_case 'supervisor can use storage, engine and risk' velo-live-core 0 \
+  $'0 velo-live-core v0.1.0\n1 velo-engine-core v0.1.0\n1 velo-storage v0.1.0\n1 nautilus-risk v0.69.0' 0 \
+  'velo-live-core passed'
+for pkg in velo-backtest velo-backtest-native; do
+  reject_transitive "$pkg" velo-storage velo-live-core nautilus-risk nautilus-system nautilus-backtest
+  fixture_tree=$'0 velo-backtest v0.1.0\n1 nautilus-backtest v0.69.0\n2 nautilus-system v0.69.0\n3 nautilus-risk v0.69.0\n2 nautilus-risk v0.69.0 (*)'
+  check_case "pinned simulator in $pkg" "$pkg" 0 "$fixture_tree" 0 'passed normal dependency checks (5 tree entries)'
+  for dep in nautilus-system nautilus-risk; do
+    check_case "$pkg rejects direct $dep even if folded" "$pkg" 0 \
+      "$fixture_tree"$'\n'"1 $dep v0.69.0 (*)" 1 "velo-backtest -> $dep"
+  done
+  check_case "$pkg rejects unexpected risk version" "$pkg" 0 \
+    $'0 velo-backtest v0.1.0\n1 nautilus-backtest v0.69.0\n2 nautilus-risk v0.70.0' 1 \
+    'velo-backtest -> nautilus-backtest -> nautilus-risk'
+done
+
 check_case 'CLI cannot link parquet' velo-cli 0 $'0 velo-cli v0.1.0\n1 parquet v60.2.0' 1 'velo-cli -> parquet'
 for dep in rusqlite smart-orders v8 deno_core velo-ts-runtime velo-venues nautilus-live nautilus-network \
            reqwest hyper sockudo-ws tungstenite parquet nautilus-core nautilus-model nautilus-backtest velo-engine-core velo-backtest; do
@@ -121,7 +154,7 @@ check_case 'upstream MessagePack is allowed' velo-command 0 \
   $'0 velo-command v0.1.0\n1 intermediate v0.1.0\n2 rmp-serde v1.3.0' 0 'velo-command passed'
 
 check_case 'storage can use the protocol and upstream MessagePack' velo-storage 0 \
-  $'0 velo-storage v0.1.0\n1 velo-command v0.1.0\n2 nautilus-core v0.69.0\n3 rmp-serde v1.3.1' 0 \
+  $'0 velo-storage v0.1.0\n1 velo-command v0.1.0\n2 codec v0.69.0\n3 rmp-serde v1.3.1' 0 \
   'velo-storage passed normal dependency checks (4 tree entries)'
 for dep in rusqlite smart-orders velo-venues nautilus-live nautilus-network nautilus-hyperliquid \
            v8 deno_core velo-ts-runtime velo-backtest nautilus-backtest; do

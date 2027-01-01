@@ -1,7 +1,7 @@
 //! Venue-agnostic order parameter keys and market-order slippage price derivation helpers.
 //!
 //! Kept in `velo-engine-core` so order planning and smart-order planning remain strictly
-//! decoupled from live exchange adapters (`velo-venues` / `nautilus-hyperliquid`).
+//! decoupled from exchange adapters.
 
 use nautilus_core::Params;
 use rust_decimal::Decimal;

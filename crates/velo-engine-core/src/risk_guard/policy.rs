@@ -274,7 +274,7 @@ fn format_drawdown(dd: Decimal, limit: Decimal) -> String {
     format!("{:.*}", scale as usize, dd.round_dp(scale))
 }
 
-pub(super) fn check_drawdown_breach(
+pub fn check_drawdown_breach(
     cfg: &PersistedRiskConfig,
     ledger: &ExposureView,
 ) -> Option<(&'static str, String)> {

@@ -46,11 +46,27 @@ pub use subscriptions::{
     SubscriptionPlan,
 };
 
-// Public mailbox transport used by live strategy hosts.
-pub use crate::execution::{
-    DEFAULT_BOOK_SNAPSHOT_DEPTH, DEFAULT_MAILBOX_BAR_CAPACITY, DEFAULT_MAILBOX_TRADE_CAPACITY,
-    MailboxDriver, MarketMailbox,
-};
+pub const DEFAULT_BOOK_SNAPSHOT_DEPTH: usize = 20;
+
+/// Optional per-order timing observer. The default bridge tracks only event counts.
+pub trait OrderLatencySink: Send + Sync {
+    fn record_rejection(&self) {}
+    fn begin_order(&self, _id: ClientOrderId) -> bool {
+        false
+    }
+    fn on_submitted(&self, _id: &ClientOrderId) {}
+    fn finish_order(&self, _id: &ClientOrderId, _accepted: bool) {}
+}
+
+impl BridgeTelemetry {
+    #[must_use]
+    pub fn with_latency_sink(sink: Arc<dyn OrderLatencySink>) -> Self {
+        Self {
+            latency_sink: Some(sink),
+            ..Default::default()
+        }
+    }
+}
 
 /// Captures a top-N numeric L2 [`BookSnapshot`] directly from Nautilus [`Cache`].
 #[must_use]
@@ -111,7 +127,7 @@ pub enum BridgeMarketEvent {
 
 #[derive(Clone, Default)]
 pub struct BridgeTelemetry {
-    pub metrics: Arc<crate::strategy_metrics::RunMetrics>,
+    pub latency_sink: Option<Arc<dyn OrderLatencySink>>,
     pub quotes_seen: Arc<AtomicU64>,
     pub trades_seen: Arc<AtomicU64>,
     pub book_deltas_seen: Arc<AtomicU64>,
@@ -216,8 +232,9 @@ impl VeloStrategyBridge {
         });
     }
 
-    pub(crate) fn belongs_to(&self, identity: &std::rc::Rc<()>) -> bool {
-        std::rc::Rc::ptr_eq(&self.binding.identity, identity)
+    #[must_use]
+    pub fn belongs_to(&self, identity: &crate::execution::BindingIdentity) -> bool {
+        self.binding.matches(identity)
     }
 
     /// Borrow the same context used for callbacks between native event batches.
@@ -466,10 +483,9 @@ nautilus_strategy!(VeloStrategyBridge, {
         self.notify_execution(ExecutionNotice::Submitted(e.client_order_id));
     }
     fn on_order_denied(&mut self, e: OrderDenied) {
-        self.telemetry
-            .metrics
-            .rejections
-            .fetch_add(1, Ordering::Relaxed);
+        if let Some(sink) = &self.telemetry.latency_sink {
+            sink.record_rejection();
+        }
         if !self.risk_gate.has_global_event_sync() {
             self.risk_gate.on_order_denied(&e.client_order_id);
         }
@@ -477,10 +493,9 @@ nautilus_strategy!(VeloStrategyBridge, {
         self.push_execution_event(StrategyExecutionEvent::OrderDenied(e));
     }
     fn on_order_rejected(&mut self, e: OrderRejected) {
-        self.telemetry
-            .metrics
-            .rejections
-            .fetch_add(1, Ordering::Relaxed);
+        if let Some(sink) = &self.telemetry.latency_sink {
+            sink.record_rejection();
+        }
         if !self.risk_gate.has_global_event_sync() {
             self.risk_gate.on_order_rejected(&e.client_order_id);
         }
@@ -589,64 +604,127 @@ impl Drop for VeloStrategyBridge {
     }
 }
 
-#[test]
-fn mark_funding_uses_event_time_for_unstamped_components() {
-    use nautilus_model::types::Price;
-    use rust_decimal::Decimal;
-    use velo_strategy_step::StepBatch;
-
-    let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
-    let mut subs = BridgeSubscriptions::single(id, false, false, false, vec![]);
-    subs.mark_funding = true;
-    let mailbox = MarketMailbox::new(vec![id]);
-    let mut bridge = VeloStrategyBridge::new(
-        StrategyId::from("VELO-MARK-1"),
-        subs.with_quote_depth(),
-        MailboxDriver::new(mailbox.clone()),
-        VeloRiskGuard::in_memory(),
-        BridgeTelemetry::default(),
-    );
-    let drain = |ts| {
-        let mut batch = StepBatch::default();
-        assert!(mailbox.drain_into_batch(&mut batch));
-        let event = batch.mark_funding[0];
-        assert_eq!((event.ts_event_ns, event.ts_init_ns), (ts, ts));
-        event
-    };
-    bridge
-        .on_index_price(&IndexPriceUpdate::new(
-            id,
-            Price::from("98"),
-            1.into(),
-            0.into(),
-        ))
-        .unwrap();
-    drain(1);
-    bridge
-        .on_mark_price(&MarkPriceUpdate::new(
-            id,
-            Price::from("99"),
-            2.into(),
-            0.into(),
-        ))
-        .unwrap();
-    drain(2);
-    bridge
-        .on_funding_rate(&FundingRateUpdate::new(
-            id,
-            Decimal::new(1, 4),
-            Some(60),
-            None,
-            3.into(),
-            0.into(),
-        ))
-        .unwrap();
-    let event = drain(3);
-    assert_eq!(
-        (event.index_price, event.mark_price, event.funding_rate),
-        (98.0, 99.0, 0.0001)
-    );
-}
-
 #[cfg(test)]
-mod tests;
+mod tests {
+    use super::*;
+    use crate::execution::BufferedStrategyCommand;
+    use std::{cell::RefCell, rc::Rc};
+    #[derive(Clone, Default)]
+    struct VecSink(Rc<RefCell<Vec<MarkFundingEvent>>>);
+    impl crate::execution::StrategyEventSink for VecSink {
+        fn on_market(
+            &mut self,
+            _: &DriverContext<'_>,
+            event: MarketEvent<'_>,
+        ) -> anyhow::Result<()> {
+            if let MarketEvent::MarkFunding(update, _) = event {
+                self.0.borrow_mut().push(update);
+            }
+            Ok(())
+        }
+        fn on_execution(&mut self, _: &DriverContext<'_>, _: ExecutionNotice) {}
+    }
+
+    #[test]
+    fn mark_funding_uses_event_time_for_unstamped_components() {
+        use nautilus_model::types::Price;
+        use rust_decimal::Decimal;
+        let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let mut subs = BridgeSubscriptions::single(id, false, false, false, vec![]);
+        subs.mark_funding = true;
+        let sink = VecSink::default();
+        let mut bridge = VeloStrategyBridge::new(
+            StrategyId::from("VELO-MARK-1"),
+            subs.with_quote_depth(),
+            sink.clone(),
+            VeloRiskGuard::in_memory(),
+            BridgeTelemetry::default(),
+        );
+        let drain = |ts| {
+            let event = sink.0.borrow_mut().pop().unwrap();
+            assert_eq!((event.ts_event_ns, event.ts_init_ns), (ts, ts));
+            event
+        };
+        bridge
+            .on_index_price(&IndexPriceUpdate::new(
+                id,
+                Price::from("98"),
+                1.into(),
+                0.into(),
+            ))
+            .unwrap();
+        drain(1);
+        bridge
+            .on_mark_price(&MarkPriceUpdate::new(
+                id,
+                Price::from("99"),
+                2.into(),
+                0.into(),
+            ))
+            .unwrap();
+        drain(2);
+        bridge
+            .on_funding_rate(&FundingRateUpdate::new(
+                id,
+                Decimal::new(1, 4),
+                Some(60),
+                None,
+                3.into(),
+                0.into(),
+            ))
+            .unwrap();
+        let event = drain(3);
+        assert_eq!(
+            (event.index_price, event.mark_price, event.funding_rate),
+            (98.0, 99.0, 0.0001)
+        );
+    }
+
+    #[test]
+    fn split_cancellations_recheck_the_original_lease_on_each_dispatch() {
+        use crate::role_gate::RoleGate;
+        use velo_command::strategy::StrategyIndicatorSubscriptions;
+        use velo_strategy_step::RolePlan;
+
+        let btc = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let eth = InstrumentId::from("ETH-USD-PERP.HYPERLIQUID");
+        let decl = StrategyIndicatorSubscriptions {
+            roles: serde_json::from_str(
+                r#"[
+            {"name":"first","permission":"trade","inputs":["quote"]},
+            {"name":"second","permission":"trade","inputs":["quote"]}
+        ]"#,
+            )
+            .unwrap(),
+            ..Default::default()
+        };
+        let bindings = [("first".to_owned(), btc), ("second".to_owned(), eth)].into();
+        let roles = RolePlan::compile(&decl, &bindings).unwrap().unwrap();
+        let gate = RoleGate::new(roles, vec![]);
+        let mut bridge = VeloStrategyBridge::new(
+            StrategyId::from("VELO-CANCEL-1"),
+            gate.bridge_subscriptions(false, None)
+                .plan(|_, _| MarketInputs::default()),
+            VecSink::default(),
+            VeloRiskGuard::in_memory(),
+            BridgeTelemetry::default(),
+        );
+        let ctx = bridge.driver_context();
+        let command = BufferedStrategyCommand::Leased {
+            lease: gate.lease(btc, false, 1).unwrap(),
+            command: Box::new(BufferedStrategyCommand::CancelAllOwnedOrders),
+        };
+        assert_eq!(command.target_instrument(btc), None);
+        let admitted = ctx
+            .admit(command, |_, _| panic!("cancel needs no price"))
+            .unwrap();
+        let first = admitted.cancel_for(btc).unwrap().ready(2);
+        let second = admitted.cancel_for(eth).unwrap().ready(3);
+        assert!(matches!(
+            first.into_dispatch(ctx.risk_gate, btc).unwrap(),
+            Some(BufferedStrategyCommand::CancelAllOrders { instrument_id }) if instrument_id == btc
+        ));
+        gate.position_changed(btc);
+        assert!(second.into_dispatch(ctx.risk_gate, btc).unwrap().is_none());
+    }
+}

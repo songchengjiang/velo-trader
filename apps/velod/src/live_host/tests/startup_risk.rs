@@ -4,7 +4,7 @@ use std::{
     sync::Mutex,
     thread,
 };
-use velo_engine_core::risk_guard::RiskLimitUpdate;
+use velo_live_core::risk_supervisor::RiskLimitUpdate;
 use velo_storage::{PersistedRiskConfig, RiskConfigStore};
 
 type RepairHook = (PathBuf, Box<dyn FnOnce() + Send>);
@@ -187,7 +187,7 @@ fn startup_failed_final_override_disposes_host_and_preserves_pause() {
     let dir = tempfile::tempdir().unwrap();
     let store = pending(&dir);
     let rt = Builder::new_current_thread().enable_all().build().unwrap();
-    let mut service = VeloRiskGuard::own_checkpoint_writers(rt, ());
+    let mut service = LiveRiskSupervisor::own_checkpoint_writers(rt, ());
     let error = LocalSet::new().block_on(service.parts().0, async {
         let host = LiveNodeHost::build_async(config(&store)).await.unwrap();
         host.with_startup_limits(RiskLimitUpdate {
@@ -207,7 +207,7 @@ fn startup_failed_final_override_disposes_host_and_preserves_pause() {
     let cfg = store.load().unwrap();
     assert!(cfg.paused && cfg.max_open_orders.is_none());
     assert!(!store.load_checkpoint().unwrap().unwrap().clean_shutdown);
-    let restarted = VeloRiskGuard::with_store(std::sync::Arc::new(store), None).unwrap();
+    let restarted = LiveRiskSupervisor::with_store(std::sync::Arc::new(store), None).unwrap();
     let status = restarted.status();
     assert!(status.paused && status.recovering);
     assert!(status.halt_reason.unwrap().contains("Unclean shutdown"));

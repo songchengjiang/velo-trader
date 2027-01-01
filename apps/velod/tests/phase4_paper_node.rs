@@ -111,7 +111,7 @@ fn paper_live_node_executes_manual_and_strategy_orders_through_simulated_exec_cl
                     let (driver, mut exec_rx) =
                         execution_probe::observe(MailboxDriver::new(mb.clone()));
                     let (driver, acks) =
-                        velo_engine_core::execution::StrategyOrderAcks::bind(sid, driver);
+                        velo_live_core::mailbox::StrategyOrderAcks::bind(sid, driver);
                     let bridge = VeloStrategyBridge::new(
                         sid,
                         BridgeSubscriptions {
@@ -127,7 +127,7 @@ fn paper_live_node_executes_manual_and_strategy_orders_through_simulated_exec_cl
                         }
                         .with_quote_depth(),
                         driver,
-                        ctx.execution.risk_gate.clone(),
+                        ctx.execution.risk_gate.guard().clone(),
                         BridgeTelemetry::default(),
                     );
                     ctx.node
@@ -254,7 +254,7 @@ async fn check_paper_batch_quote_lifetime(ctx: &LiveNodeContext, btc_id: Instrum
             }
             .with_quote_depth(),
             MailboxDriver::new(mb.clone()),
-            ctx.risk_gate(),
+            ctx.risk_gate().into_guard(),
             BridgeTelemetry::default(),
         );
         (bridge, mb)
@@ -484,7 +484,7 @@ fn paper_live_node_with_max_market_exposure_allows_within_limit_and_rejects_over
                         }
                         .with_quote_depth(),
                         MailboxDriver::new(mb),
-                        ctx.execution.risk_gate.clone(),
+                        ctx.execution.risk_gate.guard().clone(),
                         BridgeTelemetry::default(),
                     );
                     ctx.node
@@ -823,7 +823,7 @@ fn paper_multi_instrument_hft_mm_batch_modify_and_modify_chain_fire_and_forget()
                             role_gate: None,
                         }.with_quote_depth(),
                         driver,
-                        ctx.risk_gate(),
+                        ctx.risk_gate().into_guard(),
                         BridgeTelemetry::default(),
                     );
                     ctx.attach_strategy(bridge).unwrap();

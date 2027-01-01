@@ -3,6 +3,8 @@ name = "velo-venues"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license = "LicenseRef-Velo-Proprietary"
+publish = false
 
 [dependencies]
 anyhow.workspace = true

@@ -95,7 +95,14 @@ fn bench_admission<const MARKED: bool>() {
         reduce_only: false,
     };
     if MARKED {
-        gate.sync_from_snapshot(&[(inst, check.quantity, check.worst_exec_price)], &[]);
+        gate.on_order_filled(
+            &ClientOrderId::from("INITIAL"),
+            inst,
+            OrderSide::Buy,
+            check.quantity,
+            check.worst_exec_price,
+            true,
+        );
     }
     let admit = |order: &ProposedRiskOrder, seq: usize| {
         let quote = MARKED.then(|| sample_quote(inst, seq as u64));

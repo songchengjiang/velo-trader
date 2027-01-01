@@ -116,7 +116,7 @@ fn assert_direct_open(ctx: &LiveNodeContext, qty: Decimal, trades: usize) {
             .unwrap()
             .is_empty()
     );
-    assert!(!velo_engine_core::risk_guard::verified_position_owner(
+    assert!(!velo_live_core::risk_supervisor::verified_position_owner(
         &cache, position
     ));
     assert!(!ctx.risk_gate().reconcile_blocking());

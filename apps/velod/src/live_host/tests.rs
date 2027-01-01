@@ -40,7 +40,7 @@ mod account_burst {
         sync::broadcast,
     };
     use tokio_tungstenite::{accept_async, tungstenite::Message};
-    use velo_engine_core::risk_guard::RiskLimitUpdate;
+    use velo_live_core::risk_supervisor::RiskLimitUpdate;
 
     const WAIT: Duration = Duration::from_secs(8);
 
@@ -2854,7 +2854,7 @@ fn live_position_queries_use_nautilus_cache_and_reject_stale_snapshots() {
         add(ctx.account_id, "2", OrderSide::Buy, 3.0);
         // The selected account has 300 of exposure. The other account's 900 must
         // not be added, and the selected account's own position must not be lost.
-        let risk = VeloRiskGuard::in_memory_with_config(velo_storage::PersistedRiskConfig {
+        let risk = LiveRiskSupervisor::in_memory_with_config(velo_storage::PersistedRiskConfig {
             max_market_exposure: Some(Decimal::from(400)),
             ..Default::default()
         })

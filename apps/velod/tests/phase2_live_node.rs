@@ -230,7 +230,7 @@ fn hyperliquid_live_options_default_dms_off_and_freshness_enforced() {
 fn live_node_records_order_lifecycle_audit_events_and_triggers_fill_equity_halt() {
     let _lock = LIVE_NODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use nautilus_model::{identifiers::Venue, types::Currency};
-    use velo_engine_core::risk_guard::RiskLimitUpdate;
+    use velo_live_core::risk_supervisor::RiskLimitUpdate;
     use velo_storage::{AuditEvent, AuditLog, AuditRecord};
 
     let tmp = tempfile::tempdir().unwrap();

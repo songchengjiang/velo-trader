@@ -772,9 +772,7 @@ fn attach_next_generation(
     id: InstrumentId,
     generation: u64,
 ) -> Result<(), CommandError> {
-    use velo_engine_core::bridge::{
-        BridgeSubscriptions, MailboxDriver, MarketMailbox, VeloStrategyBridge,
-    };
+    use velod::bridge::{BridgeSubscriptions, MailboxDriver, MarketMailbox, VeloStrategyBridge};
 
     let mailbox = MarketMailbox::strict_ordered(
         vec![id],
@@ -787,7 +785,7 @@ fn attach_next_generation(
         owner,
         BridgeSubscriptions::single(id, true, false, false, vec![]).with_quote_depth(),
         MailboxDriver::new(mailbox),
-        ctx.risk_gate(),
+        ctx.risk_gate().into_guard(),
         Default::default(),
     ))
 }
@@ -904,7 +902,7 @@ fn exercise_stop_cancel_denial(nuke_eth: bool) {
         runner::{TradingCommandMessage, get_trading_cmd_sender},
     };
     use velo_command::protocol::ExchangeResult;
-    use velo_engine_core::risk_guard::RiskLimitUpdate;
+    use velo_live_core::risk_supervisor::RiskLimitUpdate;
 
     with_paper_node(async |ctx, quote| {
         ctx.risk_gate()

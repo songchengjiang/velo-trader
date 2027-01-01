@@ -422,7 +422,7 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
             let (driver_a, mut exec_rx_a) =
                 execution_probe::observe(MailboxDriver::new(mb_a.clone()));
             let (driver_a, acks_a) =
-                velo_engine_core::execution::StrategyOrderAcks::bind(sid_a, driver_a);
+                velo_live_core::mailbox::StrategyOrderAcks::bind(sid_a, driver_a);
             let tel_a = BridgeTelemetry::default();
             let bridge_a = VeloStrategyBridge::new(
                 sid_a,
@@ -439,7 +439,7 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
                 }
                 .with_quote_depth(),
                 driver_a,
-                ctx.execution.risk_gate.clone(),
+                ctx.execution.risk_gate.guard().clone(),
                 tel_a.clone(),
             );
 
@@ -447,7 +447,7 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
             let (driver_b, mut exec_rx_b) =
                 execution_probe::observe(MailboxDriver::new(mb_b.clone()));
             let (driver_b, acks_b) =
-                velo_engine_core::execution::StrategyOrderAcks::bind(sid_b, driver_b);
+                velo_live_core::mailbox::StrategyOrderAcks::bind(sid_b, driver_b);
             let tel_b = BridgeTelemetry::default();
             let bridge_b = VeloStrategyBridge::new(
                 sid_b,
@@ -464,7 +464,7 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
                 }
                 .with_quote_depth(),
                 driver_b,
-                ctx.execution.risk_gate.clone(),
+                ctx.execution.risk_gate.guard().clone(),
                 tel_b.clone(),
             );
 
@@ -490,7 +490,7 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
                     ..Default::default()
                 }),
                 MailboxDriver::new(mb_e.clone()),
-                ctx.execution.risk_gate.clone(),
+                ctx.execution.risk_gate.guard().clone(),
                 tel_e.clone(),
             );
 

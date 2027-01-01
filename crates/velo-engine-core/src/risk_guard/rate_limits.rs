@@ -1,14 +1,14 @@
 //! Separate submit and cancel budgets. A simulation advances in event time.
 use std::time::Instant;
-use velo_storage::PersistedRiskConfig;
+use velo_command::PersistedRiskConfig;
 
-pub(super) struct RateLimits {
+pub struct RateLimits {
     submit: Option<TokenBucketLimiter>,
     cancel: Option<TokenBucketLimiter>,
 }
 
 impl RateLimits {
-    pub(super) fn parse(cfg: &PersistedRiskConfig) -> Result<Self, String> {
+    pub fn parse(cfg: &PersistedRiskConfig) -> Result<Self, String> {
         let parse = |spec: Option<&str>| spec.map(TokenBucketLimiter::parse).transpose();
         Ok(Self {
             submit: parse(cfg.max_order_submit_rate.as_deref())?,
@@ -16,7 +16,7 @@ impl RateLimits {
         })
     }
 
-    pub(super) fn reconfigure(&mut self, next: Self, now: Option<u64>) {
+    pub fn reconfigure(&mut self, next: Self, now: Option<u64>) {
         TokenBucketLimiter::reconfigure(&mut self.submit, next.submit, now);
         TokenBucketLimiter::reconfigure(&mut self.cancel, next.cancel, now);
     }

@@ -3,12 +3,17 @@
 pub mod credentials;
 pub mod error;
 pub mod hyperliquid;
+pub mod models;
 
 pub use credentials::{AccountProfile, CredentialsStore, VenueCredentials, VenueEnvironment};
 pub use error::{VenueError, VenueResult};
 pub use hyperliquid::{
     DEFAULT_DMS_TIMEOUT_SECS, HyperliquidAdapter, HyperliquidLiveOptions,
     HyperliquidLiveRegistration, MIN_DMS_TIMEOUT_SECS, VenueTwap, VenueTwapRequest,
+};
+pub use models::{
+    BookFeedMode, VenueActiveAssetData, VenueFundingPayment, VenueMarginMode, VenueMarginSettings,
+    VenueOpenOrder, VenuePositionDetails, VenuePositionSnapshot,
 };
 pub use nautilus_hyperliquid::{
     common::parse::derive_market_order_limit_price,
@@ -21,11 +26,7 @@ pub use nautilus_hyperliquid::{
     },
     websocket::{OrderDenial, OrderGate, OrderGateState, OrderGuard},
 };
-pub use velo_venues_core::{
-    BookFeedMode, SimExecutionParams, SimulatedVenueConfig, SimulatedVenueOptions,
-    VenueActiveAssetData, VenueFundingPayment, VenueMarginMode, VenueMarginSettings,
-    VenueOpenOrder, VenuePositionDetails, VenuePositionSnapshot,
-};
+pub use velo_venues_core::{SimExecutionParams, SimulatedVenueConfig, SimulatedVenueOptions};
 
 /// Default market-order slippage buffer (in bps) matching `HyperliquidExecClientConfig`.
 pub const DEFAULT_MARKET_ORDER_SLIPPAGE_BPS: u32 = 50;

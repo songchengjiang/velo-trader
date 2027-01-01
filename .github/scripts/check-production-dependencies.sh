@@ -34,20 +34,23 @@ live_adapters='velo-venues nautilus-hyperliquid nautilus-live nautilus-network'
 v8='v8 deno_core velo-ts-runtime'
 removed='rusqlite smart-orders'
 network='hyper hyper-util hyper-rustls reqwest sockudo-ws tokio-tungstenite tungstenite'
-thin="$removed $v8 $live_adapters parquet nautilus-* velo-engine-core velo-backtest velo-strategy-step"
+columnar='parquet arrow-*'
+thin="$removed $v8 $live_adapters $columnar nautilus-* velo-engine-core velo-backtest velo-strategy-step velo-live-core"
+shared="$removed $live_adapters velo-live-core velo-storage"
 collect_tree velo-cli "$thin"
-collect_tree velo-strategy-bundler "$removed $v8 $live_adapters $network parquet nautilus-core nautilus-model nautilus-backtest velo-engine-core velo-backtest"
+collect_tree velo-strategy-bundler "$thin $network velo-storage"
 collect_tree velod "$removed"
-collect_tree velo-venues-core "$removed $live_adapters $network $v8"
-collect_tree velo-engine-core "$removed $live_adapters $v8 velo-backtest nautilus-backtest velo-venues-core parquet"
-collect_tree velo-backtest "$removed $live_adapters $v8" --no-default-features
-collect_tree velo-backtest "$removed $live_adapters"
-collect_tree velo-command "$thin"
-collect_tree velo-strategy-step "$removed $live_adapters $v8 velo-engine-core velo-backtest parquet"
-collect_tree velo-ts-runtime "$removed $live_adapters"
-collect_tree velo-storage "$removed $live_adapters $v8 velo-backtest nautilus-backtest"
+collect_tree velo-venues-core "$shared $network $v8 $columnar"
+collect_tree velo-engine-core "$shared nautilus-risk $v8 velo-backtest nautilus-backtest velo-venues-core $columnar"
+collect_tree velo-backtest "$shared nautilus-backtest nautilus-system nautilus-risk $v8" --no-default-features
+collect_tree velo-backtest "$shared nautilus-backtest nautilus-system nautilus-risk"
+collect_tree velo-live-core "$removed $live_adapters $v8 velo-backtest nautilus-backtest $columnar"
+collect_tree velo-command "$thin velo-storage"
+collect_tree velo-strategy-step "$shared $v8 velo-engine-core velo-backtest $columnar"
+collect_tree velo-ts-runtime "$shared $columnar"
+collect_tree velo-storage "$removed $live_adapters $v8 velo-backtest nautilus-* velo-live-core $columnar"
 # The live adapter shares simulation types via velo-venues-core -> nautilus-backtest.
-collect_tree velo-venues "$removed" --direct "$v8 velo-backtest nautilus-backtest"
+collect_tree velo-venues "$removed velo-live-core $columnar" --direct "$v8 velo-backtest nautilus-backtest"
 
 # Each invocation resolves its own features. Never union edges across roots.
 for index in "${!trees[@]}"; do
@@ -106,6 +109,19 @@ for index in "${!trees[@]}"; do
       previous_depth = depth
       previous_repeat = repeated
     }
+    # Upstream 0.69.0 requires risk in both the simulator and its system kernel,
+    # even without default features. Pin both edges and every ingress to them.
+    # Test each edge before BFS deduplication so a folded path cannot bypass it.
+    function simulator_edge(owner, node, dep) {
+      if (label[owner] != "velo-backtest") return 0
+      if (label[dep] == "nautilus-backtest")
+        return dep == "nautilus-backtest v0.69.0" &&
+               (node == owner || (node in member && label[node] == "velo-venues-core"))
+      if (label[dep] == "nautilus-system")
+        return dep == "nautilus-system v0.69.0" && node == "nautilus-backtest v0.69.0"
+      return dep == "nautilus-risk v0.69.0" &&
+             (node == "nautilus-backtest v0.69.0" || node == "nautilus-system v0.69.0")
+    }
     function enqueue(owner, node, path) {
       if ((owner, node) in paths) return
       paths[owner, node] = path
@@ -125,7 +141,8 @@ for index in "${!trees[@]}"; do
         for (j = 1; j <= degree[node]; j++) {
           dep = child[node, j]
           path = paths[owner, node] " -> " label[dep]
-          if ((rule, label[dep]) in forbidden ||
+          if (((rule, label[dep]) in forbidden && !simulator_edge(owner, node, dep)) ||
+              ((rule, "arrow-*") in forbidden && (label[dep] == "arrow" || label[dep] ~ /^arrow-/)) ||
               ((rule, "nautilus-*") in forbidden && label[dep] ~ /^nautilus-/) ||
               (node == owner && (rule, label[dep]) in forbidden_direct))
             fail("Forbidden normal dependency: " path)

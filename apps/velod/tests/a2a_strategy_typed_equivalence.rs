@@ -1955,7 +1955,7 @@ fn check_ts_depth(paper: bool, deltas: bool, feed: BookFeedMode) {
                 }
                 .with_quote_depth(),
                 MailboxDriver::new(mailbox.clone()),
-                ctx.risk_gate(),
+                ctx.risk_gate().into_guard(),
                 BridgeTelemetry::default(),
             ))
             .unwrap();
@@ -2201,7 +2201,7 @@ fn check_ts_depth(paper: bool, deltas: bool, feed: BookFeedMode) {
                 assert_eq!(ctx.query_quote(&instrument).await.unwrap(), q);
                 ctx.risk_gate()
                     .configure(
-                        velo_engine_core::risk_guard::RiskLimitUpdate {
+                        velo_live_core::risk_supervisor::RiskLimitUpdate {
                             max_spread_bps: Some(2),
                             ..Default::default()
                         },
@@ -2268,7 +2268,7 @@ fn check_ts_depth(paper: bool, deltas: bool, feed: BookFeedMode) {
 #[test]
 fn live_strategy_pauses_revoke_pending_openings_without_affecting_siblings() {
     use nautilus_model::identifiers::ClientOrderId;
-    use velo_engine_core::risk_guard::{ProposedRiskOrder, RiskLimitUpdate};
+    use velo_live_core::risk_supervisor::{ProposedRiskOrder, RiskLimitUpdate};
 
     run_isolated_local_test(|| async {
         let (host, _dir, http, ws, _) = mock_live_host(None, false, None, None).await;
@@ -2637,7 +2637,7 @@ fn live_startup_uses_current_positions_even_with_one_sided_fill_history() {
                     assert_eq!(!order.filled_qty().is_zero(), partial);
                     // The same native order can be discovered by a private ACK
                     // before the next recovery. Reserve leaves only, exactly once.
-                    let observer = VeloRiskGuard::in_memory();
+                    let observer = velo_live_core::LiveRiskSupervisor::in_memory();
                     observer.observe_accepted_order(order).unwrap();
                     observer.observe_accepted_order(order).unwrap();
                     assert_eq!(observer.status().open_orders_count, 1);
@@ -2669,7 +2669,7 @@ fn live_startup_uses_current_positions_even_with_one_sided_fill_history() {
 #[test]
 fn private_equity_and_public_quotes_value_the_same_position_once() {
     use nautilus_core::time::get_atomic_clock_realtime;
-    use velo_engine_core::risk_guard::RiskLimitUpdate;
+    use velo_live_core::risk_supervisor::RiskLimitUpdate;
 
     run_isolated_local_test(|| async {
         let (host, _dir, http, ws, state) = mock_live_host(Some("0.001"), false, None, None).await;
@@ -3052,7 +3052,7 @@ fn force_close_retains_frozen_strategy_owners_until_both_positions_are_flat() {
                     }
                     .with_quote_depth(),
                     MailboxDriver::new(velod::bridge::MarketMailbox::new(vec![id])),
-                    ctx.risk_gate(),
+                    ctx.risk_gate().into_guard(),
                     BridgeTelemetry::default(),
                 )).unwrap();
                 ctx.dispatch_strategy_trade_fire_and_forget(sid, &StrategyTrade::Market {
@@ -3290,7 +3290,7 @@ fn three_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                     }
                     .with_quote_depth(),
                     driver,
-                    ctx.risk_gate(),
+                    ctx.risk_gate().into_guard(),
                     BridgeTelemetry::default(),
                 ))
                 .unwrap();
@@ -3503,7 +3503,7 @@ fn three_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                     }
                     .with_quote_depth(),
                     driver,
-                    ctx.risk_gate(),
+                    ctx.risk_gate().into_guard(),
                     BridgeTelemetry::default(),
                 ))
                 .unwrap();
@@ -3761,7 +3761,11 @@ fn three_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
         hist_risk_codes.push(("max_market_exposure", err.code));
     }
     reduce_scope::seed_long(&mut hist_cache, &btc_hist, hist_sid);
-    hist_risk.set_paused(true, None).unwrap();
+    let hist_risk = VeloRiskGuard::in_memory_with_config(velo_command::PersistedRiskConfig {
+        paused: true,
+        ..hist_risk.config()
+    })
+    .unwrap();
     {
         let BufferedStrategyCommand::SubmitOrder { risk, .. } = plan_backtest_trade(
             hist_sid,

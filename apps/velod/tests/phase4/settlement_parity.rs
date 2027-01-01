@@ -265,7 +265,7 @@ async fn round_trip(ctx: &LiveNodeContext, live: Option<&MockLiveState>, event_m
         }
         .with_quote_depth(),
         driver,
-        ctx.risk_gate(),
+        ctx.risk_gate().into_guard(),
         BridgeTelemetry::default(),
     ))
     .unwrap();

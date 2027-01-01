@@ -5,6 +5,7 @@ members = [
     "apps/velod",
     "crates/velo-command",
     "crates/velo-engine-core",
+    "crates/velo-live-core",
     "crates/velo-storage",
     "crates/velo-strategy-bundler",
     "crates/velo-strategy-step",
@@ -50,6 +51,7 @@ tokio = "1"
 ustr = "1"
 velo-backtest = { path = "crates/velo-backtest" }
 velo-command = { path = "crates/velo-command" }
+velo-live-core = { path = "crates/velo-live-core" }
 velo-engine-core = { path = "crates/velo-engine-core" }
 velo-strategy-bundler = { path = "crates/velo-strategy-bundler" }
 velo-strategy-step = { path = "crates/velo-strategy-step" }

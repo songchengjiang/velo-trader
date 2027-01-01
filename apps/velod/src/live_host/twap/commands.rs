@@ -848,7 +848,7 @@ impl LiveNodeContext {
             let net = positions.iter().map(|p| p.signed_decimal_qty()).sum();
             let owner = match positions.as_slice() {
                 [p] if args.reduce_only
-                    && velo_engine_core::risk_guard::verified_position_owner(&cache, p) =>
+                    && velo_live_core::risk_supervisor::verified_position_owner(&cache, p) =>
                 {
                     Some(ReductionOwner {
                         retired: HashSet::new(),

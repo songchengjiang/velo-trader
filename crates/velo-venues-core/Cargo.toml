@@ -3,6 +3,7 @@ name = "velo-venues-core"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license = "LGPL-3.0-or-later"
 
 [dependencies]
 anyhow.workspace = true
@@ -11,7 +12,6 @@ nautilus-common.workspace = true
 nautilus-execution = { workspace = true, features = ["simulation"] }
 nautilus-core.workspace = true
 nautilus-model.workspace = true
-parquet.workspace = true
 rust_decimal = { workspace = true, features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true

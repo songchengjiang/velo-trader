@@ -173,6 +173,22 @@ impl RunMetrics {
     }
 }
 
+impl velo_engine_core::bridge::OrderLatencySink for RunMetrics {
+    fn record_rejection(&self) {
+        self.rejections
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    fn begin_order(&self, id: ClientOrderId) -> bool {
+        self.begin(id)
+    }
+    fn on_submitted(&self, id: &ClientOrderId) {
+        self.submitted(id);
+    }
+    fn finish_order(&self, id: &ClientOrderId, accepted: bool) {
+        self.finish(id, accepted);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
