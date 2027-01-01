@@ -9,6 +9,7 @@ license = "LGPL-3.0-or-later"
 test-support = []
 
 [dependencies]
+ahash.workspace = true
 anyhow.workspace = true
 nautilus-common.workspace = true
 nautilus-core.workspace = true

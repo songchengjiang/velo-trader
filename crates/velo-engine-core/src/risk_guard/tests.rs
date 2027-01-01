@@ -646,6 +646,37 @@ fn opening_deadline_uses_event_time_and_preserves_admission_boundary() {
 }
 
 #[test]
+fn one_basis_point_boundary_preserves_spread_and_midpoint() {
+    let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+    let config = PersistedRiskConfig {
+        max_spread_bps: Some(1),
+        ..Default::default()
+    };
+    let check = OpeningPriceCheck {
+        instrument_id: id,
+        side: OrderSide::Buy,
+        quantity: Decimal::ONE,
+        worst_exec_price: Decimal::from(100),
+        reduce_only: false,
+    };
+    let price = |bid: &str, ask: &str| {
+        policy::check_opening_price_and_spread(&config, None, &[check], &test_book(id, bid, ask))
+    };
+    assert_eq!(
+        price("99.996", "100.004").unwrap(),
+        Some(Decimal::from(100))
+    );
+    assert_eq!(
+        price("99.995", "100.005").unwrap(),
+        Some(Decimal::from(100))
+    );
+    assert_eq!(
+        price("99.994", "100.006").unwrap_err().code,
+        "spread_too_wide"
+    );
+}
+
+#[test]
 fn rejects_wide_missing_and_expired_books_without_reservation() {
     let gate = VeloRiskGuard::in_memory_with_config(PersistedRiskConfig {
         max_spread_bps: Some(200),

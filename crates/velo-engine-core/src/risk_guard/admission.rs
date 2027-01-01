@@ -90,7 +90,7 @@ impl VeloRiskGuard {
             }
             self.maybe_drawdown_halt(&mut inner)?;
             if let Some(f) = book {
-                check_opening_price_and_spread(
+                let midpoint = check_opening_price_and_spread(
                     &inner.config,
                     inner.price_freshness_budget,
                     price_checks,
@@ -99,9 +99,7 @@ impl VeloRiskGuard {
                 if !price_checks.is_empty()
                     && let Some(q) = f.quote
                 {
-                    inner
-                        .ledger
-                        .mark_for_admission(q, proposed.iter().filter_map(|o| o.strategy_id));
+                    inner.ledger.mark_for_admission(q, midpoint);
                 }
             }
         }

@@ -7156,6 +7156,7 @@ dependencies = [
 name = "velo-engine-core"
 version = "0.1.0"
 dependencies = [
+ "ahash",
  "anyhow",
  "nautilus-common",
  "nautilus-core",

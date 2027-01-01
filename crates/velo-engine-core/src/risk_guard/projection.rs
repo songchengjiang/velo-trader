@@ -1,6 +1,7 @@
 //! Project native positions and orders into risk aggregates. Both fill refreshes
 //! and complete rebuilds use the same ownership proof and exposure arithmetic.
 use super::*;
+use ahash::AHashMap;
 use nautilus_model::{
     enums::OmsType, events::OrderEventAny, identifiers::TradeId, position::Position,
     types::Quantity,
@@ -280,9 +281,9 @@ pub struct ExposureView {
     pub holders: HashMap<InstrumentId, HashSet<StrategyId>>,
     // The fill path seeds this valuation clock from its first usable BBO.
     // Admission may move exposure ahead of it, never the equity basis.
-    last_price_ns: HashMap<InstrumentId, u64>,
-    last_exposure_price_ns: HashMap<InstrumentId, u64>,
-    admission_px: HashMap<InstrumentId, Decimal>,
+    last_price_ns: AHashMap<InstrumentId, u64>,
+    last_exposure_price_ns: AHashMap<InstrumentId, u64>,
+    admission_px: AHashMap<InstrumentId, Decimal>,
     pub position_mark_px: HashMap<InstrumentId, Decimal>,
     // Only the last observed close can be amended by a late execution.
     // Keep its prices separate from the continuously repriced projection.
@@ -304,7 +305,7 @@ pub struct ExposureView {
     // Once a close is no longer amendable only its unacknowledged veto
     // matters. Keep a single bit per strategy, not a history of days.
     pub older_losses: HashSet<String>,
-    position_notional: HashMap<InstrumentId, Decimal>,
+    position_notional: AHashMap<InstrumentId, Decimal>,
     total_position_notional: Decimal,
     pub strategy_pos_qty: HashMap<(StrategyId, InstrumentId), Decimal>,
     strategy_pos_notional: HashMap<(StrategyId, InstrumentId), Decimal>,
@@ -954,16 +955,14 @@ impl ExposureView {
     }
 
     // A REST quote can be newer than the last market callback.
-    pub(super) fn mark_for_admission(
-        &mut self,
-        quote: QuoteTick,
-        _sids: impl Iterator<Item = StrategyId>,
-    ) {
+    pub(super) fn mark_for_admission(&mut self, quote: QuoteTick, midpoint: Option<Decimal>) {
         let id = quote.instrument_id;
         if self.net_position_qty.is_empty() && self.holders.is_empty() {
             return;
         }
-        let px = (quote.bid_price.as_decimal() + quote.ask_price.as_decimal()) / Decimal::TWO;
+        let px = midpoint.unwrap_or_else(|| {
+            (quote.bid_price.as_decimal() + quote.ask_price.as_decimal()) / Decimal::TWO
+        });
         if self.mark_exposure(id, px, quote.ts_event.as_u64()) {
             self.admission_px.insert(id, px);
         }

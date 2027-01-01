@@ -234,7 +234,7 @@ impl VeloRiskGuard {
             });
         }
         if let Some(f) = book {
-            check_opening_price_and_spread(
+            let midpoint = check_opening_price_and_spread(
                 &inner.config,
                 inner.price_freshness_budget,
                 &checks,
@@ -243,9 +243,7 @@ impl VeloRiskGuard {
             if !checks.is_empty()
                 && let Some(q) = f.quote
             {
-                inner
-                    .ledger
-                    .mark_for_admission(q, active.iter().filter_map(|(_, e, ..)| e.strategy_id));
+                inner.ledger.mark_for_admission(q, midpoint);
             }
         }
         for (inst, d) in mkt_d {

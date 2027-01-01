@@ -1,4 +1,5 @@
 use super::*;
+use ahash::AHashMap;
 use nautilus_model::{enums::TimeInForce, events::OrderTriggered, identifiers::Venue};
 
 #[derive(Clone, Debug)]
@@ -171,15 +172,15 @@ pub struct OpenOrderReserve {
     pub open_order_notional: HashMap<ClientOrderId, OpenOrderEntry>,
     // All strategies on the account share one book per instrument.
     non_resting: HashMap<InstrumentId, HashSet<ClientOrderId>>,
-    pub(super) market_open_notional: HashMap<InstrumentId, Decimal>,
-    pub(super) strategy_open_notional: HashMap<StrategyId, Decimal>,
-    pub(super) strategy_open_orders: HashMap<StrategyId, usize>,
+    pub(super) market_open_notional: AHashMap<InstrumentId, Decimal>,
+    pub(super) strategy_open_notional: AHashMap<StrategyId, Decimal>,
+    pub(super) strategy_open_orders: AHashMap<StrategyId, usize>,
     // Index both kinds of order, keeping the no-reductions check constant-time.
-    strategy_orders: HashMap<(StrategyId, InstrumentId, bool), HashSet<ClientOrderId>>,
+    strategy_orders: AHashMap<(StrategyId, InstrumentId, bool), HashSet<ClientOrderId>>,
     pub total_open_notional: Decimal,
     pub open_orders_count: usize,
-    pub(super) resting_bids: HashMap<InstrumentId, BTreeMap<Price, usize>>,
-    pub(super) resting_asks: HashMap<InstrumentId, BTreeMap<Price, usize>>,
+    pub(super) resting_bids: AHashMap<InstrumentId, BTreeMap<Price, usize>>,
+    pub(super) resting_asks: AHashMap<InstrumentId, BTreeMap<Price, usize>>,
 }
 impl OpenOrderReserve {
     pub fn insert_open_order(&mut self, cid: ClientOrderId, entry: OpenOrderEntry) {

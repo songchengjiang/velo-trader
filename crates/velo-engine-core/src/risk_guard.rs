@@ -79,7 +79,11 @@ pub struct ProposedRiskOrder {
     pub is_resting_limit: bool,
 }
 
-fn sub_decimal<K: Eq + Hash>(map: &mut HashMap<K, Decimal>, key: &K, delta: Decimal) {
+fn sub_decimal<K: Eq + Hash, S: std::hash::BuildHasher>(
+    map: &mut HashMap<K, Decimal, S>,
+    key: &K,
+    delta: Decimal,
+) {
     if let Some(v) = map.get_mut(key) {
         *v = (*v - delta).max(Decimal::ZERO);
         if v.is_zero() {
