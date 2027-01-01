@@ -3,8 +3,6 @@
 
 mod acks;
 
-use super::{DriverContext, ExecutionNotice, MarketEvent, StrategyEventSink};
-use crate::bridge::{MarketInputs, capture_book_snapshot};
 pub use acks::StrategyOrderAcks;
 use nautilus_common::actor::DataActorNative;
 use nautilus_model::{
@@ -22,13 +20,15 @@ use std::{
     },
 };
 use tokio::sync::Notify;
+use velo_engine_core::bridge::{MarketInputs, capture_book_snapshot};
+use velo_engine_core::execution::{DriverContext, ExecutionNotice, MarketEvent, StrategyEventSink};
 use velo_strategy_step::{
     BookSnapshot, InputGap, MarkFundingEvent, StepBatch, StrategyExecutionEvent,
 };
 
 pub const DEFAULT_MAILBOX_TRADE_CAPACITY: usize = 1_024;
 pub const DEFAULT_MAILBOX_BAR_CAPACITY: usize = 4_096;
-pub const DEFAULT_BOOK_SNAPSHOT_DEPTH: usize = 20;
+pub use velo_engine_core::bridge::DEFAULT_BOOK_SNAPSHOT_DEPTH;
 
 /// A single arrival-ordered ingress for execution and market events. Overflow
 /// invalidates the running instance on the producer before any new action.
@@ -770,7 +770,7 @@ impl MailboxDriver {
         // An isolated CLEAR withdraws the last image. It is not a new
         // snapshot and must not satisfy a strategy's depth dependency.
         if deltas.deltas.len() == 1 && deltas.deltas[0].action == BookAction::Clear {
-            if deliver_deltas && let Some(gate) = &ctx.plan.strategy.role_gate {
+            if deliver_deltas && let Some(gate) = &ctx.plan.strategy().role_gate {
                 gate.invalidate_book(deltas.instrument_id, deltas.ts_init.as_u64());
             }
             if (deliver_deltas || inputs.quotes) && mailbox.invalidate_book(deltas.instrument_id) {
@@ -831,13 +831,15 @@ impl MailboxDriver {
 
     fn record_report(ctx: &DriverContext<'_>, event: &StrategyExecutionEvent) {
         use StrategyExecutionEvent as Event;
-        let metrics = &ctx.telemetry.metrics;
+        let Some(metrics) = &ctx.telemetry.latency_sink else {
+            return;
+        };
         match event {
-            Event::OrderAccepted(e) => metrics.finish(&e.client_order_id, true),
-            Event::OrderDenied(e) => metrics.finish(&e.client_order_id, false),
-            Event::OrderRejected(e) => metrics.finish(&e.client_order_id, false),
-            Event::OrderCanceled(e) => metrics.finish(&e.client_order_id, false),
-            Event::OrderExpired(e) => metrics.finish(&e.client_order_id, false),
+            Event::OrderAccepted(e) => metrics.finish_order(&e.client_order_id, true),
+            Event::OrderDenied(e) => metrics.finish_order(&e.client_order_id, false),
+            Event::OrderRejected(e) => metrics.finish_order(&e.client_order_id, false),
+            Event::OrderCanceled(e) => metrics.finish_order(&e.client_order_id, false),
+            Event::OrderExpired(e) => metrics.finish_order(&e.client_order_id, false),
             Event::OrderFilled(e)
                 if ctx
                     .core
@@ -848,7 +850,7 @@ impl MailboxDriver {
                         order.status() == OrderStatus::Filled || order.is_closed()
                     }) =>
             {
-                metrics.finish(&e.client_order_id, false);
+                metrics.finish_order(&e.client_order_id, false);
             }
             _ => {}
         }
@@ -885,7 +887,11 @@ impl StrategyEventSink for MailboxDriver {
                 Self::record_report(ctx, &report);
                 self.mailbox.push_execution(report);
             }
-            ExecutionNotice::Submitted(id) => ctx.telemetry.metrics.submitted(&id),
+            ExecutionNotice::Submitted(id) => {
+                if let Some(sink) = &ctx.telemetry.latency_sink {
+                    sink.on_submitted(&id);
+                }
+            }
             ExecutionNotice::PendingUpdate(_) => {}
             ExecutionNotice::Rejected(rejection) => {
                 eprintln!(
@@ -943,14 +949,14 @@ mod barrier_tests {
 
     #[test]
     fn paused_bridge_delivers_clear_before_barrier_or_revokes_the_generation() {
-        use crate::{
-            bridge::{BridgeSubscriptions, BridgeTelemetry, VeloStrategyBridge},
-            risk_guard::VeloRiskGuard,
-        };
         use nautilus_common::actor::DataActor;
         use nautilus_model::{
             data::{BarType, OrderBookDelta},
             types::{Price, Quantity},
+        };
+        use velo_engine_core::{
+            bridge::{BridgeSubscriptions, BridgeTelemetry, VeloStrategyBridge},
+            risk_guard::VeloRiskGuard,
         };
 
         let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");

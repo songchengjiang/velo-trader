@@ -13,7 +13,12 @@ use std::{
 use tokio::runtime::{Handle, Id, Runtime};
 use velo_storage::risk_config::{RiskCheckpoint, RiskWatermarks};
 
-impl GateInner {
+pub(super) trait CheckpointState {
+    fn checkpoint(&self) -> RiskCheckpoint;
+    fn restore_checkpoint(&mut self, store: &RiskConfigStore) -> anyhow::Result<()>;
+    fn checkpoint_failed(&mut self, error: CommandError, version: &AtomicU64);
+}
+impl CheckpointState for GateInner {
     fn checkpoint(&self) -> RiskCheckpoint {
         let v = &self.ledger;
         let watermarks = v
@@ -37,7 +42,7 @@ impl GateInner {
         }
     }
 
-    pub(super) fn restore_checkpoint(&mut self, store: &RiskConfigStore) -> anyhow::Result<()> {
+    fn restore_checkpoint(&mut self, store: &RiskConfigStore) -> anyhow::Result<()> {
         if let Some(state) = store.load_checkpoint()? {
             if let Some(w) = state.watermarks {
                 self.ledger.day_utc_index = Some(w.day_utc_index);
@@ -63,8 +68,8 @@ impl GateInner {
     }
 
     fn checkpoint_failed(&mut self, error: CommandError, version: &AtomicU64) {
-        if self.persistence_error.is_none() {
-            self.persistence_error = Some(error);
+        if self.live().persistence_error.is_none() {
+            self.live_mut().persistence_error = Some(error);
             self.invalidate_openings();
             self.close_opening_gates();
             version.fetch_add(1, Ordering::Release);
@@ -294,11 +299,11 @@ impl RiskWriter {
                     let shutdown = matches!(req, Request::Shutdown);
                     let state = {
                         let mut gate = inner.lock().unwrap();
-                        if let Some(error) = &gate.persistence_error {
+                        if let Some(error) = &gate.live().persistence_error {
                             return Err(error.clone());
                         }
                         if shutdown {
-                            gate.shutting_down = true;
+                            gate.live_mut().shutting_down = true;
                             gate.close_opening_gates();
                         }
                         // Even the last snapshot is dirty until the writer has
@@ -414,7 +419,41 @@ impl CleanCheckpoint {
     }
 }
 
-impl VeloRiskGuard {
+impl LiveRiskSupervisor {
+    pub fn with_store(
+        store: Arc<RiskConfigStore>,
+        audit: Option<Arc<AuditLog>>,
+    ) -> anyhow::Result<Self> {
+        Self::with_store_on_repair(store, audit, |_| {})
+    }
+
+    /// Blocking startup. Notify the caller only when a pending operator pause
+    /// requires rewriting the configuration, before creating the checkpoint.
+    pub fn with_store_on_repair(
+        store: Arc<RiskConfigStore>,
+        audit: Option<Arc<AuditLog>>,
+        on_repair: impl FnOnce(&std::path::Path),
+    ) -> anyhow::Result<Self> {
+        let config = controls::load_operator_config(&store, on_repair)?;
+        Self::create(config, Some(store), audit)
+    }
+    #[must_use]
+    pub fn with_audit_log(mut self, audit: Arc<AuditLog>) -> Self {
+        self.inner.lock().unwrap().live_mut().audit = Some(audit.clone());
+        self.audit = Some(audit);
+        self.guard = VeloRiskGuard::from_kernel(
+            self.inner.clone(),
+            Some(Arc::new(Services {
+                writer: self.writer.clone(),
+                store: self.store.clone(),
+                persist_lock: self.persist_lock.clone(),
+                signals: self.signals.clone(),
+                audit: self.audit.clone(),
+            })),
+        );
+        self
+    }
+
     /// Call before constructing any live gates. Keep the owner outside the
     /// LocalSet and shut it down before releasing the service's IPC endpoint.
     pub fn own_checkpoint_writers<T>(runtime: Runtime, resources: T) -> CheckpointRuntime<T> {
@@ -427,17 +466,19 @@ impl VeloRiskGuard {
             resources,
         }
     }
-
+}
+impl Services {
     pub(super) fn checkpoint_changed(&self, inner: &mut GateInner) {
         if let Some(writer) = &self.writer
             && self.signals.simulated_time().is_none()
-            && !inner.shutting_down
+            && !inner.live().shutting_down
             && let Err(TrySendError::Disconnected(_)) = writer.tx.try_send(Request::Dirty)
         {
             inner.checkpoint_failed(stopped(), &self.signals.state_version);
         }
     }
-
+}
+impl LiveRiskSupervisor {
     // Operator commands run on a blocking thread. Never wait for disk while
     // holding the projection lock or in a quote/fill callback.
     pub(super) fn sync_checkpoint(&self) -> WriteResult {
@@ -486,18 +527,13 @@ impl VeloRiskGuard {
     }
 
     fn drain_writer(&self, normal_exit: bool) -> WriteResult<Option<CleanCheckpoint>> {
-        let (Some(writer), Some(store)) = (&self.writer, &self.store) else {
-            return Ok(None);
-        };
-        let _persist = self.persist_lock.lock().unwrap();
-        let mut task = writer.task.lock().unwrap().take().ok_or_else(stopped)?;
-        let state = task.join()?;
-        if normal_exit && writer.publication.lock().unwrap().decision == Decision::Pending {
-            return CleanCheckpoint::stage(store.checkpoint_path(), state).map(Some);
-        }
-        Ok(None)
+        drain_writer(
+            self.writer.as_deref(),
+            self.store.as_deref(),
+            &self.persist_lock,
+            normal_exit,
+        )
     }
-
     /// Synchronous normal close for non-async callers (including simulation
     /// handoff). Live hosts must use `finish_live_session` after event delivery.
     pub fn flush_risk_state(&self) -> WriteResult {
@@ -630,6 +666,67 @@ fn checkpoint_timeout() -> CommandError {
     persist_failed("Timed out flushing risk checkpoint before publication. File not replaced")
 }
 
+impl LiveRiskSupervisor {
+    /// IPC, node shutdown and the final checkpoint share one service budget.
+    pub fn live_drain_deadline(&self) -> tokio::time::Instant {
+        *self
+            .live_signals
+            .drain_deadline
+            .get_or_init(|| tokio::time::Instant::now() + Duration::from_secs(30))
+    }
+
+    /// Terminal host failure. A reconciliation already in flight may still
+    /// clear its own latch, but cannot reopen this session during drain.
+    pub fn fail_live_session(&self) {
+        self.mark_abnormal_exit();
+        self.begin_live_drain();
+    }
+
+    /// Retire pending recoveries as soon as IPC stops accepting work. A
+    /// requested stop still permits an orderly final checkpoint.
+    pub fn begin_live_drain(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        if !inner.live().shutting_down {
+            inner.live_mut().shutting_down = true;
+            inner.invalidate_openings();
+            inner.close_opening_gates();
+            self.publish_change();
+        }
+    }
+}
+
+fn drain_writer(
+    writer: Option<&RiskWriter>,
+    store: Option<&RiskConfigStore>,
+    persist_lock: &Mutex<()>,
+    normal_exit: bool,
+) -> WriteResult<Option<CleanCheckpoint>> {
+    let (Some(writer), Some(store)) = (writer, store) else {
+        return Ok(None);
+    };
+    let _persist = persist_lock.lock().unwrap();
+    let mut task = writer.task.lock().unwrap().take().ok_or_else(stopped)?;
+    let state = task.join()?;
+    if normal_exit && writer.publication.lock().unwrap().decision == Decision::Pending {
+        return CleanCheckpoint::stage(store.checkpoint_path(), state).map(Some);
+    }
+    Ok(None)
+}
+
+impl Services {
+    pub(super) fn flush_before_simulation(&self) -> WriteResult {
+        if let Some(checkpoint) = drain_writer(
+            self.writer.as_deref(),
+            self.store.as_deref(),
+            &self.persist_lock,
+            true,
+        )? {
+            checkpoint.publish()?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -725,13 +822,17 @@ mod tests {
         );
         assert!(gate.finish_live_session(true, BUDGET).await.is_err());
         assert!(store.load_checkpoint().unwrap().unwrap().clean_shutdown);
-        assert!(!VeloRiskGuard::with_store(store, None).unwrap().is_paused());
+        assert!(
+            !LiveRiskSupervisor::with_store(store, None)
+                .unwrap()
+                .is_paused()
+        );
     }
 
-    fn session() -> (tempfile::TempDir, Arc<RiskConfigStore>, VeloRiskGuard) {
+    fn session() -> (tempfile::TempDir, Arc<RiskConfigStore>, LiveRiskSupervisor) {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(RiskConfigStore::new(dir.path().join("risk.json")));
-        let gate = VeloRiskGuard::with_store(store.clone(), None).unwrap();
+        let gate = LiveRiskSupervisor::with_store(store.clone(), None).unwrap();
         gate.on_equity_update(123.into());
         (dir, store, gate)
     }
@@ -748,7 +849,7 @@ mod tests {
             let clean = normal && !ipc_failed;
             assert_eq!(checkpoint.clean_shutdown, clean);
             assert_eq!(checkpoint.watermarks.unwrap().peak_equity, 123.into());
-            let restarted = VeloRiskGuard::with_store(store, None).unwrap();
+            let restarted = LiveRiskSupervisor::with_store(store, None).unwrap();
             assert_eq!(restarted.is_paused(), !clean);
             restarted.finish_live_session(false, BUDGET).await.unwrap();
         }
@@ -798,7 +899,7 @@ mod tests {
                 .max_blocking_threads(1)
                 .build()
                 .unwrap();
-            let mut service = VeloRiskGuard::own_checkpoint_writers(runtime, ());
+            let mut service = LiveRiskSupervisor::own_checkpoint_writers(runtime, ());
             let (rt, _) = service.parts();
             let (_dir, store, gate) = rt.block_on(rt.spawn_blocking(session)).unwrap();
             occupy_pool_until_shutdown(rt);
@@ -814,11 +915,15 @@ mod tests {
                     assert!(error.message.contains("Timed out"));
                 }
             });
-            assert!(!gate.inner.lock().unwrap().shutting_down);
+            assert!(!gate.inner.lock().unwrap().live().shutting_down);
             service.shutdown().unwrap();
-            assert!(gate.inner.lock().unwrap().shutting_down);
+            assert!(gate.inner.lock().unwrap().live().shutting_down);
             assert!(!store.load_checkpoint().unwrap().unwrap().clean_shutdown);
-            assert!(VeloRiskGuard::with_store(store, None).unwrap().is_paused());
+            assert!(
+                LiveRiskSupervisor::with_store(store, None)
+                    .unwrap()
+                    .is_paused()
+            );
         }
     }
 
@@ -843,15 +948,16 @@ mod tests {
         let audit = AuditLog::open(&path).unwrap();
         let store = Arc::new(RiskConfigStore::new(dir.path().join("risk.json")));
         let rt = Builder::new_current_thread().enable_time().build().unwrap();
-        let mut service = VeloRiskGuard::own_checkpoint_writers(rt, audit);
+        let mut service = LiveRiskSupervisor::own_checkpoint_writers(rt, audit);
         let (rt, service_audit) = service.parts();
         LocalSet::new().block_on(rt, async {
             let audit = Arc::new(service_audit.clone());
-            let gate =
-                tokio::task::spawn_blocking(move || VeloRiskGuard::with_store(store, Some(audit)))
-                    .await
-                    .unwrap()
-                    .unwrap();
+            let gate = tokio::task::spawn_blocking(move || {
+                LiveRiskSupervisor::with_store(store, Some(audit))
+            })
+            .await
+            .unwrap()
+            .unwrap();
             gate.on_equity_update(123.into());
             let (entered, closing) = mpsc::channel();
             let (resume, release) = mpsc::channel();
@@ -899,7 +1005,7 @@ mod tests {
             let _entered = rt.enter();
             LocalListener::bind(&endpoint).unwrap()
         };
-        let mut service = VeloRiskGuard::own_checkpoint_writers(rt, listener);
+        let mut service = LiveRiskSupervisor::own_checkpoint_writers(rt, listener);
         let (rt, _) = service.parts();
         // The real async builder also creates the gate on a blocking worker.
         let (_dir, store, gate) = rt.block_on(rt.spawn_blocking(session)).unwrap();
@@ -930,7 +1036,7 @@ mod tests {
         draining.join().unwrap().unwrap();
 
         let _rebound = LocalListener::bind(&endpoint).unwrap();
-        let restarted = VeloRiskGuard::with_store(store.clone(), None).unwrap();
+        let restarted = LiveRiskSupervisor::with_store(store.clone(), None).unwrap();
         assert!(restarted.is_paused());
         restarted.on_equity_update(456.into());
         restarted.flush_risk_state().unwrap();

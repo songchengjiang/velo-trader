@@ -28,7 +28,7 @@ use nautilus_trading::{
 };
 use tokio::sync::oneshot;
 
-use crate::{projections::order_to_status_report, risk_guard::VeloRiskGuard};
+use velo_engine_core::{projections::order_to_status_report, risk_guard::VeloRiskGuard};
 
 /// Fixed strategy ID for the permanent manual desk inside `LiveNode`.
 pub const MANUAL_DESK_STRATEGY_ID: &str = "VELO-MANUAL-001";

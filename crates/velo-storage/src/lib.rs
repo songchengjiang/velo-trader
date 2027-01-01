@@ -10,4 +10,7 @@ pub mod run_history;
 pub mod strategy_log;
 
 pub use audit_log::{AuditEvent, AuditLog, AuditLogHealth, AuditRecord};
-pub use risk_config::{PersistedRiskConfig, RiskConfigStore, StrategyRiskLimit};
+pub use risk_config::{
+    PERSISTED_RISK_SCHEMA_VERSION, PersistedRiskConfig, RiskConfigStore, StrategyRiskLimit,
+    StrategyRiskState,
+};

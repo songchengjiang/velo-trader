@@ -27,7 +27,29 @@ use velo_command::{
     },
 };
 use velo_storage::run_history::{MAX_FINISHED_RUNS, RunHistory};
-use velod::{bridge::BridgeTelemetry, live_host::LiveNodeContext};
+use velod::live_host::LiveNodeContext;
+
+/// One observer per run, shared by callbacks, dispatch and status snapshots.
+#[derive(Clone)]
+pub(super) struct RunTelemetry {
+    pub(super) bridge: velo_engine_core::bridge::BridgeTelemetry,
+    pub(super) metrics: Arc<velo_live_core::RunMetrics>,
+}
+impl Default for RunTelemetry {
+    fn default() -> Self {
+        let metrics = Arc::new(velo_live_core::RunMetrics::default());
+        Self {
+            bridge: velo_engine_core::bridge::BridgeTelemetry::with_latency_sink(metrics.clone()),
+            metrics,
+        }
+    }
+}
+impl std::ops::Deref for RunTelemetry {
+    type Target = velo_engine_core::bridge::BridgeTelemetry;
+    fn deref(&self) -> &Self::Target {
+        &self.bridge
+    }
+}
 
 /// Backend binding a [`VeloStrategySupervisor`] to the active trading engine.
 #[derive(Clone)]
@@ -315,7 +337,7 @@ pub(super) struct ManagedRun {
     pub(super) task: Weak<RunTask>,
     pub(super) started: u128,
     pub(super) status: watch::Receiver<StrategyStatus>,
-    pub(super) telemetry: Option<BridgeTelemetry>,
+    pub(super) telemetry: Option<RunTelemetry>,
     pub(super) counters: Option<Arc<RunCounters>>,
     pub(super) commands: mpsc::Sender<Control>,
     pub(super) shutdown: Option<oneshot::Sender<()>>,
@@ -335,7 +357,7 @@ impl ManagedRun {
     }
 }
 
-pub(super) fn apply_bridge_drops(s: &mut StrategyStatus, t: &BridgeTelemetry) {
+pub(super) fn apply_bridge_drops(s: &mut StrategyStatus, t: &RunTelemetry) {
     s.metrics = Some(Box::new(t.metrics.snapshot()));
     s.market_events_dropped = t.market_events_dropped.load(Ordering::Relaxed);
     s.conflated_quotes = t.conflated_quotes.load(Ordering::Relaxed);

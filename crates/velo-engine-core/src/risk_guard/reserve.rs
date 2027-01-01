@@ -1,7 +1,57 @@
 use super::*;
+use ahash::AHashMap;
 use nautilus_model::{enums::TimeInForce, events::OrderTriggered, identifiers::Venue};
 
-impl OpenOrderSnapshot {
+#[derive(Clone, Debug)]
+pub struct ReservedOrder {
+    pub client_order_id: ClientOrderId,
+    pub instrument_id: InstrumentId,
+    pub strategy_id: Option<StrategyId>,
+    pub side: OrderSide,
+    pub price: Price,
+    pub remaining_qty: Decimal,
+    pub reduce_only: bool,
+    pub is_resting_limit: bool,
+}
+
+impl ReservedOrder {
+    pub fn from_order(o: &OrderAny) -> Option<Self> {
+        let remaining_qty = o.leaves_qty().as_decimal().abs();
+        if remaining_qty.is_zero() || o.is_closed() {
+            return None;
+        }
+        Some(Self {
+            client_order_id: o.client_order_id(),
+            instrument_id: o.instrument_id(),
+            strategy_id: (!o.strategy_id().is_external() && !o.init_event().reconciliation)
+                .then(|| o.strategy_id()),
+            side: o.order_side(),
+            price: o
+                .price()
+                .or_else(|| o.trigger_price())
+                .unwrap_or_else(|| Price::from("0")),
+            remaining_qty,
+            reduce_only: o.is_reduce_only(),
+            is_resting_limit: Self::resting_price(o).is_some(),
+        })
+    }
+
+    pub fn entry(&self) -> OpenOrderEntry {
+        let remaining_qty = self.remaining_qty.abs();
+        OpenOrderEntry {
+            instrument_id: self.instrument_id,
+            strategy_id: self.strategy_id,
+            side: self.side,
+            price: self.price,
+            remaining_qty,
+            notional: remaining_qty * self.price.as_decimal(),
+            unit_budget: None,
+            identity: None,
+            reduce_only: self.reduce_only,
+            is_resting_limit: self.is_resting_limit,
+        }
+    }
+
     pub(super) fn resting_price(order: &OrderAny) -> Option<Price> {
         if matches!(order.time_in_force(), TimeInForce::Ioc | TimeInForce::Fok) {
             return None;
@@ -55,12 +105,12 @@ impl VeloRiskGuard {
         {
             return;
         }
-        if let Some(snapshot) = OpenOrderSnapshot::triggered_limit(&order) {
+        if let Some(snapshot) = ReservedOrder::triggered_limit(&order) {
             self.promote_triggered(&mut self.inner.lock().unwrap(), snapshot);
         }
     }
 
-    pub(super) fn promote_triggered(&self, inner: &mut GateInner, mut snapshot: OpenOrderSnapshot) {
+    pub(super) fn promote_triggered(&self, inner: &mut GateInner, mut snapshot: ReservedOrder) {
         let cid = snapshot.client_order_id;
         let previous = inner.ledger.reserve.open_order_notional.get(&cid);
         if previous.is_some_and(|entry| {
@@ -107,7 +157,7 @@ impl VeloRiskGuard {
                 {
                     return None;
                 }
-                OpenOrderSnapshot::triggered_limit(&order)
+                ReservedOrder::triggered_limit(&order)
             })
             .collect::<Vec<_>>();
         for order in triggered {
@@ -118,22 +168,22 @@ impl VeloRiskGuard {
 
 /// Account-local, independent of the native position views.
 #[derive(Clone, Debug, Default)]
-pub(super) struct OpenOrderReserve {
-    pub(super) open_order_notional: HashMap<ClientOrderId, OpenOrderEntry>,
+pub struct OpenOrderReserve {
+    pub open_order_notional: HashMap<ClientOrderId, OpenOrderEntry>,
     // All strategies on the account share one book per instrument.
     non_resting: HashMap<InstrumentId, HashSet<ClientOrderId>>,
-    pub(super) market_open_notional: HashMap<InstrumentId, Decimal>,
-    pub(super) strategy_open_notional: HashMap<StrategyId, Decimal>,
-    pub(super) strategy_open_orders: HashMap<StrategyId, usize>,
+    pub(super) market_open_notional: AHashMap<InstrumentId, Decimal>,
+    pub(super) strategy_open_notional: AHashMap<StrategyId, Decimal>,
+    pub(super) strategy_open_orders: AHashMap<StrategyId, usize>,
     // Index both kinds of order, keeping the no-reductions check constant-time.
-    strategy_orders: HashMap<(StrategyId, InstrumentId, bool), HashSet<ClientOrderId>>,
-    pub(super) total_open_notional: Decimal,
-    pub(super) open_orders_count: usize,
-    pub(super) resting_bids: HashMap<InstrumentId, BTreeMap<Price, usize>>,
-    pub(super) resting_asks: HashMap<InstrumentId, BTreeMap<Price, usize>>,
+    strategy_orders: AHashMap<(StrategyId, InstrumentId, bool), HashSet<ClientOrderId>>,
+    pub total_open_notional: Decimal,
+    pub open_orders_count: usize,
+    pub(super) resting_bids: AHashMap<InstrumentId, BTreeMap<Price, usize>>,
+    pub(super) resting_asks: AHashMap<InstrumentId, BTreeMap<Price, usize>>,
 }
 impl OpenOrderReserve {
-    pub(super) fn insert_open_order(&mut self, cid: ClientOrderId, entry: OpenOrderEntry) {
+    pub fn insert_open_order(&mut self, cid: ClientOrderId, entry: OpenOrderEntry) {
         self.remove_open_order(&cid);
         if !entry.is_resting_limit {
             self.non_resting
@@ -242,10 +292,10 @@ impl OpenOrderReserve {
         Some(entry)
     }
 
-    pub(super) fn best_resting_buy(&self, id: InstrumentId) -> Option<Price> {
+    pub fn best_resting_buy(&self, id: InstrumentId) -> Option<Price> {
         self.resting_bids.get(&id)?.keys().next_back().copied()
     }
-    pub(super) fn best_resting_sell(&self, id: InstrumentId) -> Option<Price> {
+    pub fn best_resting_sell(&self, id: InstrumentId) -> Option<Price> {
         self.resting_asks.get(&id)?.keys().next().copied()
     }
 }

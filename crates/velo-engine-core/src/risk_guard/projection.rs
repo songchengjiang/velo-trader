@@ -1,25 +1,24 @@
 //! Project native positions and orders into risk aggregates. Both fill refreshes
 //! and complete rebuilds use the same ownership proof and exposure arithmetic.
 use super::*;
+use ahash::AHashMap;
 use nautilus_model::{
     enums::OmsType, events::OrderEventAny, identifiers::TradeId, position::Position,
     types::Quantity,
 };
 
 mod fills;
-mod reconcile;
-pub use reconcile::OpenOrderSnapshot;
 
 /// Keep only a verified prefix of native events. No position quantities are
 /// accumulated from order events. A cold rebuild verifies the entire prefix.
 #[derive(Default)]
-struct OwnerProof {
+pub struct OwnerProof {
     prefix: Option<(ClientOrderId, usize, TradeId, bool)>,
     quantity: Decimal,
     change: Decimal,
 }
 impl OwnerProof {
-    fn verify(&mut self, cache: &Cache, p: &Position, cold: bool) -> bool {
+    pub fn verify(&mut self, cache: &Cache, p: &Position, cold: bool) -> bool {
         // External positions also need a quantity witness. A replay on a
         // different position can match the aggregate market delta exactly.
         let qty = p.signed_decimal_qty();
@@ -63,29 +62,25 @@ impl OwnerProof {
     }
 }
 
-pub fn verified_position_owner(cache: &Cache, p: &Position) -> bool {
-    OwnerProof::default().verify(cache, p, true)
-}
-
 /// The last observed UTC close, kept only for the running session.
-pub(super) struct DayClose {
-    pub(super) day: u64,
-    pub(super) start: Option<Decimal>,
+pub struct DayClose {
+    pub day: u64,
+    pub start: Option<Decimal>,
     // Today's watermarks can be reset independently of yesterday's result.
-    pub(super) end: Decimal,
-    pub(super) account_sample_ms: u64,
-    pub(super) prices: HashMap<InstrumentId, Decimal>,
-    pub(super) max_daily_loss: Option<Decimal>,
-    pub(super) strategies: HashMap<String, StrategyClose>,
+    pub end: Decimal,
+    pub account_sample_ms: u64,
+    pub prices: HashMap<InstrumentId, Decimal>,
+    pub max_daily_loss: Option<Decimal>,
+    pub strategies: HashMap<String, StrategyClose>,
 }
 
 // The manual reset belongs to this session, even without a recorded close.
 // Only a complete published image can consume a pending batch.
-pub(super) struct ResetBasis {
-    pub(super) reset_day: u64,
-    pub(super) pending: bool,
-    pub(super) crossed_midnight: bool,
-    pub(super) affected: HashMap<(StrategyId, InstrumentId), ReviewTrades>,
+pub struct ResetBasis {
+    pub reset_day: u64,
+    pub pending: bool,
+    pub crossed_midnight: bool,
+    pub affected: HashMap<(StrategyId, InstrumentId), ReviewTrades>,
 }
 
 type InferredIds = fn(&OrderAny) -> anyhow::Result<Vec<TradeId>>;
@@ -122,18 +117,18 @@ enum ExecutionStatus {
 
 // Only today's signed executions enter PnL. The old fills identify who
 // must review, never the cost or quantity of a hypothetical overnight lot.
-pub(super) struct ReviewTrades {
-    pub(super) reference: Option<Decimal>,
-    pub(super) quantity: Decimal,
-    pub(super) proceeds: Decimal,
+pub struct ReviewTrades {
+    pub reference: Option<Decimal>,
+    pub quantity: Decimal,
+    pub proceeds: Decimal,
 }
 
-pub(super) struct StrategyClose {
-    pub(super) pnl: Decimal,
-    pub(super) max_daily_loss: Option<Decimal>,
+pub struct StrategyClose {
+    pub pnl: Decimal,
+    pub max_daily_loss: Option<Decimal>,
     // A later crossing today can replace the displayed reason. It cannot
     // change which close the operator acknowledges when resuming.
-    pub(super) tripped: bool,
+    pub tripped: bool,
 }
 
 impl DayClose {
@@ -146,7 +141,7 @@ impl DayClose {
     }
 
     // A successful clear retires policy, never the basis for a late trade.
-    pub(super) fn clear_limits(&mut self, strategy: Option<&str>) {
+    pub fn clear_limits(&mut self, strategy: Option<&str>) {
         if let Some(sid) = strategy {
             if let Some(state) = self.strategies.get_mut(sid) {
                 state.max_daily_loss = None;
@@ -163,9 +158,9 @@ impl DayClose {
 // During recovery only a matched account can replace published equity.
 // Keep the execution-derived close and high-water mark until that sample.
 #[derive(Clone, Copy)]
-pub(super) struct RecoveryEquity {
-    pub(super) latest: Decimal,
-    pub(super) peak: Decimal,
+pub struct RecoveryEquity {
+    pub latest: Decimal,
+    pub peak: Decimal,
 }
 
 impl RecoveryEquity {
@@ -175,17 +170,6 @@ impl RecoveryEquity {
             peak: peak.unwrap_or(latest),
         }
     }
-}
-
-// The venue can still revoke an image after the risk callback returns.
-// A new rebuild drops this candidate, but preserves the unsettled ResetBasis.
-pub(super) struct ResetCandidate {
-    pub(super) sample_ms: u64,
-    pub(super) equity: Decimal,
-    pub(super) epoch: u64,
-    pub(super) positions: Vec<(InstrumentId, Decimal, Decimal)>,
-    pub(super) ownership: PositionOwnership,
-    pub(super) liquidation: liquidation::LiquidationGuard,
 }
 
 // Valuation and attribution belong to the same image. Neither can be
@@ -198,19 +182,19 @@ struct NativeCursor {
     len: usize,
     reviewed: bool,
 }
-pub(super) struct PositionOwnership {
-    verified_ms: Option<u64>,
-    owners: HashMap<InstrumentId, HashMap<PositionId, OwnerProof>>,
-    known: HashMap<(StrategyId, InstrumentId), Decimal>,
-    cached: bool,
+pub struct PositionOwnership {
+    pub verified_ms: Option<u64>,
+    pub owners: HashMap<InstrumentId, HashMap<PositionId, OwnerProof>>,
+    pub known: HashMap<(StrategyId, InstrumentId), Decimal>,
+    pub cached: bool,
     // Only a verified image can commit these native position prefixes.
-    covered: Vec<Coverage>,
+    pub covered: Vec<Coverage>,
     // Settlement only. Never install a closed market in the live projection.
-    settlement_marks: HashMap<InstrumentId, Decimal>,
+    pub settlement_marks: HashMap<InstrumentId, Decimal>,
 }
 
 impl PositionOwnership {
-    pub(super) fn install(
+    pub fn install(
         self,
         gate: &VeloRiskGuard,
         inner: &mut GateInner,
@@ -288,59 +272,59 @@ type ExecutionId = (AccountId, InstrumentId, ClientOrderId, TradeId);
 
 /// Rebuildable projection of Cache, plus the session's equity watermarks.
 #[derive(Default)]
-pub(super) struct ExposureView {
-    pub(super) reserve: OpenOrderReserve,
+pub struct ExposureView {
+    pub reserve: OpenOrderReserve,
     owners: HashMap<InstrumentId, HashMap<PositionId, OwnerProof>>,
-    pub(super) unattributed: HashSet<InstrumentId>,
-    pub(super) net_position_qty: HashMap<InstrumentId, Decimal>,
+    pub unattributed: HashSet<InstrumentId>,
+    pub net_position_qty: HashMap<InstrumentId, Decimal>,
     attributed_qty: HashMap<InstrumentId, Decimal>,
-    pub(super) holders: HashMap<InstrumentId, HashSet<StrategyId>>,
+    pub holders: HashMap<InstrumentId, HashSet<StrategyId>>,
     // The fill path seeds this valuation clock from its first usable BBO.
     // Admission may move exposure ahead of it, never the equity basis.
-    last_price_ns: HashMap<InstrumentId, u64>,
-    last_exposure_price_ns: HashMap<InstrumentId, u64>,
-    admission_px: HashMap<InstrumentId, Decimal>,
-    pub(super) position_mark_px: HashMap<InstrumentId, Decimal>,
+    last_price_ns: AHashMap<InstrumentId, u64>,
+    last_exposure_price_ns: AHashMap<InstrumentId, u64>,
+    admission_px: AHashMap<InstrumentId, Decimal>,
+    pub position_mark_px: HashMap<InstrumentId, Decimal>,
     // Only the last observed close can be amended by a late execution.
     // Keep its prices separate from the continuously repriced projection.
-    pub(super) prior_close: Option<DayClose>,
+    pub prior_close: Option<DayClose>,
     // Retain native identities across resets and projection rebuilds. The
     // event can predate even the most recent amendable UTC close.
     executions: HashMap<ExecutionId, ExecutionStatus>,
     cursors: HashMap<PositionId, NativeCursor>,
     pub(super) batches: HashMap<(StrategyId, InstrumentId), u64>,
-    pub(super) reset: Option<ResetBasis>,
-    pub(super) reset_candidate: Option<ResetCandidate>,
+    pub reset: Option<ResetBasis>,
+    pub reset_candidate: Option<Box<dyn std::any::Any + Send + Sync>>,
     // Identify the loss actually being acknowledged, even after a rebound.
     // Like the amendable close these records only exist within a session.
-    pub(super) account_loss_day: Option<u64>,
-    pub(super) strategy_loss_days: HashMap<String, u64>,
+    pub account_loss_day: Option<u64>,
+    pub strategy_loss_days: HashMap<String, u64>,
     // A current-day crossing can replace the displayed reason, but not
     // acknowledge a closed day's continuing loss for this strategy.
-    pub(super) outstanding_losses: HashMap<String, u64>,
+    pub outstanding_losses: HashMap<String, u64>,
     // Once a close is no longer amendable only its unacknowledged veto
     // matters. Keep a single bit per strategy, not a history of days.
-    pub(super) older_losses: HashSet<String>,
-    position_notional: HashMap<InstrumentId, Decimal>,
+    pub older_losses: HashSet<String>,
+    position_notional: AHashMap<InstrumentId, Decimal>,
     total_position_notional: Decimal,
-    pub(super) strategy_pos_qty: HashMap<(StrategyId, InstrumentId), Decimal>,
+    pub strategy_pos_qty: HashMap<(StrategyId, InstrumentId), Decimal>,
     strategy_pos_notional: HashMap<(StrategyId, InstrumentId), Decimal>,
     strategy_total_pos_notional: HashMap<StrategyId, Decimal>,
-    pub(super) account_sample_ms: u64,
+    pub account_sample_ms: u64,
     // A portfolio valuation or full rebuild fences even net-flat markets.
     pub(super) portfolio_sample_ms: u64,
     // Balance-only updates cannot prove whether a late opening was
     // included. Only a verified quantity image accepts a new initial mark.
     pub(super) verified_ms: u64,
     // Unlike a market tick, a later execution changes the cash/position basis.
-    pub(super) last_fill_ms: u64,
-    pub(super) market_fill_ms: HashMap<InstrumentId, u64>,
-    pub(super) last_valuation_ms: u64,
-    pub(super) day_start_equity: Option<Decimal>,
-    pub(super) day_utc_index: Option<u64>,
-    pub(super) peak_equity: Option<Decimal>,
-    pub(super) current_equity: Option<Decimal>,
-    pub(super) recovery_equity: Option<RecoveryEquity>,
+    pub last_fill_ms: u64,
+    pub market_fill_ms: HashMap<InstrumentId, u64>,
+    pub last_valuation_ms: u64,
+    pub day_start_equity: Option<Decimal>,
+    pub day_utc_index: Option<u64>,
+    pub peak_equity: Option<Decimal>,
+    pub current_equity: Option<Decimal>,
+    pub recovery_equity: Option<RecoveryEquity>,
 }
 
 impl ExposureView {
@@ -585,7 +569,7 @@ impl ExposureView {
         }
     }
 
-    fn stage_prefix(&self, cache: &Cache, p: &Position, covered: &mut Vec<Coverage>) {
+    pub fn stage_prefix(&self, cache: &Cache, p: &Position, covered: &mut Vec<Coverage>) {
         let n = p.replay_events.len();
         if self
             .cursors
@@ -745,7 +729,7 @@ impl VeloRiskGuard {
 }
 
 impl ExposureView {
-    pub(super) fn remember_close_before(&mut self, day: u64) {
+    pub fn remember_close_before(&mut self, day: u64) {
         if let Some(prev) = self.day_utc_index
             && prev < day
             && !self.pending_reset()
@@ -899,11 +883,11 @@ impl ExposureView {
         }
     }
 
-    pub(super) fn last_valuation_price_ns(&self, id: &InstrumentId) -> Option<u64> {
+    pub fn last_valuation_price_ns(&self, id: &InstrumentId) -> Option<u64> {
         self.last_price_ns.get(id).copied()
     }
 
-    pub(super) fn record_sample_time(&mut self, event_ms: u64) {
+    pub fn record_sample_time(&mut self, event_ms: u64) {
         self.account_sample_ms = event_ms;
         self.last_valuation_ms = self.last_valuation_ms.max(event_ms);
     }
@@ -951,7 +935,7 @@ impl ExposureView {
         true
     }
 
-    pub(super) fn accepts_mark(&self, id: InstrumentId, px: Decimal, ts: u64) -> bool {
+    pub fn accepts_mark(&self, id: InstrumentId, px: Decimal, ts: u64) -> bool {
         px > Decimal::ZERO
             && self
                 .last_valuation_price_ns(&id)
@@ -960,7 +944,7 @@ impl ExposureView {
     }
 
     // Commit only after valuing the holders against the prior mark.
-    pub(super) fn mark_market(&mut self, id: InstrumentId, px: Decimal, ts: u64) {
+    pub fn mark_market(&mut self, id: InstrumentId, px: Decimal, ts: u64) {
         self.last_price_ns.insert(id, ts);
         self.position_mark_px.insert(id, px);
         // A market event between two clocks still revalues P&L. Keep the
@@ -971,22 +955,20 @@ impl ExposureView {
     }
 
     // A REST quote can be newer than the last market callback.
-    pub(super) fn mark_for_admission(
-        &mut self,
-        quote: QuoteTick,
-        _sids: impl Iterator<Item = StrategyId>,
-    ) {
+    pub(super) fn mark_for_admission(&mut self, quote: QuoteTick, midpoint: Option<Decimal>) {
         let id = quote.instrument_id;
         if self.net_position_qty.is_empty() && self.holders.is_empty() {
             return;
         }
-        let px = (quote.bid_price.as_decimal() + quote.ask_price.as_decimal()) / Decimal::TWO;
+        let px = midpoint.unwrap_or_else(|| {
+            (quote.bid_price.as_decimal() + quote.ask_price.as_decimal()) / Decimal::TWO
+        });
         if self.mark_exposure(id, px, quote.ts_event.as_u64()) {
             self.admission_px.insert(id, px);
         }
     }
 
-    pub(super) fn strategy_exposure(&self, sid: StrategyId) -> Decimal {
+    pub fn strategy_exposure(&self, sid: StrategyId) -> Decimal {
         self.strategy_total_pos_notional
             .get(&sid)
             .copied()
@@ -999,7 +981,7 @@ impl ExposureView {
                 .unwrap_or(Decimal::ZERO)
     }
 
-    pub(super) fn market_exposure(&self, id: InstrumentId) -> Decimal {
+    pub fn market_exposure(&self, id: InstrumentId) -> Decimal {
         self.position_notional
             .get(&id)
             .copied()
@@ -1011,7 +993,7 @@ impl ExposureView {
                 .copied()
                 .unwrap_or(Decimal::ZERO)
     }
-    pub(super) fn account_exposure(&self) -> Decimal {
+    pub fn account_exposure(&self) -> Decimal {
         self.total_position_notional + self.reserve.total_open_notional
     }
     fn clear_positions(&mut self) {
@@ -1037,140 +1019,4 @@ impl ExposureView {
             ..Self::default()
         };
     }
-}
-
-#[test]
-fn admission_refreshes_exposure_without_consuming_intermediate_marks_or_account_samples() {
-    let gate = VeloRiskGuard::in_memory();
-    let market = "BTC-USD-PERP.HYPERLIQUID";
-    let id = InstrumentId::from(market);
-    gate.sync_from_snapshot(&[(id, Decimal::ONE, 100.into())], &[]);
-    gate.on_equity_at(1000.into(), 0);
-    gate.on_mark(id, 100.into(), 10);
-    let twap = ProposedRiskOrder {
-        client_order_id: ClientOrderId::from("TWAP-1"),
-        instrument_id: id,
-        strategy_id: None,
-        side: OrderSide::Buy,
-        price: Price::from("120"),
-        quantity: Decimal::ONE,
-        reduce_only: false,
-        notional: None,
-        is_resting_limit: false,
-    };
-    let check = OpeningPriceCheck {
-        instrument_id: id,
-        side: twap.side,
-        quantity: twap.quantity,
-        reduce_only: false,
-        worst_exec_price: 120.into(),
-    };
-    let qty = nautilus_model::types::Quantity::from("1");
-    let quote = QuoteTick::new(id, twap.price, twap.price, qty, qty, 100.into(), 100.into());
-    let book = OrderBookFreshness::healthy(Some(quote), 100);
-    gate.admit_with_price_guard(&[twap], &[check], Some(&book), 1)
-        .unwrap();
-    let exposure = || gate.inner.lock().unwrap().ledger.market_exposure(id);
-    assert_eq!(exposure(), Decimal::from(240));
-    assert_eq!(gate.status().current_equity, Some(1000.into()));
-    gate.on_mark(id, 80.into(), 50);
-    gate.on_mark(id, 90.into(), 40);
-    assert_eq!(gate.status().current_equity, Some(980.into()));
-    assert_eq!(exposure(), Decimal::from(240));
-    assert!(gate.on_account_valuation(975.into(), 60, &HashMap::from([(id, 75.into())])));
-    assert_eq!(gate.status().current_equity, Some(975.into()));
-    assert_eq!(exposure(), Decimal::from(240));
-    gate.on_mark(id, 90.into(), 101);
-    assert_eq!(gate.status().current_equity, Some(990.into()));
-    assert_eq!(exposure(), Decimal::from(210));
-}
-
-#[test]
-fn twap_quote_marks_holder_and_account_before_stale_strategy_admission() {
-    let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
-    let sid = StrategyId::from("STRAT-1");
-    let mut cfg = PersistedRiskConfig::default();
-    cfg.per_strategy.insert(
-        sid.to_string(),
-        velo_storage::StrategyRiskLimit {
-            max_market_exposure: Some(50450.into()),
-            ..Default::default()
-        },
-    );
-    let gate = VeloRiskGuard::in_memory_with_config(cfg).unwrap();
-    let order = ProposedRiskOrder {
-        client_order_id: ClientOrderId::from("OPEN"),
-        instrument_id: id,
-        strategy_id: Some(sid),
-        side: OrderSide::Buy,
-        price: Price::from("50000"),
-        quantity: Decimal::ONE,
-        reduce_only: false,
-        notional: None,
-        is_resting_limit: true,
-    };
-    gate.admit(std::slice::from_ref(&order)).unwrap();
-    gate.on_order_filled(
-        &order.client_order_id,
-        id,
-        order.side,
-        Decimal::ONE,
-        50000.into(),
-        true,
-    );
-    gate.on_equity_at(100000.into(), 0);
-    gate.on_mark(id, 50000.into(), 10);
-    let admit = |o: ProposedRiskOrder, ts: u64| {
-        let size = nautilus_model::types::Quantity::from("1");
-        let q = QuoteTick::new(id, o.price, o.price, size, size, ts.into(), ts.into());
-        let check = OpeningPriceCheck {
-            instrument_id: id,
-            side: o.side,
-            quantity: o.quantity,
-            reduce_only: false,
-            worst_exec_price: o.price.as_decimal(),
-        };
-        gate.admit_with_price_guard(
-            &[o],
-            &[check],
-            Some(&OrderBookFreshness::healthy(Some(q), 30)),
-            1,
-        )
-    };
-    let cid = ClientOrderId::from("TWAP");
-    admit(
-        ProposedRiskOrder {
-            client_order_id: cid,
-            strategy_id: None,
-            price: Price::from("50200"),
-            quantity: Decimal::new(2, 3),
-            is_resting_limit: false,
-            ..order
-        },
-        30,
-    )
-    .unwrap();
-    gate.on_mark(id, 50100.into(), 20);
-    assert_eq!(gate.status().current_equity, Some(100100.into()));
-    gate.release(&cid);
-    let (owner, account) = {
-        let guard = gate.inner.lock().unwrap();
-        (
-            guard.ledger.strategy_exposure(sid),
-            guard.ledger.account_exposure(),
-        )
-    };
-    let decision = admit(
-        ProposedRiskOrder {
-            client_order_id: ClientOrderId::from("MORE"),
-            quantity: Decimal::new(8, 3),
-            ..order
-        },
-        10,
-    );
-    eprintln!("holder={owner} account={account} plus 400: {decision:?}");
-    assert_eq!((owner, account), (50200.into(), 50200.into()));
-    let err = decision.unwrap_err();
-    assert_eq!(err.code, "risk_limit_exceeded");
-    assert!(err.message.contains("50600"), "{err}");
 }

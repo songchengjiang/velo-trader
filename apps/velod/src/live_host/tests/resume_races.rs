@@ -3,7 +3,7 @@ use crate::nuke_manager::{EmergencyFreezeSummary, EmergencyStopParticipant, exec
 use nautilus_model::enums::TradingState;
 use std::{path::Path, sync::atomic::AtomicUsize};
 use velo_command::protocol::NukeReport;
-use velo_engine_core::risk_guard::OpeningGate;
+use velo_live_core::risk_supervisor::OpeningGate;
 use velo_storage::RiskConfigStore;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -95,7 +95,7 @@ impl OpeningGate for Gate {
 
 async fn race(ctx: &mut LiveNodeContext, path: &Path, stage: Stage, fail: bool) -> NukeReport {
     let store = Arc::new(RiskConfigStore::new(path.join("risk.json")));
-    let gate = VeloRiskGuard::with_store(store.clone(), None).unwrap();
+    let gate = LiveRiskSupervisor::with_store(store.clone(), None).unwrap();
     gate.on_equity_update(100.into());
     ctx.execution.risk_gate = gate.clone();
     let participant: Rc<dyn EmergencyStopParticipant> = Rc::new(Freeze {
@@ -276,7 +276,7 @@ fn run_sessions(test: impl AsyncFnOnce(LiveNodeContext, Arc<RiskConfigStore>, Ar
     let rt = Builder::new_current_thread().enable_all().build().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(RiskConfigStore::new(dir.path().join("risk.json")));
-    let gate = VeloRiskGuard::with_store(store.clone(), None).unwrap();
+    let gate = LiveRiskSupervisor::with_store(store.clone(), None).unwrap();
     gate.on_equity_update(100.into());
     let opening = Arc::new(Gate::default());
     gate.register_opening_gate(opening.clone());

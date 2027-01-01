@@ -62,7 +62,7 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 use tokio::{sync::Notify, task::JoinHandle};
 use velo_command::{manifest::BarSource, protocol::CommandError};
-use velo_engine_core::risk_guard::{OpeningGate, VeloRiskGuard};
+use velo_live_core::risk_supervisor::{LiveRiskSupervisor, OpeningGate};
 use velo_venues::{OrderDenial, OrderGate, SimulatedVenueConfig as VeloSimulatedVenueConfig};
 use velo_venues_core::funding::{FundingClock, FundingWindow};
 
@@ -71,7 +71,7 @@ pub struct VeloPaperExecConfig {
     pub account_id: AccountId,
     pub sim_venue: VeloSimulatedVenueConfig,
     pub funding: Option<(FundingWindow, Arc<AtomicBool>)>,
-    pub risk_gate: VeloRiskGuard,
+    pub risk_gate: LiveRiskSupervisor,
     pub failure: Rc<RefCell<Option<String>>>,
 }
 impl ClientConfig for VeloPaperExecConfig {
@@ -357,7 +357,7 @@ struct PaperSimState {
     events: Rc<RefCell<VecDeque<PaperEvent>>>,
     ready: Rc<Notify>,
     stopping: Rc<Cell<bool>>,
-    risk_gate: VeloRiskGuard,
+    risk_gate: LiveRiskSupervisor,
     openings: Arc<PaperOpenings>,
     runs: Runs,
     report_failure_logged: Rc<Cell<bool>>,
@@ -384,7 +384,7 @@ impl PaperSimState {
         account_id: AccountId,
         cache: Rc<RefCell<Cache>>,
         nautilus_cfg: nautilus_backtest::config::SimulatedVenueConfig,
-        risk_gate: VeloRiskGuard,
+        risk_gate: LiveRiskSupervisor,
     ) -> anyhow::Result<Self> {
         let virtual_clock = Rc::new(RefCell::new(VirtualClock::new()));
         let clock: Rc<RefCell<dyn Clock>> = virtual_clock.clone();
@@ -1891,7 +1891,7 @@ mod tests {
                 ..Default::default()
             })?,
             funding: None,
-            risk_gate: VeloRiskGuard::in_memory(),
+            risk_gate: LiveRiskSupervisor::in_memory(),
             failure: Rc::default(),
         };
         VeloPaperExecClientFactory.create(
@@ -1965,7 +1965,7 @@ mod tests {
                 vec![SimulationModuleHandle::from_rc(probe)],
             )
             .unwrap(),
-            VeloRiskGuard::in_memory(),
+            LiveRiskSupervisor::in_memory(),
         )
         .unwrap();
         for inst in FixtureDataClient::default_instruments(spec.venue) {
@@ -2056,7 +2056,7 @@ mod tests {
             AccountId::from("HYPERLIQUID-001"),
             Rc::default(),
             build_simulated_venue_config(&spec, InsertDelay::Exchange, vec![]).unwrap(),
-            VeloRiskGuard::in_memory(),
+            LiveRiskSupervisor::in_memory(),
         )
         .unwrap();
         // The consumer must register dynamically discovered instruments before sending.
@@ -3415,7 +3415,7 @@ mod tests {
                 AccountId::from("HYPERLIQUID-001"),
                 Rc::new(RefCell::new(Cache::default())),
                 build_simulated_venue_config(&spec, InsertDelay::Exchange, modules()).unwrap(),
-                VeloRiskGuard::in_memory(),
+                LiveRiskSupervisor::in_memory(),
             )
             .unwrap();
             for inst in &instruments {

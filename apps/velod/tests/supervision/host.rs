@@ -281,7 +281,7 @@ thread_local! {
     static BEFORE_YIELD: Cell<Option<bool>> = const {Cell::new(None)};
 }
 
-fn opening_blocked(gate: &VeloRiskGuard) -> bool {
+fn opening_blocked(gate: &LiveRiskSupervisor) -> bool {
     use crate::risk_guard::ProposedRiskOrder;
     gate.set_reconcile_blocking(false);
     let mut order = ProposedRiskOrder {
@@ -303,7 +303,7 @@ fn opening_blocked(gate: &VeloRiskGuard) -> bool {
     denied
 }
 
-pub(super) fn before_yield(gate: &VeloRiskGuard) {
+pub(super) fn before_yield(gate: &LiveRiskSupervisor) {
     if TRIGGER.with(|tx| *tx.borrow() == Some(Fault::DrainPanic)) {
         BEFORE_YIELD.set(Some(opening_blocked(gate)));
     }
@@ -398,7 +398,11 @@ fn shutdown_case(fault: Option<Fault>) {
     drop(rt);
     let store = std::sync::Arc::new(RiskConfigStore::new(path));
     assert!(!store.load_checkpoint().unwrap().unwrap().clean_shutdown);
-    assert!(VeloRiskGuard::with_store(store, None).unwrap().is_paused());
+    assert!(
+        LiveRiskSupervisor::with_store(store, None)
+            .unwrap()
+            .is_paused()
+    );
 }
 
 #[test]
@@ -480,7 +484,7 @@ fn clean_barrier(cancel: bool) {
     drop(rt);
     let store = std::sync::Arc::new(RiskConfigStore::new(path));
     let clean = store.load_checkpoint().unwrap().unwrap().clean_shutdown;
-    let restart = VeloRiskGuard::with_store(store, None).unwrap();
+    let restart = LiveRiskSupervisor::with_store(store, None).unwrap();
     assert!(
         timed_out && !clean && restart.is_paused(),
         "clean={clean} paused={} timely={timed_out}",
@@ -532,13 +536,13 @@ fn abandoned_commit(case: CommitCase) {
         let _entered = rt.enter();
         LocalListener::bind(&endpoint).unwrap()
     };
-    let mut service = VeloRiskGuard::own_checkpoint_writers(rt, listener);
+    let mut service = LiveRiskSupervisor::own_checkpoint_writers(rt, listener);
     let (rt, _) = service.parts();
     // The offline builder cannot open stores inside Tokio. Install the
     // service's registered gate before starting the actual hosted supervisor.
     let disk = store.clone();
     let gate = rt
-        .block_on(rt.spawn_blocking(move || VeloRiskGuard::with_store(disk, None)))
+        .block_on(rt.spawn_blocking(move || LiveRiskSupervisor::with_store(disk, None)))
         .unwrap()
         .unwrap();
     gate.on_equity_update(100.into());
@@ -651,7 +655,9 @@ fn abandoned_commit(case: CommitCase) {
         case != CommitCase::ReplaceError
     );
     assert_eq!(
-        VeloRiskGuard::with_store(store, None).unwrap().is_paused(),
+        LiveRiskSupervisor::with_store(store, None)
+            .unwrap()
+            .is_paused(),
         case == CommitCase::ReplaceError
     );
 }

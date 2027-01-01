@@ -1,3 +1,4 @@
+use super::registry::RunTelemetry;
 use super::{
     CALLBACK_TIMEOUT, CONTROL_TIMEOUT,
     driver::{ReadyStrategy, spawn_logged_strategy},
@@ -39,7 +40,7 @@ use velo_command::{
     strategy_project::valid_strategy_name,
 };
 use velo_engine_core::{strategy_staging::stage, strategy_status::bounded_message};
-use velod::{bridge::BridgeTelemetry, paper_sim::parse_candle_bar_type_with_source};
+use velod::paper_sim::parse_candle_bar_type_with_source;
 
 /// Unified Nautilus-native TS strategy supervisor.
 pub struct VeloStrategySupervisor {
@@ -529,7 +530,7 @@ impl VeloStrategySupervisor {
                     (mpsc::channel(8), oneshot::channel());
                 let (backend, runs_weak) = (self.backend.clone(), Rc::downgrade(&self.runs));
                 let (telemetry, counters) =
-                    (BridgeTelemetry::default(), Arc::new(RunCounters::default()));
+                    (RunTelemetry::default(), Arc::new(RunCounters::default()));
                 let (sup_telemetry, sup_counters) = (telemetry.clone(), Arc::clone(&counters));
                 {
                     let mut registry = self.runs.borrow_mut();

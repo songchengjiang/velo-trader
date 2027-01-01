@@ -235,9 +235,9 @@ fn pre_roll_never_dispatches_or_reserves_and_is_absent_from_return_samples() {
     let mut cfg = test_run_config(venue, balance);
     cfg.from_ms = 100;
     cfg.chunk_frames = 1;
-    cfg.risk_gate = VeloRiskGuard::in_memory_with_config(velo_storage::PersistedRiskConfig {
+    cfg.risk_gate = VeloRiskGuard::in_memory_with_config(velo_command::PersistedRiskConfig {
         max_market_exposure: Some(Decimal::from(10)),
-        ..velo_storage::PersistedRiskConfig::default()
+        ..velo_command::PersistedRiskConfig::default()
     })
     .unwrap();
     let gate = cfg.risk_gate.clone();
@@ -723,7 +723,7 @@ fn auto_halt_blocks_delayed_strategy_open() {
     let mut cfg = test_run_config(venue, balance);
     cfg.chunk_frames = 1;
     cfg.latency_ms = 200;
-    cfg.risk_gate = VeloRiskGuard::in_memory_with_config(velo_storage::PersistedRiskConfig {
+    cfg.risk_gate = VeloRiskGuard::in_memory_with_config(velo_command::PersistedRiskConfig {
         max_daily_loss: Some(1.into()),
         ..Default::default()
     })

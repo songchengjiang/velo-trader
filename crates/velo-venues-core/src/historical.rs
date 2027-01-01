@@ -10,7 +10,6 @@ use nautilus_model::{
     instruments::{CryptoPerpetual, Instrument, InstrumentAny},
     types::{Currency, Price, Quantity},
 };
-use parquet::errors::ParquetError;
 use rust_decimal::Decimal;
 use thiserror::Error;
 
@@ -21,7 +20,7 @@ pub enum ReplayError {
     #[error("could not open replay input: {0}")]
     Open(#[from] io::Error),
     #[error("could not read replay Parquet: {0}")]
-    Parquet(#[from] ParquetError),
+    Parquet(String),
     #[error("expected time int64 and levels list<list<struct<px string, sz string, n int32>>>")]
     Schema,
     #[error("could not decode replay batch: {0}")]

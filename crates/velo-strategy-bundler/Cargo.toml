@@ -3,6 +3,7 @@ name = "velo-strategy-bundler"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license = "MIT OR Apache-2.0"
 
 [dependencies]
 oxc = { version = "=0.101.0", default-features = false, features = ["semantic", "transformer", "codegen", "ast_visit"] }

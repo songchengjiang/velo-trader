@@ -49,7 +49,7 @@ impl TwapBook {
     pub(super) fn retire_verified_local(
         &mut self,
         coin: &str,
-        risk: &velo_engine_core::risk_guard::VeloRiskGuard,
+        risk: &velo_live_core::LiveRiskSupervisor,
     ) {
         // The emergency latch is still held. Release only local plans
         // whose every new unit was attributed on this exact position.
@@ -205,7 +205,7 @@ impl LiveNodeContext {
         cache: &Cache,
         p: &Position,
     ) -> bool {
-        velo_engine_core::risk_guard::verified_position_owner(cache, p)
+        velo_live_core::risk_supervisor::verified_position_owner(cache, p)
             || self.verified_twap_position(cache, p)
     }
 
@@ -2303,7 +2303,7 @@ impl LiveNodeContext {
         let owner = positions.iter().find(|p| p.id == proof.pid)?;
         let repair = positions.iter().find(|p| p.id != proof.pid)?;
         if owner.opening_order_id != proof.opening
-            || !velo_engine_core::risk_guard::verified_position_owner(&cache, owner)
+            || !velo_live_core::risk_supervisor::verified_position_owner(&cache, owner)
             || owner.signed_decimal_qty().is_sign_positive() == proof.adjustment.is_sign_positive()
             || owner.quantity.as_decimal() < proof.adjustment.abs()
             || proof.repair_id(&book, &cache, repair)? != proof.last_repair?

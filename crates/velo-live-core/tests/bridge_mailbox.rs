@@ -1,6 +1,20 @@
-use super::*;
-use crate::execution::BufferedStrategyCommand;
+use nautilus_common::actor::DataActor;
 use nautilus_model::data::BarType;
+use nautilus_model::{
+    data::{Bar, OrderBookDeltas, QuoteTick, TradeTick},
+    identifiers::{InstrumentId, StrategyId},
+};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+use velo_engine_core::execution::BufferedStrategyCommand;
+use velo_engine_core::{
+    bridge::*,
+    execution::{DriverContext, ExecutionNotice, MarketEvent, MarketPreparation, StrategyBinding},
+    risk_guard::VeloRiskGuard,
+};
+use velo_live_core::{MailboxDriver, MarketMailbox};
 
 use nautilus_model::types::{Price, Quantity};
 use velo_strategy_step::StepBatch;
@@ -105,7 +119,7 @@ fn opt_in_quotes_merge_only_adjacent_frames_with_replay_evidence() {
     let market = connection.clone();
     mb.enable_quote_conflation(
         StrategyId::from("VELO-TEST-1"),
-        crate::AuditLog::open(&path).unwrap(),
+        velo_storage::AuditLog::open(&path).unwrap(),
         Some(Arc::new(move || Some(market.load(Ordering::Acquire)))),
     )
     .unwrap();
@@ -200,7 +214,7 @@ fn strict_quote_overflow_revokes_and_counts_a_drop_not_a_merge() {
     let epoch = Arc::new(AtomicU64::new(7));
     let mut mb = MarketMailbox::strict_ordered(vec![id], epoch.clone(), 7, Arc::default(), false);
     let sid = StrategyId::from("VELO-TEST-1");
-    mb.enable_quote_conflation(sid, crate::AuditLog::noop(), None)
+    mb.enable_quote_conflation(sid, velo_storage::AuditLog::noop(), None)
         .unwrap();
     let telemetry = BridgeTelemetry::default();
     let mut bridge = VeloStrategyBridge::new(
@@ -263,7 +277,7 @@ fn mailbox_isolates_bars_from_quote_bursts_and_counts_bar_drops() {
 fn schedule_can_consume_a_frame_before_event_delivery() {
     use std::{cell::RefCell, rc::Rc};
     struct Probe(Rc<RefCell<Vec<&'static str>>>);
-    impl crate::execution::OrderSchedule for Probe {
+    impl velo_engine_core::execution::OrderSchedule for Probe {
         fn start(&mut self, _: &DriverContext<'_>) {}
         fn stop(&mut self, _: &DriverContext<'_>) -> Vec<BufferedStrategyCommand> {
             Vec::new()
@@ -288,7 +302,7 @@ fn schedule_can_consume_a_frame_before_event_delivery() {
             })
         }
     }
-    impl crate::execution::StrategyEventSink for Probe {
+    impl velo_engine_core::execution::StrategyEventSink for Probe {
         fn on_market(
             &mut self,
             ctx: &DriverContext<'_>,
@@ -322,52 +336,4 @@ fn schedule_can_consume_a_frame_before_event_delivery() {
         &*trace.borrow(),
         &["prepare", "prepare", "deliver", "release"]
     );
-}
-
-#[test]
-fn split_cancellations_recheck_the_original_lease_on_each_dispatch() {
-    use crate::role_gate::RoleGate;
-    use velo_command::strategy::StrategyIndicatorSubscriptions;
-    use velo_strategy_step::RolePlan;
-
-    let btc = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
-    let eth = InstrumentId::from("ETH-USD-PERP.HYPERLIQUID");
-    let decl = StrategyIndicatorSubscriptions {
-        roles: serde_json::from_str(
-            r#"[
-            {"name":"first","permission":"trade","inputs":["quote"]},
-            {"name":"second","permission":"trade","inputs":["quote"]}
-        ]"#,
-        )
-        .unwrap(),
-        ..Default::default()
-    };
-    let bindings = [("first".to_owned(), btc), ("second".to_owned(), eth)].into();
-    let roles = RolePlan::compile(&decl, &bindings).unwrap().unwrap();
-    let gate = RoleGate::new(roles, vec![]);
-    let mut bridge = VeloStrategyBridge::new(
-        StrategyId::from("VELO-CANCEL-1"),
-        gate.bridge_subscriptions(false, None)
-            .plan(|_, _| MarketInputs::default()),
-        MailboxDriver::new(MarketMailbox::new(vec![btc, eth])),
-        VeloRiskGuard::in_memory(),
-        BridgeTelemetry::default(),
-    );
-    let ctx = bridge.driver_context();
-    let command = BufferedStrategyCommand::Leased {
-        lease: gate.lease(btc, false, 1).unwrap(),
-        command: Box::new(BufferedStrategyCommand::CancelAllOwnedOrders),
-    };
-    assert_eq!(command.target_instrument(btc), None);
-    let admitted = ctx
-        .admit(command, |_, _| panic!("cancel needs no price"))
-        .unwrap();
-    let first = admitted.cancel_for(btc).unwrap().ready(2);
-    let second = admitted.cancel_for(eth).unwrap().ready(3);
-    assert!(matches!(
-        first.into_dispatch(ctx.risk_gate, btc).unwrap(),
-        Some(BufferedStrategyCommand::CancelAllOrders { instrument_id }) if instrument_id == btc
-    ));
-    gate.position_changed(btc);
-    assert!(second.into_dispatch(ctx.risk_gate, btc).unwrap().is_none());
 }

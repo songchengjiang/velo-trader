@@ -35,7 +35,7 @@ use velo_command::{
 
 use velod::{
     live_host::{LiveNodeContext, ManualMarket, instrument_to_info},
-    risk_guard::VeloRiskGuard,
+    risk_guard::LiveRiskSupervisor,
 };
 
 use crate::{
@@ -133,7 +133,7 @@ impl IpcListener for LocalListener {
 
 // Cancellation can drop IPC during history initialization or while draining.
 // The hosted node and a queued blocking resume can both outlive this future.
-struct IpcGuard(Option<VeloRiskGuard>);
+struct IpcGuard(Option<LiveRiskSupervisor>);
 
 impl Drop for IpcGuard {
     fn drop(&mut self) {

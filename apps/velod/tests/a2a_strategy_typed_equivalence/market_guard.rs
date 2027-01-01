@@ -58,7 +58,7 @@ fn queued_openings_keep_the_admitted_account_market_and_quote_deadline() {
                     }
                     .with_quote_depth(),
                     MailboxDriver::new(mb),
-                    ctx.risk_gate(),
+                    ctx.risk_gate().into_guard(),
                     BridgeTelemetry::default(),
                 ))
                 .unwrap();

@@ -3,6 +3,7 @@ name = "velo-backtest"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license = "LGPL-3.0-or-later"
 
 [features]
 default = ["ts"]
@@ -43,7 +44,6 @@ velo-command = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "time"] }
 velo-engine-core = { workspace = true, features = ["test-support"] }
-velo-storage.workspace = true
 
 [[test]]
 name = "headless_backtest"

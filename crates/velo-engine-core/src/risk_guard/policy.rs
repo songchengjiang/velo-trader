@@ -274,7 +274,7 @@ fn format_drawdown(dd: Decimal, limit: Decimal) -> String {
     format!("{:.*}", scale as usize, dd.round_dp(scale))
 }
 
-pub(super) fn check_drawdown_breach(
+pub fn check_drawdown_breach(
     cfg: &PersistedRiskConfig,
     ledger: &ExposureView,
 ) -> Option<(&'static str, String)> {
@@ -311,9 +311,9 @@ pub(super) fn check_opening_price_and_spread(
     freshness_budget: Option<Duration>,
     checks: &[OpeningPriceCheck],
     book: &OrderBookFreshness,
-) -> Result<(), CommandError> {
+) -> Result<Option<Decimal>, CommandError> {
     if checks.iter().all(|c| c.reduce_only) {
-        return Ok(());
+        return Ok(None);
     }
     if !book.feed_connected || !book.sequence_recovered {
         return Err(rerr(
@@ -350,12 +350,18 @@ pub(super) fn check_opening_price_and_spread(
         return Err(rerr("quote_stale", "Cached quote exceeds freshness budget"));
     }
     let max_spread = cfg.max_spread_bps.unwrap_or(DEFAULT_MAX_SPREAD_BPS);
-    let spread_bps = (ask - bid) * Decimal::from(BPS_DENOMINATOR) / ((bid + ask) / Decimal::TWO);
-    if spread_bps > Decimal::from(max_spread) {
-        return Err(rerr(
-            "spread_too_wide",
-            format!("Quote spread {spread_bps:.1} bps exceeds max_spread_bps ({max_spread})"),
-        ));
+    let midpoint = (bid + ask) / Decimal::TWO;
+    let scaled_spread = (ask - bid) * Decimal::from(BPS_DENOMINATOR);
+    // The smallest valid limit is one basis point. Quotes inside that
+    // spread need no division. Preserve decimal rounding at every other limit.
+    if scaled_spread > midpoint || max_spread == 0 {
+        let spread_bps = scaled_spread / midpoint;
+        if spread_bps > Decimal::from(max_spread) {
+            return Err(rerr(
+                "spread_too_wide",
+                format!("Quote spread {spread_bps:.1} bps exceeds max_spread_bps ({max_spread})"),
+            ));
+        }
     }
     let max_dev_bps = cfg
         .max_adverse_price_bps
@@ -379,5 +385,5 @@ pub(super) fn check_opening_price_and_spread(
             ));
         }
     }
-    Ok(())
+    Ok(Some(midpoint))
 }

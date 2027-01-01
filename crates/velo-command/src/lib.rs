@@ -9,6 +9,10 @@ pub mod jobs;
 pub mod json_envelope;
 pub mod manifest;
 pub mod protocol;
+pub mod risk_config;
+pub use risk_config::{
+    PERSISTED_RISK_SCHEMA_VERSION, PersistedRiskConfig, StrategyRiskLimit, StrategyRiskState,
+};
 pub mod sdk_assets;
 pub mod strategy;
 pub mod strategy_bundle;

@@ -1,0 +1,28 @@
+[package]
+name = "velo-live-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "LicenseRef-Velo-Proprietary"
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+nautilus-common.workspace = true
+nautilus-core.workspace = true
+nautilus-model.workspace = true
+nautilus-risk.workspace = true
+nautilus-trading.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+velo-command.workspace = true
+velo-engine-core.workspace = true
+velo-storage.workspace = true
+velo-strategy-step.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "time", "net", "macros"] }
+velo-engine-core = { workspace = true, features = ["test-support"] }

@@ -38,7 +38,7 @@ use velo_engine_core::projections::{
     account_to_summary, fill_report_to_dto, order_report_to_dto, position_report_to_dto,
     quote_to_snapshot,
 };
-use velo_engine_core::risk_guard::RiskLimitUpdate;
+use velo_live_core::risk_supervisor::RiskLimitUpdate;
 
 use super::{
     LiveNodeContext, MAX_NATIVE_CANCEL_ORDERS, ORDER_ACK_TIMEOUT, ORDER_EVENT_PATTERN,

@@ -9,36 +9,8 @@ impl VeloRiskGuard {
         self.project_fill(cache, fill, false, None, None);
     }
 
-    /// True if a new halt or an unprojected execution needs host attention.
-    pub fn on_live_fill(&self, cache: &Cache, fill: &OrderFilled) -> bool {
-        self.on_live_fill_with_quote(cache, fill, None)
-    }
-
-    /// The host supplies a fresh top from the current feed connection. When
-    /// flat, market callbacks have no position to mark before the first fill.
-    pub fn on_live_fill_with_quote(
-        &self,
-        cache: &Cache,
-        fill: &OrderFilled,
-        quote: Option<&QuoteTick>,
-    ) -> bool {
-        self.project_fill(cache, fill, true, quote, None)
-    }
-
-    /// The execution host can prove which reconciliation fills were
-    /// inferred. Callers without that proof retain the conservative path.
-    pub fn on_fill_with_reports(
-        &self,
-        cache: &Cache,
-        fill: &OrderFilled,
-        live: bool,
-        quote: Option<&QuoteTick>,
-        inferred_ids: fn(&OrderAny) -> anyhow::Result<Vec<TradeId>>,
-    ) -> bool {
-        self.project_fill(cache, fill, live, quote, Some(inferred_ids))
-    }
-
-    fn project_fill(
+    #[doc(hidden)]
+    pub fn project_fill(
         &self,
         cache: &Cache,
         fill: &OrderFilled,
@@ -57,7 +29,7 @@ impl VeloRiskGuard {
         let local_report = reported && local;
         let triggered = cache
             .order(cid)
-            .and_then(|order| OpenOrderSnapshot::triggered_limit(&order));
+            .and_then(|order| ReservedOrder::triggered_limit(&order));
         let mut inner = self.inner.lock().unwrap();
         let first = inner
             .ledger
@@ -386,7 +358,7 @@ impl VeloRiskGuard {
             }
         }
         if net != previous_net {
-            inner.liquidation_quantity_changed(id, net);
+            self.position_changed(&mut inner, id, net);
         }
         let perpetual = (live || check_recovery || !inner.strategy_state.is_empty())
             && matches!(
@@ -497,7 +469,7 @@ impl VeloRiskGuard {
     }
 
     // Offline reference used only by differential fixtures.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn on_order_filled(
         &self,
         cid: &ClientOrderId,
@@ -526,7 +498,7 @@ impl VeloRiskGuard {
                 .copied()
                 .unwrap_or(Decimal::ZERO);
             inner.ledger.update_position_qty(id, prev + signed, fill_px);
-            inner.liquidation_quantity_changed(id, prev + signed);
+            self.position_changed(&mut inner, id, prev + signed);
             if let Some(sid) = order_sid {
                 let sp = inner
                     .ledger

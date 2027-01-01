@@ -17,6 +17,10 @@ use std::{
     time::Duration,
 };
 
+use crate::models::{
+    BookFeedMode, VenueActiveAssetData, VenueFundingPayment, VenueMarginMode, VenueOpenOrder,
+    VenuePositionDetails, VenuePositionSnapshot,
+};
 use nautilus_core::{UnixNanos, string::secret::SecretString, time::get_atomic_clock_realtime};
 use nautilus_hyperliquid::{
     common::{
@@ -61,9 +65,7 @@ use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use tokio::{sync::RwLock, time::timeout};
 use velo_venues_core::{
-    BookFeedMode, SimulatedVenueConfig, SimulatedVenueOptions, VenueActiveAssetData,
-    VenueFundingPayment, VenueMarginMode, VenueOpenOrder, VenuePositionDetails,
-    VenuePositionSnapshot, build_hyperliquid_simulated_venue,
+    SimulatedVenueConfig, SimulatedVenueOptions, build_hyperliquid_simulated_venue,
 };
 
 use crate::{

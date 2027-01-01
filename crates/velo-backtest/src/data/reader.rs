@@ -302,7 +302,7 @@ impl ReplayReader {
         if from > to {
             return Err(ReplayError::Window);
         }
-        let metadata = ArrowReaderMetadata::load(&file, Default::default())?;
+        let metadata = ArrowReaderMetadata::load(&file, Default::default()).map_err(parquet_err)?;
         let cols = resolve_book_cols(metadata.schema()).ok_or(ReplayError::Schema)?;
         let (selected_rgs, skipped_leading, pruned_row_groups, total_file_rows) = if from == to {
             (Vec::new(), 0, metadata.metadata().num_row_groups(), 0)
@@ -320,7 +320,8 @@ impl ReplayReader {
         let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(file, metadata)
             .with_row_groups(selected_rgs)
             .with_batch_size(BATCH_SIZE)
-            .build()?;
+            .build()
+            .map_err(parquet_err)?;
         Ok(Self {
             control: DecodeControl::default(),
             reader,
@@ -839,7 +840,7 @@ fn select_bar_row_groups(metadata: &ArrowReaderMetadata, from: u64, to: u64) -> 
 impl Rows {
     pub fn open(path: &Path, source: Source, from: i64, to: i64) -> Result<Self, ReplayError> {
         let file = File::open(path)?;
-        let metadata = ArrowReaderMetadata::load(&file, Default::default())?;
+        let metadata = ArrowReaderMetadata::load(&file, Default::default()).map_err(parquet_err)?;
         let schema = metadata.schema();
         let col = |name: &str, dtype: DataType| -> Result<usize, ReplayError> {
             let mut m = schema
@@ -947,7 +948,8 @@ impl Rows {
         let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(file, metadata)
             .with_row_groups(selected_rgs)
             .with_batch_size(BATCH_SIZE)
-            .build()?;
+            .build()
+            .map_err(parquet_err)?;
         Ok(Self {
             reader,
             cols,
@@ -1074,4 +1076,8 @@ fn decimal(s: &str) -> Result<Decimal, &'static str> {
         return Err("expected decimal string");
     }
     Decimal::from_str_exact(s).map_err(|_| "invalid decimal")
+}
+
+fn parquet_err(err: parquet::errors::ParquetError) -> ReplayError {
+    ReplayError::Parquet(err.to_string())
 }

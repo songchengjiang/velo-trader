@@ -3,6 +3,8 @@ name = "velod"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license = "LicenseRef-Velo-Proprietary"
+publish = false
 
 [dependencies]
 sha2="0.10"
@@ -35,6 +37,7 @@ velo-command.workspace = true
 velo-strategy-step.workspace = true
 velo-ts-runtime.workspace = true
 velo-engine-core.workspace = true
+velo-live-core.workspace = true
 velo-storage.workspace = true
 velo-venues.workspace = true
 velo-venues-core.workspace = true

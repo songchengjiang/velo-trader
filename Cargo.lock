@@ -7100,7 +7100,6 @@ dependencies = [
  "ustr",
  "velo-command",
  "velo-engine-core",
- "velo-storage",
  "velo-strategy-step",
  "velo-ts-runtime",
  "velo-venues-core",
@@ -7157,6 +7156,27 @@ dependencies = [
 name = "velo-engine-core"
 version = "0.1.0"
 dependencies = [
+ "ahash",
+ "anyhow",
+ "nautilus-common",
+ "nautilus-core",
+ "nautilus-model",
+ "nautilus-trading",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "velo-command",
+ "velo-strategy-bundler",
+ "velo-strategy-step",
+]
+
+[[package]]
+name = "velo-live-core"
+version = "0.1.0"
+dependencies = [
  "anyhow",
  "nautilus-common",
  "nautilus-core",
@@ -7166,12 +7186,11 @@ dependencies = [
  "rust_decimal",
  "serde",
  "serde_json",
- "sha2",
  "tempfile",
  "tokio",
  "velo-command",
+ "velo-engine-core",
  "velo-storage",
- "velo-strategy-bundler",
  "velo-strategy-step",
 ]
 
@@ -7265,7 +7284,6 @@ dependencies = [
  "nautilus-core",
  "nautilus-execution",
  "nautilus-model",
- "parquet",
  "rust_decimal",
  "serde",
  "serde_json",
@@ -7309,6 +7327,7 @@ dependencies = [
  "velo-backtest",
  "velo-command",
  "velo-engine-core",
+ "velo-live-core",
  "velo-storage",
  "velo-strategy-step",
  "velo-ts-runtime",

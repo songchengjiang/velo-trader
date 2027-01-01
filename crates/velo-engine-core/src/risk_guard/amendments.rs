@@ -12,8 +12,8 @@ struct AmendVersion {
     leaves: Decimal,
 }
 
-pub(super) struct AmendChain {
-    pub(super) confirmed: OpenOrderEntry,
+pub struct AmendChain {
+    pub confirmed: OpenOrderEntry,
     possible: Vec<AmendVersion>,
 }
 
@@ -39,7 +39,7 @@ impl OpenOrderEntry {
 impl AmendChain {
     // All in-flight commands specify totals. A confirmed fill consumes
     // the same quantity in every outcome, regardless of ACK ordering.
-    pub(super) fn consume_fill(&mut self, qty: Decimal) {
+    pub fn consume_fill(&mut self, qty: Decimal) {
         for version in &mut self.possible {
             version.leaves = (version.leaves - qty).max(Decimal::ZERO);
         }
@@ -47,7 +47,7 @@ impl AmendChain {
         ex.resize(ex.price, ex.remaining_qty - qty);
     }
 
-    pub(super) fn max_remaining(&self) -> Decimal {
+    pub fn max_remaining(&self) -> Decimal {
         self.possible
             .iter()
             .fold(self.confirmed.remaining_qty, |qty, v| qty.max(v.leaves))
@@ -79,11 +79,11 @@ impl GateInner {
         self.ledger.reserve.insert_open_order(*cid, reserve);
     }
 
-    pub(super) fn restore_open_order(&mut self, order: &OpenOrderSnapshot) {
+    pub fn restore_open_order(&mut self, order: &ReservedOrder) {
         self.restore_entry(order.client_order_id, order.entry());
     }
 
-    pub(super) fn restore_entry(&mut self, cid: ClientOrderId, mut entry: OpenOrderEntry) {
+    pub fn restore_entry(&mut self, cid: ClientOrderId, mut entry: OpenOrderEntry) {
         if let Some(chain) = self.amendments.get_mut(&cid) {
             // An in-flight change already has an established local owner.
             entry.strategy_id = chain.confirmed.strategy_id;
@@ -139,7 +139,7 @@ impl VeloRiskGuard {
             return Ok(());
         }
         if active.iter().any(|(_, ex, ..)| !ex.reduce_only) {
-            self.expire_liquidation_marks(&mut inner);
+            self.refresh_opening_limits(&mut inner);
             if inner.recovering() {
                 return Err(rerr(
                     "recovery_in_progress",
@@ -168,7 +168,7 @@ impl VeloRiskGuard {
             // An unconfirmed shrink cannot finance a different order.
             let d = (*ntl - ex.notional).max(Decimal::ZERO);
             if d > Decimal::ZERO || *qty > ex.remaining_qty {
-                inner.liquidation.check()?;
+                inner.check_opening_allowed()?;
             }
             if ex.strategy_id.is_some_and(|sid| {
                 inner
@@ -234,7 +234,7 @@ impl VeloRiskGuard {
             });
         }
         if let Some(f) = book {
-            check_opening_price_and_spread(
+            let midpoint = check_opening_price_and_spread(
                 &inner.config,
                 inner.price_freshness_budget,
                 &checks,
@@ -243,9 +243,7 @@ impl VeloRiskGuard {
             if !checks.is_empty()
                 && let Some(q) = f.quote
             {
-                inner
-                    .ledger
-                    .mark_for_admission(q, active.iter().filter_map(|(_, e, ..)| e.strategy_id));
+                inner.ledger.mark_for_admission(q, midpoint);
             }
         }
         for (inst, d) in mkt_d {
@@ -351,7 +349,7 @@ impl VeloRiskGuard {
     }
 
     /// Simulated amendments on the same order leave their queue in FIFO order.
-    pub(crate) fn withdraw_queued_amend(&self, cid: &ClientOrderId) {
+    pub fn withdraw_queued_amend(&self, cid: &ClientOrderId) {
         self.withdraw_unbound(cid, true);
     }
 

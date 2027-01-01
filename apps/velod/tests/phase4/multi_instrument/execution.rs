@@ -947,7 +947,7 @@ mod paper_stp {
         ctx.execution
             .risk_gate
             .configure(
-                velo_engine_core::risk_guard::RiskLimitUpdate {
+                velo_live_core::risk_supervisor::RiskLimitUpdate {
                     max_account_exposure: Some(limit.into()),
                     ..Default::default()
                 },
@@ -1193,7 +1193,7 @@ mod paper_stp {
             }
             .with_quote_depth(),
             MailboxDriver::new(MarketMailbox::new(vec![id])),
-            ctx.risk_gate(),
+            ctx.risk_gate().into_guard(),
             BridgeTelemetry::default(),
         ))
         .unwrap();

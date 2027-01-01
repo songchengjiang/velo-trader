@@ -2,7 +2,7 @@
 //! ownership comes from the validated cache projection, never from a net
 //! account balance or another strategy's equity.
 use super::*;
-use velo_storage::StrategyRiskLimit;
+use velo_command::StrategyRiskLimit;
 
 #[derive(PartialEq)]
 enum PnlChange {
@@ -20,11 +20,11 @@ fn breached_rejections(count: u32, limit: &StrategyRiskLimit) -> Option<u32> {
 }
 
 impl ExposureView {
-    pub(super) fn continuing_loss(&self, sid: &str) -> bool {
+    pub fn continuing_loss(&self, sid: &str) -> bool {
         self.outstanding_losses.contains_key(sid) || self.older_losses.contains(sid)
     }
 
-    pub(super) fn resume_loss_day(&self, sid: &str, close: u64) -> Option<u64> {
+    pub fn resume_loss_day(&self, sid: &str, close: u64) -> Option<u64> {
         if self
             .prior_close
             .as_ref()
@@ -43,28 +43,28 @@ impl ExposureView {
 }
 
 impl GateInner {
-    pub(super) fn strategy_counter(&mut self, strategy: Option<&str>) -> &Arc<AtomicU64> {
+    pub fn strategy_counter(&mut self, strategy: Option<&str>) -> &Arc<AtomicU64> {
         match strategy {
             Some(sid) => self.strategy_halt_epochs.entry(sid.to_owned()).or_default(),
             None => &self.strategy_halt_epoch,
         }
     }
 
-    pub(super) fn bump_strategy_halt(&mut self, sid: &str) {
+    pub fn bump_strategy_halt(&mut self, sid: &str) {
         self.strategy_counter(Some(sid))
             .fetch_add(1, Ordering::Release);
         self.strategy_halt_epoch.fetch_add(1, Ordering::Release);
     }
 
-    pub(super) fn sync_strategy_gate(&self, sid: &str) {
-        for gate in &self.opening_gates {
-            gate.set_strategy_paused(sid, self.strategy_paused(sid));
+    pub fn sync_strategy_gate(&self, sid: &str) {
+        if let Some(r) = &self.runtime {
+            r.on_strategy_gate_changed(sid, self.strategy_paused(sid));
         }
     }
 
     // A retried Clear may have no policy left to remove. Only its successful
     // receipt acknowledges the old losses latched while that policy was absent.
-    pub(super) fn clear_unconfigured_losses(&mut self, scope: Option<&str>) {
+    pub fn clear_unconfigured_losses(&mut self, scope: Option<&str>) {
         let mut released = HashSet::new();
         let today = self.ledger.day_utc_index;
         for losses in [
@@ -95,7 +95,7 @@ impl GateInner {
         }
     }
 
-    pub(super) fn strategy_paused(&self, sid: &str) -> bool {
+    pub fn strategy_paused(&self, sid: &str) -> bool {
         self.config.per_strategy.get(sid).is_some_and(|s| s.paused)
             // A committed Clear or Resume can have removed the configured
             // circuit while its receipt still owes the previous day's veto.
@@ -107,7 +107,7 @@ impl GateInner {
                 .is_some_and(|s| s.breach.is_some())
     }
 
-    pub(super) fn check_strategy_resume(
+    pub fn check_strategy_resume(
         &self,
         sid: &str,
         candidate: &PersistedRiskConfig,
@@ -226,7 +226,7 @@ impl VeloRiskGuard {
         true
     }
 
-    pub(super) fn refresh_strategy_limits(
+    pub fn refresh_strategy_limits(
         &self,
         inner: &mut GateInner,
         previous: Option<&PersistedRiskConfig>,
@@ -361,7 +361,7 @@ impl VeloRiskGuard {
         }
     }
 
-    pub(super) fn unverified_strategy_pnl(&self, inner: &mut GateInner, sid: StrategyId) -> bool {
+    pub fn unverified_strategy_pnl(&self, inner: &mut GateInner, sid: StrategyId) -> bool {
         let Some(state) = inner.strategy_state.get_mut(sid.as_str()) else {
             return false;
         };
@@ -397,7 +397,7 @@ impl VeloRiskGuard {
         });
     }
 
-    pub(super) fn mark_strategy_snapshot(
+    pub fn mark_strategy_snapshot(
         &self,
         inner: &mut GateInner,
         day: u64,
@@ -510,7 +510,7 @@ impl VeloRiskGuard {
 
     const MANUAL_REVIEW: &str = "Prior-day execution after a manual reset. Review the position and explicitly resume this strategy.";
 
-    pub(super) fn review_strategies(&self, inner: &mut GateInner, affected: HashSet<StrategyId>) {
+    pub fn review_strategies(&self, inner: &mut GateInner, affected: HashSet<StrategyId>) {
         for sid in affected {
             if !inner.config.per_strategy.contains_key(sid.as_str()) {
                 continue;

@@ -1550,8 +1550,11 @@ impl SimulationModule for PortfolioSampler {
                 self.risk_gate.on_quote(q);
             }
             Data::MarkPrice(m) => {
-                self.risk_gate
-                    .on_mark(m.instrument_id, m.value.as_decimal(), m.ts_event.as_u64());
+                self.risk_gate.on_historical_price(
+                    m.instrument_id,
+                    m.value.as_decimal(),
+                    m.ts_event.as_u64(),
+                );
             }
             _ => {}
         }

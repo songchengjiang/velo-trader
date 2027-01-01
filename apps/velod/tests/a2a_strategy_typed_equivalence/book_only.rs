@@ -122,7 +122,7 @@ async fn run_case(
         }
         .with_quote_depth(),
         MailboxDriver::new(mailbox.clone()),
-        ctx.risk_gate(),
+        ctx.risk_gate().into_guard(),
         telemetry.clone(),
     ))
     .unwrap();

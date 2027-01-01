@@ -333,7 +333,7 @@ fn backtest_strict_next_frame_same_ms_cross_batch_final_frame_and_risk_reservati
         frame_idx: 0,
     };
 
-    let risk_gate = VeloRiskGuard::in_memory_with_config(velo_storage::PersistedRiskConfig {
+    let risk_gate = VeloRiskGuard::in_memory_with_config(velo_command::PersistedRiskConfig {
         max_order_notional: Some(Decimal::from(10_000)),
         max_market_exposure: Some(Decimal::from(22_000)),
         ..Default::default()

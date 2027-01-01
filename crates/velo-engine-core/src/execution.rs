@@ -3,12 +3,7 @@
 //! or bypass its admission and order-ownership checks.
 
 mod admission;
-mod mailbox;
 pub use admission::{AdmittedCommand, ReadyCommand};
-pub use mailbox::{
-    DEFAULT_BOOK_SNAPSHOT_DEPTH, DEFAULT_MAILBOX_BAR_CAPACITY, DEFAULT_MAILBOX_TRADE_CAPACITY,
-    MailboxDriver, MarketMailbox, StrategyOrderAcks,
-};
 
 use crate::{
     bridge::{BridgeTelemetry, MarketInputs, SubscriptionPlan},
@@ -101,15 +96,27 @@ pub trait OrderSchedule: 'static {
     fn release(&mut self, risk: &VeloRiskGuard);
 }
 
+#[derive(Clone)]
+pub struct BindingIdentity(std::rc::Rc<()>);
+
 pub struct StrategyBinding {
     // The strategy id may be reused across registrations. A host handle is
     // scoped to this allocation instead, even during overlapping teardown.
-    pub(crate) identity: std::rc::Rc<()>,
+    identity: BindingIdentity,
     pub(crate) events: Box<dyn StrategyEventSink>,
     pub(crate) schedule: Option<Box<dyn OrderSchedule>>,
 }
 
 impl StrategyBinding {
+    #[must_use]
+    pub fn identity(&self) -> BindingIdentity {
+        self.identity.clone()
+    }
+
+    pub(crate) fn matches(&self, id: &BindingIdentity) -> bool {
+        std::rc::Rc::ptr_eq(&self.identity.0, &id.0)
+    }
+
     /// Bind the event sink and its optional pre-delivery work to one registration.
     #[must_use]
     pub fn scheduled(events: impl StrategyEventSink, schedule: impl OrderSchedule) -> Self {
@@ -123,7 +130,7 @@ impl StrategyBinding {
 impl<S: StrategyEventSink> From<S> for StrategyBinding {
     fn from(events: S) -> Self {
         Self {
-            identity: std::rc::Rc::new(()),
+            identity: BindingIdentity(std::rc::Rc::new(())),
             events: Box::new(events),
             schedule: None,
         }

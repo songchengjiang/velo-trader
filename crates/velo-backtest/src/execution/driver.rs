@@ -24,11 +24,10 @@ use std::{
     sync::{Arc, atomic::Ordering},
 };
 use velo_engine_core::{
-    bridge::capture_book_snapshot,
+    bridge::{DEFAULT_BOOK_SNAPSHOT_DEPTH, capture_book_snapshot},
     execution::{
-        BufferedStrategyCommand, CommandRejection, DEFAULT_BOOK_SNAPSHOT_DEPTH, DriverContext,
-        ExecutionNotice, MarketEvent, MarketPreparation, OrderSchedule, ReadyCommand,
-        StrategyBinding, StrategyEventSink,
+        BufferedStrategyCommand, CommandRejection, DriverContext, ExecutionNotice, MarketEvent,
+        MarketPreparation, OrderSchedule, ReadyCommand, StrategyBinding, StrategyEventSink,
     },
     risk_guard::VeloRiskGuard,
 };
@@ -746,7 +745,7 @@ mod tests {
 
         let btc = test_perp_instrument("BTC-USD-PERP.HYPERLIQUID", Currency::USDC());
         let eth = test_perp_instrument("ETH-USD-PERP.HYPERLIQUID", Currency::USDC());
-        let risk = VeloRiskGuard::in_memory_with_config(velo_storage::PersistedRiskConfig {
+        let risk = VeloRiskGuard::in_memory_with_config(velo_command::PersistedRiskConfig {
             max_cancel_rate: Some("1/00:00:10".into()),
             ..Default::default()
         })

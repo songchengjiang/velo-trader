@@ -34,12 +34,10 @@ impl VeloRiskGuard {
         leg_count: usize,
     ) -> Result<(), CommandError> {
         let mut inner = self.inner.lock().unwrap();
-        if proposed.iter().any(|p| !p.reduce_only) {
+        let opening = proposed.iter().any(|p| !p.reduce_only);
+        if opening {
             if inner.paused() {
-                if let Some(error) = &inner.persistence_error {
-                    return Err(error.clone());
-                }
-                if let Some(breach) = &inner.breach {
+                if let Some(breach) = inner.halt_error() {
                     return Err(breach.clone());
                 }
                 return Err(rerr(
@@ -53,8 +51,18 @@ impl VeloRiskGuard {
                     "Account reconciliation is in progress; opening orders are temporarily blocked",
                 ));
             }
-            self.expire_liquidation_marks(&mut inner);
-            inner.liquidation.check()?;
+        }
+        if let Some(hook) = &inner.external_admission_hook
+            && let Err(error) = hook(proposed)
+        {
+            if error.code == "risk_breach_halted" {
+                self.audit_breach(&error, proposed.first().and_then(|o| o.strategy_id));
+            }
+            return Err(error);
+        }
+        if opening {
+            self.refresh_opening_limits(&mut inner);
+            inner.check_opening_allowed()?;
             for o in proposed.iter().filter(|p| !p.reduce_only) {
                 if let Some(sid) = o.strategy_id
                     && inner.ledger.unattributed.contains(&o.instrument_id)
@@ -82,7 +90,7 @@ impl VeloRiskGuard {
             }
             self.maybe_drawdown_halt(&mut inner)?;
             if let Some(f) = book {
-                check_opening_price_and_spread(
+                let midpoint = check_opening_price_and_spread(
                     &inner.config,
                     inner.price_freshness_budget,
                     price_checks,
@@ -91,9 +99,7 @@ impl VeloRiskGuard {
                 if !price_checks.is_empty()
                     && let Some(q) = f.quote
                 {
-                    inner
-                        .ledger
-                        .mark_for_admission(q, proposed.iter().filter_map(|o| o.strategy_id));
+                    inner.ledger.mark_for_admission(q, midpoint);
                 }
             }
         }
@@ -226,39 +232,13 @@ impl VeloRiskGuard {
                         && !qty.is_zero()
                         && notional > qty * o.price.as_decimal())
                     .then(|| notional / qty),
-                    native_market: None,
+                    identity: None,
                     reduce_only: o.reduce_only,
                     is_resting_limit: o.is_resting_limit,
                 },
             );
         }
         Ok(())
-    }
-
-    /// Competing account orders, including native plans and dispatches
-    /// without a cache entry yet. The caller joins cache and venue by CID.
-    pub fn close_reservations(&self, id: InstrumentId, exit: OrderSide) -> Vec<OpenOrderSnapshot> {
-        let inner = self.inner.lock().unwrap();
-        inner
-            .ledger
-            .reserve
-            .open_order_notional
-            .iter()
-            .filter(|(_, e)| e.instrument_id == id && e.side == exit)
-            .map(|(&cid, e)| OpenOrderSnapshot {
-                client_order_id: cid,
-                instrument_id: id,
-                strategy_id: e.strategy_id,
-                side: exit,
-                price: e.price,
-                remaining_qty: inner
-                    .amendments
-                    .get(&cid)
-                    .map_or(e.remaining_qty, AmendChain::max_remaining),
-                reduce_only: e.reduce_only,
-                is_resting_limit: e.is_resting_limit,
-            })
-            .collect()
     }
 
     /// Whether the host needs to maintain marked exposure for configured limits.
@@ -275,13 +255,13 @@ impl VeloRiskGuard {
                 .any(|limit| limit.max_market_exposure.is_some() || limit.max_daily_loss.is_some())
     }
 
-    pub(crate) fn dispatch_epoch(&self) -> u64 {
+    pub fn dispatch_epoch(&self) -> u64 {
         self.inner.lock().unwrap().dispatch_epoch
     }
 
     /// Resume permits new orders, never an unsent opening from before the halt.
     /// Recheck at simulated send time without charging the rate limiter twice.
-    pub(crate) fn can_dispatch(&self, cid: &ClientOrderId, epoch: u64) -> bool {
+    pub fn can_dispatch(&self, cid: &ClientOrderId, epoch: u64) -> bool {
         let inner = self.inner.lock().unwrap();
         inner
             .ledger
@@ -293,7 +273,13 @@ impl VeloRiskGuard {
                     || (inner.halt_epoch <= epoch
                         && !inner.paused()
                         && !inner.recovering()
-                        && inner.liquidation.clear()
+                        && inner.runtime.as_ref().map_or_else(
+                            || {
+                                inner.config.min_liquidation_buffer_bps.is_none()
+                                    || inner.ledger.net_position_qty.is_empty()
+                            },
+                            |r| r.can_dispatch_opening(),
+                        )
                         && !order.strategy_id.is_some_and(|id| {
                             inner.strategy_paused(id.as_str())
                                 || inner

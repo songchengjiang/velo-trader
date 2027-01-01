@@ -1,6 +1,6 @@
 use super::*;
 use nautilus_core::time::get_atomic_clock_realtime;
-use velo_engine_core::risk_guard::RiskLimitUpdate;
+use velo_live_core::risk_supervisor::RiskLimitUpdate;
 
 #[derive(Clone, Copy, Debug)]
 enum Loss {
@@ -74,7 +74,7 @@ fn daily_loss_handles_late_debits_newer_depth_and_same_ms_fills() {
                     }
                     .with_quote_depth(),
                     MailboxDriver::new(velod::bridge::MarketMailbox::new(vec![id])),
-                    gate.clone(),
+                    gate.guard().clone(),
                     BridgeTelemetry::default(),
                 ))
                 .unwrap();

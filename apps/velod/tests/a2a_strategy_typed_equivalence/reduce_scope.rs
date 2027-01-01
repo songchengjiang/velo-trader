@@ -198,7 +198,7 @@ fn strategy_cannot_reduce_an_existing_manual_position() {
                 }
                 .with_quote_depth(),
                 MailboxDriver::new(velod::bridge::MarketMailbox::new(vec![id])),
-                ctx.risk_gate(),
+                ctx.risk_gate().into_guard(),
                 BridgeTelemetry::default(),
             ))
             .unwrap();

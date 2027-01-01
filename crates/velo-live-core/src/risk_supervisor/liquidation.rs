@@ -1,5 +1,6 @@
 //! Liquidation prices and marks must come from the same live account/venue.
 //! Never substitute a fill, entry price or quote midpoint for a venue mark.
+use super::reconcile::ResetCandidate;
 use super::*;
 
 #[derive(Default)]
@@ -97,11 +98,25 @@ fn live_now_ns() -> u64 {
         .as_u64()
 }
 
-impl GateInner {
+pub(super) trait LiquidationState {
+    fn liquidation_freshness(&self) -> Option<(u64, u64)>;
+    fn sync_liquidation_transition(&mut self, was_clear: bool);
+    fn refresh_liquidation_buffer(&mut self);
+    fn reset_liquidation_snapshot(
+        &mut self,
+        positions: &[(InstrumentId, Decimal, Decimal)],
+        cache: Option<&Cache>,
+    );
+    fn install_liquidation_snapshot(&mut self, snapshot: LiquidationGuard);
+    fn liquidation_quantity_changed(&mut self, id: InstrumentId, qty: Decimal);
+    fn liquidation_mark(&mut self, id: InstrumentId, mark: Decimal, ts_ns: u64);
+}
+impl LiquidationState for GateInner {
     // A live venue registers its opening lease. Simulated runs use event time
     // and must never compare historical timestamps to the wall clock.
     fn liquidation_freshness(&self) -> Option<(u64, u64)> {
-        if self.opening_gates.is_empty() || self.config.min_liquidation_buffer_bps.is_none() {
+        if self.live().opening_gates.is_empty() || self.config.min_liquidation_buffer_bps.is_none()
+        {
             return None;
         }
         self.price_freshness_budget.map(|budget| {
@@ -113,7 +128,7 @@ impl GateInner {
     }
 
     fn sync_liquidation_transition(&mut self, was_clear: bool) {
-        if was_clear == self.liquidation.clear() {
+        if was_clear == self.live().liquidation.clear() {
             return;
         }
         if was_clear {
@@ -123,20 +138,22 @@ impl GateInner {
         self.sync_gates();
     }
 
-    pub(super) fn refresh_liquidation_buffer(&mut self) {
-        let was_clear = self.liquidation.clear();
-        self.liquidation.blocked.clear();
-        self.liquidation.next_expiry_ns = None;
+    fn refresh_liquidation_buffer(&mut self) {
+        let was_clear = self.live().liquidation.clear();
+        self.live_mut().liquidation.blocked.clear();
+        self.live_mut().liquidation.next_expiry_ns = None;
         if let Some(min) = self.config.min_liquidation_buffer_bps {
             let freshness = self.liquidation_freshness();
-            for (&id, &qty) in &self.ledger.net_position_qty {
-                self.liquidation.evaluate(id, qty, Some(min), freshness);
+            let (ledger, state) = self.ledger_and_runtime();
+            let liquidation = &mut state.liquidation;
+            for (&id, &qty) in &ledger.net_position_qty {
+                liquidation.evaluate(id, qty, Some(min), freshness);
             }
         }
         self.sync_liquidation_transition(was_clear);
     }
 
-    pub(super) fn reset_liquidation_snapshot(
+    fn reset_liquidation_snapshot(
         &mut self,
         positions: &[(InstrumentId, Decimal, Decimal)],
         cache: Option<&Cache>,
@@ -157,38 +174,81 @@ impl GateInner {
             if let Some(mark) = mark {
                 snapshot.marks.insert(id, mark);
             }
-            if let Some(candidate) = &self.ledger.reset_candidate {
+            if let Some(candidate) = self
+                .ledger
+                .reset_candidate
+                .as_deref()
+                .and_then(|c| c.downcast_ref::<ResetCandidate>())
+            {
                 let floor = candidate.sample_ms.saturating_mul(1_000_000);
                 snapshot.snapshot_ns.insert(id, floor);
-                if let Some(&newer) = self.liquidation.snapshot_ns.get(&id)
+                if let Some(&newer) = self.live().liquidation.snapshot_ns.get(&id)
                     && newer > floor
                     && self.ledger.net_position_qty.get(&id) == Some(&qty)
                 {
                     snapshot.snapshot_ns.insert(id, newer);
-                    if let Some(&price) = self.liquidation.prices.get(&id) {
+                    if let Some(&price) = self.live().liquidation.prices.get(&id) {
                         snapshot.prices.insert(id, price);
                     }
                 }
-                if let Some(&(value, ts)) = self.liquidation.marks.get(&id)
+                if let Some(&(value, ts)) = self.live().liquidation.marks.get(&id)
                     && mark.is_none_or(|(_, time)| time < ts)
                 {
                     snapshot.marks.insert(id, (value, ts));
                 }
             }
         }
-        if let Some(candidate) = &mut self.ledger.reset_candidate {
+        if let Some(candidate) = self
+            .ledger
+            .reset_candidate
+            .as_deref_mut()
+            .and_then(|c| c.downcast_mut::<ResetCandidate>())
+        {
             candidate.liquidation = snapshot;
             return;
         }
         self.install_liquidation_snapshot(snapshot);
     }
 
-    pub(super) fn install_liquidation_snapshot(&mut self, snapshot: LiquidationGuard) {
+    fn install_liquidation_snapshot(&mut self, snapshot: LiquidationGuard) {
         // Keep the previous block set until the transition has been checked.
-        self.liquidation.prices = snapshot.prices;
-        self.liquidation.marks = snapshot.marks;
-        self.liquidation.snapshot_ns = snapshot.snapshot_ns;
+        self.live_mut().liquidation.prices = snapshot.prices;
+        self.live_mut().liquidation.marks = snapshot.marks;
+        self.live_mut().liquidation.snapshot_ns = snapshot.snapshot_ns;
         self.refresh_liquidation_buffer();
+    }
+    fn liquidation_quantity_changed(&mut self, id: InstrumentId, qty: Decimal) {
+        let was_clear = self.live().liquidation.clear();
+        self.live_mut().liquidation.prices.remove(&id);
+        if qty.is_zero() {
+            self.live_mut().liquidation.marks.remove(&id);
+        }
+        let freshness = self.liquidation_freshness();
+        let min = self.config.min_liquidation_buffer_bps;
+        self.live_mut()
+            .liquidation
+            .evaluate(id, qty, min, freshness);
+        self.sync_liquidation_transition(was_clear);
+    }
+
+    fn liquidation_mark(&mut self, id: InstrumentId, mark: Decimal, ts_ns: u64) {
+        if let Some(&qty) = self.ledger.net_position_qty.get(&id)
+            && self
+                .live()
+                .liquidation
+                .marks
+                .get(&id)
+                .is_none_or(|(_, ts)| *ts <= ts_ns)
+        {
+            let was_clear = self.live().liquidation.clear();
+            self.live_mut().liquidation.marks.insert(id, (mark, ts_ns));
+            let freshness = self.liquidation_freshness();
+            let min = self.config.min_liquidation_buffer_bps;
+            self.live_mut()
+                .liquidation
+                .evaluate(id, qty, min, freshness);
+            self.sync_liquidation_transition(was_clear);
+        }
     }
 }
 
@@ -210,57 +270,32 @@ impl LiquidationGuard {
     }
 }
 
-impl GateInner {
-    pub(super) fn liquidation_quantity_changed(&mut self, id: InstrumentId, qty: Decimal) {
-        let was_clear = self.liquidation.clear();
-        self.liquidation.prices.remove(&id);
-        if qty.is_zero() {
-            self.liquidation.marks.remove(&id);
-        }
-        let freshness = self.liquidation_freshness();
-        self.liquidation
-            .evaluate(id, qty, self.config.min_liquidation_buffer_bps, freshness);
-        self.sync_liquidation_transition(was_clear);
-    }
-
-    pub(super) fn liquidation_mark(&mut self, id: InstrumentId, mark: Decimal, ts_ns: u64) {
-        if let Some(&qty) = self.ledger.net_position_qty.get(&id)
-            && self
-                .liquidation
-                .marks
-                .get(&id)
-                .is_none_or(|(_, ts)| *ts <= ts_ns)
-        {
-            let was_clear = self.liquidation.clear();
-            self.liquidation.marks.insert(id, (mark, ts_ns));
-            let freshness = self.liquidation_freshness();
-            self.liquidation
-                .evaluate(id, qty, self.config.min_liquidation_buffer_bps, freshness);
-            self.sync_liquidation_transition(was_clear);
-        }
-    }
-}
-
-impl VeloRiskGuard {
+impl Services {
     // Most admissions just compare the earliest known deadline. Rebuild the
     // deadline only on expiry, not on every order or quote.
     pub(super) fn expire_liquidation_marks(&self, inner: &mut GateInner) {
         if inner
+            .live()
             .liquidation
             .next_expiry_ns
             .is_some_and(|t| live_now_ns() > t)
         {
-            let clear = inner.liquidation.clear();
+            let clear = inner.live().liquidation.clear();
             inner.refresh_liquidation_buffer();
-            if clear != inner.liquidation.clear() {
-                self.publish_change();
+            if clear != inner.live().liquidation.clear() {
+                self.signals.state_version.fetch_add(1, Ordering::Release);
             }
         }
     }
-
+}
+impl LiveRiskSupervisor {
+    pub fn on_mark(&self, id: InstrumentId, price: Decimal, ts_ns: u64) -> bool {
+        self.guard.on_price(id, price, ts_ns, true)
+    }
     /// Watchdog for unsent orders when neither market data nor orders arrive.
     pub fn refresh_liquidation_freshness(&self) {
-        self.expire_liquidation_marks(&mut self.inner.lock().unwrap());
+        self.guard
+            .refresh_opening_limits(&mut self.inner.lock().unwrap());
     }
 
     /// Replace all DEXes after account verification. Earlier private updates
@@ -277,16 +312,17 @@ impl VeloRiskGuard {
         times_ns: &HashMap<InstrumentId, u64>,
     ) {
         let mut inner = self.inner.lock().unwrap();
-        let GateInner {
-            ledger,
-            liquidation,
-            ..
-        } = &mut *inner;
+        let (ledger, state) = inner.ledger_and_runtime();
+        let liquidation = &mut state.liquidation;
         let pending = ledger.pending_reset();
         let (snapshot, sample_ms) = if pending {
             // The host also calls the setter after a conflicting cash read.
             // Without a matching candidate there is nothing to publish.
-            let Some(candidate) = &mut ledger.reset_candidate else {
+            let Some(candidate) = ledger
+                .reset_candidate
+                .as_deref_mut()
+                .and_then(|c| c.downcast_mut::<ResetCandidate>())
+            else {
                 return;
             };
             (&mut candidate.liquidation, candidate.sample_ms)
@@ -335,13 +371,20 @@ impl VeloRiskGuard {
         let mut changed = false;
         for (id, price) in prices {
             let mark = marks.get(&id).copied().unwrap_or_default();
-            if let Some(candidate) = &mut inner.ledger.reset_candidate
+            if let Some(candidate) = inner
+                .ledger
+                .reset_candidate
+                .as_deref_mut()
+                .and_then(|c| c.downcast_mut::<ResetCandidate>())
                 && candidate.liquidation.snapshot_ns.contains_key(&id)
             {
                 candidate.liquidation.update_private(id, price, mark, ts_ns);
             }
             if inner.ledger.net_position_qty.contains_key(&id) {
-                changed |= inner.liquidation.update_private(id, price, mark, ts_ns);
+                changed |= inner
+                    .live_mut()
+                    .liquidation
+                    .update_private(id, price, mark, ts_ns);
             }
         }
         if changed {

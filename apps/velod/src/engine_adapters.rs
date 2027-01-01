@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use velo_engine_core::risk_guard::OpeningGate;
+use velo_live_core::risk_supervisor::OpeningGate;
 use velo_venues::OrderGate;
 
 /// Adapts a [`velo_venues::OrderGate`] into `velo-engine-core`'s [`OpeningGate`] trait.

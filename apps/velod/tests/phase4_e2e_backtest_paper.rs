@@ -1288,11 +1288,9 @@ export default VeloStrategy({
     let (_, bal_ev) = daemon.cli("query balance");
     assert_eq!(bal_ev["result"]["exchange"]["kind"], "account");
 
-    // 2. Place a manual market buy through VeloManualDesk -> Nautilus SimulatedExchange
-    let (_, manual_ev) = daemon.cli("buy 0.02 --symbol btc");
-    assert_eq!(manual_ev["simulated"], true);
-
-    // 3. Dynamically attach real TS strategy via Controller::create_strategy with a MailboxDriver.
+    // 2. Read the startup snapshot while flat. With a manual position already
+    // open, each fixture quote can advance the risk revision between dispatch
+    // and the first query. Wait for the strategy fill before adding that position.
     let started = Instant::now();
     let (_, start_ev) = daemon.cli("strat start paper_trader --symbol btc");
     let run_id = start_ev["result"]["exchange"]["data"][0]["run_id"]
@@ -1327,6 +1325,10 @@ export default VeloStrategy({
             .any(|l| l.starts_with("paper_filled BUY 0.01000")),
         "TS strategy must receive native OrderFilled callback: {logs:?}"
     );
+
+    // 3. Submit through VeloManualDesk while the strategy is still attached.
+    let (_, manual_ev) = daemon.cli("buy 0.02 --symbol btc");
+    assert_eq!(manual_ev["simulated"], true);
 
     // 4. Verify TWO isolated positions exist in LiveNode Cache (manual desk + TS strategy)!
     let (_, pos_ev) = daemon.cli("query positions");

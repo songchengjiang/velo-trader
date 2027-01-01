@@ -34,10 +34,14 @@ impl VeloStrategyBridge {
         params: Option<Params>,
     ) -> anyhow::Result<()> {
         let cid = order.client_order_id();
-        let tracked = self.telemetry.metrics.begin(cid);
+        let tracked = self
+            .telemetry
+            .latency_sink
+            .as_ref()
+            .is_some_and(|s| s.begin_order(cid));
         if let Err(err) = Strategy::submit_order(self, order, position_id, client_id, params) {
-            if tracked {
-                self.telemetry.metrics.finish(&cid, false);
+            if tracked && let Some(sink) = &self.telemetry.latency_sink {
+                sink.finish_order(&cid, false);
             }
             self.risk_gate.release(&cid);
             return Err(err);
@@ -56,14 +60,20 @@ impl VeloStrategyBridge {
             .iter()
             .map(|o| {
                 let cid = o.client_order_id();
-                (cid, self.telemetry.metrics.begin(cid))
+                (
+                    cid,
+                    self.telemetry
+                        .latency_sink
+                        .as_ref()
+                        .is_some_and(|s| s.begin_order(cid)),
+                )
             })
             .collect();
         if let Err(err) = Strategy::submit_order_list(self, orders, position_id, client_id, params)
         {
             for (cid, tracked) in cids {
-                if tracked {
-                    self.telemetry.metrics.finish(&cid, false);
+                if tracked && let Some(sink) = &self.telemetry.latency_sink {
+                    sink.finish_order(&cid, false);
                 }
                 self.risk_gate.release(&cid);
             }
@@ -238,7 +248,7 @@ impl VeloStrategyBridge {
             } => {
                 let (inst, cid) = (order.instrument_id(), order.client_order_id());
                 if let Err(err) = Strategy::submit_order(self, order, position_id, None, params) {
-                    eprintln!("velod bridge: submit_order {cid} failed: {err}");
+                    eprintln!("strategy bridge: submit_order {cid} failed: {err}");
                     self.risk_gate.release(&cid);
                     self.reject_command(
                         inst,
@@ -260,7 +270,7 @@ impl VeloStrategyBridge {
                 if let Err(err) =
                     Strategy::submit_order_list(self, orders, position_id, None, params)
                 {
-                    eprintln!("velod bridge: submit_order_list failed: {err}");
+                    eprintln!("strategy bridge: submit_order_list failed: {err}");
                     for cid in &cids {
                         self.risk_gate.release(cid);
                     }
@@ -292,12 +302,12 @@ impl VeloStrategyBridge {
                 if self.plan.inputs(instrument_id).is_some()
                     && let Err(err) = self.cancel_all_strategy_orders(instrument_id, None)
                 {
-                    eprintln!("velod bridge: cancel_all_orders {instrument_id} failed: {err}");
+                    eprintln!("strategy bridge: cancel_all_orders {instrument_id} failed: {err}");
                 }
             }
             BufferedStrategyCommand::CancelAllOwnedOrders => {
                 if let Err(err) = self.cancel_all_owned_strategy_orders(None) {
-                    eprintln!("velod bridge: cancel_all_owned_orders failed: {err}");
+                    eprintln!("strategy bridge: cancel_all_owned_orders failed: {err}");
                 }
             }
             BufferedStrategyCommand::BatchModify {

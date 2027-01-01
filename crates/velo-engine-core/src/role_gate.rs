@@ -312,7 +312,7 @@ impl RoleGate {
 
     // Revoke queued decisions as soon as the bridge receives the clear. A
     // previously queued frame may still be awaiting the worker's reply.
-    pub(crate) fn invalidate_book(&self, id: InstrumentId, received: u64) {
+    pub fn invalidate_book(&self, id: InstrumentId, received: u64) {
         let mut p = self.progress.lock().unwrap();
         let feed = (id, InputGap::BookDeltas);
         p.visible.remove(&feed);

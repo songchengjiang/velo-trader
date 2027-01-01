@@ -13,7 +13,7 @@ use nautilus_model::{
 use nautilus_system::controller::Controller;
 use rust_decimal::Decimal;
 use tokio::time::Instant;
-use velo_engine_core::risk_guard::{RiskLimitUpdate, VeloRiskGuard};
+use velo_live_core::risk_supervisor::{LiveRiskSupervisor, RiskLimitUpdate};
 use velo_storage::{AuditLog, PersistedRiskConfig, RiskConfigStore};
 use velo_venues::{
     HyperliquidAdapter, HyperliquidLiveOptions, OrderGate, SimulatedVenueOptions, VenueEnvironment,
@@ -54,14 +54,14 @@ fn build_risk_gate(
     clear_limits: bool,
     update: RiskLimitUpdate,
     submit_rate: &str,
-) -> anyhow::Result<VeloRiskGuard> {
+) -> anyhow::Result<LiveRiskSupervisor> {
     let audit_arc = audit.map(Arc::new);
     let gate = match store {
         Some(s) => {
             #[cfg(not(test))]
-            let gate = VeloRiskGuard::with_store(Arc::new(s), audit_arc)?;
+            let gate = LiveRiskSupervisor::with_store(Arc::new(s), audit_arc)?;
             #[cfg(test)]
-            let gate = VeloRiskGuard::with_store_on_repair(
+            let gate = LiveRiskSupervisor::with_store_on_repair(
                 Arc::new(s),
                 audit_arc,
                 super::tests::startup_risk::on_repair,
@@ -86,7 +86,7 @@ fn build_risk_gate(
                 max_order_submit_rate: Some(submit_rate.to_owned()),
                 ..PersistedRiskConfig::default()
             };
-            let g = VeloRiskGuard::in_memory_with_config(cfg).map_err(anyhow::Error::msg)?;
+            let g = LiveRiskSupervisor::in_memory_with_config(cfg).map_err(anyhow::Error::msg)?;
             if let Some(a) = audit_arc {
                 g.with_audit_log(a)
             } else {
@@ -166,7 +166,7 @@ fn add_paper_exec_client(
     account_id: AccountId,
     initial_balance: Money,
     funding: Option<(FundingWindow, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
-    risk_gate: VeloRiskGuard,
+    risk_gate: LiveRiskSupervisor,
     failure: Rc<RefCell<Option<String>>>,
 ) -> anyhow::Result<LiveNodeBuilder> {
     let sim_venue = HyperliquidAdapter::build_simulated_venue(&SimulatedVenueOptions {
@@ -192,7 +192,7 @@ struct FinalizeArgs {
     trader_id: TraderId,
     venue: Venue,
     account_id: AccountId,
-    risk_gate: VeloRiskGuard,
+    risk_gate: LiveRiskSupervisor,
     audit_log: AuditLog,
     adapter: Option<Arc<HyperliquidAdapter>>,
     connection_gate: Option<OrderGate>,
@@ -217,8 +217,10 @@ fn finalize_node(builder: LiveNodeBuilder, args: FinalizeArgs) -> anyhow::Result
         }
     };
     let manual_waiters = ManualDeskWaiters::new();
-    if let Err(err) = node.add_strategy(VeloManualDesk::new(manual_waiters, args.risk_gate.clone()))
-    {
+    if let Err(err) = node.add_strategy(VeloManualDesk::new(
+        manual_waiters,
+        args.risk_gate.guard().clone(),
+    )) {
         node.dispose();
         return Err(err);
     }
@@ -294,7 +296,7 @@ fn finalize_node(builder: LiveNodeBuilder, args: FinalizeArgs) -> anyhow::Result
 // thread-local Nautilus objects on the caller's thread.
 fn live_risk_loader(
     cfg: &mut LiveNodeHostConfig,
-) -> impl FnOnce() -> anyhow::Result<(VeloRiskGuard, AuditLog, String)> + use<> {
+) -> impl FnOnce() -> anyhow::Result<(LiveRiskSupervisor, AuditLog, String)> + use<> {
     let mut store = cfg.risk_config_store.take();
     let address = cfg
         .credentials
@@ -368,7 +370,7 @@ impl LiveNodeHost {
 
     fn build_live(
         cfg: LiveNodeHostConfig,
-        risk_gate: VeloRiskGuard,
+        risk_gate: LiveRiskSupervisor,
         audit_log: AuditLog,
         submit_rate: String,
     ) -> anyhow::Result<Self> {
