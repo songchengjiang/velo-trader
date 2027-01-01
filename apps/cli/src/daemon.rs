@@ -1149,12 +1149,37 @@ pub async fn run_status(args: StatusArgs, out: &Output) -> io::Result<()> {
     }
 }
 
+// Both the historical service and the disposable test runner must start
+// without credentials from the calling shell.
+pub(crate) fn isolate_velot(command: &mut ProcessCommand) {
+    command.env_clear();
+    for name in [
+        "SystemRoot",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "XDG_RUNTIME_DIR",
+        "USERPROFILE",
+        "HOME",
+        "LOCALAPPDATA",
+    ] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+}
+
 fn spawn_detached_velod(
     spec: &StartArgs,
     data_dir: &Path,
     namespace: Option<&str>,
 ) -> io::Result<(Child, PathBuf, u64)> {
-    let velod_bin = resolve_velod_binary()?;
+    let binary = if spec.environment == Environment::Backtest {
+        resolve_velot_binary()?
+    } else {
+        resolve_velod_binary()?
+    };
     ensure_private_dir(data_dir)?;
     let log_path = daemon_log_path_in(data_dir, spec.environment, namespace)?;
     if let Some(parent) = log_path.parent() {
@@ -1166,27 +1191,14 @@ fn spawn_detached_velod(
     let log_start_offset = stdout_file.metadata().map(|meta| meta.len()).unwrap_or(0);
     let stderr_file = stdout_file.try_clone()?;
 
-    let mut command = ProcessCommand::new(&velod_bin);
+    let mut command = ProcessCommand::new(&binary);
     if spec.environment == Environment::Backtest {
-        command.env_clear();
-        for name in [
-            "SystemRoot",
-            "WINDIR",
-            "TEMP",
-            "TMP",
-            "TMPDIR",
-            "XDG_RUNTIME_DIR",
-            "USERPROFILE",
-            "HOME",
-            "LOCALAPPDATA",
-        ] {
-            if let Some(value) = std::env::var_os(name) {
-                command.env(name, value);
-            }
-        }
+        isolate_velot(&mut command);
+        command.args(["serve", "--idle-timeout-secs", "300"]);
+    } else {
+        command.args(build_velod_args(spec));
     }
     command
-        .args(build_velod_args(spec))
         .env("VELO_DATA_DIR", data_dir)
         .env("VELO_DAEMON_LOG_PATH", &log_path)
         .stdin(Stdio::null())
@@ -1200,7 +1212,7 @@ fn spawn_detached_velod(
     let child = command.spawn().map_err(|error| {
         io::Error::new(
             error.kind(),
-            format!("failed to spawn {}: {error}", velod_bin.display()),
+            format!("failed to spawn {}: {error}", binary.display()),
         )
     })?;
     Ok((child, log_path, log_start_offset))
@@ -1237,6 +1249,26 @@ pub(crate) fn resolve_velod_binary() -> io::Result<PathBuf> {
     if let Some(override_bin) = std::env::var_os("VELO_DAEMON_BIN").filter(|v| !v.is_empty()) {
         return Ok(PathBuf::from(override_bin));
     }
+    sibling_binary("velod")
+}
+
+pub(crate) fn resolve_velot_binary() -> io::Result<PathBuf> {
+    if let Some(path) = std::env::var_os("VELO_VELOT_BIN").filter(|v| !v.is_empty()) {
+        return Ok(path.into());
+    }
+    if let Some(path) = std::env::var_os("VELO_DAEMON_BIN").filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(path);
+        if path.file_name().is_some_and(|name| {
+            name.eq_ignore_ascii_case("velod") || name.eq_ignore_ascii_case("velod.exe")
+        }) {
+            return Ok(path.with_file_name(format!("velot{}", std::env::consts::EXE_SUFFIX)));
+        }
+        return Ok(path);
+    }
+    sibling_binary("velot")
+}
+
+fn sibling_binary(name: &str) -> io::Result<PathBuf> {
     let current = std::env::current_exe()?;
     let dir = current.parent().ok_or_else(|| {
         io::Error::new(
@@ -1244,14 +1276,14 @@ pub(crate) fn resolve_velod_binary() -> io::Result<PathBuf> {
             "could not determine directory containing the velo binary",
         )
     })?;
-    let candidate = dir.join(format!("velod{}", std::env::consts::EXE_SUFFIX));
+    let candidate = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
     if candidate.is_file() {
         return Ok(candidate);
     }
     Err(io::Error::new(
         io::ErrorKind::NotFound,
         format!(
-            "could not find sibling velod binary at {}",
+            "could not find sibling {name} binary at {}",
             candidate.display()
         ),
     ))
@@ -1396,8 +1428,8 @@ mod tests {
                 )
             })
             .unwrap()
-            .join(format!("velod{}", std::env::consts::EXE_SUFFIX));
-        assert!(daemon.is_file(), "build velod before testing CLI jobs");
+            .join(format!("velot{}", std::env::consts::EXE_SUFFIX));
+        assert!(daemon.is_file(), "build velot before testing CLI jobs");
         let mut failures = Vec::new();
         for case in cases {
             let dir = tempfile::tempdir().unwrap();
@@ -1409,7 +1441,7 @@ mod tests {
                     "VELO_IPC_NAMESPACE",
                     format!("handoff-{case}-{}", std::process::id()),
                 )
-                .env("VELO_DAEMON_BIN", &daemon)
+                .env("VELO_VELOT_BIN", &daemon)
                 .stdout(Stdio::null())
                 .status()
                 .unwrap();

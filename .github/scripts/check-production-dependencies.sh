@@ -33,13 +33,14 @@ collect_tree() {
 live_adapters='velo-venues nautilus-hyperliquid nautilus-live nautilus-network'
 v8='v8 deno_core velo-ts-runtime'
 removed='rusqlite smart-orders'
-network='hyper hyper-util hyper-rustls reqwest sockudo-ws tokio-tungstenite tungstenite'
+network='hyper-* reqwest sockudo-ws *tungstenite'
 columnar='parquet arrow-*'
-thin="$removed $v8 $live_adapters $columnar nautilus-* velo-engine-core velo-backtest velo-strategy-step velo-live-core"
+thin="$removed $v8 $live_adapters $columnar nautilus-* velo-engine-core velo-backtest velo-strategy-step velo-live-core velo-venues-core velot"
 shared="$removed $live_adapters velo-live-core velo-storage"
 collect_tree velo-cli "$thin"
 collect_tree velo-strategy-bundler "$thin $network velo-storage"
-collect_tree velod "$removed"
+collect_tree velod "$removed velo-backtest $columnar nautilus-analysis"
+collect_tree velot "$shared $network nautilus-analysis velod velo-cli"
 collect_tree velo-venues-core "$shared $network $v8 $columnar"
 collect_tree velo-engine-core "$shared nautilus-risk $v8 velo-backtest nautilus-backtest velo-venues-core $columnar"
 collect_tree velo-backtest "$shared nautilus-backtest nautilus-system nautilus-risk $v8" --no-default-features
@@ -122,6 +123,15 @@ for index in "${!trees[@]}"; do
       return dep == "nautilus-risk v0.69.0" &&
              (node == "nautilus-backtest v0.69.0" || node == "nautilus-system v0.69.0")
     }
+    # These three upstream crates have non-optional analysis dependencies
+    # even with default features off. Match full registry IDs, never just names.
+    function analysis_edge(owner, node, dep) {
+      return (label[owner] == "velod" || label[owner] == "velot") &&
+             dep == "nautilus-analysis v0.69.0" &&
+             (node == "nautilus-backtest v0.69.0" ||
+              node == "nautilus-trading v0.69.0" ||
+              node == "nautilus-portfolio v0.69.0")
+    }
     function enqueue(owner, node, path) {
       if ((owner, node) in paths) return
       paths[owner, node] = path
@@ -141,7 +151,10 @@ for index in "${!trees[@]}"; do
         for (j = 1; j <= degree[node]; j++) {
           dep = child[node, j]
           path = paths[owner, node] " -> " label[dep]
-          if (((rule, label[dep]) in forbidden && !simulator_edge(owner, node, dep)) ||
+          if (((rule, label[dep]) in forbidden &&
+               !simulator_edge(owner, node, dep) && !analysis_edge(owner, node, dep)) ||
+              ((rule, "hyper-*") in forbidden && (label[dep] == "hyper" || label[dep] ~ /^hyper-/)) ||
+              ((rule, "*tungstenite") in forbidden && label[dep] ~ /tungstenite$/) ||
               ((rule, "arrow-*") in forbidden && (label[dep] == "arrow" || label[dep] ~ /^arrow-/)) ||
               ((rule, "nautilus-*") in forbidden && label[dep] ~ /^nautilus-/) ||
               (node == owner && (rule, label[dep]) in forbidden_direct))

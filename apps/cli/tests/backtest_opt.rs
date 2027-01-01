@@ -19,7 +19,7 @@ fn velo_bin() -> PathBuf {
 }
 
 fn daemon_bin() -> PathBuf {
-    let bin = velo_bin().with_file_name(format!("velod{}", std::env::consts::EXE_SUFFIX));
+    let bin = velo_bin().with_file_name(format!("velot{}", std::env::consts::EXE_SUFFIX));
     assert!(
         bin.is_file(),
         "Expected {} next to velo; run `cargo build --locked --workspace --bins`",
@@ -74,7 +74,7 @@ export default VeloStrategy({
             cmd.arg("--json");
         }
         let out = cmd
-            .env("VELO_DAEMON_BIN", daemon_bin())
+            .env("VELO_VELOT_BIN", daemon_bin())
             .args([
                 "strat",
                 "bt",
@@ -132,7 +132,7 @@ export default VeloStrategy({
         "required"
     );
     let no_clock = Command::new(velo_bin())
-        .env("VELO_DAEMON_BIN", daemon_bin())
+        .env("VELO_VELOT_BIN", daemon_bin())
         .args(["strat", "bt", "opt", "--parquet"])
         .arg(&parquet)
         .args(["--from", &from_s, "--to", &to_s, "--strategy"])
@@ -217,7 +217,7 @@ export default VeloStrategy({
 
     // Human-readable output (without --json) includes summary table and Sharpe methodology
     let human = Command::new(velo_bin())
-        .env("VELO_DAEMON_BIN", daemon_bin())
+        .env("VELO_VELOT_BIN", daemon_bin())
         .args([
             "strat",
             "bt",
@@ -295,7 +295,7 @@ export default VeloStrategy({
 
     let parquet = fixture_parquet();
     let out = Command::new(velo_bin())
-        .env("VELO_DAEMON_BIN", daemon_bin())
+        .env("VELO_VELOT_BIN", daemon_bin())
         .args([
             "strat",
             "bt",
@@ -492,7 +492,7 @@ export default VeloStrategy({{
     let to_s = (T0 + 30_000).to_string();
 
     let total_json_out = Command::new(velo_bin())
-        .env("VELO_DAEMON_BIN", daemon_bin())
+        .env("VELO_VELOT_BIN", daemon_bin())
         .args([
             "strat",
             "bt",
@@ -553,7 +553,7 @@ export default VeloStrategy({{
     }
 
     let total_human_out = Command::new(velo_bin())
-        .env("VELO_DAEMON_BIN", daemon_bin())
+        .env("VELO_VELOT_BIN", daemon_bin())
         .args([
             "strat",
             "bt",
@@ -622,7 +622,7 @@ export default VeloStrategy({{
     .unwrap();
 
     let partial_json_out = Command::new(velo_bin())
-        .env("VELO_DAEMON_BIN", daemon_bin())
+        .env("VELO_VELOT_BIN", daemon_bin())
         .args([
             "strat",
             "bt",
@@ -672,7 +672,7 @@ export default VeloStrategy({{
     );
 
     let partial_human_out = Command::new(velo_bin())
-        .env("VELO_DAEMON_BIN", daemon_bin())
+        .env("VELO_VELOT_BIN", daemon_bin())
         .args([
             "strat",
             "bt",
@@ -736,7 +736,7 @@ export default VeloStrategy({
     // gives train=[T0, T0 + 50_000) (30 frames) and validate=[T0 + 50_000, T0 + 100_000) (0 frames).
     let parquet = fixture_parquet();
     let out = Command::new(velo_bin())
-        .env("VELO_DAEMON_BIN", daemon_bin())
+        .env("VELO_VELOT_BIN", daemon_bin())
         .args([
             "strat",
             "bt",
@@ -809,7 +809,7 @@ export default VeloStrategy({
 
     let parquet = fixture_parquet();
     let out = Command::new(velo_bin())
-        .env("VELO_DAEMON_BIN", daemon_bin())
+        .env("VELO_VELOT_BIN", daemon_bin())
         .args([
             "strat",
             "bt",
@@ -966,7 +966,7 @@ export default VeloStrategy({
     let mut individual = Command::new(velo_bin());
     individual
         .current_dir(&strat)
-        .env("VELO_DAEMON_BIN", daemon_bin())
+        .env("VELO_VELOT_BIN", daemon_bin())
         .args([
             "strat",
             "bt",
@@ -1019,7 +1019,7 @@ fn bt_json_usage_help_and_preparation_failures() {
     let invoke = |args: &[&str]| {
         Command::new(velo_bin())
             .current_dir(dir.path())
-            .env("VELO_DAEMON_BIN", daemon_bin())
+            .env("VELO_VELOT_BIN", daemon_bin())
             .args(args)
             .output()
             .unwrap()
@@ -1079,7 +1079,7 @@ fn bt_json_usage_help_and_preparation_failures() {
             format!("absent-{}", std::process::id()),
         )
         .env("VELO_DATA_DIR", dir.path())
-        .env("VELO_DAEMON_BIN", dir.path().join("absent"))
+        .env("VELO_VELOT_BIN", dir.path().join("absent"))
         .args(["strat", "bt", "run", "--strategy", "demo", "--json"])
         .output()
         .unwrap();
@@ -1126,7 +1126,7 @@ fn bt_semantic_errors_are_usage_failures_but_corrupt_data_and_strategy_faults_ar
     let invoke = |mode: &str, options: &str| {
         let out = Command::new(velo_bin())
             .current_dir(root)
-            .env("VELO_DAEMON_BIN", daemon_bin())
+            .env("VELO_VELOT_BIN", daemon_bin())
             .args(["strat", "bt", mode, "--strategy", "demo", "--json"])
             .args(options.split_whitespace())
             .output()
@@ -1219,7 +1219,7 @@ fn bt_run_streams_json_with_build_warnings_and_quoted_arguments() {
     let line = "strat bt run --strategy demo --parquet book.parquet --funding disabled --from 1704083260000 --to 1704083278000";
     let invoke = |args: &[&str]| {
         let out = Command::new(velo_bin())
-            .env("VELO_DAEMON_BIN", daemon_bin())
+            .env("VELO_VELOT_BIN", daemon_bin())
             .current_dir(dir.path())
             .args(args)
             .output()

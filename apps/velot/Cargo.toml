@@ -1,0 +1,31 @@
+[package]
+name = "velot"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "LGPL-3.0-or-later"
+
+[[bin]]
+name = "velot"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+nautilus-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "signal", "sync", "time"] }
+velo-backtest.workspace = true
+velo-command.workspace = true
+velo-ts-runtime.workspace = true
+
+[dev-dependencies]
+velo-strategy-bundler.workspace = true
+velo-backtest = { workspace = true, features = ["test-support"] }
+arrow-array = "60.2"
+arrow-schema = "60.2"
+parquet = { version = "60.2", default-features = false, features = ["arrow"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "test-util", "time"] }
+velo-command = { workspace = true, features = ["test-support"] }

@@ -32,7 +32,6 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "rt", "signal", "macros", "sync", "time", "process"] }
 ustr.workspace = true
-velo-backtest.workspace = true
 velo-command.workspace = true
 velo-strategy-step.workspace = true
 velo-ts-runtime.workspace = true

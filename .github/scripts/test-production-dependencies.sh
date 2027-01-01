@@ -211,9 +211,38 @@ check_case 'nested venues allow upstream MessagePack and shared simulation' velo
   "$(printf '%s\r\n' '0 velod v0.1.0' '1 nautilus-core v0.69.0' '2 rmp-serde v1.3.1' \
     '1 velo-venues-core v0.1.0 (D:/source with spaces/velo-venues-core)' '2 nautilus-backtest v0.69.0' \
     "1 $venues" '2 nautilus-core v0.69.0 (*)' '2 velo-venues-core v0.1.0 (D:/source with spaces/velo-venues-core) (*)')" 0 'velod passed'
-check_case 'velod can enable TS in default backtest' velod 0 \
-  $'0 velod v0.1.0\n1 velo-backtest v0.1.0 (D:/source with spaces/velo-backtest)\n2 velo-ts-runtime v0.1.0 (D:/source with spaces/velo-ts-runtime)\n3 v8 v142.2.0' 0 \
-  'velod passed'
+check_case 'velod cannot enable TS via backtest' velod 0 \
+  $'0 velod v0.1.0\n1 velo-backtest v0.1.0 (D:/source with spaces/velo-backtest)\n2 velo-ts-runtime v0.1.0 (D:/source with spaces/velo-ts-runtime)\n3 v8 v142.2.0' 1 \
+  'velod -> velo-backtest'
+for dep in velo-backtest parquet arrow arrow-array arrow-schema nautilus-analysis; do
+  check_case "velod rejects direct $dep" velod 0 \
+    "$(printf '0 velod v0.1.0\n1 %s v0.69.0' "$dep")" 1 "velod -> $dep"
+  reject_transitive velod "$dep"
+done
+for pkg in velo-cli velo-command; do
+  reject_transitive "$pkg" velot velo-venues-core
+done
+reject_transitive velot velo-live-core velo-storage velo-venues velod velo-cli \
+  nautilus-hyperliquid nautilus-live nautilus-network reqwest hyper hyper-util \
+  hyper-rustls sockudo-ws tungstenite tokio-tungstenite async-tungstenite nautilus-analysis
+check_case 'offline binary with nested simulation, protocol and runtime' velot 0 \
+  $'0 velot v0.1.0\n1 velo-backtest v0.1.0 (D:/source with spaces/velo-backtest)\n2 nautilus-backtest v0.69.0\n3 nautilus-risk v0.69.0\n3 nautilus-analysis v0.69.0\n2 parquet v60.2.0\n1 velo-command v0.1.0 (D:/source with spaces/velo-command)\n1 velo-ts-runtime v0.1.0 (D:/source with spaces/velo-ts-runtime)\n2 v8 v142.2.0' 0 \
+  'velot passed'
+check_case 'nested backtest retains simulator checks' velot 0 \
+  $'0 velot v0.1.0\n1 velo-backtest v0.1.0 (D:/source with spaces/velo-backtest)\n2 nautilus-risk v0.69.0' 1 \
+  'velot -> velo-backtest -> nautilus-risk'
+for pkg in velot velod; do
+  for parent in nautilus-portfolio nautilus-trading nautilus-backtest; do
+    fixture_tree=$(printf '0 %s v0.1.0\n1 %s v0.69.0\n2 nautilus-analysis v0.69.0' "$pkg" "$parent")
+    check_case "$pkg permits pinned $parent analysis" "$pkg" 0 "$fixture_tree" 0 "$pkg passed"
+    check_case "$pkg rejects folded direct analysis via $parent" "$pkg" 0 \
+      "$fixture_tree"$'\n1 nautilus-analysis v0.69.0 (*)' 1 "$pkg -> nautilus-analysis"
+    check_case "$pkg rejects unpinned analysis" "$pkg" 0 \
+      "${fixture_tree%0.69.0}0.70.0" 1 "$pkg -> $parent -> nautilus-analysis"
+    check_case "$pkg rejects unpinned $parent" "$pkg" 0 \
+      "${fixture_tree/0.69.0/0.70.0}" 1 "$pkg -> $parent -> nautilus-analysis"
+  done
+done
 
 # A package can be present in the lockfile without being in a normal tree.
 scratch=$(mktemp -d)

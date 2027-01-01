@@ -3,6 +3,7 @@ members = [
     "apps/cli",
     "crates/velo-backtest",
     "apps/velod",
+    "apps/velot",
     "crates/velo-command",
     "crates/velo-engine-core",
     "crates/velo-live-core",

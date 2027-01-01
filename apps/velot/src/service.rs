@@ -1,4 +1,5 @@
-//! Dedicated backtest-only IPC listener. No LiveNode, credentials or venue adapters.
+// SPDX-License-Identifier: LGPL-3.0-or-later
+//! Local historical job listener.
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -22,11 +23,13 @@ use velo_command::{
     protocol::{CommandError, ControlRequest, DaemonInfo, Environment, IpcRequest, Reply},
 };
 
-const MAX_JOBS: usize = 2;
 const EXPORT_QUEUE: usize = 8;
-pub fn run(idle_secs: u64) -> io::Result<()> {
+pub fn run(idle_secs: u64, max_jobs: usize, memory_limit_mib: Option<usize>) -> io::Result<()> {
     // Probe RAM/cgroup limits once, before entering the IPC event loop.
-    let workers = Arc::new(velo_backtest::WorkerBudget::for_host(MAX_JOBS));
+    let workers = Arc::new(velo_backtest::WorkerBudget::for_host_with_memory_limit_mib(
+        max_jobs,
+        memory_limit_mib,
+    ));
     let state = service_state(workers, DRAIN_TIMEOUT);
     run_service(&state, serve(idle_secs, state.clone()))
 }
@@ -171,7 +174,9 @@ fn service_state(workers: Arc<velo_backtest::WorkerBudget>, drain_timeout: Durat
             execute_enabled: false,
             offline: true,
             book_feed: "historical".into(),
-            log_path: None,
+            log_path: std::env::var_os("VELO_DAEMON_LOG_PATH")
+                .as_deref()
+                .and_then(velo_command::protocol::lossy_log_path),
             max_order_notional: None,
             max_market_exposure: None,
             max_account_exposure: None,
@@ -191,11 +196,11 @@ fn service_state(workers: Arc<velo_backtest::WorkerBudget>, drain_timeout: Durat
     })
 }
 async fn serve(idle_secs: u64, state: Rc<State>) -> io::Result<()> {
-    let listener = LocalListener::bind(&Endpoint::for_environment(Environment::Backtest)?)?;
+    let listener = LocalListener::bind(&Endpoint::velot()?)?;
     serve_until(idle_secs, listener, state, shutdown_signal()).await
 }
 
-async fn shutdown_signal() -> io::Result<()> {
+pub(crate) async fn shutdown_signal() -> io::Result<()> {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
@@ -581,6 +586,16 @@ impl Write for ChunkWriter<'_> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn single_job_budget_limits_execution_until_release() {
+        let pool = velo_backtest::WorkerBudget::for_host_with_memory_limit_mib(1, Some(64));
+        let state = service_state(Arc::new(pool), DRAIN_TIMEOUT);
+        let first = state.permits.try_acquire().unwrap();
+        assert!(state.permits.try_acquire().is_err());
+        drop(first);
+        assert!(state.permits.try_acquire().is_ok());
+    }
+
     fn isolated_service(name: &str) -> (Endpoint, LocalListener, Rc<State>) {
         let endpoint = Endpoint::with_namespace(
             Environment::Backtest,
@@ -802,7 +817,7 @@ mod tests {
             let mut child = Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "backtest_service::tests::unix_signals_enter_the_same_drain_in_a_private_child",
+                    "service::tests::unix_signals_enter_the_same_drain_in_a_private_child",
                 ])
                 .env(READY, &ready)
                 .kill_on_drop(true)

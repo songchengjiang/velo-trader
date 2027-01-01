@@ -601,6 +601,7 @@ struct Runner {
 impl Runner {
     fn start(binary: &Path, quiet: bool) -> io::Result<Self> {
         let mut command = ProcessCommand::new(binary);
+        crate::daemon::isolate_velot(&mut command);
         // Only velo handles terminal interrupts. Keep the console and stderr.
         #[cfg(windows)]
         {
@@ -614,7 +615,7 @@ impl Runner {
             command.process_group(0);
         }
         let child = command
-            .args(["--run-strategy-tests", "--jsonl"])
+            .args(["test", "--jsonl"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(if quiet {
@@ -773,7 +774,7 @@ async fn tests_run(
     for entry in entries {
         // Also yield between files if the previous bundle failed before I/O.
         tokio::task::yield_now().await;
-        let binary = crate::daemon::resolve_velod_binary()?;
+        let binary = crate::daemon::resolve_velot_binary()?;
         let run = async {
             let built = velo_strategy_bundler::build(&velo_strategy_bundler::Project {
                 test_mode: true,

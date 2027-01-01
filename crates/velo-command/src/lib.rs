@@ -5,6 +5,7 @@ pub mod command;
 pub mod coverage;
 pub mod data_dir;
 pub mod ipc;
+pub mod job_exports;
 pub mod jobs;
 pub mod json_envelope;
 pub mod manifest;

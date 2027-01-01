@@ -516,7 +516,7 @@ pub fn execute_prepared(
         }
         Commands::Opt(mut args) => {
             resolve_args!(args);
-            crate::optimization::run_opt(&mut args, bundles, stop_flag, out, workers)
+            crate::optimization::run_opt(&mut args, bundles, stop_flag, out, workers, diagnostics)
         }
     }
 }
@@ -1292,7 +1292,7 @@ fn write_human_summary(
 }
 
 impl JobDiagnostics {
-    fn spool(
+    pub(crate) fn spool(
         &mut self,
         kind: StreamKind,
         write: impl FnOnce(&mut dyn Write) -> io::Result<()>,

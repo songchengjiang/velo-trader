@@ -1,21 +1,16 @@
 //! Pure IPC client for the isolated historical service.
-mod exports;
 
 use crate::response::{CliResult, Failure, Output};
-use exports::{ReportDir, Targets};
-use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
-    io::{self, Read, Seek, Write},
-    path::{Path, PathBuf},
+    io::{self, Read, Write},
     process::ExitCode,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tempfile::NamedTempFile;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     time::{Instant, interval_at, sleep_until, timeout, timeout_at},
 };
+use velo_command::job_exports::{JobOutput, Terminal};
 use velo_command::{
     ipc::{Endpoint, connect, read_frame, write_frame},
     jobs::*,
@@ -84,24 +79,8 @@ pub async fn run(
             Ok(ExitCode::SUCCESS)
         }
         Err(e) => Err(Failure::ipc(e)),
-        Ok(terminal) => terminal.emit(out),
+        Ok(terminal) => emit(terminal, out),
     }
-}
-
-#[derive(Debug)]
-enum Terminal {
-    Canceled(Option<serde_json::Value>),
-    Failed {
-        code: u8,
-        message: String,
-        accepted: bool,
-    },
-    Report {
-        file: NamedTempFile,
-        bytes: u64,
-        code: u8,
-        error: Option<String>,
-    },
 }
 
 fn has_frame_summary(partial: &serde_json::Value) -> bool {
@@ -112,67 +91,65 @@ fn has_frame_summary(partial: &serde_json::Value) -> bool {
         .is_some()
 }
 
-impl Terminal {
-    fn emit(self, out: &Output) -> CliResult<ExitCode> {
-        match self {
-            Self::Canceled(partial) => {
-                if !out.json {
-                    if let Some(summary) = partial {
-                        println!("{summary}");
-                    }
-                    return Ok(ExitCode::from(130));
-                }
-                let mut failure = Failure::new("canceled", "Backtest canceled");
+fn emit(terminal: Terminal, out: &Output) -> CliResult<ExitCode> {
+    match terminal {
+        Terminal::Canceled(partial) => {
+            if !out.json {
                 if let Some(summary) = partial {
-                    failure = failure.partial(summary);
+                    println!("{summary}");
                 }
-                Err(failure)
+                return Ok(ExitCode::from(130));
             }
-            Self::Failed {
-                code,
-                message,
-                accepted,
-            } => {
-                if !out.json {
+            let mut failure = Failure::new("canceled", "Backtest canceled");
+            if let Some(summary) = partial {
+                failure = failure.partial(summary);
+            }
+            Err(failure)
+        }
+        Terminal::Failed {
+            code,
+            message,
+            accepted,
+        } => {
+            if !out.json {
+                eprintln!("velo: {message}");
+                return Ok(ExitCode::from(code));
+            }
+            if code == 2 {
+                return Err(Failure::usage("invalid_input", message));
+            }
+            if !accepted {
+                return Err(Failure::new("daemon_unavailable", message));
+            }
+            Err(Failure::new("internal_error", message))
+        }
+        Terminal::Report {
+            mut file,
+            bytes,
+            code,
+            error,
+        } => {
+            let mut stdout = io::stdout().lock();
+            if !out.json {
+                if let Some(message) = error {
                     eprintln!("velo: {message}");
-                    return Ok(ExitCode::from(code));
                 }
-                if code == 2 {
-                    return Err(Failure::usage("invalid_input", message));
-                }
-                if !accepted {
-                    return Err(Failure::new("daemon_unavailable", message));
-                }
-                Err(Failure::new("internal_error", message))
+                io::copy(&mut file, &mut stdout)?;
+                stdout.flush()?;
+                return Ok(ExitCode::from(code));
             }
-            Self::Report {
-                mut file,
-                bytes,
-                code,
-                error,
-            } => {
-                let mut stdout = io::stdout().lock();
-                if !out.json {
-                    if let Some(message) = error {
-                        eprintln!("velo: {message}");
-                    }
-                    io::copy(&mut file, &mut stdout)?;
-                    stdout.flush()?;
-                    return Ok(ExitCode::from(code));
-                }
-                let error = (code != 0).then(|| {
-                    let message = error.unwrap_or_else(|| match out.command.as_str() {
-                        "strat.bt.opt" => "Optimization or holdout failed".into(),
-                        _ => "Backtest strategy failed".into(),
-                    });
-                    CommandError::new("strategy_error", message).into()
+            let error = (code != 0).then(|| {
+                let message = error.unwrap_or_else(|| match out.command.as_str() {
+                    "strat.bt.opt" => "Optimization or holdout failed".into(),
+                    _ => "Backtest strategy failed".into(),
                 });
-                // Never append a second envelope after a broken stdout write.
-                let failed = out
-                    .write_report(&mut stdout, file.take(bytes), error)
-                    .is_err();
-                Ok(ExitCode::from(u8::from(failed || code != 0)))
-            }
+                CommandError::new("strategy_error", message).into()
+            });
+            // Never append a second envelope after a broken stdout write.
+            let failed = out
+                .write_report(&mut stdout, file.take(bytes), error)
+                .is_err();
+            Ok(ExitCode::from(u8::from(failed || code != 0)))
         }
     }
 }
@@ -277,188 +254,6 @@ async fn submit(
     receive(reader, writer, stop, job_id, output, DRAIN_TIMEOUT).await
 }
 
-struct JobOutput {
-    streams: BTreeMap<StreamKind, (Sink, Option<PathBuf>)>,
-    directory: Option<ReportDir>,
-    is_run: bool,
-    json: bool,
-    requires_v2: bool,
-}
-
-fn target(path: &Path) -> io::Result<PathBuf> {
-    let name = path
-        .file_name()
-        .ok_or_else(|| io::Error::other("expected an export file name"))?;
-    #[cfg(windows)]
-    if name.to_string_lossy().contains(':') || name.to_string_lossy().ends_with([' ', '.']) {
-        return Err(io::Error::other("invalid export file name"));
-    }
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    Ok(parent.canonicalize()?.join(name))
-}
-
-impl JobOutput {
-    fn new(mode: Option<&str>, export: Option<PathBuf>) -> io::Result<Self> {
-        let mut output = Self {
-            streams: BTreeMap::new(),
-            directory: None,
-            is_run: mode == Some("run"),
-            json: false,
-            requires_v2: false,
-        };
-        output.add(StreamKind::Report, None)?;
-        output.add(StreamKind::Trades, export)?;
-        Ok(output)
-    }
-    fn add(&mut self, kind: StreamKind, path: Option<PathBuf>) -> io::Result<()> {
-        let path = path.as_deref().map(target).transpose()?;
-        self.streams
-            .insert(kind, (Sink::new(path.as_deref())?, path));
-        Ok(())
-    }
-    fn parse(args: &[String]) -> io::Result<Self> {
-        let args = &args[..args.iter().position(|s| s == "--").unwrap_or(args.len())];
-        let mut out = Self::new(args.first().map(String::as_str), None)?;
-        out.json = args.iter().any(|s| s == "--json");
-        if !out.is_run
-            || args
-                .iter()
-                .any(|s| matches!(s.as_str(), "-h" | "--help" | "--version"))
-        {
-            return Ok(out);
-        }
-        let arg = |flag: &str| -> io::Result<Option<PathBuf>> {
-            let mut found = None;
-            for (i, a) in args.iter().enumerate() {
-                let value = if a == flag {
-                    Some(
-                        args.get(i + 1)
-                            .filter(|s| !s.starts_with('-'))
-                            .ok_or_else(|| io::Error::other(format!("missing {flag} value")))?
-                            .as_str(),
-                    )
-                } else {
-                    a.strip_prefix(flag).and_then(|s| s.strip_prefix('='))
-                };
-                if let Some(s) = value {
-                    if s.is_empty() || found.is_some() {
-                        return Err(io::Error::other(format!("invalid or repeated {flag}")));
-                    }
-                    found = Some(PathBuf::from(s))
-                }
-            }
-            Ok(found)
-        };
-        let dir = arg("--report-dir")?;
-        out.requires_v2 = dir.is_some()
-            || args.iter().any(|s| {
-                matches!(
-                    s.split('=').next(),
-                    Some(
-                        "--export-equity"
-                            | "--export-positions"
-                            | "--export-json"
-                            | "--export-html"
-                            | "--equity-sample-ms"
-                    )
-                )
-            });
-        out.directory = dir.as_deref().map(ReportDir::new).transpose()?;
-        for (kind, flag, name) in REPORT_FILES {
-            let path = arg(flag)?;
-            if let Some(dir) = &out.directory {
-                if path.is_some() {
-                    return Err(io::Error::other(format!(
-                        "{flag} conflicts with --report-dir"
-                    )));
-                }
-                out.add(kind, Some(dir.stage.path().join(name)))?
-            } else if path.is_some() {
-                out.add(kind, path)?
-            }
-        }
-        if let Some(mut path) = arg("--export-logs")? {
-            if let Some(dir) = &out.directory {
-                path = dir.log_path(&path)?;
-            }
-            out.add(StreamKind::Logs, Some(path))?
-        }
-        Targets::check(&out)?;
-        Ok(out)
-    }
-    fn check_capabilities(&self, v2: bool) -> io::Result<()> {
-        if self.requires_v2 && !v2 {
-            return Err(io::Error::other(
-                "upgrade velod: analytics exports require backtest_jobs_v2",
-            ));
-        }
-        Ok(())
-    }
-    fn sink(&mut self, kind: StreamKind) -> io::Result<&mut Sink> {
-        Ok(&mut self.streams.get_mut(&kind).ok_or_else(invalid)?.0)
-    }
-    fn complete(&self, kind: StreamKind) -> bool {
-        self.streams.get(&kind).is_some_and(|(s, _)| s.complete)
-    }
-    fn publish(self) -> io::Result<()> {
-        for (sink, path) in self.streams.values() {
-            if path.is_some() {
-                sink.file.as_file().sync_all()?;
-            }
-        }
-        Targets::check(&self)?.publish(self)
-    }
-
-    fn finish(mut self, code: u8, error: Option<String>) -> io::Result<Terminal> {
-        if !self.complete(StreamKind::Report) || !self.complete(StreamKind::Trades) {
-            return Err(invalid());
-        }
-        let (mut report, _) = self.streams.remove(&StreamKind::Report).unwrap();
-        // The daemon ends both streams even when parsing/initialization failed.
-        if code != 0 && report.bytes == 0 {
-            return Ok(Terminal::Failed {
-                code,
-                message: error.ok_or_else(invalid)?,
-                accepted: true,
-            });
-        }
-        let bytes = if self.json {
-            report.json_len()?
-        } else {
-            report.bytes
-        };
-        report.file.rewind()?;
-        if code == 0 {
-            if error.is_some() {
-                return Err(invalid());
-            }
-            for (kind, (sink, path)) in &self.streams {
-                if !sink.complete
-                    || (path.is_some() && *kind != StreamKind::Logs && sink.bytes == 0)
-                {
-                    return Err(invalid());
-                }
-            }
-            if let Err(err) = self.publish() {
-                return Ok(Terminal::Failed {
-                    code: 1,
-                    message: err.to_string(),
-                    accepted: true,
-                });
-            }
-        }
-        Ok(Terminal::Report {
-            file: report.file,
-            bytes,
-            code,
-            error,
-        })
-    }
-}
-
 async fn receive(
     mut reader: impl AsyncRead + Unpin,
     mut writer: impl AsyncWrite + Unpin,
@@ -557,7 +352,7 @@ async fn receive(
                 job_id: id,
                 partial,
             } if id == job_id => {
-                return Ok(Terminal::Canceled(if output.is_run {
+                return Ok(Terminal::Canceled(if output.is_run() {
                     partial.filter(has_frame_summary)
                 } else {
                     None
@@ -569,8 +364,8 @@ async fn receive(
                 seq,
                 data,
             } if id == job_id => {
-                if output.json && kind == StreamKind::Report {
-                    if let Err(err) = output.sink(kind)?.append_json(seq, &data) {
+                if output.expects_json() && kind == StreamKind::Report {
+                    if let Err(err) = output.append(kind, seq, &data) {
                         if err.kind() != io::ErrorKind::InvalidData {
                             return Err(err);
                         }
@@ -581,7 +376,7 @@ async fn receive(
                         drain_until.get_or_insert(frame_until.min(Instant::now() + drain_timeout));
                     }
                 } else {
-                    output.sink(kind)?.append(seq, &data)?;
+                    output.append(kind, seq, &data)?;
                 }
             }
             JobEvent::End {
@@ -591,130 +386,17 @@ async fn receive(
                 total_bytes,
                 sha256,
             } if id == job_id => {
-                let sink = output.sink(kind)?;
-                sink.verify(seq, total_bytes, &sha256)?;
+                output.verify(kind, seq, total_bytes, &sha256)?;
             }
             _ => return Err(invalid()),
         }
     }
 }
-struct Sink {
-    file: NamedTempFile,
-    seq: u64,
-    bytes: u64,
-    hash: Sha256,
-    complete: bool,
-    newline: bool,
-    utf8_tail: [u8; 3],
-    utf8_len: usize,
-}
-impl Sink {
-    fn new(target: Option<&Path>) -> io::Result<Self> {
-        let file = if let Some(path) = target {
-            let dir = path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new("."));
-            NamedTempFile::new_in(dir)?
-        } else {
-            NamedTempFile::new()?
-        };
-        Ok(Self {
-            file,
-            seq: 0,
-            bytes: 0,
-            hash: Sha256::new(),
-            complete: false,
-            newline: false,
-            utf8_tail: [0; 3],
-            utf8_len: 0,
-        })
-    }
-    fn append_json(&mut self, seq: u64, data: &[u8]) -> io::Result<()> {
-        // The newline participates in the digest but not the enclosing JSON.
-        let body = data.strip_suffix(b"\n").unwrap_or(data);
-        if self.newline
-            || (seq == 0 && !body.starts_with(b"{"))
-            || body.contains(&b'\n')
-            || body.contains(&b'\r')
-        {
-            return Err(invalid());
-        }
-        self.validate_utf8(data)?;
-        self.append(seq, data)?;
-        self.newline = body.len() < data.len();
-        Ok(())
-    }
-    // IgnoredAny skips string contents, so validate their encoding as the
-    // bytes arrive. Only the unfinished code point can span two chunks.
-    fn validate_utf8(&mut self, mut data: &[u8]) -> io::Result<()> {
-        if self.utf8_len != 0 {
-            let n = self.utf8_len;
-            let take = data.len().min(4 - n);
-            let mut prefix = [0; 4];
-            prefix[..n].copy_from_slice(&self.utf8_tail[..n]);
-            prefix[n..n + take].copy_from_slice(&data[..take]);
-            let prefix = &prefix[..n + take];
-            let consumed = match std::str::from_utf8(prefix) {
-                Ok(_) => take,
-                // The buffer may contain the start of the next character.
-                Err(e) if e.valid_up_to() > 0 => e.valid_up_to() - n,
-                Err(e) if e.error_len().is_some() => return Err(invalid()),
-                Err(_) => {
-                    self.utf8_tail[..prefix.len()].copy_from_slice(prefix);
-                    self.utf8_len = prefix.len();
-                    return Ok(());
-                }
-            };
-            self.utf8_len = 0;
-            data = &data[consumed..];
-        }
-        if let Err(e) = std::str::from_utf8(data) {
-            if e.error_len().is_some() {
-                return Err(invalid());
-            }
-            let tail = &data[e.valid_up_to()..];
-            self.utf8_tail[..tail.len()].copy_from_slice(tail);
-            self.utf8_len = tail.len();
-        }
-        Ok(())
-    }
-
-    fn json_len(&mut self) -> io::Result<u64> {
-        // A valid checksum alone does not imply valid JSON. Discard the tokens
-        // without allocating a report DOM, before publishing files or stdout.
-        self.file.rewind()?;
-        serde_json::from_reader::<_, serde::de::IgnoredAny>(io::BufReader::new(&mut self.file))
-            .map_err(|_| invalid())?;
-        Ok(self.bytes - u64::from(self.newline))
-    }
-    fn append(&mut self, seq: u64, data: &[u8]) -> io::Result<()> {
-        if self.complete || seq != self.seq || data.is_empty() || data.len() > CHUNK_BYTES {
-            return Err(invalid());
-        }
-        self.file.write_all(data)?;
-        self.hash.update(data);
-        self.bytes += data.len() as u64;
-        self.seq += 1;
-        Ok(())
-    }
-    fn verify(&mut self, seq: u64, bytes: u64, digest: &str) -> io::Result<()> {
-        if self.complete
-            || self.utf8_len != 0
-            || seq != self.seq
-            || bytes != self.bytes
-            || format!("{:x}", self.hash.clone().finalize()) != digest
-        {
-            return Err(invalid());
-        }
-        self.file.flush()?;
-        self.complete = true;
-        Ok(())
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
+    use std::path::Path;
     use std::{
         future::ready,
         pin::Pin,
@@ -723,17 +405,7 @@ mod tests {
     use tokio::io::{AsyncWriteExt, duplex};
 
     fn output(mode: &str) -> JobOutput {
-        JobOutput::new(Some(mode), None).unwrap()
-    }
-
-    #[test]
-    fn reject_a_second_line_and_invalid_json_before_publication() {
-        let mut report = Sink::new(None).unwrap();
-        assert!(report.append_json(0, b"{}\n{}").is_err());
-        report.append_json(0, b"{").unwrap();
-        report.append_json(1, b"\n").unwrap();
-        assert!(report.append_json(2, b"}").is_err());
-        assert!(report.json_len().is_err());
+        JobOutput::parse(&[mode.into()]).unwrap()
     }
 
     fn receive_report(dest: &Path, data: &[u8], chunk_size: usize) -> io::Result<Terminal> {
@@ -743,18 +415,17 @@ mod tests {
             format!("--report-dir={}", dest.display()),
         ])?;
         // All five exports are ready before the report arrives.
-        for (kind, (sink, _)) in &mut job.streams {
-            if *kind != StreamKind::Report {
-                sink.append(0, b"x")?;
-                sink.verify(1, 1, &format!("{:x}", Sha256::digest(b"x")))?;
-            }
+        for (kind, _, _) in REPORT_FILES {
+            job.append(kind, 0, b"x")?;
+            job.verify(kind, 1, 1, &format!("{:x}", Sha256::digest(b"x")))?;
         }
-        let report = job.sink(StreamKind::Report)?;
         let digest = format!("{:x}", Sha256::digest(data));
+        let mut seq = 0;
         for chunk in data.chunks(chunk_size) {
-            report.append_json(report.seq, chunk)?;
+            job.append(StreamKind::Report, seq, chunk)?;
+            seq += 1;
         }
-        report.verify(report.seq, data.len() as u64, &digest)?;
+        job.verify(StreamKind::Report, seq, data.len() as u64, &digest)?;
         job.finish(0, None)
     }
 
@@ -777,14 +448,6 @@ mod tests {
                 assert_eq!(dir.path().read_dir().unwrap().count(), 0);
             }
         }
-        // A truncated character must fail at End, independently of JSON syntax.
-        let mut sink = Sink::new(None).unwrap();
-        let data = b"{\"\xf0\x9f\x98";
-        sink.append_json(0, data).unwrap();
-        assert!(
-            sink.verify(1, data.len() as u64, &format!("{:x}", Sha256::digest(data)))
-                .is_err()
-        );
     }
 
     #[test]
@@ -892,30 +555,42 @@ mod tests {
             }
         }
 
-        let mut report = Sink::new(None).unwrap();
+        let mut job = JobOutput::parse(&["run".into(), "--json".into()]).unwrap();
+        let mut size = 0;
+        let mut seq = 0;
         let block = vec![b'x'; CHUNK_BYTES];
         let mut digest = Sha256::new();
         for chunk in std::iter::once(br#"{"ledger":""#.as_slice())
             .chain(std::iter::repeat_n(block.as_slice(), 128))
             .chain([b"\"}\n".as_slice()])
         {
-            report.append_json(report.seq, chunk).unwrap();
+            job.append(StreamKind::Report, seq, chunk).unwrap();
+            seq += 1;
+            size += chunk.len() as u64;
             digest.update(chunk);
         }
-        report
-            .verify(
-                report.seq,
-                report.bytes,
-                &format!("{:x}", digest.finalize()),
-            )
-            .unwrap();
-        let bytes = report.json_len().unwrap();
-        assert_eq!(bytes + 1, report.bytes);
-        report.file.rewind().unwrap();
         let mut out = Output::new(true, Some(Environment::Backtest));
         out.command = "strat.bt.run".into();
         let mut count = Counter::default();
-        out.write_report(&mut count, report.file.take(bytes), None)
+        job.verify(
+            StreamKind::Report,
+            seq,
+            size,
+            &format!("{:x}", digest.finalize()),
+        )
+        .unwrap();
+        job.verify(
+            StreamKind::Trades,
+            0,
+            0,
+            &format!("{:x}", Sha256::digest([])),
+        )
+        .unwrap();
+        let Terminal::Report { file, bytes, .. } = job.finish(0, None).unwrap() else {
+            panic!("expected verified report")
+        };
+        assert_eq!(bytes + 1, size);
+        out.write_report(&mut count, file.take(bytes), None)
             .unwrap();
         assert_eq!(count.flushes, 1);
         assert_eq!(count.lines, 1);
@@ -965,7 +640,15 @@ mod tests {
             write_frame(&mut peer, &JobEvent::BacktestAccepted { job_id })
                 .await
                 .unwrap();
-            for &kind in sinks.streams.keys() {
+            for kind in [
+                StreamKind::Report,
+                StreamKind::Trades,
+                StreamKind::Logs,
+                StreamKind::Equity,
+                StreamKind::Positions,
+                StreamKind::AnalyticsJson,
+                StreamKind::HtmlReport,
+            ] {
                 let bytes = if kind == StreamKind::Report {
                     vec![]
                 } else {
@@ -1079,7 +762,9 @@ mod tests {
         };
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("trades.csv");
-        let sinks = JobOutput::new(Some("run"), Some(path.clone())).unwrap();
+        let sinks =
+            JobOutput::parse(&["run".into(), format!("--export-trades={}", path.display())])
+                .unwrap();
         let job_id = 1;
         let kind = StreamKind::Trades;
         let data = b"trade\n";
@@ -1285,19 +970,5 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::WriteZero);
-    }
-    #[test]
-    fn truncated_or_reordered_exports_do_not_replace_the_destination() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("trades.csv");
-        std::fs::write(&path, "previous").unwrap();
-        let mut sink = Sink::new(Some(&path)).unwrap();
-        assert!(sink.append(1, b"new").is_err());
-        sink.append(0, b"new").unwrap();
-        assert!(sink.append(0, b"new").is_err());
-        assert!(sink.verify(1, 3, "wrong").is_err());
-        drop(sink);
-        assert_eq!(std::fs::read_to_string(path).unwrap(), "previous");
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }

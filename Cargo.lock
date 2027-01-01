@@ -7120,7 +7120,6 @@ dependencies = [
  "libc",
  "rust_decimal",
  "rustls",
- "same-file",
  "serde",
  "serde_json",
  "sha2",
@@ -7142,6 +7141,7 @@ dependencies = [
  "indexmap 2.14.2",
  "libc",
  "rust_decimal",
+ "same-file",
  "serde",
  "serde_json",
  "sha2",
@@ -7333,6 +7333,26 @@ dependencies = [
  "velo-ts-runtime",
  "velo-venues",
  "velo-venues-core",
+]
+
+[[package]]
+name = "velot"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-schema",
+ "clap",
+ "nautilus-core",
+ "parquet",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "velo-backtest",
+ "velo-command",
+ "velo-strategy-bundler",
+ "velo-ts-runtime",
 ]
 
 [[package]]
