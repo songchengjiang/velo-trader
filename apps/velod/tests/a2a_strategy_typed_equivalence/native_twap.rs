@@ -34,6 +34,7 @@ pub(super) struct MockPlans {
     pub executed_by_id: std::collections::HashMap<u64, &'static str>,
     pub exits: Vec<Decimal>,
     pub fill_next_limit: bool,
+    pub position_after_limit: Option<&'static str>,
     // Arm the next slice barrier only once the exchange has seen a cancel.
     pub post_cancel_pause: Option<(
         tokio::sync::oneshot::Sender<()>,
