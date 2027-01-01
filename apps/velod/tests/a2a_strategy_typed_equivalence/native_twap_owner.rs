@@ -96,6 +96,10 @@ async fn close(ctx: &LiveNodeContext, state: &MockLiveState, cmd: &str, qty: Dec
 
 async fn settle(ctx: &LiveNodeContext, state: &MockLiveState, qty: &'static str) {
     *state.current_qty.lock().unwrap() = Some(qty);
+    verify_account(ctx).await;
+}
+
+async fn verify_account(ctx: &LiveNodeContext) {
     recover_when_stable(ctx).await.unwrap();
     assert!(!ctx.risk_gate().reconcile_blocking());
 }
@@ -645,9 +649,10 @@ fn fast_host_cannot_hide_a_wash_of_existing_exposure_before_the_slice() {
             state.native_twap.lock().unwrap().echo_orders = true;
             let opened = get_atomic_clock_realtime().get_time_ms() - 5_000;
             let oid = state.next_oid.load(Ordering::Relaxed);
-            signed_limit_at(&ctx, &state, "0", opened).await;
             *state.clearinghouse_time_ms.lock().unwrap() = Some(opened + 1);
-            settle(&ctx, &state, "0.001").await;
+            signed_limit_at(&ctx, &state, "0", opened).await;
+            // Reconcile immediately, without rewriting the venue position after the fill.
+            verify_account(&ctx).await;
             place(&ctx, &state, BUY).await;
             let start = {
                 let mut p = state.native_twap.lock().unwrap();
@@ -779,7 +784,7 @@ fn ordinary_manual_and_native_fills_share_only_a_fully_proven_position() {
                 settle(&ctx, &state, "0.002").await;
             } else {
                 signed_limit(&ctx, &state, "0").await;
-                settle(&ctx, &state, "0.001").await;
+                verify_account(&ctx).await;
             }
             place(&ctx, &state, BUY).await;
             let fill = publish(

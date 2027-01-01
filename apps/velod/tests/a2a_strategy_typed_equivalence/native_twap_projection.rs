@@ -503,11 +503,17 @@ async fn signed_limit_at(
     start: &'static str,
     time: u64,
 ) {
+    const SIZE: &str = "0.001";
     let id = ctx.resolve_instrument("BTC").unwrap().id();
     *state.current_qty.lock().unwrap() = Some(start);
     state.ioc_time_ms.store(time, Ordering::Release);
-    state.native_twap.lock().unwrap().fill_next_limit = true;
-    open_limit(ctx, "0.001").await.unwrap();
+    {
+        let mut plans = state.native_twap.lock().unwrap();
+        plans.fill_next_limit = true;
+        // Non-flat scenarios script other fills around this buy.
+        plans.position_after_limit = (start == "0").then_some(SIZE);
+    }
+    open_limit(ctx, SIZE).await.unwrap();
     let handle = ctx
         .venue
         .adapter

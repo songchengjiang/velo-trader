@@ -416,6 +416,18 @@ struct MockLiveState {
 }
 
 impl MockLiveState {
+    // Keep the WS startPosition, but expose the post-fill quantity to REST
+    // before sending the order ACK or either private event.
+    fn apply_limit_fill(&self) -> &'static str {
+        let after = self.native_twap.lock().unwrap().position_after_limit.take();
+        let mut qty = self.current_qty.lock().unwrap();
+        match after {
+            Some(next) => qty.replace(next),
+            None => *qty,
+        }
+        .unwrap_or("0.0")
+    }
+
     fn spot(total: &str) -> Value {
         json!({"balances":[{"coin":"USDC","total":total,"hold":"0","entryNtl":"0"}]})
     }
@@ -1351,10 +1363,8 @@ async fn spawn_minimal_mock_ws(
                                             } else {
                                                 "0.0".into()
                                             };
-                                            // A simulated resting limit executes against the
-                                            // account before the test publishes the next image.
                                             let start_position = if fill_limit {
-                                                state.current_qty.lock().unwrap().unwrap_or("0.0")
+                                                state.apply_limit_fill()
                                             } else {
                                                 "0.0"
                                             };
