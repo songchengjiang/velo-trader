@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Shared deterministic instrument fixture for engine and simulator tests.
 use nautilus_model::{identifiers::InstrumentId, instruments::InstrumentAny, types::Currency};
 

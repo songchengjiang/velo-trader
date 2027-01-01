@@ -1249,3 +1249,81 @@ fn bt_run_streams_json_with_build_warnings_and_quoted_arguments() {
     let extended = invoke(&args);
     assert_eq!(extended["warnings"][0], "strategy demo [extended]");
 }
+
+#[test]
+fn opt_revalidates_replaced_parquet_with_unchanged_size_and_timestamp() {
+    let dir = tempfile::Builder::new().prefix("opt-").tempdir().unwrap();
+    let path = dir.path().join("history.parquet");
+    fs::copy(fixture_parquet(), &path).unwrap();
+    let strategy = dir.path().join("idle");
+    velo_command::test_project::write_test_strategy_project(
+        &strategy,
+        r#"import { VeloStrategy } from "@velo/strategy-sdk";
+export default VeloStrategy({
+ params: { bias: {type:"integer",default:1,min:1,max:2} }, on_quote() {}
+});"#,
+    )
+    .unwrap();
+    // Reuse one private engine to exercise its in-memory window cache.
+    struct Service<'a>(&'a Path);
+    impl Service<'_> {
+        fn cli(&self) -> Command {
+            let mut cmd = Command::new(velo_bin());
+            cmd.env("VELO_IPC_NAMESPACE", self.0.file_name().unwrap())
+                .env("VELO_DATA_DIR", self.0)
+                .env("VELO_VELOT_BIN", daemon_bin());
+            cmd
+        }
+    }
+    impl Drop for Service<'_> {
+        fn drop(&mut self) {
+            let _ = self
+                .cli()
+                .args(["stop", "--environment", "backtest"])
+                .output();
+        }
+    }
+    let service = Service(dir.path());
+    let run = || {
+        service
+            .cli()
+            .args(["strat", "bt", "opt"])
+            .arg("--funding-catalog")
+            .arg(FUNDING_CATALOG)
+            .arg("--parquet")
+            .arg(&path)
+            .arg("--strategy")
+            .arg(&strategy)
+            .args([
+                "--param",
+                "bias=1..2:1",
+                "--from",
+                &T0.to_string(),
+                "--to",
+                &(T0 + 18_000).to_string(),
+                "--json",
+            ])
+            .output()
+            .unwrap()
+    };
+    let a = run();
+    assert!(a.status.success(), "{a:?}");
+    let modified = path.metadata().unwrap().modified().unwrap();
+    let mut buf = fs::read(&path).unwrap();
+    *buf.last_mut().unwrap() ^= 1;
+    fs::write(&path, buf).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    assert_eq!(path.metadata().unwrap().modified().unwrap(), modified);
+    let b = run();
+    assert!(!b.status.success());
+    assert!(
+        velo_command::test_project::bt_error(&b).contains("history.parquet"),
+        "{}",
+        velo_command::test_project::bt_error(&b)
+    );
+}

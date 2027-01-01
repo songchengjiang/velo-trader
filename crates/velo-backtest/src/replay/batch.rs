@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Convert single-file or merged historical data into ordered Nautilus batches.
 
 use nautilus_model::{

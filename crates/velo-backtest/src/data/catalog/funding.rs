@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Independent, immutable inputs. The rate file is the original fundingHistory
 //! response. A settlement table points to hash-pinned, event-bound receipts.
 //! Neither stream is merged into the market data visible to a strategy.

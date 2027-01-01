@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /** Decimal text or finite JS number accepted by strategy trade methods. */
 export type DecimalInput = number | string;
 

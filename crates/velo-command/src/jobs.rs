@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Dedicated single-job IPC session, negotiated using DaemonInfo over IPC v8.
 use serde::{Deserialize, Serialize};
 pub const CAPABILITY: &str = "backtest_jobs_v1";

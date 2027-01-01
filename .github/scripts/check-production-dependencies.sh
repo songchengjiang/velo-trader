@@ -176,3 +176,82 @@ awk -F '"' -v blocked=" $removed " '
     exit 1
   }
 ' Cargo.lock
+
+# SPDX expressions describe choices. Parse both sides even when the result is
+# known so a malformed expression cannot pass through short-circuit evaluation.
+check_permissive_licenses() {
+  local package=$1 tree
+  tree=$(cargo tree --locked --edges normal,build -p "$package" --prefix none \
+    --format $'{p}\t{l}' --color never) || return $?
+  awk -v root="$package" -F '\t' '
+    BEGIN {
+      count = split("0BSD Apache-2.0 BSD-2-Clause BSD-3-Clause BSL-1.0 CC0-1.0 CDLA-Permissive-2.0 ISC MIT MIT-0 Unicode-3.0 Unicode-DFS-2016 Unlicense Zlib", ids, " ")
+      for (i = 1; i <= count; i++) allowed[ids[i]] = 1
+      allowed["Apache-2.0 WITH LLVM-exception"] = 1
+    }
+    function reject() {
+      print "::error::Rejected license in " root ": " $1 " [" $2 "]"
+      exit 1
+    }
+    function identifier(    id) {
+      id = token[pos++]
+      if (id !~ /^[[:alnum:]][[:alnum:].+-]*$/ || id ~ /^(AND|OR|WITH)$/) reject()
+      return id
+    }
+    function atom(    id, value) {
+      if (token[pos] == "(") {
+        pos++
+        value = disjunction()
+        if (token[pos++] != ")") reject()
+        return value
+      }
+      id = identifier()
+      if (token[pos] == "WITH") {
+        pos++
+        id = id " WITH " identifier()
+      }
+      return id in allowed
+    }
+    function conjunction(    value, rhs) {
+      value = atom()
+      while (token[pos] == "AND") {
+        pos++
+        rhs = atom()
+        value = value && rhs
+      }
+      return value
+    }
+    function disjunction(    value, rhs) {
+      value = conjunction()
+      while (token[pos] == "OR") {
+        pos++
+        rhs = conjunction()
+        value = value || rhs
+      }
+      return value
+    }
+    {
+      sub(/\r$/, "")
+      sub(/ \(\*\)$/, "")
+      split($1, pkg, " ")
+      if (NF != 2 || !pkg[1] || (NR == 1 && pkg[1] != root)) reject()
+      expression = $2
+      if (expression ~ /LicenseRef-Velo-Proprietary/) {
+        if (expression != "LicenseRef-Velo-Proprietary" || root != "velo-cli" ||
+            pkg[1] !~ /^velo-(cli|storage|remote)$/) reject()
+        next
+      }
+      gsub(/\//, " OR ", expression)
+      gsub(/[()]/, " & ", expression)
+      n = split(expression, token, " ")
+      pos = 1
+      if (!disjunction() || pos != n + 1) reject()
+    }
+    END { if (NR == 0) exit 1 }
+  ' <<< "$tree"
+  printf '%s passed permissive license checks\n' "$package"
+}
+
+for package in velo-cli velo-command velo-strategy-bundler; do
+  check_permissive_licenses "$package"
+done

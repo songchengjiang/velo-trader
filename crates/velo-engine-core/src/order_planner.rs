@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Venue-agnostic order planner translating typed [`Command`] and [`StrategyTrade`] inputs
 //! into standard Nautilus [`OrderAny`] submissions and [`ProposedRiskOrder`] descriptors.
 

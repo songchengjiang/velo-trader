@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Risk gate shared by live, paper and backtest.
 //!
 //! Admission, amendments and cache reconciliation commit under one lock.

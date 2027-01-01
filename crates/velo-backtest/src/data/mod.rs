@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Historical files, catalog validation and chronological market data.
 //! This layer has no dependency on the execution host.
 

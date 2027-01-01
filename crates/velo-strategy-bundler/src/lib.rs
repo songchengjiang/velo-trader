@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Pure Rust compiler and byte-level verification shared by the CLI and isolate host.
 pub mod aliases;
 mod audit;

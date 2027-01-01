@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Transport-agnostic channel interface connecting V8 strategy ops (`ctx.query.*`, `ctx.trade.*`)
 //! to a bounded strategy thread or the synchronous backtest engine.
 

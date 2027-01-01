@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! One validated historical dataset for streaming and cached execution.
 
 use std::{

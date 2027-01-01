@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Reserve commands before they enter a schedule. Only the native bridge can
 //! dispatch them, and only with the epoch captured at admission.
 use super::{BufferedStrategyCommand as Command, CommandRejection, DriverContext};

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! One V8 isolate per strategy. The engine never joins or blocks on this thread.
 use std::time::Duration;
 const HOST_START_TIMEOUT: Duration = Duration::from_secs(4);

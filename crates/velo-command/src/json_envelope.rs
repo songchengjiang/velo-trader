@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Versioned CLI output. These types do not participate in the IPC wire protocol.
 use crate::{
     command::{Command, QueryTarget, RiskCmd, StratCmd, TwapCmd},

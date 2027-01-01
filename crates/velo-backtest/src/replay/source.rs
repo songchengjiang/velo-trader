@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Single-file historical data source and simulated venue setup.
 
 use std::path::Path;

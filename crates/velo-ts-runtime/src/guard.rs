@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! In-process V8 execution safety guards: near-heap-limit OOM soft interrupt + generational watchdog.
 
 use crate::allocator::MemoryBudget;

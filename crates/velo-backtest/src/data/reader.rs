@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Layer 1: Streaming Parquet reader (`BATCH_SIZE = 1024`, `[from, to)` filter,
 //! RowGroup min/max time pruning, pre-cached column indices, 1-based file `sequence`).
 

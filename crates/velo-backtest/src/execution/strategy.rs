@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Historical strategy planning and queries. Shared projections and status live in the core.
 use std::{collections::VecDeque, fmt, sync::Arc};
 

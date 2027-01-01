@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Confirmed and pending versions of an order share one conservative reservation.
 //! Only an acknowledgement, fill or withdrawal can release the excess.
 use super::policy::{

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Fixed backing stores only. Resizable, shared and Wasm memory use V8's
 //! separate page allocator and are disabled before module evaluation.
 use deno_core::v8;

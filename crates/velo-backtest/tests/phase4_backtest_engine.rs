@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Integration tests for the single-file L2 replay pipeline,
 //! `BacktestHost` (`BacktestEngine`), and `VeloStrategyBridge` with a `ReplayDriver`.
 //!

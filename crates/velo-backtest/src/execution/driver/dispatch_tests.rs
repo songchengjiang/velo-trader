@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 use super::*;
 use rust_decimal::Decimal;
 use std::sync::atomic::AtomicUsize;

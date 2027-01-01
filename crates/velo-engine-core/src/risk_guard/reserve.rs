@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 use super::*;
 use ahash::AHashMap;
 use nautilus_model::{enums::TimeInForce, events::OrderTriggered, identifiers::Venue};

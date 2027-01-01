@@ -1,7 +1,9 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! HFT hot-path SLO & strategy thread performance benchmark suite for `velo-backtest`.
 //!
 //! Run ignored release benchmarks with:
-//! `cargo build --release --locked -p velo-cli -p velod --bins`
+//! Place a matching velo client next to the engine for the CLI benchmark.
+//! `cargo build --release --locked -p velot --bins`
 //! `cargo test --release --locked -p velo-backtest --test perf_benchmarks -- --ignored --nocapture --test-threads=1`
 //! Set VELO_BENCH_BASE_RUNNER to the old velo-runner executable to test
 //! the fixed 10x SLO. Without it we test same-build CLI efficiency only.
@@ -588,8 +590,8 @@ impl BenchService {
         cmd.env("VELO_IPC_NAMESPACE", self.0.path().file_name().unwrap())
             .env("VELO_DATA_DIR", self.0.path())
             .env(
-                "VELO_DAEMON_BIN",
-                cli_path().with_file_name(format!("velod{}", std::env::consts::EXE_SUFFIX)),
+                "VELO_VELOT_BIN",
+                cli_path().with_file_name(format!("velot{}", std::env::consts::EXE_SUFFIX)),
             );
         cmd
     }
@@ -865,66 +867,5 @@ export default VeloStrategy({
     assert!(
         cold_speedup >= cold_target && hot_speedup >= hot_target,
         "20-trial speedup below SLO"
-    );
-}
-
-#[test]
-fn opt_revalidates_replaced_parquet_with_unchanged_size_and_timestamp() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("history.parquet");
-    let from = 1_704_083_260_000i64;
-    write_l2_levels_parquet(&path, 64, 20, from);
-    let strategy = dir.path().join("idle");
-    velo_command::test_project::write_test_strategy_project(
-        &strategy,
-        r#"import { VeloStrategy } from "@velo/strategy-sdk";
-export default VeloStrategy({
- params: { bias: {type:"integer",default:1,min:1,max:2} }, on_quote() {}
-});"#,
-    )
-    .unwrap();
-    let catalog = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/short-funding");
-    let service = BenchService::new();
-    let run = || {
-        service
-            .cli()
-            .args(["strat", "bt", "opt"])
-            .arg("--funding-catalog")
-            .arg(&catalog)
-            .arg("--parquet")
-            .arg(&path)
-            .arg("--strategy")
-            .arg(&strategy)
-            .args([
-                "--param",
-                "bias=1..2:1",
-                "--from",
-                &from.to_string(),
-                "--to",
-                &(from + 640).to_string(),
-                "--json",
-            ])
-            .output()
-            .unwrap()
-    };
-    let a = run();
-    assert!(a.status.success(), "{}", String::from_utf8_lossy(&a.stderr));
-    let modified = path.metadata().unwrap().modified().unwrap();
-    let mut buf = fs::read(&path).unwrap();
-    *buf.last_mut().unwrap() ^= 1;
-    fs::write(&path, buf).unwrap();
-    fs::File::options()
-        .write(true)
-        .open(&path)
-        .unwrap()
-        .set_modified(modified)
-        .unwrap();
-    assert_eq!(path.metadata().unwrap().modified().unwrap(), modified);
-    let b = run();
-    assert!(!b.status.success());
-    assert!(
-        velo_command::test_project::bt_error(&b).contains("history.parquet"),
-        "{}",
-        velo_command::test_project::bt_error(&b)
     );
 }

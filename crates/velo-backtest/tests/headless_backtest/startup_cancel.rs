@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 use super::*;
 use arrow_array::{Int64Array, RecordBatch};
 use parquet::arrow::ArrowWriter;

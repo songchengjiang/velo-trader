@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Select matching inputs independently of the callbacks visible to strategies.
 use super::SimulatedVenueSpec;
 use crate::replay::{ExecutionFeed, MarketStreams};

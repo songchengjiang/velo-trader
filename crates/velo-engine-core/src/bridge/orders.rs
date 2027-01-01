@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Native order dispatch. Every command is checked at the send boundary.
 use super::VeloStrategyBridge;
 use crate::execution::{BufferedStrategyCommand, CommandRejection, ExecutionNotice, ReadyCommand};

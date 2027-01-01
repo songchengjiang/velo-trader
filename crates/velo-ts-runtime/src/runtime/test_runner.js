@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 (() => {
   const ops = globalThis.__testOps;
   const dispatcher = globalThis.__dispatcher;

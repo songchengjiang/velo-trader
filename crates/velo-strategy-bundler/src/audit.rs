@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Fold only side-effect-free feature probes. Binding resolution precedes
 //! folding so a local parameter called "process" keeps its real semantics.
 use super::{SDK_IMPORT, TESTING};

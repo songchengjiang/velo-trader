@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! File entry point shared by the optimizer and historical backtests.
 use crate::binding::BindingSpec;
 use rust_decimal::Decimal;

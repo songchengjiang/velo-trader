@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Shared wire format for the strategy log, including the offline JSONL reader.
 use crate::strategy::StrategyState;
 use clap::ValueEnum;

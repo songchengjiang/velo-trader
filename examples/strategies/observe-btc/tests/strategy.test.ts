@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 import { assert, createTestHarness, test } from "@velo/strategy-sdk/testing";
 import strategy from "../src/index";
 

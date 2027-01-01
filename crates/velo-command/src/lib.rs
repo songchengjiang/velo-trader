@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Velo's local command contract and transport adapters.
 
 pub mod binding;

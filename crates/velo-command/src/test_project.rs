@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Shared fixture writer for CLI, daemon and backtest integration tests.
 use crate::{
     command::{Command, StratCmd},

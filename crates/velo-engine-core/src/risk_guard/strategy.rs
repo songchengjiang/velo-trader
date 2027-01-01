@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Strategy circuits only close new risk for their own strategy. Position
 //! ownership comes from the validated cache projection, never from a net
 //! account balance or another strategy's equity.

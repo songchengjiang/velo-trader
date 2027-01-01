@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Check duplicate keys before JavaScript object creation loses them. Start
 //! from the strategy export so UI data and callbacks can use arbitrary keys.
 

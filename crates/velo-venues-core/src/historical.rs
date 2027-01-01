@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Replay frame types and venue-specific offline decoders.
 
 use std::io;

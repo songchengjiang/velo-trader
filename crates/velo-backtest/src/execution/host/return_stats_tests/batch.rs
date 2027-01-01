@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 use super::*;
 use nautilus_model::identifiers::ClientOrderId;
 use std::collections::VecDeque;

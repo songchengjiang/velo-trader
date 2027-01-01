@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Decode catalog shards into one ordered event stream per source.
 
 pub use velo_venues_core::{

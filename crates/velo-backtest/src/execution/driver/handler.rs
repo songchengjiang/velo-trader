@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Injection surface for synchronous strategy cores and native test handlers.
 use super::MarketStreams;
 use nautilus_common::cache::Cache;

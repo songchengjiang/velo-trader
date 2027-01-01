@@ -1,0 +1,38 @@
+Velo local distribution and velot Open Core
+Copyright (c) 2026-2027 Velo Contributors
+
+velo (client)
+Copyright (c) 2026-2027 Velo. All rights reserved.
+The proprietary client is distributed separately from the Open Core sources.
+Its third-party static dependencies use permissive terms such as MIT, Apache-2.0,
+BSD and ISC. The client contains no GPL or LGPL code. For self_cell v1.3.0
+(Apache-2.0 OR GPL-2.0-only), Velo chooses Apache-2.0 for use and distribution.
+
+velot (local engine)
+The independent backtesting, optimization and strategy test process and the
+Velo engine components velo-backtest, velo-engine-core, velo-strategy-step,
+velo-ts-runtime and velo-venues-core are licensed under LGPL-3.0-or-later.
+The client communicates with this process through velot-v1 IPC (named pipes
+or Unix domain sockets) and standard input/output. See LICENSE-LGPL-3.0 for
+the GNU LGPL version 3 and its incorporated GNU GPL version 3 terms.
+Third-party components retain their own terms. See THIRD_PARTY_LICENSES.md.
+
+Foundation
+velo-command, velo-strategy-bundler, @velo/strategy-sdk, examples/strategies
+and skills/velo-quant are available under MIT OR Apache-2.0, at your option.
+See LICENSE-MIT and LICENSE-APACHE. You retain ownership of your own TypeScript
+strategies. Using this SDK does not require you to disclose their source or
+license them under the LGPL.
+
+Rebuilding and replacing the engine (LGPL v3 section 4)
+Use the matching velot Open Core source tree with Cargo.toml, Cargo.lock and
+rust-toolchain.toml. Modify the sources and run the following at its root.
+
+    cargo build --locked --release -p velot
+
+After stopping your own local backtest service, replace bin/velot (velot.exe
+on Windows) next to velo with the binary in target/release, or set
+VELO_VELOT_BIN=/path/to/custom/velot. The handshake checks the engine kind,
+IPC schema, engine parity version and SDK compatibility (version and digest).
+Compatible custom builds are supported. You may modify and debug the engine
+and reverse engineer the combination to debug those modifications.

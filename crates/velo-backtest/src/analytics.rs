@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Job-local analytics. Monetary values keep the same decimal precision as the ledger.
 use crate::{execution::host::BacktestReturnStats, replay::ExecutionFeed};
 use nautilus_common::cache::Cache;

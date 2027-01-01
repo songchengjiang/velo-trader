@@ -5,6 +5,16 @@ gate="$(cd "$(dirname "$0")" && pwd)/check-production-dependencies.sh"
 
 # Shadow Cargo in the child Bash so every failure exercises the complete gate.
 cargo() {
+  if [[ $1 == tree && $2 == --locked && $3 == --edges && $4 == normal,build &&
+        $5 == -p && $7 == --prefix && $8 == none && $9 == --format &&
+        ${10} == $'{p}\t{l}' && ${11} == --color && ${12} == never && $# == 12 ]]; then
+    if [[ $failure_package == "license:$6" ]]; then
+      printf '%s' "$fixture"
+      return "$cargo_status"
+    fi
+    printf '%s v0.1.0\tMIT\r\n' "$6"
+    return 0
+  fi
   if [[ $1 != tree || $2 != --locked || $3 != --edges || $4 != normal,build ||
         $5 != -p || $7 != --prefix || $8 != depth || $9 != --format ||
         ${10} != ' {p}' || ${11} != --color || ${12} != never ]]; then
@@ -254,3 +264,28 @@ trap 'rm -f "$scratch/Cargo.lock"; rmdir "$scratch"' EXIT
     check_case "lockfile-only $dep" '' 0 '' 1 "Forbidden package in Cargo.lock: $dep"
   done
 )
+
+# Use actual Cargo output shapes, including the suffix for a folded package.
+license_case() {
+  local root=$1 dep=$2 expression=$3 status=$4 message='passed permissive license checks' lines
+  if [[ $status != 0 ]]; then message="Rejected license in $root: $dep"; fi
+  printf -v lines '%s v0.1.0\tMIT\r\n%s v1.3.0\t%s (*)\r\n' "$root" "$dep" "$expression"
+  check_case "$root checks $dep [$expression]" "license:$root" 0 "$lines" "$status" "$message"
+}
+for expression in 'MIT OR Apache-2.0' '(MIT OR Apache-2.0) AND Unicode-3.0' \
+    'Apache-2.0 WITH LLVM-exception OR BSL-1.0' 'Unlicense/MIT' 'MIT/Apache-2.0' \
+    'MIT OR Apache-2.0 AND GPL-2.0-only' 'GPL-2.0-only OR (MIT AND ISC)'; do
+  license_case velo-command example "$expression" 0
+done
+license_case velo-cli self_cell 'Apache-2.0 OR GPL-2.0-only' 0
+license_case velo-cli velo-storage LicenseRef-Velo-Proprietary 0
+for expression in LGPL-3.0-only LGPL-3.0-or-later GPL-2.0-only GPL-3.0-or-later \
+    AGPL-3.0-only MPL-2.0 'Apache-2.0 AND GPL-2.0-only' '' 'Unknown' \
+    'MIT AND (LGPL-3.0-only OR GPL-3.0-only)' 'MIT WITH Unknown' 'MIT OR' \
+    'MIT OR ()' 'MIT Apache-2.0' 'MIT OR (GPL-2.0-only' 'MIT OR GPL-2.0-only)' \
+    'LicenseRef-Velo-Proprietary' 'LicenseRef-Velo-Proprietary OR MIT'; do
+  license_case velo-cli third-party "$expression" 1
+done
+license_case velo-command velo-command LicenseRef-Velo-Proprietary 1
+license_case velo-strategy-bundler velo-remote LicenseRef-Velo-Proprietary 1
+check_case 'license listing failure' license:velo-cli 23 $'velo-cli v0.1.0\tMIT' 23 ''

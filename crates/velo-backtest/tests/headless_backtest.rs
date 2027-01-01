@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Integration tests for PR 3 headless parallel backtest (`velo strat bt run` & `velo strat bt run`),
 //! multi-strategy risk sharing, `--json` contract, OOM/Watchdog/stop_flag isolation, 4-way
 //! concurrent parallel execution, and unified `&Cache` `on_quote`/`on_trade`/`on_bar` parity.

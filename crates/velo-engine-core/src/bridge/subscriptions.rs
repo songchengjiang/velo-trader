@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Resolve the native subscriptions once, independently of how a step runs.
 use std::collections::HashMap;
 

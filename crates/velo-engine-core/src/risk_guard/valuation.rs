@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Session equity for linear, USDC-settled positions. An account sample
 //! replaces the estimate. Price moves and confirmed fills update it between
 //! samples, using position quantities projected from Cache.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Shared strategy, order execution and risk logic for live, paper and historical runs.
 //! Simulation hosts, venue adapters and language runtimes live outside this crate.
 

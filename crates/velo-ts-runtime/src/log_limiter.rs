@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Per-instance sliding token buckets shared by live and replay log sinks.
 use std::time::{Duration, Instant};
 use velo_command::strategy_log::{LogLevel, LogLine};

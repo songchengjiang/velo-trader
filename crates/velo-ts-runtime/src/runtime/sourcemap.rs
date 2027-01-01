@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Host-only source maps. Successful module evaluation and callbacks never
 //! read or decode the map. Invalid debugging information cannot hide the error.
 use oxc_sourcemap::SourceMap;

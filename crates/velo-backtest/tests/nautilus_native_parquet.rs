@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Contract tests verifying `velo-backtest` decodes Nautilus 0.69.0 native `OrderBookDepth`
 //! and `TradeTick` Parquet files identically to legacy string-format fixtures (including
 //! RowGroup pruning, funding exclusion, and zero-dependency compatibility with `velo-collector`).

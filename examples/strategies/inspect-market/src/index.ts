@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 import { VeloStrategy } from "@velo/strategy-sdk";
 
 export default VeloStrategy({

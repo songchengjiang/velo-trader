@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 use std::io;
 
 use super::VeloStrategyBridge;

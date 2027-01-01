@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Venue models, simulated exchange configuration, and offline market data decoding.
 
 pub mod funding;

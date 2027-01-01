@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Non-blocking boundary between Nautilus callbacks and strategy execution.
 //! A driver only borrows the current view. It cannot retain the native strategy
 //! or bypass its admission and order-ownership checks.

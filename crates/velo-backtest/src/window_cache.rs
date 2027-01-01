@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Read-only, content-addressed incremental Parquet batches for optimization.
 //! Funding, strategy state, and catalog verification stay local to each job.
 use crate::data::{DecodeControl, ReplayReader, ReplaySnapshot};

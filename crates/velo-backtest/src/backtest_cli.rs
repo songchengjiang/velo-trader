@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Stateless headless parallel backtest CLI (`velo strat bt run` / `velo strat bt opt`).
 
 use std::{

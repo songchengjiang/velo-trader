@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 let n = 0;
 let parent, stop, take;
 function label(id) {

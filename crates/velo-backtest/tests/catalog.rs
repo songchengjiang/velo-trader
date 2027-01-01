@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 use std::{fs::File, path::Path, sync::Arc};
 
 use arrow_array::{

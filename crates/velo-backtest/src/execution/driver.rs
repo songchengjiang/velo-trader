@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Engine-thread replay session. The host owns the trading window and the
 //! staged frame keys. Event intake and order scheduling share this one state.
 mod handler;

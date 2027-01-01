@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Compare the same module graph with V8's native ESM loader. All inputs
 //! are local fixtures, independent of Node, the network and the daemon.
 use super::{Tier, put, run_bundle};

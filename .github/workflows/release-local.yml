@@ -1,0 +1,72 @@
+# Manual artifacts only. Revisit tag publishing after M3, the Ops-Final
+# visibility change and explicit launch approval.
+name: Local client and engine packages
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  package:
+    runs-on: ${{ matrix.os }}
+    env:
+      VELO_CI_LOOPBACK_ONLY: '1'
+      RUST_TEST_THREADS: '1'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install Rust 1.100.1
+        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Fetch locked dependencies and the native V8 archive
+        run: |
+          cargo fetch --locked
+          # Cargo fetch does not download the archive used by V8's build script.
+          v8_package=$(cargo pkgid --locked --offline -p v8)
+          v8_version=${v8_package##*@}
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          case "$host" in
+            *-pc-windows-msvc) archive="rusty_v8_release_${host}.lib.gz" ;;
+            *-apple-darwin|*-unknown-linux-gnu) archive="librusty_v8_release_${host}.a.gz" ;;
+            *) echo "Unsupported V8 host: $host" >&2; exit 1 ;;
+          esac
+          archive_path="$RUNNER_TEMP/$archive"
+          curl --fail --location --retry 3 --silent --show-error \
+            --output "$archive_path" \
+            "https://github.com/denoland/rusty_v8/releases/download/v${v8_version}/${archive}"
+          printf 'RUSTY_V8_ARCHIVE=%s\nCARGO_NET_OFFLINE=true\n' "$archive_path" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Check production dependencies and exported sources
+        run: |
+          bash .github/scripts/check-production-dependencies.sh
+          bash scripts/verify-velot-oss-export.sh
+
+      - name: Package velo and velot
+        run: bash scripts/package-local-release.sh --out-dir "$RUNNER_TEMP/dist"
+
+      - name: Install and run an isolated strategy and backtest
+        run: bash .github/scripts/smoke-local-release.sh "$RUNNER_TEMP/dist"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: velo-local-${{ matrix.os }}
+          path: ${{ runner.temp }}/dist/*
+          if-no-files-found: error

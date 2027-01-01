@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! In-process V8 backtest strategy handler for headless `velo strat bt run` / `velo strat bt opt`.
 
 use std::{

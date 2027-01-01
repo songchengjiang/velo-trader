@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Private snapshots of verified bundle bytes. No project resolution on the server.
 #[cfg(test)]
 use std::fs;

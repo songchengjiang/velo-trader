@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Velo TypeScript strategy runtime library (sole crate depending on `deno_core` / V8).
 
 mod allocator;
