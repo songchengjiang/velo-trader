@@ -153,8 +153,7 @@ fn summary_gap_requires_the_independent_fill_and_fresh_account() {
             *state.current_qty.lock().unwrap() = Some("0.001");
             assert!(ctx.reconcile_account_recovery().await.is_err());
             *state.current_qty.lock().unwrap() = None;
-            state.native_twap.lock().unwrap().orders[0]["sz"] = json!("0.001");
-            private_buy(&ctx, &state, time + 2, "0.002").await;
+            private_partial_first(&ctx, &state, time + 2, "0.002").await;
             assert!(recover_when_stable(&ctx).await.is_err());
             *state.current_qty.lock().unwrap() = Some("0.001");
             recover_when_stable(&ctx).await.unwrap();
@@ -273,7 +272,7 @@ fn the_next_child_must_start_at_the_combined_millisecond_endpoint() {
 #[test]
 fn each_submission_rechecks_earlier_external_identities_and_true_increments() {
     for (start, new_child) in [("0", false), ("0", true), ("0.002", false)] {
-        run_isolated_local_test(move || async move {
+        run_node_fixture(true, move || async move {
             let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
             host.run_hosted(move |ctx| async move {
                 ready(&ctx).await;
@@ -291,7 +290,7 @@ fn each_submission_rechecks_earlier_external_identities_and_true_increments() {
                 }
                 *state.current_qty.lock().unwrap() = Some("0.002");
                 ctx.reconcile_account_recovery().await.unwrap();
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                VenueClock::advance(5);
                 place(&ctx, &state, BUY).await;
                 {
                     let mut p = state.native_twap.lock().unwrap();

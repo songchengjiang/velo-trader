@@ -1279,6 +1279,7 @@ async fn fill_claimed_after_ack(
         *state.entry_price.lock().unwrap() = "49000";
     }
     let time = get_atomic_clock_realtime().get_time_ms();
+    let (changed, _sub) = order_changes();
     state.claimed_fill.send_replace(json!({
         "coin":"BTC","px":if sell{"50000"}else{"49000"},"sz":if partial{"0.001"}else{"0.002"},
         "side":if sell{"A"}else{"B"},"time":time,"oid":43,"tid":4301,
@@ -1294,7 +1295,7 @@ async fn fill_claimed_after_ack(
             .order(&cid)
             .is_some_and(|o| o.is_closed() && o.filled_qty() == o.quantity())
         {
-            tokio::task::yield_now().await;
+            changed.notified().await;
         }
     })
     .await

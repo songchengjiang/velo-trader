@@ -192,14 +192,14 @@ fn opposing_remainders_do_not_reuse_a_covered_endpoint() {
 #[test]
 fn late_local_prefix_must_reconstruct_the_second_submission() {
     for (start, later) in [("0", false), ("0", true), ("0.002", false)] {
-        with_market(move |ctx, state| async move {
+        with_venue_clock(move |ctx, state| async move {
             let gate = ctx.risk_gate();
             place(&ctx, &state, BUY).await;
             let time = state.native_twap.lock().unwrap().starts[&42];
             *state.current_qty.lock().unwrap() = Some("0.002");
             ctx.reconcile_account_recovery().await.unwrap();
             assert_eq!(gate.status().total_open_notional, Decimal::from(103));
-            tokio::time::sleep(Duration::from_millis(4)).await;
+            VenueClock::advance(4);
             place(&ctx, &state, BUY).await;
             {
                 let mut p = state.native_twap.lock().unwrap();
@@ -240,8 +240,7 @@ fn ordinary_boundaries_must_be_reachable_between_summaries() {
             let time = opposing_totals(&state, "0.002");
             *state.current_qty.lock().unwrap() = Some("0.001");
             *state.entry_price.lock().unwrap() = "49000";
-            state.native_twap.lock().unwrap().orders[0]["sz"] = json!("0.001");
-            private_buy(&ctx, &state, time + 2, start).await;
+            private_partial_first(&ctx, &state, time + 2, start).await;
             query_account_twaps(&ctx).await;
             let gate = ctx.risk_gate();
             for _ in 0..2 {
@@ -409,9 +408,8 @@ fn an_authoritative_decrease_still_voids_the_real_trade() {
         import_limit(&ctx, &state, false, false).await;
         let cid = ClientOrderId::from(CLAIMED);
         *state.entry_price.lock().unwrap() = "49000";
-        state.native_twap.lock().unwrap().orders[0]["sz"] = json!("0.001");
         *state.current_qty.lock().unwrap() = Some("0.001");
-        private_buy(&ctx, &state, get_atomic_clock_realtime().get_time_ms(), "0").await;
+        private_partial_first(&ctx, &state, get_atomic_clock_realtime().get_time_ms(), "0").await;
         recover_when_stable(&ctx).await.unwrap();
         let real = {
             let cache = ctx.node.cache.borrow();
@@ -478,6 +476,7 @@ async fn signed_limit_at(
         // Non-flat scenarios script other fills around this buy.
         plans.position_after_limit = (start == "0").then_some(SIZE);
     }
+    let (changed, _sub) = order_changes();
     open_limit(ctx, SIZE).await.unwrap();
     let handle = ctx
         .venue
@@ -505,7 +504,7 @@ async fn signed_limit_at(
             if seen {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            changed.notified().await;
         }
     })
     .await
@@ -529,10 +528,10 @@ fn timed_totals(state: &MockLiveState, time: u64, buy_start: u64, amount: &'stat
 #[test]
 fn only_started_summaries_can_explain_a_private_opening() {
     for (late, explicit) in [(false, false), (true, false), (true, true)] {
-        with_market(move |ctx, state| async move {
+        with_venue_clock(move |ctx, state| async move {
             let gate = ctx.risk_gate();
             place(&ctx, &state, BUY).await;
-            tokio::time::sleep(Duration::from_millis(8)).await;
+            VenueClock::advance(8);
             let time = signed_limit(&ctx, &state, "0.001").await;
             *state.current_qty.lock().unwrap() = None;
             timed_totals(

@@ -491,6 +491,26 @@ pub(super) async fn recover_when_stable(ctx: &LiveNodeContext) -> Result<(), Str
     next
 }
 
+// Keep the recovery permit until the native trade is cached and REST agrees.
+// The read held at userAbstraction must be discarded, never used to infer
+// a partial from the new leaves or to undo the trade using the old leaves.
+async fn private_partial_first(
+    ctx: &LiveNodeContext,
+    state: &MockLiveState,
+    time: u64,
+    start: &str,
+) {
+    let stale = during_account_read(ctx, state, async {
+        private_buy(ctx, state, time, start).await;
+        state.native_twap.lock().unwrap().orders[0]["sz"] = json!("0.001");
+    })
+    .await;
+    assert_eq!(
+        stale.unwrap_err(),
+        "Execution changed during account recovery, retrying"
+    );
+}
+
 async fn private_buy(ctx: &LiveNodeContext, state: &MockLiveState, time: u64, start: &str) {
     private_fragment(ctx, state, time, 4301, start, "0.001").await;
 }
@@ -797,6 +817,7 @@ fn a_late_ordinary_copy_cannot_pollute_the_next_parent() {
             *state.entry_price.lock().unwrap() = "49000";
             ctx.reconcile_account_recovery().await.unwrap();
             state.native_twap.lock().unwrap().orders.clear();
+            let (changed, _sub) = order_changes();
             state.claimed_fill.send_replace(fill.clone());
             timeout(Duration::from_secs(3), async {
                 while !ctx
@@ -806,7 +827,7 @@ fn a_late_ordinary_copy_cannot_pollute_the_next_parent() {
                     .order(&ClientOrderId::from(CLAIMED))
                     .is_some_and(|o| o.is_closed())
                 {
-                    tokio::task::yield_now().await;
+                    changed.notified().await;
                 }
             })
             .await?;
@@ -1393,7 +1414,7 @@ fn local_gap_keeps_both_reservations_until_the_intervening_fill() {
 
 fn delayed_ordinary(local: bool) {
     for same_ms in [false, true] {
-        run_isolated_local_test(move || async move {
+        run_node_fixture(true, move || async move {
             let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
             host.run_hosted(move |ctx| async move {
                 ready(&ctx).await;
@@ -1404,6 +1425,7 @@ fn delayed_ordinary(local: bool) {
                 if local {
                     place(&ctx, &state, BUY).await;
                 }
+                VenueClock::advance(1);
                 let now = get_atomic_clock_realtime().get_time_ms();
                 let time = |offset: u64| if same_ms { now } else { now + offset };
                 if !local {
@@ -1423,7 +1445,7 @@ fn delayed_ordinary(local: bool) {
                     }
                     p.slices.reverse();
                 }
-                tokio::time::sleep(Duration::from_millis(15)).await;
+                VenueClock::advance(5); // The account image covers the final slice.
                 *state.current_qty.lock().unwrap() = Some("0.002");
                 let err = ctx.reconcile_account_recovery().await.unwrap_err();
                 assert!(err.contains("TWAP fill gap"), "{err}");
@@ -1438,12 +1460,58 @@ fn delayed_ordinary(local: bool) {
                         "recovery_in_progress"
                     );
                 }
-                state.native_twap.lock().unwrap().orders[0]["sz"] = json!("0.001");
                 *state.current_qty.lock().unwrap() = Some("0.003");
                 *state.entry_price.lock().unwrap() = "49666.7";
-                private_buy(&ctx, &state, time(2), "0.001").await;
+                let cid = ClientOrderId::from(CLAIMED);
+                VenueClock::advance(1);
+                if same_ms {
+                    // Force the other delivery order. The account already includes
+                    // this trade, but we still lack its private identity.
+                    state.native_twap.lock().unwrap().orders[0]["sz"] = json!("0.001");
+                    let error = ctx.reconcile_account_recovery().await.unwrap_err();
+                    assert!(error.contains("TWAP fill gap"), "{error}");
+                    assert!(ctx.risk_gate().reconcile_blocking());
+                    {
+                        let cache = ctx.node.cache.borrow();
+                        let order = cache.order(&cid).unwrap();
+                        assert_eq!(order.filled_qty().as_decimal(), Decimal::new(1, 3));
+                        assert_eq!(
+                            nautilus_execution::reconciliation::inferred_reconciliation_trade_ids(
+                                &order
+                            )
+                            .unwrap()
+                            .len(),
+                            1
+                        );
+                    }
+                    private_buy(&ctx, &state, time(2), "0.001").await;
+                } else {
+                    private_partial_first(&ctx, &state, time(2), "0.001").await;
+                }
+                VenueClock::advance(1);
                 recover_when_stable(&ctx).await.unwrap();
                 assert!(!ctx.risk_gate().reconcile_blocking());
+                let cache = ctx.node.cache.borrow();
+                let order = cache.order(&cid).unwrap();
+                assert!(order.is_open());
+                assert_eq!(order.filled_qty().as_decimal(), Decimal::new(1, 3));
+                assert_eq!(order.leaves_qty().as_decimal(), Decimal::new(1, 3));
+                assert_eq!(order.trade_ids().len(), 1);
+                assert_eq!(
+                    order
+                        .events()
+                        .iter()
+                        .filter(|e| matches!(e,
+                            nautilus_model::events::OrderEventAny::FillVoided(v)
+                                if v.reconciliation && v.is_reopened && v.causation_id.is_some()
+                        ))
+                        .count(),
+                    usize::from(same_ms)
+                );
+                assert_eq!(
+                    ctx.risk_gate().status().total_open_notional,
+                    Decimal::from(49)
+                );
                 Ok(())
             })
             .await
@@ -3106,13 +3174,13 @@ fn replay_with_new_or_changed_children_still_requires_reconciliation() {
 
 #[test]
 fn r5_direct_ordinary_and_retry() {
-    run_isolated_local_test(|| async {
+    run_node_fixture(true, || async {
         let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
         host.run_hosted(move |ctx| async move {
             ready(&ctx).await;
             place(&ctx, &state, BUY).await;
             let start = state.native_twap.lock().unwrap().start.unwrap();
-            tokio::time::sleep(Duration::from_millis(2400)).await;
+            VenueClock::advance(2400);
             assert!(start + 2300 <= get_atomic_clock_realtime().get_time_ms());
             state.native_twap.lock().unwrap().history_offset_ms = Some(2300);
             query_account_twaps(&ctx).await; // activated at 2300
@@ -4615,6 +4683,7 @@ mod late_cancel {
     #[derive(Default)]
     struct Wire {
         actions: Mutex<Vec<Value>>,
+        posted: Notify,
         release: Notify,
     }
 
@@ -4646,6 +4715,7 @@ mod late_cancel {
                                     && action["type"] == "twapCancel"
                                 {
                                     wire.actions.lock().unwrap().push(action.clone());
+                                    wire.posted.notify_one();
                                 }
                                 if server.send(msg).await.is_err() { break; }
                             }
@@ -5413,9 +5483,17 @@ mod late_cancel {
                 state.native_twap.lock().unwrap().rows = Some(vec![(42, "activated")]);
                 for step in 1..=2 {
                     recover_when_stable(&ctx).await.unwrap();
-                    tokio::time::sleep(Duration::from_millis(750)).await;
                     if ambiguous {
+                        // Keep the full negative observation window. A cancel
+                        // fails this immediately even if it arrived before the wait.
+                        assert!(
+                            timeout(Duration::from_millis(750), wire.posted.notified())
+                                .await
+                                .is_err()
+                        );
                         check_wire(&wire, &state, &[]);
+                    } else {
+                        check_audit(&ctx, "recovery_cancel_acknowledged").await;
                     }
                     assert_eq!(ctx.recovery_status().native_unconfirmed_count, 1);
                     assert_eq!(ctx.risk_gate().status().open_orders_count, 2);

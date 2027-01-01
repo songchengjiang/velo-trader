@@ -2350,6 +2350,63 @@ fn archived_exact_children_are_idempotent_but_not_partial_or_mutated_copies() {
 }
 
 #[test]
+fn only_a_complete_snapshot_covered_identity_can_void_the_order_alone() {
+    with_book(async |ctx, id| {
+        let f = open_projection(ctx, id, 903);
+        let mut native = f.clone();
+        native.event_id = UUID4::new();
+        native.trade_id = TradeId::from("4301");
+        ctx.node
+            .cache
+            .borrow_mut()
+            .update_order(&OrderEventAny::Filled(native.clone()))
+            .unwrap();
+        let mut report = OrderStatusReport::new(
+            ctx.account_id,
+            id,
+            Some(f.client_order_id),
+            f.venue_order_id,
+            Some(f.order_side),
+            OrderType::Limit,
+            TimeInForce::Gtc,
+            OrderStatus::Accepted,
+            Quantity::from("0.01000"),
+            f.last_qty,
+            f.ts_event,
+            f.ts_event,
+            f.ts_init,
+            None,
+        );
+        report.price = Some(f.last_px);
+        let plan = |report: &OrderStatusReport, known, covered| {
+            ctx.execution.twaps.borrow().covered_projection_voids(
+                &ctx.node.cache.borrow(),
+                report,
+                |fill| known && fill.event_id == native.event_id,
+                |_| covered,
+            )
+        };
+        assert!(plan(&report, false, true).is_none());
+        assert!(plan(&report, true, false).is_none());
+        let corrections = plan(&report, true, true).unwrap();
+        assert!(
+            matches!(corrections.as_slice(), [OrderEventAny::FillVoided(v)]
+            if v.trade_id == native.trade_id && v.causation_id == Some(report.report_id)
+                && v.voided_qty == native.last_qty && v.reconciliation && v.is_reopened)
+        );
+        report.filled_qty = Quantity::from("0.00150");
+        assert!(plan(&report, true, true).is_none());
+        report.filled_qty = Quantity::from("0.00050");
+        assert!(plan(&report, true, true).is_none());
+        let cache = ctx.node.cache.borrow();
+        assert_eq!(
+            cache.order(&f.client_order_id).unwrap().trade_ids().len(),
+            2
+        );
+    });
+}
+
+#[test]
 fn closed_projection_keeps_only_a_report_proving_compensation() {
     use nautilus_model::events::OrderFillVoided;
     with_book(async |ctx, id| {

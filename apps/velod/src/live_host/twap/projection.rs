@@ -1,4 +1,107 @@
 use super::*;
+use nautilus_common::msgbus::{self, MessagingSwitchboard, switchboard};
+use nautilus_execution::reconciliation::generate_reconciliation_order_snapshot_events;
+use nautilus_model::position::PositionReplayEvent;
+
+fn matches_resting_report(order: &OrderAny, report: &OrderStatusReport) -> bool {
+    order.instrument_id() == report.instrument_id
+        && order.account_id() == Some(report.account_id)
+        && order.venue_order_id() == Some(report.venue_order_id)
+        && report
+            .client_order_id
+            .is_none_or(|cid| order.client_order_id() == cid)
+        && report.order_side == Some(order.order_side())
+        && report.quantity == order.quantity()
+        && !report.order_status.is_closed()
+}
+
+impl LiveNodeContext {
+    // The execution engine projects snapshot-covered private fills without a
+    // position leg, but its generic void path always requires that leg. Apply
+    // the corresponding order-only corrections before native mass reconciliation.
+    pub(in crate::live_host) fn project_covered_voids(
+        &self,
+        mass: &ExecutionMassStatus,
+    ) -> anyhow::Result<()> {
+        if self.execution.twaps.borrow().projections.is_empty() {
+            return Ok(());
+        }
+        let Some(handle) = self
+            .venue
+            .adapter
+            .as_ref()
+            .and_then(|a| a.execution_handle())
+        else {
+            return Ok(());
+        };
+        let fills = mass.fill_reports();
+        for report in mass.order_reports().into_values() {
+            if report.account_id != self.account_id || fills.contains_key(&report.venue_order_id) {
+                continue;
+            }
+            let corrections = self.execution.twaps.borrow().covered_projection_voids(
+                &self.node.cache.borrow(),
+                &report,
+                |fill| {
+                    handle
+                        .native_fill_identity(fill)
+                        .is_some_and(|(tid, _)| tid != 0)
+                },
+                |fill| snapshot_covered(&self.node.cache.borrow(), fill),
+            );
+            let Some(corrections) = corrections else {
+                continue;
+            };
+            for event in corrections {
+                self.node.cache.borrow_mut().update_order(&event)?;
+                msgbus::send_order_event(
+                    MessagingSwitchboard::portfolio_update_order(),
+                    event.clone(),
+                );
+                msgbus::publish_order_event(
+                    switchboard::get_event_order_topic(event.strategy_id()),
+                    &event,
+                );
+                msgbus::publish_order_event(
+                    switchboard::get_order_fill_voided_topic(event.instrument_id()),
+                    &event,
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+// A late private report covered by a synthetic position repair was applied
+// only to its order. Never reverse an execution with real position fragments.
+fn snapshot_covered(cache: &Cache, fill: &OrderFilled) -> bool {
+    let mut covered = false;
+    for position in cache.positions_refs(
+        None,
+        Some(&fill.instrument_id),
+        None,
+        Some(&fill.account_id),
+        None,
+    ) {
+        if position.trade_ids.contains(&fill.trade_id)
+            || position.replay_events.iter().any(|event| {
+                matches!(event,
+                PositionReplayEvent::Filled(f) if f.trade_id == fill.trade_id
+                    || f.causation_id == Some(fill.event_id))
+            })
+        {
+            return false;
+        }
+        covered |= position.events.iter().any(|f| {
+            fill.ts_event < f.ts_event
+                && f.ts_init <= fill.ts_init
+                && cache
+                    .order(&f.client_order_id)
+                    .is_some_and(|order| is_reconciliation_order(&order))
+        });
+    }
+    covered
+}
 
 // A resting partial projects quantity onto the order, not onto a
 // position. If a delayed private fill duplicates that quantity, Nautilus
@@ -70,17 +173,7 @@ impl TwapBook {
             else {
                 continue;
             };
-            if order.instrument_id() != report.instrument_id
-                || order.account_id() != Some(report.account_id)
-                || order.venue_order_id() != Some(report.venue_order_id)
-                || report
-                    .client_order_id
-                    .is_some_and(|cid| order.client_order_id() != cid)
-                || report.order_side != Some(order.order_side())
-                || report.quantity != order.quantity()
-                || report.filled_qty != order.filled_qty()
-                || report.order_status.is_closed()
-            {
+            if !matches_resting_report(&order, &report) || report.filled_qty != order.filled_qty() {
                 continue;
             }
             let events = order.events();
@@ -102,10 +195,73 @@ impl TwapBook {
         }
     }
 
+    // Ask Nautilus for the authoritative correction. Only project a complete
+    // identity substitution, proven against this report on a disposable copy.
+    // All other corrections still go through the engine's position accounting.
+    pub(super) fn covered_projection_voids(
+        &self,
+        cache: &Cache,
+        report: &OrderStatusReport,
+        is_native: impl Fn(&OrderFilled) -> bool,
+        is_covered: impl Fn(&OrderFilled) -> bool,
+    ) -> Option<Vec<OrderEventAny>> {
+        if self.projections.is_empty() || report.filled_qty.is_zero() {
+            return None;
+        }
+        let order = cache.order(cache.client_order_id(&report.venue_order_id)?)?;
+        if order.filled_qty() <= report.filled_qty
+            || !matches_resting_report(&order, report)
+            || order.is_reduce_only() != report.reduce_only
+            || order.price() != report.price
+            || order.trigger_price() != report.trigger_price
+        {
+            return None;
+        }
+        let corrections = generate_reconciliation_order_snapshot_events(
+            &order,
+            report,
+            cache.instrument(&report.instrument_id),
+            report.ts_init,
+        );
+        let mut projected = order.clone();
+        let mut sources = Vec::new();
+        for event in &corrections {
+            let OrderEventAny::FillVoided(void) = event else {
+                return None;
+            };
+            let fill = order.events().into_iter().find_map(|e| match e {
+                OrderEventAny::Filled(f) if f.trade_id == void.trade_id => Some(f),
+                _ => None,
+            })?;
+            if !fill.reconciliation || !is_native(fill) || !is_covered(fill) {
+                return None;
+            }
+            sources.push(fill.event_id);
+            projected.apply(event.clone()).ok()?;
+        }
+        if projected.filled_qty() != report.filled_qty || !projected.is_open() {
+            return None;
+        }
+        let proven = self.projection_identities_at(&projected, is_native, Some(report));
+        sources
+            .iter()
+            .all(|id| proven.contains(id))
+            .then_some(corrections)
+    }
+
     pub(super) fn projection_identities(
         &self,
         order: &OrderAny,
         is_native: impl Fn(&OrderFilled) -> bool,
+    ) -> HashSet<UUID4> {
+        self.projection_identities_at(order, is_native, None)
+    }
+
+    fn projection_identities_at(
+        &self,
+        order: &OrderAny,
+        is_native: impl Fn(&OrderFilled) -> bool,
+        candidate: Option<&OrderStatusReport>,
     ) -> HashSet<UUID4> {
         let mut replace = HashSet::new();
         if self.projections.is_empty() {
@@ -169,7 +325,13 @@ impl TwapBook {
                         || !v.is_reopened
                         || v.voided_qty != f.last_qty
                         || !latest.is_some_and(|p| {
-                            v.causation_id.is_some_and(|id| p.reports.contains(&id))
+                            v.causation_id.is_some_and(|id| {
+                                p.reports.contains(&id)
+                                    || candidate.is_some_and(|r| {
+                                        r.report_id == id
+                                            && r.filled_qty.as_decimal() == p.cumulative
+                                    })
+                            })
                         })
                     {
                         break;

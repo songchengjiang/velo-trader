@@ -229,8 +229,7 @@ fn an_independent_private_trade_must_follow_both_summary_cuts() {
             let t = first_buy(&ctx, &state).await;
             let second = next_parent(&ctx, &state, false).await;
             let time = if early { t + 3 } else { second + 2 };
-            private_buy(&ctx, &state, time, "0.004").await;
-            state.native_twap.lock().unwrap().orders[0]["sz"] = json!("0.001");
+            private_partial_first(&ctx, &state, time, "0.004").await;
             *state.current_qty.lock().unwrap() = Some("0.005");
             for rows in [
                 vec![],
@@ -283,8 +282,7 @@ fn a_private_fill_between_two_submissions_survives_reverse_detail_delivery() {
     with_venue_clock(move |ctx, state| async move {
         import_limit(&ctx, &state, false, false).await;
         let buy = first_buy(&ctx, &state).await;
-        private_buy(&ctx, &state, buy + 3, "0.002").await;
-        state.native_twap.lock().unwrap().orders[0]["sz"] = json!("0.001");
+        private_partial_first(&ctx, &state, buy + 3, "0.002").await;
         settle(&ctx, &state, Some("0.003")).await;
         place(&ctx, &state, BUY).await;
         let later = {
