@@ -29,7 +29,8 @@ fn daemon_bin() -> PathBuf {
 }
 
 fn fixture_parquet() -> PathBuf {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/opt_l2.parquet");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../crates/velo-backtest/tests/fixtures/opt_l2.parquet");
     assert!(path.is_file(), "Missing fixture {}", path.display());
     path
 }

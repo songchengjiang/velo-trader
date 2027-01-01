@@ -21,7 +21,13 @@ macro_rules! opt_ln {
 }
 
 pub fn write_daemon_status(out: &mut impl Write, info: &DaemonInfo) -> io::Result<()> {
-    let mode = if info.offline {
+    let name = if info.daemon_kind == velo_command::protocol::DaemonKind::Velot {
+        "velot"
+    } else {
+        crate::daemon::daemon_name(info.environment)
+    };
+    let mode = if info.offline || info.environment == velo_command::protocol::Environment::Backtest
+    {
         "offline"
     } else {
         match info.execution_mode() {
@@ -32,9 +38,10 @@ pub fn write_daemon_status(out: &mut impl Write, info: &DaemonInfo) -> io::Resul
     };
     writeln!(
         out,
-        "velod: running | env={} | mode={mode} | pid={} | book_feed={}",
+        "{name}: running | env={} | mode={mode} | pid={} | book_feed={}",
         info.environment, info.pid, info.book_feed
     )?;
+    opt_ln!(out, "active_jobs", info.active_jobs);
     opt_ln!(out, "log", &info.log_path);
     opt_ln!(out, "max_order_notional", info.max_order_notional);
     opt_ln!(out, "max_market_exposure", info.max_market_exposure);

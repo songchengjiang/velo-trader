@@ -603,6 +603,10 @@ fn command_reply(command: TradingCommand) -> Reply {
 // Serve the real IPC grammar without opening an exchange connection or reading credentials.
 async fn serve(mut listener: LocalListener, environment: Environment, live: bool) {
     let info: DaemonInfo = serde_json::from_value(json!({
+        "daemon_kind":if environment == Environment::Backtest { "velot" } else { "velod" },
+        "engine_parity_version":velo_command::protocol::ENGINE_PARITY_VERSION,
+        "sdk_version":velo_command::sdk_assets::SDK_VERSION,
+        "sdk_sha256":*velo_command::sdk_assets::SDK_SHA256,
         "daemon_version":"fixture", "ipc_schema_version":1,"environment":environment, "pid":42, "execute_enabled":live,
         "offline":environment == Environment::Backtest, "book_feed":"l2Book",
         "capabilities":[velo_command::jobs::CAPABILITY], "server_instance_id":"fixture"
@@ -768,6 +772,80 @@ async fn incompatible_daemons_only_receive_control_frames() {
 }
 
 #[tokio::test]
+async fn incompatible_local_upgrade_respects_activity_and_binary_availability() {
+    for (jobs, binary, upgrade) in [(2, true, false), (0, false, false), (0, true, true)] {
+        let f = Fixture::new(&format!("upgrade-{jobs}-{binary}"));
+        let endpoint = Endpoint::with_namespace(Environment::Backtest, &f.namespace).unwrap();
+        let mut listener = LocalListener::bind(&endpoint).unwrap();
+        let server = tokio::spawn(async move {
+            let info: DaemonInfo = serde_json::from_value(json!({
+                "daemon_kind":"velot", "daemon_version":"old", "ipc_schema_version":1,
+                "environment":"backtest", "pid":42, "execute_enabled":false,
+                "offline":true, "book_feed":"historical", "active_jobs":jobs,
+                "capabilities":[velo_command::jobs::CAPABILITY], "server_instance_id":"fixture"
+            }))
+            .unwrap();
+            for attempt in 0..=usize::from(upgrade) {
+                let mut peer = listener.accept().await.unwrap();
+                assert!(matches!(
+                    read_frame(&mut peer).await.unwrap(),
+                    Some(IpcRequest::Control(ControlRequest::DaemonInfo))
+                ));
+                write_frame(&mut peer, &Reply::DaemonInfo { info: info.clone() })
+                    .await
+                    .unwrap();
+                let next = read_frame::<_, IpcRequest>(&mut peer).await.unwrap();
+                if attempt == 1 {
+                    assert!(matches!(
+                        next,
+                        Some(IpcRequest::Control(ControlRequest::Shutdown))
+                    ));
+                    write_frame(&mut peer, &Reply::ShutdownAck).await.unwrap();
+                } else {
+                    assert!(next.is_none());
+                }
+            }
+        });
+        tokio::task::spawn_blocking(move || {
+            let mut cmd = f.command(&["start", "--environment", "backtest", "--detach", "--json"]);
+            cmd.env_remove("VELO_VELOT_BIN");
+            if binary {
+                cmd.env_remove("VELO_DAEMON_BIN");
+            }
+            let out = cmd.output().unwrap();
+            if upgrade {
+                let stop = f
+                    .command(&["stop", "--environment", "backtest"])
+                    .output()
+                    .unwrap();
+                assert!(stop.status.success());
+                let v = decode(out, 0);
+                assert_eq!(v[0]["data"]["daemon_kind"], "velot");
+                assert_eq!(v[0]["data"]["active_jobs"], 0);
+                assert_ne!(v[0]["data"]["server_instance_id"], "fixture");
+            } else {
+                let v = decode(out, 1);
+                assert_eq!(v[0]["error"]["code"], "daemon_version_mismatch");
+                if jobs > 0 {
+                    assert!(
+                        v[0]["error"]["message"]
+                            .as_str()
+                            .unwrap()
+                            .contains("2 active jobs")
+                    );
+                }
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[tokio::test]
 async fn backtest_checks_the_job_connection_before_sending_bundles() {
     for command in ["run", "opt"] {
         let f = Fixture::new(&format!("bt-version-{command}"));
@@ -782,6 +860,10 @@ async fn backtest_checks_the_job_connection_before_sending_bundles() {
                     Some(IpcRequest::Control(ControlRequest::DaemonInfo))
                 ));
                 let info = serde_json::from_value(json!({
+                    "daemon_kind":"velot",
+                    "engine_parity_version":velo_command::protocol::ENGINE_PARITY_VERSION,
+                    "sdk_version":velo_command::sdk_assets::SDK_VERSION,
+                    "sdk_sha256":*velo_command::sdk_assets::SDK_SHA256,
                     "pid":42, "environment":"backtest", "execute_enabled":false,
                     "offline":true, "book_feed":"historical", "server_instance_id":"fixture",
                     "capabilities":[velo_command::jobs::CAPABILITY],

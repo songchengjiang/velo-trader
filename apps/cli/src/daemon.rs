@@ -1,4 +1,4 @@
-//! Singleton `velod` lifecycle management and persistent IPC [`SessionClient`] for `velo`.
+//! Local daemon lifecycle management and persistent IPC [`SessionClient`] for `velo`.
 
 use std::{
     fs::File,
@@ -19,9 +19,9 @@ use velo_command::{
     },
     ipc::{Endpoint, FrameError, LocalClient, connect, endpoint_in_use, read_frame, write_frame},
     protocol::{
-        CommandError, ControlRequest, DaemonInfo, Environment, IPC_SCHEMA_VERSION, IpcRequest,
-        Reply, Request, parse_adverse_price_bps, parse_risk_decimal, parse_spread_bps,
-        validate_order_rate_limit,
+        CommandError, ControlRequest, DaemonInfo, DaemonKind, ENGINE_PARITY_VERSION, Environment,
+        IPC_SCHEMA_VERSION, IpcRequest, Reply, Request, parse_adverse_price_bps,
+        parse_risk_decimal, parse_spread_bps, validate_order_rate_limit,
     },
 };
 
@@ -37,6 +37,7 @@ const MAX_LOG_TAIL_LINES: usize = 30;
 
 /// Persistent IPC client that reuses a single `LocalClient` across REPL / watch commands.
 pub struct SessionClient {
+    environment: Environment,
     endpoint: Endpoint,
     conn: Option<LocalClient>,
 }
@@ -44,6 +45,7 @@ pub struct SessionClient {
 impl SessionClient {
     pub fn for_environment(environment: Environment) -> io::Result<Self> {
         Ok(Self {
+            environment,
             endpoint: Endpoint::for_environment(environment)?,
             conn: None,
         })
@@ -52,6 +54,7 @@ impl SessionClient {
     #[cfg(test)]
     pub fn from_endpoint(endpoint: Endpoint) -> Self {
         Self {
+            environment: Environment::Paper,
             endpoint,
             conn: None,
         }
@@ -130,7 +133,7 @@ impl SessionClient {
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "IPC connect timed out"))??;
             // Validate the actual connection, including --no-autostart and reconnects.
             // A successful earlier launch probe cannot vouch for a replacement daemon.
-            handshake(&mut stream).await?;
+            handshake(&mut stream, self.environment).await?;
             self.conn = Some(stream);
         }
         let stream = self.conn.as_mut().expect("connection initialized");
@@ -197,7 +200,7 @@ impl std::str::FromStr for BookFeedArg {
 #[derive(Clone, Debug, Eq, PartialEq, Parser)]
 #[command(
     name = "velo start",
-    about = "Start or attach to a singleton velod daemon (and enter the interactive REPL on a TTY)"
+    about = "Start or attach to a singleton local daemon (and enter the interactive REPL on a TTY)"
 )]
 pub struct StartArgs {
     #[arg(long, default_value_t)]
@@ -339,14 +342,14 @@ pub fn infer_environment_from_args<'a>(
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Parser)]
-#[command(name = "velo stop", about = "Gracefully stop the local velod daemon")]
+#[command(name = "velo stop", about = "Gracefully stop the local daemon")]
 pub struct StopArgs {
     #[arg(long, default_value_t)]
     pub environment: Environment,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Parser)]
-#[command(name = "velo status", about = "Show status of the local velod daemon")]
+#[command(name = "velo status", about = "Show status of the local daemon")]
 pub struct StatusArgs {
     #[arg(long, default_value_t)]
     pub environment: Environment,
@@ -658,7 +661,7 @@ async fn read_daemon_info(stream: &mut LocalClient) -> io::Result<DaemonInfo> {
         Some(Reply::DaemonInfo { info }) => Ok(info),
         None => Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
-            "velod closed the connection before sending DaemonInfo",
+            "daemon closed the connection before sending DaemonInfo",
         )),
         Some(_) => Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -667,30 +670,76 @@ async fn read_daemon_info(stream: &mut LocalClient) -> io::Result<DaemonInfo> {
     }
 }
 
-fn check_daemon_version(info: &DaemonInfo) -> io::Result<()> {
-    if info.ipc_schema_version == IPC_SCHEMA_VERSION && !info.daemon_version.trim().is_empty() {
-        return Ok(());
+pub(crate) const fn daemon_name(environment: Environment) -> &'static str {
+    match environment {
+        Environment::Backtest => "velot",
+        Environment::Paper | Environment::Testnet | Environment::Mainnet => "velod",
     }
-    Err(io::Error::other(CommandError::new(
+}
+
+fn mismatch(environment: Environment, info: &DaemonInfo) -> io::Error {
+    io::Error::other(CommandError::new(
         "daemon_version_mismatch",
         format!(
-            "CLI IPC schema {IPC_SCHEMA_VERSION} is incompatible with the running daemon (version {}, IPC schema {}). Run 'velo stop --environment {}' and restart it with the matching version.",
+            "Expected {} ({environment}), CLI IPC schema {IPC_SCHEMA_VERSION}. Incompatible daemon {:?} (version {}, IPC schema {}, engine parity {}). Run 'velo stop --environment {environment}' and restart it with the matching version.",
+            daemon_name(environment),
+            info.daemon_kind,
             if info.daemon_version.trim().is_empty() {
                 "unknown"
             } else {
                 &info.daemon_version
             },
             info.ipc_schema_version,
-            info.environment
+            info.engine_parity_version,
         ),
-    )))
+    ))
 }
 
-pub(super) async fn handshake(stream: &mut LocalClient) -> io::Result<DaemonInfo> {
+fn check_velod_handshake(expected_env: Environment, info: &DaemonInfo) -> io::Result<()> {
+    if info.daemon_kind != DaemonKind::Velod
+        || info.environment != expected_env
+        || info.ipc_schema_version != IPC_SCHEMA_VERSION
+        || info.daemon_version.trim().is_empty()
+    {
+        return Err(mismatch(expected_env, info));
+    }
+    Ok(())
+}
+
+fn check_velot_handshake(info: &DaemonInfo) -> io::Result<()> {
+    if info.daemon_kind != DaemonKind::Velot
+        || info.ipc_schema_version != IPC_SCHEMA_VERSION
+        || info.daemon_version.trim().is_empty()
+        || info.engine_parity_version != ENGINE_PARITY_VERSION
+        || info.sdk_sha256 != *velo_command::sdk_assets::SDK_SHA256
+    {
+        return Err(mismatch(Environment::Backtest, info));
+    }
+    if info.environment != Environment::Backtest
+        || info.execute_enabled
+        || info.server_instance_id.as_deref().is_none_or(str::is_empty)
+        || !info
+            .capabilities
+            .iter()
+            .any(|c| c == velo_command::jobs::CAPABILITY)
+    {
+        return Err(io::Error::other("Incompatible backtest daemon"));
+    }
+    Ok(())
+}
+
+pub(super) async fn handshake(
+    stream: &mut LocalClient,
+    environment: Environment,
+) -> io::Result<DaemonInfo> {
     let info = timeout(CONTROL_TIMEOUT, read_daemon_info(stream))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Daemon handshake timed out"))??;
-    check_daemon_version(&info)?;
+    if environment == Environment::Backtest {
+        check_velot_handshake(&info)?;
+    } else {
+        check_velod_handshake(environment, &info)?;
+    }
     Ok(info)
 }
 
@@ -731,19 +780,19 @@ async fn ensure_daemon_started_inner(spec: &StartArgs, strict: bool) -> io::Resu
     let probe = || async {
         let info = query_daemon_info(&endpoint, deadline).await?;
         if let Some(info) = &info {
-            check_daemon_version(info)?;
-        }
-        if (strict || spec.environment == Environment::Backtest)
-            && let Some(info) = &info
-        {
-            check_daemon_compatibility(spec, info)?;
+            if spec.environment != Environment::Backtest {
+                check_velod_handshake(spec.environment, info)?;
+                if strict {
+                    check_daemon_compatibility(spec, info)?;
+                }
+            }
             #[cfg(test)]
             #[cfg(windows)]
             tests::contention::Step::Probed.pause();
         }
         Ok::<_, io::Error>(info)
     };
-    let data_dir = velo_data_dir()?;
+    let data_dir = std::path::absolute(velo_data_dir()?)?;
     let namespace = current_ipc_namespace()?;
     start_under_lock(
         spec,
@@ -858,6 +907,53 @@ async fn try_endpoint_lock(endpoint: &Endpoint) -> io::Result<EndpointAttempt> {
     }
 }
 
+fn check_idle(info: &DaemonInfo) -> io::Result<()> {
+    let count = info.active_jobs.unwrap_or(0);
+    if count > 0 {
+        return Err(io::Error::other(CommandError::new(
+            "daemon_version_mismatch",
+            format!(
+                "velot is busy with {count} active jobs. Retry after completion for automatic upgrade, or run 'velo stop --environment backtest'."
+            ),
+        )));
+    }
+    Ok(())
+}
+
+// Both launch locks remain held. Recheck identity and activity on the same
+// control pipe as Shutdown so a replacement process is never signalled.
+async fn retire_incompatible(
+    endpoint: &Endpoint,
+    info: &DaemonInfo,
+    deadline: Instant,
+    err: io::Error,
+) -> io::Result<()> {
+    check_idle(info)?;
+    if info.environment != Environment::Backtest
+        || info.execute_enabled
+        || !resolve_velot_binary().is_ok_and(|p| p.is_file())
+    {
+        return Err(err);
+    }
+    let deadline = deadline.min(Instant::now() + DAEMON_STOP_TIMEOUT);
+    timeout_at(deadline, async {
+        let mut stream = connect(endpoint).await?;
+        let current = read_daemon_info(&mut stream).await?;
+        check_idle(&current)?;
+        if current != *info {
+            return Err(err);
+        }
+        shutdown(endpoint, stream, Environment::Backtest, deadline).await
+    })
+    .await
+    .map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "Timed out waiting for velot (backtest) upgrade",
+        )
+    })?
+}
+
 async fn start_under_lock(
     spec: &StartArgs,
     data_dir: &Path,
@@ -871,7 +967,8 @@ async fn start_under_lock(
     let lock = loop {
         if Instant::now() >= deadline {
             let mut message = format!(
-                "Timed out waiting for velod ({}) launch lock",
+                "Timed out waiting for {} ({}) launch lock",
+                daemon_name(spec.environment),
                 spec.environment
             );
             if let Some(err) = unresolved {
@@ -889,7 +986,15 @@ async fn start_under_lock(
             match try_endpoint_lock(endpoint).await? {
                 EndpointAttempt::Retry(reason) => unresolved = reason,
                 EndpointAttempt::Acquired(endpoint_lock) => match probe().await {
-                    Ok(Some(info)) => return Ok(info),
+                    Ok(Some(info)) => {
+                        if spec.environment == Environment::Backtest
+                            && let Err(err) = check_velot_handshake(&info)
+                        {
+                            retire_incompatible(endpoint, &info, deadline, err).await?;
+                            break (log_lock, endpoint_lock);
+                        }
+                        return Ok(info);
+                    }
                     Ok(None) => break (log_lock, endpoint_lock),
                     Err(e) if transient_probe(&e) => unresolved = None,
                     Err(e) => return Err(e),
@@ -954,10 +1059,14 @@ async fn wait_for_startup(
     deadline: Instant,
     probe: impl AsyncFn() -> io::Result<Option<DaemonInfo>>,
 ) -> io::Result<DaemonInfo> {
+    let name = daemon_name(environment);
     let mut backoff = INITIAL_BACKOFF;
     loop {
         match probe().await {
             Ok(Some(info)) => {
+                if environment == Environment::Backtest {
+                    check_velot_handshake(&info)?;
+                }
                 pending.handed_off = info.pid == pending.child.id();
                 return Ok(info);
             }
@@ -970,9 +1079,9 @@ async fn wait_for_startup(
         if let Some(status) = pending.child.try_wait()? {
             let tail = read_log_tail(log_path, log_start_offset);
             let detail = if tail.is_empty() {
-                format!("velod ({environment}) exited early with {status}")
+                format!("{name} ({environment}) exited early with {status}")
             } else {
-                format!("velod ({environment}) exited early with {status}:\n{tail}")
+                format!("{name} ({environment}) exited early with {status}:\n{tail}")
             };
             return Err(io::Error::other(detail));
         }
@@ -981,13 +1090,13 @@ async fn wait_for_startup(
             let tail = read_log_tail(log_path, log_start_offset);
             let detail = if tail.is_empty() {
                 format!(
-                    "Timed out waiting for velod ({}) startup after {}s",
+                    "Timed out waiting for {name} ({}) startup after {}s",
                     environment,
                     DAEMON_READY_TIMEOUT.as_secs()
                 )
             } else {
                 format!(
-                    "Timed out waiting for velod ({}) startup after {}s:\n{tail}",
+                    "Timed out waiting for {name} ({}) startup after {}s:\n{tail}",
                     environment,
                     DAEMON_READY_TIMEOUT.as_secs()
                 )
@@ -1000,23 +1109,6 @@ async fn wait_for_startup(
 }
 
 fn check_daemon_compatibility(spec: &StartArgs, info: &DaemonInfo) -> io::Result<()> {
-    if spec.environment == Environment::Backtest {
-        if info.environment == Environment::Backtest
-            && !spec.live
-            && !info.execute_enabled
-            && info
-                .server_instance_id
-                .as_ref()
-                .is_some_and(|id| !id.is_empty())
-            && info
-                .capabilities
-                .iter()
-                .any(|x| x == velo_command::jobs::CAPABILITY)
-        {
-            return Ok(());
-        }
-        return Err(io::Error::other("Incompatible backtest daemon"));
-    }
     if let Some(names) = requested_dexes(spec)?
         && info.perp_dexes.as_ref() != Some(&names)
     {
@@ -1073,15 +1165,16 @@ fn check_daemon_compatibility(spec: &StartArgs, info: &DaemonInfo) -> io::Result
 
 pub async fn run_stop(args: StopArgs, out: &Output) -> io::Result<()> {
     let environment = args.environment;
+    let name = daemon_name(environment);
     let was_running = stop(args).await?;
     if out.json {
         out.success(serde_json::json!({"environment": environment, "running": false, "was_running": was_running, "stopped": true}))
     } else if was_running {
-        writeln!(io::stdout().lock(), "velo: stopped velod ({environment})")
+        writeln!(io::stdout().lock(), "velo: stopped {name} ({environment})")
     } else {
         writeln!(
             io::stdout().lock(),
-            "velo: velod ({environment}) is not running"
+            "velo: {name} ({environment}) is not running"
         )
     }
 }
@@ -1091,9 +1184,25 @@ async fn stop(args: StopArgs) -> io::Result<bool> {
     if !endpoint_in_use(&endpoint).await? {
         return Ok(false);
     }
-    let mut stream = timeout(CONTROL_TIMEOUT, connect(&endpoint))
+    let stream = timeout(CONTROL_TIMEOUT, connect(&endpoint))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "IPC connect timed out"))??;
+    shutdown(
+        &endpoint,
+        stream,
+        args.environment,
+        Instant::now() + DAEMON_STOP_TIMEOUT,
+    )
+    .await?;
+    Ok(true)
+}
+
+async fn shutdown(
+    endpoint: &Endpoint,
+    mut stream: LocalClient,
+    environment: Environment,
+    deadline: Instant,
+) -> io::Result<()> {
     timeout(
         CONTROL_TIMEOUT,
         write_frame(&mut stream, &IpcRequest::Control(ControlRequest::Shutdown)),
@@ -1101,22 +1210,28 @@ async fn stop(args: StopArgs) -> io::Result<bool> {
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "IPC shutdown write timed out"))?
     .map_err(frame_to_io)?;
-    let _ = timeout(CONTROL_TIMEOUT, read_frame::<_, Reply>(&mut stream)).await;
+    if let Ok(Ok(Some(Reply::CommandError { error }))) =
+        timeout(CONTROL_TIMEOUT, read_frame::<_, Reply>(&mut stream)).await
+    {
+        return Err(io::Error::other(error));
+    }
     drop(stream);
 
-    let deadline = Instant::now() + DAEMON_STOP_TIMEOUT;
     let mut backoff = INITIAL_BACKOFF;
-    while endpoint_in_use(&endpoint).await? {
+    while endpoint_in_use(endpoint).await? {
         if Instant::now() >= deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                format!("Timed out waiting for velod ({}) to stop", args.environment),
+                format!(
+                    "Timed out waiting for {} ({environment}) to stop",
+                    daemon_name(environment)
+                ),
             ));
         }
         sleep(backoff).await;
         backoff = (backoff * 2).min(MAX_BACKOFF);
     }
-    Ok(true)
+    Ok(())
 }
 
 pub fn show_info(info: &DaemonInfo, out: &Output) -> io::Result<()> {
@@ -1143,7 +1258,8 @@ pub async fn run_status(args: StatusArgs, out: &Output) -> io::Result<()> {
         }
         None => writeln!(
             io::stdout().lock(),
-            "velo: velod ({}) is not running",
+            "velo: {} ({}) is not running",
+            daemon_name(args.environment),
             args.environment
         ),
     }
@@ -1155,6 +1271,7 @@ pub(crate) fn isolate_velot(command: &mut ProcessCommand) {
     command.env_clear();
     for name in [
         "SystemRoot",
+        "SystemDrive",
         "WINDIR",
         "TEMP",
         "TMP",
@@ -1176,7 +1293,7 @@ fn spawn_detached_velod(
     namespace: Option<&str>,
 ) -> io::Result<(Child, PathBuf, u64)> {
     let binary = if spec.environment == Environment::Backtest {
-        resolve_velot_binary()?
+        std::path::absolute(resolve_velot_binary()?)?
     } else {
         resolve_velod_binary()?
     };
@@ -1194,7 +1311,9 @@ fn spawn_detached_velod(
     let mut command = ProcessCommand::new(&binary);
     if spec.environment == Environment::Backtest {
         isolate_velot(&mut command);
-        command.args(["serve", "--idle-timeout-secs", "300"]);
+        command
+            .current_dir(data_dir)
+            .args(["serve", "--idle-timeout-secs", "300"]);
     } else {
         command.args(build_velod_args(spec));
     }
@@ -1283,8 +1402,13 @@ fn sibling_binary(name: &str) -> io::Result<PathBuf> {
     Err(io::Error::new(
         io::ErrorKind::NotFound,
         format!(
-            "could not find sibling {name} binary at {}",
-            candidate.display()
+            "could not find sibling {name} binary at {}{}",
+            candidate.display(),
+            if name == "velot" {
+                " (place velot next to velo or set VELO_VELOT_BIN)"
+            } else {
+                ""
+            }
         ),
     ))
 }
@@ -1370,7 +1494,10 @@ mod tests {
                 "test",
                 "--json",
                 "--parquet",
-                concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/opt_l2.parquet"),
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../crates/velo-backtest/tests/fixtures/opt_l2.parquet"
+                ),
                 "--funding-catalog",
                 concat!(
                     env!("CARGO_MANIFEST_DIR"),
@@ -1972,6 +2099,61 @@ mod tests {
         assert!(validate_start_args(&spec).is_err());
     }
 
+    #[test]
+    fn isolated_command_drops_even_explicit_secrets() {
+        let keys = [
+            "PATH",
+            "HYPERLIQUID_PK",
+            "HYPERLIQUID_TESTNET_PK",
+            "HYPERLIQUID_ACCOUNT_ADDRESS",
+            "HYPERLIQUID_MAINNET_ACCOUNT_ADDRESS",
+            "VELO_DATA_TOKEN",
+            "VELO_CLOUD_TOKEN",
+            "VELO_BUILDER_TEST",
+            "AWS_SECRET_ACCESS_KEY",
+            "GITHUB_TOKEN",
+            "VELO_STEP_DECISION_TRACE",
+        ];
+        let mut cmd = ProcessCommand::new("velot");
+        for key in keys {
+            cmd.env(key, "isolation-probe");
+        }
+        isolate_velot(&mut cmd);
+        for (key, value) in cmd.get_envs() {
+            assert!(value.is_none() || !keys.iter().any(|s| key.eq_ignore_ascii_case(*s)));
+        }
+    }
+
+    #[test]
+    fn local_handshake_requires_kind_parity_sdk_and_non_executing_instance() {
+        let mut info = paper_info(7);
+        info.daemon_kind = DaemonKind::Velot;
+        assert!(check_velod_handshake(Environment::Paper, &info).is_err());
+        info.environment = Environment::Backtest;
+        info.server_instance_id = Some("self-built".into());
+        info.capabilities
+            .push(velo_command::jobs::CAPABILITY.into());
+        info.engine_parity_version = ENGINE_PARITY_VERSION;
+        info.sdk_sha256 = velo_command::sdk_assets::SDK_SHA256.clone();
+        check_velot_handshake(&info).unwrap();
+        for field in [
+            "daemon_kind",
+            "daemon_version",
+            "ipc_schema_version",
+            "engine_parity_version",
+            "sdk_sha256",
+            "server_instance_id",
+            "capabilities",
+        ] {
+            let mut json = serde_json::to_value(&info).unwrap();
+            json.as_object_mut().unwrap().remove(field);
+            let broken = serde_json::from_value(json).unwrap();
+            assert!(check_velot_handshake(&broken).is_err(), "{field}");
+        }
+        info.execute_enabled = true;
+        assert!(check_velot_handshake(&info).is_err());
+    }
+
     fn paper_info(pid: u32) -> DaemonInfo {
         serde_json::from_value(serde_json::json!({
             "daemon_version":"fixture", "ipc_schema_version":1, "pid": pid, "environment": "paper", "execute_enabled": false,
@@ -2136,6 +2318,21 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert_reaped(&mut failed);
+
+        let mut stale = spawn();
+        let stale_info = paper_info(stale.id());
+        let err = wait_for_startup(
+            pending(&mut stale),
+            Environment::Backtest,
+            path,
+            0,
+            deadline,
+            async || Ok(Some(stale_info.clone())),
+        )
+        .await
+        .unwrap_err();
+        assert!(crate::response::is_version_mismatch(&err));
+        assert_reaped(&mut stale);
 
         let mut canceled = spawn();
         tokio::select! {
@@ -2410,6 +2607,7 @@ mod tests {
                             sdk_sha256: velo_command::sdk_assets::SDK_SHA256.clone(),
                             capabilities: Vec::new(),
                             server_instance_id: None,
+                            active_jobs: None,
                             pid: 1,
                             environment: Environment::Paper,
                             execute_enabled: false,

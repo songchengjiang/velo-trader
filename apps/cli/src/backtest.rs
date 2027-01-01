@@ -187,14 +187,6 @@ async fn submit(
         }
         r = crate::daemon::ensure_daemon_running(Environment::Backtest) => r?,
     };
-    if info.environment != Environment::Backtest
-        || info.execute_enabled
-        || !info.capabilities.iter().any(|c| c == CAPABILITY)
-    {
-        return Err(io::Error::other(
-            "Incompatible daemon, expected backtest_jobs_v1 on the backtest endpoint",
-        ));
-    }
     let server_instance_id = info
         .server_instance_id
         .filter(|s| !s.is_empty())
@@ -205,12 +197,8 @@ async fn submit(
     )
     .await
     .map_err(io::Error::other)??;
-    let peer = crate::daemon::handshake(&mut stream).await?;
-    if peer.environment != Environment::Backtest
-        || peer.execute_enabled
-        || peer.server_instance_id.as_ref() != Some(&server_instance_id)
-        || !peer.capabilities.iter().any(|c| c == CAPABILITY)
-    {
+    let peer = crate::daemon::handshake(&mut stream, Environment::Backtest).await?;
+    if peer.server_instance_id.as_ref() != Some(&server_instance_id) {
         return Err(invalid());
     }
     let connected = ipc_start.map(|t| t.elapsed());

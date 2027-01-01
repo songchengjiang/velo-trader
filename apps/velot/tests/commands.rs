@@ -32,7 +32,7 @@ fn build_fingerprint_and_argument_contract() {
     assert_eq!(info["sdk_sha256"], *SDK_SHA256);
     assert_eq!(
         info["capabilities"],
-        json!(["backtest_jobs_v1", "backtest_exports_v1"])
+        json!(["backtest_jobs_v1", "backtest_jobs_v2"])
     );
     for args in [
         &["--build-info", "serve"][..],
@@ -80,7 +80,7 @@ fn job(root: &Path, mode: &str, extra: &[&str]) -> Output {
             "--parquet",
             concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../cli/tests/fixtures/opt_l2.parquet"
+                "/../../crates/velo-backtest/tests/fixtures/opt_l2.parquet"
             ),
             "--from",
             "1704083260000",

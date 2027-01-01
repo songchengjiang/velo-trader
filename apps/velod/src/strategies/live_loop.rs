@@ -349,7 +349,10 @@ pub(super) async fn supervise_async(
             return Ok(());
         }
     };
+    let mut playback = velod::paper_sim::feed::Playback::take();
+    let mut delivered = None;
     let mut lp = LiveLoop {
+        trace: velo_strategy_step::DecisionTrace::from_env()?,
         host,
         processes_quotes: subscribed.quote,
         strategy_id,
@@ -409,6 +412,7 @@ pub(super) async fn supervise_async(
     };
     let graceful = async {
         let callbacks = async {
+            let mut frame_deadline = Instant::now() + Duration::from_secs(10);
             loop {
                 let running = lp.status.borrow().state == StrategyState::Running;
                 check_run_epoch(run_epoch, &epoch_gate).map_err(|_| {
@@ -446,8 +450,30 @@ pub(super) async fn supervise_async(
                         check_run_epoch(run_epoch, &epoch_gate)
                             .map_err(|_| io::Error::other("Strategy mailbox expired"))?;
                         if !batch.is_empty() {
+                            if playback.is_some() && let Some(q) = batch.quotes.last() {
+                                delivered = Some(q.ts_event);
+                            }
                             lp.flush_batch(batch, true).await?;
                         }
+                    }
+                    // Lower priority than all pending callbacks. Never advance the
+                    // event clock while a worker, command or receipt is in flight.
+                    _ = tokio::task::yield_now(), if running && playback.is_some() => {
+                        if Instant::now() >= frame_deadline {
+                            return Err(io::Error::other(format!("Paper feed did not settle at {delivered:?}")));
+                        }
+                        let driver = playback.as_mut().expect("enabled playback");
+                        if ingress.as_ref().is_some_and(|m| m.seal_pending() != 0)
+                            || !lp.pending_denials.is_empty()
+                            || !driver.settled(delivered).map_err(io::Error::other)? {
+                            continue;
+                        }
+                        if let Some(trace) = &mut lp.trace { trace.finish()?; }
+                        if !driver.send_next().map_err(io::Error::other)? {
+                            crate::reporting::report(&driver.report())?;
+                            playback = None;
+                        }
+                        frame_deadline = Instant::now() + Duration::from_secs(10);
                     }
                 }
             }
@@ -463,6 +489,9 @@ pub(super) async fn supervise_async(
         let current =
             || check_run_epoch(run_epoch, &epoch_gate).map_err(|e| io::Error::other(e.message));
         current()?;
+        if let Some(trace) = &mut lp.trace {
+            trace.finish()?;
+        }
         let (logs, result) = lp.host.stop().await;
         publish_strategy_status(lp.status, &mut lp.logs, logs, |c| {
             apply_bridge_drops(c, &lp.telemetry);
@@ -586,6 +615,7 @@ struct ParamChange {
 }
 
 struct LiveLoop<'a> {
+    trace: Option<velo_strategy_step::DecisionTrace>,
     host: AsyncHost,
     processes_quotes: bool,
     strategy_id: StrategyId,
@@ -740,11 +770,20 @@ impl LiveLoop<'_> {
         if actions.is_empty() {
             return;
         }
+        if let Some(trace) = &mut self.trace {
+            trace.actions(actions);
+        }
         let denials = self.host.dispatch_trades(actions);
-        if self.host.execution_callbacks && !denials.is_empty() {
+        if (self.host.execution_callbacks || self.trace.is_some()) && !denials.is_empty() {
             let ts_ns = get_atomic_clock_realtime().get_time_ns().as_u64();
             for (cloid, inst_id, err) in denials {
                 let denial = synthetic_order_denied(self.strategy_id, inst_id, &cloid, &err, ts_ns);
+                if let Some(trace) = &mut self.trace {
+                    trace.receipt(&denial);
+                }
+                if !self.host.execution_callbacks {
+                    continue;
+                }
                 match &self.feed {
                     MarketFeedStream::Mailbox { mailbox } => mailbox.push_execution(denial),
                     MarketFeedStream::Fixture { .. } => self.pending_denials.push_back(denial),
@@ -773,6 +812,15 @@ impl LiveLoop<'_> {
                 frame,
                 gate.state(),
             );
+        }
+        if let Some(trace) = &mut self.trace
+            && !(batch.quotes.is_empty()
+                && batch.trades.is_empty()
+                && batch.bars.is_empty()
+                && batch.book_deltas.is_empty())
+            && let Some(ns) = batch.event_time_ns()
+        {
+            trace.begin(ns / 1_000_000)?;
         }
         let (q_cnt, t_cnt, b_cnt, bar_cnt) = (
             batch.quotes.len() as u64,

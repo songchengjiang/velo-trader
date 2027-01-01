@@ -1,5 +1,7 @@
 //! Paper trading simulation clients for `--environment paper` hosted inside Nautilus `LiveNode`.
 
+pub mod feed;
+
 use std::{
     any::Any,
     cell::{Cell, RefCell},
@@ -135,6 +137,7 @@ impl SimulatedExecutionClientFactory for VeloPaperExecClientFactory {
         )?;
         sim.funding = funding;
         sim.host_error = cfg.failure.clone();
+        feed::bind(&sim);
         Ok(Box::new(LiveSimulatedPaperClient {
             venue: cfg.sim_venue.venue,
             account_id: cfg.account_id,
@@ -1362,7 +1365,9 @@ impl ExecutionClient for LiveSimulatedPaperClient {
         self.sim.check()?;
         self.stop_funding_timer();
         self.sim.set_clock(now);
-        self.start_funding_timer(now);
+        if !feed::enabled() {
+            self.start_funding_timer(now);
+        }
         self.connected.store(true, Ordering::Release);
         Ok(())
     }
@@ -1561,6 +1566,15 @@ impl DataClient for FixtureDataClient {
             get_data_event_sender(),
             get_atomic_clock_realtime().get_time_ns(),
         );
+        if let Some(instruments) = feed::instruments() {
+            for inst in instruments {
+                sender
+                    .send(DataEvent::Data(Data::Instrument(Box::new(inst))))
+                    .map_err(|_| anyhow::anyhow!("Paper data engine stopped"))?;
+            }
+            self.connected.store(true, Ordering::Release);
+            return Ok(());
+        }
         for inst in Self::default_instruments(self.venue) {
             let id = inst.id();
             let _ = sender.send(DataEvent::Data(Data::Instrument(Box::new(inst))));

@@ -135,6 +135,7 @@ export default VeloStrategy({
         let Some(Reply::DaemonInfo { info }) = read_frame(&mut control).await.unwrap() else {
             panic!("no daemon info")
         };
+        assert_eq!(info.active_jobs, Some(0));
         drop(control);
         let request = |request_id, export| {
             let args = if export {
@@ -201,6 +202,15 @@ export default VeloStrategy({
             let mut heavy = connect(&endpoint).await.unwrap();
             write_frame(&mut heavy, &request(id, true)).await.unwrap();
             read_first_chunk(&mut heavy, id).await;
+            let mut query = connect(&endpoint).await.unwrap();
+            write_frame(&mut query, &IpcRequest::Control(ControlRequest::DaemonInfo))
+                .await
+                .unwrap();
+            let Some(Reply::DaemonInfo { info }) = read_frame(&mut query).await.unwrap() else {
+                panic!("missing job count");
+            };
+            assert!(info.active_jobs.is_some_and(|n| n >= 1));
+            drop(query);
             // Stop reading while the other client runs. Do not consume the
             // export until the helper has received its own terminal event.
             sleep(Duration::from_millis(150)).await;

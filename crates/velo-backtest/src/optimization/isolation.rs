@@ -7,7 +7,7 @@ fn trials_start_clean_and_match_serial_replay() {
     let root = dir.path();
     std::fs::write(
         root.join("book.parquet"),
-        include_bytes!("../../../../apps/cli/tests/fixtures/opt_l2.parquet"),
+        include_bytes!("../../tests/fixtures/opt_l2.parquet"),
     )
     .unwrap();
     velo_command::test_project::write_test_strategy_project(root.join("fresh"), r#"

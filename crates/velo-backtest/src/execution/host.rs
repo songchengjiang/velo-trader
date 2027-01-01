@@ -2389,8 +2389,8 @@ mod return_stats_tests {
             let mut sim = test_simulated_venue_spec(venue, balance);
             sim.latency_update_ms = 10_000;
             cfg.job_id = job_id;
-            cfg.parquet_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../apps/cli/tests/fixtures/opt_l2.parquet");
+            cfg.parquet_path =
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/opt_l2.parquet");
             cfg.from_ms = 1_704_083_260_000;
             cfg.to_ms = cfg.from_ms + 4000;
             cfg.chunk_frames = 1;
