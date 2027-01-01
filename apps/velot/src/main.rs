@@ -6,7 +6,7 @@ mod testing;
 use clap::{CommandFactory, Parser, Subcommand};
 use std::{io, num::NonZeroUsize, process::ExitCode};
 use velo_command::{
-    jobs::CAPABILITY,
+    jobs::{CAPABILITY, CAPABILITY_V2},
     protocol::{DaemonKind, ENGINE_PARITY_VERSION, IPC_SCHEMA_VERSION},
     sdk_assets::{SDK_SHA256, SDK_VERSION},
 };
@@ -73,7 +73,7 @@ fn run(args: Args) -> io::Result<u8> {
                 "engine_parity_version": ENGINE_PARITY_VERSION,
                 "sdk_version": SDK_VERSION,
                 "sdk_sha256": *SDK_SHA256,
-                "capabilities": [CAPABILITY, "backtest_exports_v1"],
+                "capabilities": [CAPABILITY, CAPABILITY_V2],
             })
         );
         return Ok(0);

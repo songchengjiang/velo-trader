@@ -15,6 +15,8 @@ use velo_command::strategy::{
     StrategyParamSpec, StrategyQueryResult, StrategyTimeInForce,
 };
 
+mod decision;
+pub use decision::{DecisionTrace, StepDecisionRecord, StepDenialRecord, canonicalize_auto_cloid};
 mod events;
 mod plan;
 pub use events::{BookSnapshot, MarkFundingEvent, StrategyExecutionEvent};
@@ -465,7 +467,7 @@ impl StepBatch {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StrategyTradeAction {
     pub cloid: String,
     pub trade: StrategyTrade,

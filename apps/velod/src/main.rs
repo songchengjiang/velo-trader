@@ -465,7 +465,7 @@ fn prepare_live_startup(
     Ok(startup)
 }
 
-fn run(args: Args) -> Result<(), RunError> {
+fn run(mut args: Args) -> Result<(), RunError> {
     let perp_dex_scope = velo_venues::hyperliquid::resolve_perp_dex_scope(
         args.perp_dexes.as_deref(),
         venue_env(args.environment).is_some() && !args.offline,
@@ -494,6 +494,21 @@ fn run(args: Args) -> Result<(), RunError> {
         resolve_rate_limit(args.max_order_modify_rate, "VELO_MAX_ORDER_MODIFY_RATE")?;
     let paper_fixture_sim = std::env::var_os("VELO_PAPER_SIM")
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let feed = if args.environment == Environment::Paper
+        && args.offline
+        && std::env::var_os("VELO_PAPER_SIM").is_some_and(|v| v == "1")
+        && let Some(path) = std::env::var_os("VELO_PAPER_SIM_FEED")
+    {
+        let cfg = velod::paper_sim::feed::install(path.as_ref())
+            .map_err(|e| RunError::InvalidConfig(format!("Invalid offline Paper feed: {e}")))?;
+        args.max_order_notional = Some(cfg.order);
+        args.max_market_exposure = Some(cfg.exposure);
+        args.max_adverse_price_bps = Some(cfg.adverse);
+        args.max_spread_bps = Some(cfg.spread);
+        Some(cfg)
+    } else {
+        None
+    };
     let uses_live_node = match args.environment {
         Environment::Backtest => unreachable!("velod only runs paper, testnet or mainnet"),
         Environment::Paper => !args.offline || paper_fixture_sim,
@@ -512,6 +527,7 @@ fn run(args: Args) -> Result<(), RunError> {
         sdk_sha256: velo_command::sdk_assets::SDK_SHA256.clone(),
         capabilities: Vec::new(),
         server_instance_id: None,
+        active_jobs: None,
         pid: std::process::id(),
         environment: args.environment,
         execute_enabled: live_exec,
@@ -602,16 +618,18 @@ fn run(args: Args) -> Result<(), RunError> {
                 book_feed: args.book_feed,
                 ..Default::default()
             });
-            let host = LiveNodeHost::build_paper_with_rates(
+            let host = LiveNodeHost::build_paper_with_settlement(
                 TraderId::from("TRADER-PAPER"),
                 primary_venue,
-                Money::from("100000 USDC"),
+                feed.as_ref()
+                    .map_or_else(|| Money::from("100000 USDC"), |f| f.balance),
                 args.offline,
                 live_opts,
                 args.max_order_notional,
                 args.max_market_exposure,
                 Some(&max_order_submit_rate),
                 Some(&max_order_modify_rate),
+                feed.map(|f| f.window),
             )
             .map_err(|e| RunError::Execution(args.environment, e.into()))?;
             let extra = RiskLimitUpdate {

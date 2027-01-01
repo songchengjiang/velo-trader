@@ -1967,7 +1967,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let book = include_bytes!("../../../../apps/cli/tests/fixtures/opt_l2.parquet");
+        let book = include_bytes!("../../tests/fixtures/opt_l2.parquet");
         let mut catalog: Value = serde_json::from_str(include_str!(
             "../../tests/fixtures/short-funding/catalog.json"
         ))

@@ -162,6 +162,7 @@ fn service_state(workers: Arc<velo_backtest::WorkerBudget>, drain_timeout: Durat
         test_log_sink: None,
         info: DaemonInfo {
             daemon_kind: velo_command::protocol::DaemonKind::Velot,
+            active_jobs: Some(0),
             daemon_version: env!("CARGO_PKG_VERSION").into(),
             ipc_schema_version: velo_command::protocol::IPC_SCHEMA_VERSION,
             engine_parity_version: velo_command::protocol::ENGINE_PARITY_VERSION,
@@ -272,6 +273,9 @@ async fn session(mut stream: LocalConnection, state: Rc<State>) -> io::Result<()
     if shutdown.borrow().is_some() {
         return Ok(());
     }
+    // The upgrade client queries and retires on one pipe. Recheck at
+    // shutdown linearization in case another client just admitted a job.
+    let mut probed_idle = false;
     let request = loop {
         let frame = tokio::select! {
             biased;
@@ -282,9 +286,10 @@ async fn session(mut stream: LocalConnection, state: Rc<State>) -> io::Result<()
         match frame {
             None => return Ok(()),
             Some(IpcRequest::Control(ControlRequest::DaemonInfo)) => {
-                let reply = Reply::DaemonInfo {
-                    info: state.info.clone(),
-                };
+                let mut info = state.info.clone();
+                info.active_jobs = Some(state.history.lock().unwrap().active);
+                probed_idle = info.active_jobs == Some(0);
+                let reply = Reply::DaemonInfo { info };
                 tokio::select! {
                     biased;
                     _ = shutdown.changed() => return Ok(()),
@@ -292,6 +297,13 @@ async fn session(mut stream: LocalConnection, state: Rc<State>) -> io::Result<()
                 }
             }
             Some(IpcRequest::Control(ControlRequest::Shutdown)) => {
+                if probed_idle && state.history.lock().unwrap().active != 0 {
+                    let error = CommandError::new(
+                        "daemon_version_mismatch",
+                        "velot became busy during upgrade. Retry after active jobs finish.",
+                    );
+                    return send(&mut stream, &Reply::CommandError { error }).await;
+                }
                 state.begin_shutdown();
                 return send(&mut stream, &Reply::ShutdownAck).await;
             }
@@ -654,6 +666,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn upgrade_cannot_cancel_a_job_admitted_after_the_idle_probe() {
+        use velo_command::ipc::connect;
+        let (endpoint, mut listener, state) = isolated_service("upgrade");
+        let probe = async {
+            let mut client = connect(&endpoint).await.unwrap();
+            send(
+                &mut client,
+                &IpcRequest::Control(ControlRequest::DaemonInfo),
+            )
+            .await
+            .unwrap();
+            let Some(Reply::DaemonInfo { info }) = read_frame(&mut client).await.unwrap() else {
+                panic!("missing service info")
+            };
+            assert_eq!(info.active_jobs, Some(0));
+            let _job = JobTicket::admit(&state.history, "race", 1, || Ok(())).unwrap();
+            send(&mut client, &IpcRequest::Control(ControlRequest::Shutdown))
+                .await
+                .unwrap();
+            let Some(Reply::CommandError { error }) = read_frame(&mut client).await.unwrap() else {
+                panic!("retirement was not refused")
+            };
+            assert_eq!(error.code, "daemon_version_mismatch");
+            assert!(state.shutdown.borrow().is_none());
+        };
+        let server = async {
+            let stream = listener.accept().await.unwrap();
+            session(stream, state.clone()).await.unwrap();
+        };
+        timeout(Duration::from_secs(5), async {
+            tokio::join!(server, probe);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn shutdown_ack_closes_idle_and_query_connections_without_waiting_for_frame_timeout() {
         use velo_command::ipc::{FrameError, connect};
         let (endpoint, listener, state) = isolated_service("idle");
@@ -906,7 +955,7 @@ mod tests {
                     "--parquet",
                     concat!(
                         env!("CARGO_MANIFEST_DIR"),
-                        "/../cli/tests/fixtures/opt_l2.parquet"
+                        "/../../crates/velo-backtest/tests/fixtures/opt_l2.parquet"
                     ),
                     "--funding-catalog",
                     concat!(

@@ -402,6 +402,7 @@ impl SyncDirectDriverFactory {
             QuoteBook::Eager
         };
         let mut handler = SyncDirectDriver {
+            trace: velo_strategy_step::DecisionTrace::from_env()?,
             deferred_start_ns: self.deferred_start_ns,
             _staged: self.staged,
             runtime,
@@ -508,6 +509,7 @@ fn next_receipt(queue: &mut ReceiptQueue) -> io::Result<Option<Receipt>> {
 }
 
 pub struct SyncDirectDriver {
+    trace: Option<velo_strategy_step::DecisionTrace>,
     deferred_start_ns: Option<u64>,
     _staged: Arc<StagedStrategy>,
     runtime: TsStrategyCore,
@@ -527,12 +529,22 @@ pub struct SyncDirectDriver {
 
 impl SyncDirectDriver {
     fn receipt_queue(
-        &self,
+        &mut self,
         rejections: &[CommandRejection],
         executions: Vec<StrategyExecutionEvent>,
         ts: u64,
     ) -> ReceiptQueue {
         let mut events = ReceiptQueue::new();
+        if let Some(trace) = &mut self.trace {
+            for rejection in rejections {
+                for id in &rejection.client_order_ids {
+                    trace.denial(id.as_str(), rejection.instrument_id, &rejection.error.code);
+                }
+            }
+            for event in &executions {
+                trace.receipt(event);
+            }
+        }
         if self.execution_callbacks {
             // One origin per rejected command, even when a list produces
             // several callbacks or the first delivery is at shutdown.
@@ -646,6 +658,9 @@ impl SyncDirectDriver {
         queue: &mut ReceiptQueue,
     ) -> Vec<BufferedStrategyCommand> {
         let mut commands = Vec::new();
+        if let Some(trace) = &mut self.trace {
+            trace.actions(&actions);
+        }
         for action in actions {
             let origin = self
                 .held_origins
@@ -674,6 +689,11 @@ impl SyncDirectDriver {
             let (planned, denials) =
                 self.core
                     .plan_fire_and_forget_trades(vec![action], cache, ts_event_ns);
+            if let Some(trace) = &mut self.trace {
+                for denial in &denials {
+                    trace.receipt(denial);
+                }
+            }
             if self.execution_callbacks {
                 if let Some(id) = cancel_id
                     && !planned.is_empty()
@@ -853,6 +873,15 @@ impl BacktestStepHandler for SyncDirectDriver {
         }
         let mut all_commands = self.core.take_startup_commands();
         let ts = input.ts_event_ns;
+        if let Some(trace) = &mut self.trace
+            && (input.quote.is_some()
+                || input.trade.is_some()
+                || input.bar.is_some()
+                || (input.book_deltas.is_some() && !self.callbacks.quote))
+            && let Err(err) = trace.begin(ts / 1_000_000)
+        {
+            return self.fault_step(all_commands, err);
+        }
         let mut step_logs = Vec::new();
         if self.execution_callbacks {
             let mut context = self.receipts.borrow_mut();
@@ -1075,7 +1104,12 @@ impl SyncDirectDriver {
         };
         let events =
             self.receipt_queue(&trailing_rejections, trailing_exec_events, self.stamp.ts_ns);
-        if let Err(err) = self.finish_receipts(events) {
+        if let Err(err) = self.finish_receipts(events).and_then(|()| {
+            if let Some(trace) = &mut self.trace {
+                trace.finish()?;
+            }
+            Ok(())
+        }) {
             fault(&self.status_tx, &err.to_string());
             return Vec::new();
         }
@@ -1216,10 +1250,7 @@ mod receipt_tests {
         let mut args = vec![
             mode,
             "--parquet",
-            concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../apps/cli/tests/fixtures/opt_l2.parquet"
-            ),
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/opt_l2.parquet"),
             "--funding-catalog",
             concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/short-funding"),
             "--strategy",

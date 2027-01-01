@@ -10,6 +10,11 @@ publish = false
 name = "velo"
 path = "src/main.rs"
 
+# The same executable also runs as the child environment probe.
+[[test]]
+name = "velot_isolation"
+harness = false
+
 [dependencies]
 bytes.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

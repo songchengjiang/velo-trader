@@ -510,7 +510,7 @@ impl LiveNodeHost {
         )?;
         let static_quotes =
             std::env::var_os("VELO_PAPER_SIM_STATIC_QUOTES").is_some_and(|v| v == "1");
-        if offline && static_quotes {
+        if offline && static_quotes && !crate::paper_sim::feed::enabled() {
             risk_gate.set_price_freshness_budget(Some(Duration::from_secs(3600)));
         }
         let node_cfg = base_node_config(
@@ -530,7 +530,7 @@ impl LiveNodeHost {
             builder = add_fixture_data_client(
                 builder,
                 venue,
-                if static_quotes {
+                if static_quotes || crate::paper_sim::feed::enabled() {
                     Duration::ZERO
                 } else {
                     Duration::from_millis(100)

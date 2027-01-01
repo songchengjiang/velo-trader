@@ -101,6 +101,10 @@ async fn repeated_ctrl_c_waits_for_the_terminal_frame() {
             return;
         }
         let info: velo_command::protocol::DaemonInfo = serde_json::from_value(serde_json::json!({
+            "daemon_kind":"velot",
+            "engine_parity_version":velo_command::protocol::ENGINE_PARITY_VERSION,
+            "sdk_version":velo_command::sdk_assets::SDK_VERSION,
+            "sdk_sha256":*velo_command::sdk_assets::SDK_SHA256,
             "daemon_version":"fixture", "ipc_schema_version":1,"environment":"backtest", "pid":std::process::id(), "execute_enabled":false,
             "offline":true, "book_feed":"historical", "capabilities":[CAPABILITY], "server_instance_id":"private"
         })).unwrap();

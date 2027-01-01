@@ -292,6 +292,7 @@ fn mock_daemon(
             sdk_sha256: velo_command::sdk_assets::SDK_SHA256.clone(),
             capabilities: Vec::new(),
             server_instance_id: None,
+            active_jobs: None,
             pid: 3000,
             environment,
             execute_enabled,

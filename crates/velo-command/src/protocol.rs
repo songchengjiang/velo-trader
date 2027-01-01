@@ -103,6 +103,9 @@ pub struct DaemonInfo {
     pub capabilities: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_instance_id: Option<String>,
+    /// Admitted jobs, including those waiting for a worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_jobs: Option<usize>,
     pub pid: u32,
     pub environment: Environment,
     pub execute_enabled: bool,

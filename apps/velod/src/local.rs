@@ -897,6 +897,7 @@ mod param_tests {
             sdk_sha256: velo_command::sdk_assets::SDK_SHA256.clone(),
             capabilities: Vec::new(),
             server_instance_id: None,
+            active_jobs: None,
             pid: std::process::id(),
             environment: Environment::Paper,
             execute_enabled: false,

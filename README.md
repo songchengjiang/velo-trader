@@ -103,6 +103,8 @@ strat logs <run-id> --offline
 
 `velo strat bt run` 和 `velo strat bt opt` 会按需启动同目录的 `velot serve`。默认空闲 300 秒后自动退出。可用 `VELO_VELOT_BIN` 指定程序路径，或手动运行 `velot serve --help` 查看并发作业数和内存预算的设置方法。
 
+用 `velo status --environment backtest` 查看本地回测服务和作业数（`active_jobs` 含排队作业）。如果引擎协议或 SDK 不兼容，CLI 会在服务空闲且本机有替换程序时尝试重启一次。服务忙时，请等作业完成后重试。`velo stop --environment backtest` 会主动停止服务并取消未完成作业。
+
 也可以直接执行 `velot run` 或 `velot opt`，参数分别见 `velot run --help` 和 `velot opt --help`。直接运行时 `--json` 输出引擎报告，省去 CLI 信封。寻优的 `--report-dir` 会发布包含全部试验和排名的 `summary.json`，也可用 `--export-json` 指定文件名。
 
 ### 离线验证
@@ -111,7 +113,7 @@ strat logs <run-id> --offline
 
 ```sh
 ./target/debug/velo strat bt run \
-  --parquet apps/cli/tests/fixtures/opt_l2.parquet \
+  --parquet crates/velo-backtest/tests/fixtures/opt_l2.parquet \
   --from 1704083260000 --to 1704083290000 \
   --strategy examples/strategies/observe-btc --funding disabled
 ```
