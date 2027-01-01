@@ -92,11 +92,11 @@ fn repeated_submissions_cannot_erase_a_missing_sale_before_a_flat_read() {
 #[test]
 fn a_previously_counted_private_trade_still_constrains_a_late_first_child() {
     for (copy, force) in [(false, true), (false, false), (true, false)] {
-        with_market(move |ctx, state| async move {
+        with_venue_clock(move |ctx, state| async move {
             place(&ctx, &state, BUY).await;
             let time = signed_limit(&ctx, &state, "0").await;
             *state.current_qty.lock().unwrap() = Some("0.001");
-            tokio::time::sleep(Duration::from_millis(12)).await;
+            VenueClock::advance(12);
             zero_followers(&ctx, &state, 1).await;
             let mut fill = half(42, 932, false, time + 6, "0");
             if copy {
@@ -242,9 +242,10 @@ fn an_already_started_summary_keeps_its_proven_position_after_the_private_fill()
 
 fn signed_fill_then_summary(when: Arrival, sell: bool, gap: bool, offset: i64) {
     use Arrival::*;
-    with_market(move |ctx, state| async move {
+    with_venue_clock(move |ctx, state| async move {
         place(&ctx, &state, BUY).await;
         let a = state.native_twap.lock().unwrap().starts[&42];
+        VenueClock::advance(2); // The initial account image includes the child at a + 1.
         end_parent(&state, "0.002");
         *state.current_qty.lock().unwrap() = Some("0.002");
         recover_when_stable(&ctx).await.unwrap();
@@ -253,9 +254,9 @@ fn signed_fill_then_summary(when: Arrival, sell: bool, gap: bool, offset: i64) {
             state.native_twap.lock().unwrap().slices.push(old.clone());
             recover_when_stable(&ctx).await.unwrap();
         }
-        tokio::time::sleep(Duration::from_millis(12)).await;
+        VenueClock::advance(12);
         let time = signed_limit(&ctx, &state, "0.002").await;
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        VenueClock::advance(10);
         {
             let mut p = state.native_twap.lock().unwrap();
             p.rows = Some(vec![(42, "terminated"), (43, "terminated")]);
@@ -295,6 +296,9 @@ fn signed_fill_then_summary(when: Arrival, sell: bool, gap: bool, offset: i64) {
                 if gap { "0.003" } else { end },
             ));
         }
+        // The next account image can have an identical +0.002 adjustment.
+        // Give it a distinct timestamp so it cannot reuse the previous repair ID.
+        VenueClock::advance(1);
         *state.current_qty.lock().unwrap() = Some(if sell { "0.003" } else { "0.007" });
         // The reconnect above may still own a shared account read.
         // Publish the new child first so that read cannot stand in
@@ -307,7 +311,7 @@ fn signed_fill_then_summary(when: Arrival, sell: bool, gap: bool, offset: i64) {
 #[test]
 fn an_old_child_cannot_hide_a_gap_across_a_flat_submission() {
     for (followers, recover_first, sale) in [(1, false, false), (2, true, false), (1, true, true)] {
-        with_market(move |ctx, state| async move {
+        with_venue_clock(move |ctx, state| async move {
             let old = get_atomic_clock_realtime().get_time_ms() - 30_000;
             {
                 let mut p = state.native_twap.lock().unwrap();
@@ -329,7 +333,7 @@ fn an_old_child_cannot_hide_a_gap_across_a_flat_submission() {
                 .push((42, "activated"));
             recover_when_stable(&ctx).await.unwrap();
             let t = get_atomic_clock_realtime().get_time_ms();
-            tokio::time::sleep(Duration::from_millis(12)).await;
+            VenueClock::advance(12);
             if sale {
                 let mut p = state.native_twap.lock().unwrap();
                 p.starts.insert(40, t + 1);
@@ -395,11 +399,11 @@ fn a_closed_millisecond_group_uses_the_preceding_net_in_either_delivery_order() 
         (2, false, false),
         (2, true, true),
     ] {
-        with_market(move |ctx, state| async move {
+        with_venue_clock(move |ctx, state| async move {
             place(&ctx, &state, BUY).await;
             recover_when_stable(&ctx).await.unwrap();
             let time = get_atomic_clock_realtime().get_time_ms() + 3;
-            tokio::time::sleep(Duration::from_millis(12)).await;
+            VenueClock::advance(12);
             zero_followers(&ctx, &state, followers).await;
             bridge(
                 &state,

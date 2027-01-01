@@ -77,9 +77,9 @@ fn an_impossible_child_first_seen_at_force_verification_cannot_be_latched_comple
 #[test]
 fn an_active_identity_still_binds_a_child_during_missing_or_conflicting_history() {
     for conflict in [false, true] {
-        with_market(move |ctx, state| async move {
+        with_venue_clock(move |ctx, state| async move {
             place(&ctx, &state, BUY).await;
-            tokio::time::sleep(Duration::from_millis(8)).await;
+            VenueClock::advance(8);
             let start = {
                 let mut p = state.native_twap.lock().unwrap();
                 let start = p.starts[&42] + 3;
@@ -143,7 +143,7 @@ fn late_prefix_must_reach_the_submitted_net_before_the_tail_in_every_delivery_or
         (false, true, SummaryFirst, true),
         (true, false, Together, true),
     ] {
-        with_market(move |ctx, state| async move {
+        with_venue_clock(move |ctx, state| async move {
             let first = if local {
                 place(&ctx, &state, BUY).await;
                 state.native_twap.lock().unwrap().starts[&42]
@@ -162,7 +162,7 @@ fn late_prefix_must_reach_the_submitted_net_before_the_tail_in_every_delivery_or
             let net = if sell { "-0.002" } else { "0.002" };
             *state.current_qty.lock().unwrap() = Some(net);
             ctx.reconcile_account_recovery().await.unwrap();
-            tokio::time::sleep(Duration::from_millis(8)).await;
+            VenueClock::advance(8);
             place(&ctx, &state, BUY).await;
             let second = state.native_twap.lock().unwrap().starts[&43];
             assert!(first + 1 < second);

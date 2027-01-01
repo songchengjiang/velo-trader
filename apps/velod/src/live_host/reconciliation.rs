@@ -328,6 +328,7 @@ impl LiveNodeContext {
                 ..Default::default()
             },
         )?;
+        self.project_covered_voids(mass)?;
         let result = manager.reconcile_execution_mass_status(mass, &self.node.exec_engine);
         // Keep the report that actually caused each order correction. A
         // retry with the same quantity is not evidence of its cause.
