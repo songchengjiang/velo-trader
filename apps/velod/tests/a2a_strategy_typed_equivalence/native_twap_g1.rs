@@ -350,7 +350,7 @@ fn overlap_case(explicit: bool, partial: bool, distinct: bool) {
             }
             let gate = ctx.risk_gate();
             if distinct || partial {
-                let err = ctx.reconcile_account_recovery().await.unwrap_err();
+                let err = recover_when_stable(&ctx).await.unwrap_err();
                 assert!(
                     err.contains(if partial {
                         "expected 0.003"
@@ -362,12 +362,12 @@ fn overlap_case(explicit: bool, partial: bool, distinct: bool) {
                 assert_eq!(gate.status().total_open_notional, Decimal::from(103));
                 *state.current_qty.lock().unwrap() = Some(if partial { "0.003" } else { "0.004" });
             }
-            ctx.reconcile_account_recovery().await.unwrap();
+            recover_when_stable(&ctx).await.unwrap();
             assert_eq!(gate.status().total_open_notional, Decimal::ZERO);
             state.claimed_fill.send_replace(ordinary);
             ctx.execute_manual_command(&query, None).await.unwrap();
             assert!(!gate.reconcile_blocking());
-            ctx.reconcile_account_recovery().await.unwrap();
+            recover_when_stable(&ctx).await.unwrap();
             assert_eq!(gate.status().total_open_notional, Decimal::ZERO);
             Ok(())
         })
@@ -472,21 +472,74 @@ fn truncated_slice_window_holds_until_complete_evidence() {
     });
 }
 
-// A private execution or generation change invalidates the image in
-// flight. Join the recovery for that new boundary through the account lock.
-// A second invalidation or any evidence error must fail the test.
-async fn recover_when_stable(ctx: &LiveNodeContext) -> Result<(), String> {
+// Only a stale in-flight image may be replaced. Never let a second
+// invalidation satisfy a test that expects an evidence error.
+pub(super) async fn recover_when_stable(ctx: &LiveNodeContext) -> Result<(), String> {
+    let stale = |result: &Result<(), String>| {
+        matches!(
+            result.as_ref().map_err(String::as_str),
+            Err("Execution changed during account recovery, retrying"
+                | "Account recovery has not completed on this connection")
+        )
+    };
     let result = ctx.reconcile_account_recovery().await;
-    match result.as_ref().map_err(String::as_str) {
-        Err(
-            "Execution changed during account recovery, retrying"
-            | "Account recovery has not completed on this connection",
-        ) => {
-            eprintln!("Transient recovery sample 1: {result:?}");
-            ctx.reconcile_account_recovery().await
-        }
-        _ => result,
+    if !stale(&result) {
+        return result;
     }
+    let next = ctx.reconcile_account_recovery().await;
+    assert!(!stale(&next), "second recovery invalidated: {next:?}");
+    next
+}
+
+async fn private_buy(ctx: &LiveNodeContext, state: &MockLiveState, time: u64, start: &str) {
+    private_fragment(ctx, state, time, 4301, start, "0.001").await;
+}
+
+async fn private_fragment(
+    ctx: &LiveNodeContext,
+    state: &MockLiveState,
+    time: u64,
+    trade: u64,
+    start: &str,
+    size: &str,
+) -> nautilus_model::identifiers::TradeId {
+    use nautilus_model::events::OrderEventAny;
+
+    let (changed, _sub) = order_changes();
+    state.claimed_fill.send_replace(json!({
+        "coin":"BTC","px":"49000","sz":size,"side":"B","time":time,
+        "oid":43,"tid":trade,"startPosition":start,"dir":"Open Long",
+        "closedPnl":"0","hash":"0x43","crossed":false,"fee":"0.01","feeToken":"USDC"
+    }));
+    let handle = ctx
+        .venue
+        .adapter
+        .as_ref()
+        .unwrap()
+        .execution_handle()
+        .unwrap();
+    let cid = ClientOrderId::from(CLAIMED);
+    timeout(Duration::from_secs(4), async {
+        loop {
+            if let Some(id) = ctx.node.cache.borrow().order(&cid).and_then(|order| {
+                order.events().into_iter().find_map(|event| match event {
+                    OrderEventAny::Filled(fill)
+                        if handle
+                            .native_fill_boundary(fill)
+                            .is_some_and(|(tid, parent, _)| tid == trade && parent.is_none()) =>
+                    {
+                        Some(fill.trade_id)
+                    }
+                    _ => None,
+                })
+            }) {
+                return id;
+            }
+            changed.notified().await;
+        }
+    })
+    .await
+    .expect("private fill missing from order 43")
 }
 
 #[test]
@@ -767,7 +820,7 @@ fn a_late_ordinary_copy_cannot_pollute_the_next_parent() {
                 p.executed_by_id.insert(43, "0.002");
                 p.slices = vec![json!({"twapId":43,"fill":second})];
             }
-            let err = ctx.reconcile_account_recovery().await.unwrap_err();
+            let err = recover_when_stable(&ctx).await.unwrap_err();
             assert!(err.contains("expected 0.004"), "{err}");
             assert_eq!(
                 ctx.risk_gate().status().total_open_notional,
@@ -1388,25 +1441,8 @@ fn delayed_ordinary(local: bool) {
                 state.native_twap.lock().unwrap().orders[0]["sz"] = json!("0.001");
                 *state.current_qty.lock().unwrap() = Some("0.003");
                 *state.entry_price.lock().unwrap() = "49666.7";
-                state.claimed_fill.send_replace(json!({
-                    "coin":"BTC","px":"49000","sz":"0.001","side":"B","time":time(2),
-                    "oid":43,"tid":4301,"startPosition":"0.001","dir":"Open Long","closedPnl":"0",
-                    "hash":"0x43","crossed":false,"fee":"0.01","feeToken":"USDC"
-                }));
-                timeout(Duration::from_secs(3), async {
-                    while !ctx
-                        .node
-                        .cache
-                        .borrow()
-                        .order(&ClientOrderId::from(CLAIMED))
-                        .is_some_and(|o| o.filled_qty().as_decimal() == Decimal::new(1, 3))
-                    {
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await
-                .unwrap();
-                ctx.reconcile_account_recovery().await.unwrap();
+                private_buy(&ctx, &state, time(2), "0.001").await;
+                recover_when_stable(&ctx).await.unwrap();
                 assert!(!ctx.risk_gate().reconcile_blocking());
                 Ok(())
             })

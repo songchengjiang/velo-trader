@@ -148,7 +148,7 @@ fn conflicting_start_positions_do_not_erase_the_real_order_or_release_the_parent
                 } else {
                     query_account_twaps(&ctx).await;
                 }
-                let err = ctx.reconcile_account_recovery().await.unwrap_err();
+                let err = recover_when_stable(&ctx).await.unwrap_err();
                 assert!(err.contains("Conflicting TWAP start position"), "{err}");
                 assert!(ctx.risk_gate().reconcile_blocking());
                 assert_eq!(

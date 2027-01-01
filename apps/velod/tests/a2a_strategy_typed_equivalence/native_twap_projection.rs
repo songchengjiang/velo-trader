@@ -231,41 +231,6 @@ fn late_local_prefix_must_reconstruct_the_second_submission() {
     }
 }
 
-async fn private_buy(ctx: &LiveNodeContext, state: &MockLiveState, time: u64, start: &str) {
-    private_fragment(ctx, state, time, 4301, start, "0.001").await;
-}
-
-async fn private_fragment(
-    ctx: &LiveNodeContext,
-    state: &MockLiveState,
-    time: u64,
-    trade: u64,
-    start: &str,
-    size: &str,
-) {
-    state.claimed_fill.send_replace(json!({
-        "coin":"BTC","px":"49000","sz":size,"side":"B","time":time,
-        "oid":43,"tid":trade,"startPosition":start,"dir":"Open Long",
-        "closedPnl":"0","hash":"0x43","crossed":false,"fee":"0.01","feeToken":"USDC"
-    }));
-    let handle = ctx
-        .venue
-        .adapter
-        .as_ref()
-        .unwrap()
-        .execution_handle()
-        .unwrap();
-    timeout(Duration::from_secs(4),async {
-        loop {
-            let seen=ctx.node.cache.borrow().order(&ClientOrderId::from(CLAIMED)).is_some_and(|order|
-                order.events().iter().any(|event|matches!(event, OrderEventAny::Filled(fill)
-                    if handle.native_fill_boundary(fill).is_some_and(|(tid,parent,_)|tid==trade && parent.is_none()))));
-            if seen { break; }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    }).await.unwrap();
-}
-
 #[test]
 fn ordinary_boundaries_must_be_reachable_between_summaries() {
     for start in ["0.002", "0.003"] {
@@ -280,7 +245,7 @@ fn ordinary_boundaries_must_be_reachable_between_summaries() {
             query_account_twaps(&ctx).await;
             let gate = ctx.risk_gate();
             for _ in 0..2 {
-                let result = ctx.reconcile_account_recovery().await;
+                let result = recover_when_stable(&ctx).await;
                 assert_eq!(result.is_ok(), start == "0.002", "{result:?}");
                 assert_eq!(gate.reconcile_blocking(), start != "0.002");
                 assert_eq!(
@@ -447,7 +412,7 @@ fn an_authoritative_decrease_still_voids_the_real_trade() {
         state.native_twap.lock().unwrap().orders[0]["sz"] = json!("0.001");
         *state.current_qty.lock().unwrap() = Some("0.001");
         private_buy(&ctx, &state, get_atomic_clock_realtime().get_time_ms(), "0").await;
-        ctx.reconcile_account_recovery().await.unwrap();
+        recover_when_stable(&ctx).await.unwrap();
         let real = {
             let cache = ctx.node.cache.borrow();
             let order = cache.order(&cid).unwrap();
@@ -583,7 +548,7 @@ fn only_started_summaries_can_explain_a_private_opening() {
                 if pass == 1 {
                     reconnect_account(&ctx);
                 }
-                let result = ctx.reconcile_account_recovery().await;
+                let result = recover_when_stable(&ctx).await;
                 assert_eq!(result.is_err(), late, "{result:?}");
                 assert_eq!(gate.reconcile_blocking(), late);
                 assert_eq!(
@@ -750,20 +715,45 @@ fn cumulative_projections_match_complete_compensations_across_reports() {
                 assert_eq!(ids.len(), 2);
                 ids
             };
-            private_fragment(&ctx, &state, time + 2, 4301, "0.002", "0.0004").await;
-            if split {
-                assert!(ctx.reconcile_account_recovery().await.is_err());
-                assert!(gate.reconcile_blocking());
-            }
-            private_fragment(
+            let first = private_fragment(&ctx, &state, time + 2, 4301, "0.002", "0.0004");
+            let second = private_fragment(
                 &ctx,
                 &state,
                 time + 3,
                 4302,
                 if gap { "0.0025" } else { "0.0024" },
                 "0.0006",
-            )
-            .await;
+            );
+            if split {
+                let trade = first.await;
+                // A stale read also returns Err and keeps risk blocked. Require the
+                // first report to have compensated this trade before sending 4302.
+                assert!(recover_when_stable(&ctx).await.is_err());
+                assert!(gate.reconcile_blocking());
+                {
+                    let cache = ctx.node.cache.borrow();
+                    let order = cache.order(&cid).unwrap();
+                    assert_eq!(order.filled_qty().as_decimal(), Decimal::new(1, 3));
+                    assert!(order.events().iter().any(|event| matches!(event,
+                        OrderEventAny::FillVoided(v) if v.trade_id == trade
+                            && v.voided_qty.as_decimal() == Decimal::new(4, 4)
+                            && v.reconciliation && v.is_reopened && v.causation_id.is_some()
+                    )));
+                }
+                second.await;
+            } else {
+                // Keep the account lock across both deliveries. No background
+                // recovery may compensate only the first trade in this batch.
+                let stale = during_account_read(&ctx, &state, async {
+                    first.await;
+                    second.await;
+                })
+                .await;
+                assert_eq!(
+                    stale.unwrap_err(),
+                    "Execution changed during account recovery, retrying"
+                );
+            }
             *state.current_qty.lock().unwrap() = Some("0.001");
             for pass in 0..3 {
                 if pass == 1 {
@@ -773,7 +763,7 @@ fn cumulative_projections_match_complete_compensations_across_reports() {
                     refill_query_budget().await;
                     query_account_twaps(&ctx).await;
                 }
-                let res = ctx.reconcile_account_recovery().await;
+                let res = recover_when_stable(&ctx).await;
                 assert_eq!(res.is_err(), gap, "{res:?}");
                 assert_eq!(gate.reconcile_blocking(), gap);
                 assert_eq!(

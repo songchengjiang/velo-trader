@@ -154,27 +154,10 @@ fn summary_gap_requires_the_independent_fill_and_fresh_account() {
             assert!(ctx.reconcile_account_recovery().await.is_err());
             *state.current_qty.lock().unwrap() = None;
             state.native_twap.lock().unwrap().orders[0]["sz"] = json!("0.001");
-            state.claimed_fill.send_replace(json!({
-                "coin":"BTC","px":"49000","sz":"0.001","side":"B","time":time+2,
-                "oid":43,"tid":4301,"startPosition":"0.002","dir":"Open Long",
-                "closedPnl":"0","hash":"0x43","crossed":false,"fee":"0.01","feeToken":"USDC"
-            }));
-            timeout(Duration::from_secs(3), async {
-                while !ctx
-                    .node
-                    .cache
-                    .borrow()
-                    .order(&ClientOrderId::from(CLAIMED))
-                    .is_some_and(|o| o.filled_qty().as_decimal() == Decimal::new(1, 3))
-                {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
-            assert!(ctx.reconcile_account_recovery().await.is_err());
+            private_buy(&ctx, &state, time + 2, "0.002").await;
+            assert!(recover_when_stable(&ctx).await.is_err());
             *state.current_qty.lock().unwrap() = Some("0.001");
-            ctx.reconcile_account_recovery().await.unwrap();
+            recover_when_stable(&ctx).await.unwrap();
             assert!(!gate.reconcile_blocking());
             assert_eq!(gate.status().total_open_notional, Decimal::from(49));
             Ok(())
@@ -260,7 +243,7 @@ fn the_next_child_must_start_at_the_combined_millisecond_endpoint() {
                 if split_reads {
                     state.native_twap.lock().unwrap().slices = vec![first.clone()];
                     *state.current_qty.lock().unwrap() = Some("0.004");
-                    ctx.reconcile_account_recovery().await.unwrap();
+                    recover_when_stable(&ctx).await.unwrap();
                     assert_eq!(ctx.risk_gate().status().total_open_notional, Decimal::ZERO);
                 }
                 {
@@ -272,7 +255,7 @@ fn the_next_child_must_start_at_the_combined_millisecond_endpoint() {
                 *state.current_qty.lock().unwrap() = Some("0.006");
                 query_account_twaps(&ctx).await;
                 for _ in 0..2 {
-                    let result = ctx.reconcile_account_recovery().await;
+                    let result = recover_when_stable(&ctx).await;
                     assert_eq!(result.is_ok(), opening == "0.004", "{result:?}");
                     assert_eq!(ctx.risk_gate().reconcile_blocking(), opening != "0.004");
                     reconnect_account(&ctx);

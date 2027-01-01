@@ -20,6 +20,7 @@ fn publish(
 }
 
 async fn push_fill(ctx: &LiveNodeContext, state: &MockLiveState, fill: Value) {
+    let trades = fill.as_array().map_or(1, Vec::len);
     let oid = if fill.is_array() {
         &fill[0]["fill"]
     } else {
@@ -41,6 +42,7 @@ async fn push_fill(ctx: &LiveNodeContext, state: &MockLiveState, fill: Value) {
                 .any(|o| {
                     o.venue_order_id().is_some_and(|v| v.as_str() == oid)
                         && !o.filled_qty().is_zero()
+                        && o.trade_ids().len() >= trades
                         && o.init_event().reconciliation
                 })
             {
@@ -1586,7 +1588,7 @@ fn cancel_with_lagging_history(before_ack: bool, zero_summary: bool) {
             place(&ctx, &state, BUY).await;
         } else {
             first_slice(&ctx, &state).await;
-            ctx.reconcile_account_recovery().await.unwrap();
+            verify_account(&ctx).await;
         }
         ctx.require_current_account().unwrap();
         let handle = ctx
