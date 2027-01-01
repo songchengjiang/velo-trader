@@ -1369,7 +1369,7 @@ fn imported_buy(partial: bool) {
             import_limit(&ctx, &state, false, partial).await;
             let original = fill_claimed_after_ack(&ctx, &state, false, partial).await;
             for _ in 0..2 {
-                let sync = ctx.reconcile_account_recovery().await;
+                let sync = g1::recover_when_stable(&ctx).await;
                 let held = gate.status().total_open_notional;
                 let add = open_limit(&ctx, "0.001").await;
                 if add.is_ok() {
@@ -1503,7 +1503,7 @@ async fn check_imported_sell(
         if !lag {
             *state.current_qty.lock().unwrap() = Some("0.004");
         }
-        let sync = ctx.reconcile_account_recovery().await;
+        let sync = g1::recover_when_stable(&ctx).await;
         let held = gate.close_reservations(id, OrderSide::Sell);
         let err = match ctx.execute_manual_command(&close, None).await {
             Err(err) => Some(err),

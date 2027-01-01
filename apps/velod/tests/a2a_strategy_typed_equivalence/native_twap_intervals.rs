@@ -5,7 +5,7 @@ async fn settle(ctx: &LiveNodeContext, state: &MockLiveState, qty: Option<&'stat
     // Distinct account cuts need distinct report timestamps.
     VenueClock::advance(1);
     *state.current_qty.lock().unwrap() = qty;
-    ctx.reconcile_account_recovery().await.unwrap();
+    recover_when_stable(ctx).await.unwrap();
 }
 
 async fn first_buy(ctx: &LiveNodeContext, state: &MockLiveState) -> u64 {
@@ -239,7 +239,7 @@ fn an_independent_private_trade_must_follow_both_summary_cuts() {
             ] {
                 state.native_twap.lock().unwrap().slices = rows;
                 query_account_twaps(&ctx).await;
-                let result = ctx.reconcile_account_recovery().await;
+                let result = recover_when_stable(&ctx).await;
                 assert_eq!(result.is_err(), early, "{result:?}");
                 assert_eq!(ctx.risk_gate().reconcile_blocking(), early);
                 reconnect_account(&ctx);
