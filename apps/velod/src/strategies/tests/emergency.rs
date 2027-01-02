@@ -37,6 +37,12 @@ use crate::{
 
 fn start(dir: &tempfile::TempDir, name: &str) -> StratCmd {
     StratCmd::Start {
+        artifact: None,
+        expected_ipc_schema_version: Some(1),
+        expected_engine_parity_version: Some(1),
+        expected_sdk_sha256: Some(velo_command::sdk_assets::SDK_SHA256.clone()),
+        decision_log: Default::default(),
+        decision_sample: 1,
         log_level: Default::default(),
         prebuilt: false,
         bundle: Some(Box::new(velo_command::test_project::bundle(

@@ -90,7 +90,7 @@ async fn fetch(
         .send_command(&req, command_timeout(env, &req.command), true)
         .await
         .map_err(|e| {
-            if json {
+            if json || client.is_remote() {
                 Failure::ipc(e)
             } else {
                 Failure::new(

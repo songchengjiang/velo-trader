@@ -244,6 +244,7 @@ impl RunRegistry {
 
 #[derive(Clone, Default)]
 pub(super) struct RunBars {
+    pub(super) decision: (velo_command::strategy_log::DecisionLogMode, u64),
     pub(super) log_level: velo_command::strategy_log::LogLevel,
     pub(super) candle: Option<String>,
     pub(super) source: Option<BarSource>,

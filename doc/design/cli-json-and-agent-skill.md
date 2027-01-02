@@ -13,7 +13,7 @@
 | Paper | `velo start --environment paper` | 模拟执行，可选离线样本或主网公开行情 |
 | Testnet / Mainnet | `velo status`、`velo start`、`velo stop`，显式指定环境 | 新服务默认只读，`--live` 才启用账户执行，附着时核对实际模式 |
 
-顶层策略入口限上表五项。运行控制、实例查询、工程列表和日志使用交互或 `--stdin` 会话。顶层误用在拉起交易服务前拒绝。工程命令及回测输入以[策略与回测指南](../../skills/velo-quant/references/strategy-and-backtest.md)及工程里的 `.velo/sdk/index.ts`、`.velo/sdk/testing.ts` 为准。
+部署和日志支持系统终端及会话双入口。运行控制、实例查询和工程列表使用交互或 `--stdin` 会话。顶层误用在拉起交易服务前拒绝。工程命令及回测输入以[策略与回测指南](../../skills/velo-quant/references/strategy-and-backtest.md)及工程里的 `.velo/sdk/index.ts`、`.velo/sdk/testing.ts` 为准。
 
 ## 目标和身份
 
@@ -38,6 +38,12 @@
 - `daemon_unavailable`、`canceled` 的 retryable 为真。`invalid_input`、`policy_denied`、`risk_denied`、`strategy_error`、`execution_incomplete`、`internal_error` 均为假。类别和进程退出码有各自的判定规则。
 - `strategy_control_unavailable` 属于 `strategy_error`，`retryable: false`。先核对实例和参数版本，禁止盲目重提。
 - `close`、`cancel-all`、`nuke` 未完成核验时，同一对象包含完整 data 与 execution_incomplete 错误。单测失败或无匹配也保留测试摘要。不要以 data 存在判断成功。
+
+## 部署与一致性
+
+本地客户端生成确定性产物。部署和启动在业务帧前校验本地回测服务、客户端及目标守护进程的 IPC、引擎和 SDK 指纹。服务端独立校验指纹、代码和映射哈希及沙箱规则，在 `artifacts/<name>/` 发布只读代码与映射，最后原子提交元数据。远程启动仅传产物标识，服务端对快照再次核验 SHA-256。部署响应省略上传内容，审计事件只保留身份和档位。
+
+审计读取按环境和命名空间隔离。完整行采用 UTC 日号和物理行号作游标，跳过残行并报告计数。策略日志支持目标端历史回读。决策摘要按市场帧归并同步回执，对自动单号和报价精度归一化，客户端用相同行情的本地回放核对动作哈希。
 
 ## 会话与日志
 

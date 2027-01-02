@@ -97,6 +97,7 @@ pub enum LocalBackend {
     OfflineUnavailable,
 }
 
+#[cfg(test)]
 pub async fn run(
     listener: &mut LocalListener,
     environment: Environment,
@@ -143,6 +144,7 @@ impl Drop for IpcGuard {
     }
 }
 
+#[cfg(test)]
 pub async fn run_with_node_exit(
     listener: &mut impl IpcListener,
     environment: Environment,
@@ -150,7 +152,31 @@ pub async fn run_with_node_exit(
     backend: LocalBackend,
     reports: Reports,
     daemon_info: DaemonInfo,
+    unexpected_exit_rx: Option<mpsc::UnboundedReceiver<anyhow::Result<()>>>,
+) -> io::Result<()> {
+    run_with_audit(
+        listener,
+        environment,
+        shutdown,
+        backend,
+        reports,
+        daemon_info,
+        unexpected_exit_rx,
+        None,
+    )
+    .await
+}
+
+#[expect(clippy::too_many_arguments)]
+pub async fn run_with_audit(
+    listener: &mut impl IpcListener,
+    environment: Environment,
+    shutdown: impl Future<Output = io::Result<()>>,
+    backend: LocalBackend,
+    reports: Reports,
+    daemon_info: DaemonInfo,
     mut unexpected_exit_rx: Option<mpsc::UnboundedReceiver<anyhow::Result<()>>>,
+    audit: Option<velo_storage::audit_log::AuditLog>,
 ) -> io::Result<()> {
     let total_connection_slots = MAX_CONNECTIONS + MAX_CONTROL_CONNECTIONS;
     let connection_permits = Arc::new(Semaphore::new(total_connection_slots));
@@ -204,6 +230,8 @@ pub async fn run_with_node_exit(
                 }
             }
             ready = &mut history, if supervisor.is_none() => {
+                let mut ready=ready;
+                ready.audit=audit.clone();
                 let ready = Rc::new(ready);
                 if let LocalBackend::Live { state } = &backend {
                     register_supervisor_emergency_participant(&state.borrow().ctx, &ready);
@@ -620,9 +648,39 @@ async fn dispatch_request(
         }
     }
 
+    if let Command::Audit { cmd } = &command {
+        let query = cmd.clone();
+        let dropped = supervisor.audit.as_ref().map_or(0, |a| a.dropped_count());
+        let page = tokio::task::spawn_blocking(move || {
+            velo_storage::audit_log::query_page(environment, &query, dropped)
+        })
+        .await
+        .map_err(|e| CommandError::new("audit_log_failed", e.to_string()))?
+        .map_err(|e| CommandError::new("audit_log_failed", e.to_string()))?;
+        result.exchange = Some(ExchangeResult::AuditLogs(page));
+        return Ok((environment == Environment::Paper, result));
+    }
+
     // 2. Strategy lifecycle & hot params
     if let Command::Strat { cmd } = &command {
-        result.exchange = Some(if matches!(cmd, StratCmd::Logs { .. }) {
+        result.exchange = Some(if let StratCmd::Deploy { name, payload, .. } = cmd {
+            let payload = payload
+                .as_deref()
+                .filter(|p| p.manifest.name == *name)
+                .ok_or_else(|| {
+                    CommandError::new("bundle_invalid", "Missing verified deployment payload")
+                })?;
+            // Do not echo source or parameter values into replies or daemon reports.
+            result.command = Command::Strat {
+                cmd: StratCmd::Deploy {
+                    name: name.clone(),
+                    payload: None,
+                    prebuilt: false,
+                    params: Vec::new(),
+                },
+            };
+            ExchangeResult::StrategyDeployed(supervisor.deploy(payload).await?)
+        } else if matches!(cmd, StratCmd::Logs { .. }) {
             ExchangeResult::StrategyLogs(supervisor.logs(cmd, request.project_scoped).await?)
         } else {
             ExchangeResult::StrategyRuns(

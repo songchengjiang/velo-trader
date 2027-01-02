@@ -170,10 +170,15 @@ nuke --force
 ## 策略会话
 
 `strat list` 在工程内列当前工程，在外扫描直接子目录，指定目录则扫描其直接子目录。
+下面列出独立示例。用实际部署返回的标识替换示例摘要。远程按工程启动时，客户端本地计算标识，目标上须先部署匹配的版本。显式标识可在工程外使用，启动参数覆盖部署快照。云端日志不能用 `--offline`，最后一行仅适用于本机存档。
+
 启动默认按源码构建，`--prebuilt` 只用验证过的产物。多角色传 `--bind`。下例中的 demo-1 代表从状态取回的真实 run_id。先核对 param_schema 再用 `-p` 改参。
 
 ```text
 strat list
+strat deploy ./demo --prebuilt -p period=20
+audit logs --event strategy_deployed --tail 20
+strat start --artifact demo@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa -s BTC --decision-log all
 strat start ./demo --prebuilt -s BTC --log-level info
 strat start ./pair --bind leader=BTC,maker=ETH
 strat status --all

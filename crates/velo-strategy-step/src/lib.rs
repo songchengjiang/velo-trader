@@ -16,7 +16,10 @@ use velo_command::strategy::{
 };
 
 mod decision;
-pub use decision::{DecisionTrace, StepDecisionRecord, StepDenialRecord, canonicalize_auto_cloid};
+pub use decision::{
+    DecisionSink, DecisionTrace, StepDecisionRecord, StepDenialRecord, canonicalize_auto_cloid,
+    compute_actions_sha256,
+};
 mod events;
 mod plan;
 pub use events::{BookSnapshot, MarkFundingEvent, StrategyExecutionEvent};

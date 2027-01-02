@@ -27,11 +27,20 @@ pub fn bundle(root: impl AsRef<Path>) -> BundleRef {
 }
 pub fn bind_start(command: &mut Command, parent: &Path) {
     if let Command::Strat {
-        cmd: StratCmd::Start {
-            name, bundle: slot, ..
-        },
+        cmd:
+            StratCmd::Start {
+                name,
+                bundle: slot,
+                expected_ipc_schema_version,
+                expected_engine_parity_version,
+                expected_sdk_sha256,
+                ..
+            },
     } = command
     {
+        *expected_ipc_schema_version = Some(crate::protocol::IPC_SCHEMA_VERSION);
+        *expected_engine_parity_version = Some(crate::protocol::ENGINE_PARITY_VERSION);
+        *expected_sdk_sha256 = Some(crate::sdk_assets::SDK_SHA256.clone());
         *slot = Some(Box::new(bundle(parent.join(name))));
     }
 }

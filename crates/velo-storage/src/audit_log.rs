@@ -40,6 +40,12 @@ const BUFFER_SIZE: usize = 64 * 1024;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum AuditEvent {
+    StrategyDeployed {
+        strategy_id: String,
+        artifact_id: String,
+        bundle_sha256: String,
+        tier: String,
+    },
     /// Each record replaces one adjacent input with its successor. Chains
     /// of these pairs describe longer spans, even for equal timestamps.
     QuoteConflated {
@@ -650,9 +656,256 @@ fn utc_yyyymmdd(now: SystemTime) -> String {
     format!("{year:04}{m:02}{d:02}")
 }
 
+use velo_command::{
+    audit_log::{AuditLogEntry, AuditLogPage},
+    command::AuditCmd,
+    data_dir::read_private_file,
+};
+
+const DAY_STRIDE: u64 = 1_000_000_000;
+const PAGE_BYTES: usize = 2 << 20;
+
+fn epoch_day(date: &str) -> Option<u64> {
+    if date.len() != 8 || !date.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut y = date[..4].parse::<u64>().ok()?;
+    let m = date[4..6].parse::<u64>().ok()?;
+    let d = date[6..].parse::<u64>().ok()?;
+    if y < 1970 || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    // Inverse of civil_from_days. Round-trip to exclude nonexistent dates.
+    y -= u64::from(m <= 2);
+    let day_of_year = (153 * if m > 2 { m - 3 } else { m + 9 } + 2) / 5 + d - 1;
+    let day = 365 * y + y / 4 - y / 100 + y / 400 + day_of_year - 719468;
+    (utc_yyyymmdd(UNIX_EPOCH + Duration::from_secs(day * 86400)) == date).then_some(day)
+}
+
+pub fn query_page(
+    environment: Environment,
+    cmd: &AuditCmd,
+    dropped_total: u64,
+) -> io::Result<AuditLogPage> {
+    let ns = current_ipc_namespace()?
+        .filter(|s| !s.is_empty())
+        .map(|s| namespace_hash(&s).map(|h| format!(".{h}")))
+        .transpose()?
+        .unwrap_or_default();
+    scan(
+        &velo_data_dir()?.join("logs"),
+        &format!("audit-{environment}{ns}-"),
+        cmd,
+        dropped_total,
+    )
+}
+
+fn scan(dir: &Path, prefix: &str, cmd: &AuditCmd, dropped_total: u64) -> io::Result<AuditLogPage> {
+    use std::io::{BufRead, BufReader};
+    let AuditCmd::Logs {
+        after_seq,
+        tail,
+        limit,
+        since_ms,
+        event,
+        grep,
+    } = cmd;
+    let after = after_seq.unwrap_or_default();
+    let mut page = AuditLogPage {
+        next_seq: after,
+        dropped_total,
+        ..Default::default()
+    };
+    if velo_command::strategy_project::unlinked_metadata(dir)?.is_none() {
+        return Ok(page);
+    }
+    let mut files = std::collections::BTreeMap::new();
+    for file in std::fs::read_dir(dir)? {
+        let file = file?;
+        let name = file.file_name();
+        if let Some(day) = name
+            .to_str()
+            .and_then(|s| s.strip_prefix(prefix))
+            .and_then(|s| s.strip_suffix(".jsonl"))
+            .and_then(epoch_day)
+            && day >= after / DAY_STRIDE
+        {
+            files.insert(day, file.path());
+        }
+    }
+    let limit = (*limit).clamp(1, 256) as usize;
+    let first = after_seq.is_none();
+    let keep = if first {
+        (*tail).min(10000) as usize
+    } else {
+        limit + 1
+    };
+    // Keep offsets, not up to ten thousand full event bodies, during tail selection.
+    let mut matches = std::collections::VecDeque::new();
+    let mut malformed = 0;
+    let mut raw = Vec::new();
+    'days: for (&day, path) in &files {
+        let mut reader = BufReader::new(read_private_file(path)?);
+        let mut offset = 0;
+        for line in 1..=DAY_STRIDE {
+            raw.clear();
+            let n = (&mut reader)
+                .take(PAGE_BYTES as u64 + 1)
+                .read_until(b'\n', &mut raw)?;
+            if n > PAGE_BYTES {
+                return Err(io::Error::other("oversized audit record"));
+            }
+            if !raw.ends_with(b"\n") {
+                break;
+            }
+            let pos = offset;
+            offset += n as u64;
+            let seq = day * DAY_STRIDE + line;
+            if seq <= after {
+                continue;
+            }
+            page.next_seq = seq;
+            let Ok(record) = serde_json::from_slice::<AuditRecord>(&raw) else {
+                malformed += 1;
+                continue;
+            };
+            if since_ms.is_some_and(|t| record.ts_ms < t)
+                || grep
+                    .as_ref()
+                    .is_some_and(|g| !String::from_utf8_lossy(&raw).contains(g))
+                || event
+                    .as_ref()
+                    .is_some_and(|e| serde_json::json!(record.event)["event"] != **e)
+            {
+                continue;
+            }
+            matches.push_back((day, seq, pos, n, malformed));
+            if !first && matches.len() == keep {
+                break 'days;
+            }
+            if matches.len() > keep {
+                matches.pop_front();
+            }
+        }
+    }
+    let mut bytes = 256; // reserve the outer page fields and array delimiters
+    let mut current = None;
+    let mut acknowledged = 0;
+    for (day, seq, offset, len, bad) in matches {
+        if page.entries.len() == limit {
+            page.has_more = true;
+            break;
+        }
+        if !matches!(&current,Some((d,_)) if *d==day) {
+            current = Some((day, read_private_file(&files[&day])?));
+        }
+        let file = &mut current.as_mut().unwrap().1;
+        file.seek(SeekFrom::Start(offset))?;
+        raw.resize(len, 0);
+        file.read_exact(&mut raw)?;
+        let record: AuditRecord = serde_json::from_slice(&raw)?;
+        let mut obj = serde_json::to_value(record.event)?;
+        let event = obj["event"].as_str().unwrap().to_owned();
+        let mut fields = std::mem::take(obj.as_object_mut().unwrap());
+        fields.remove("event");
+        let entry = AuditLogEntry {
+            seq,
+            ts_ms: record.ts_ms,
+            event,
+            fields,
+        };
+        bytes += serde_json::to_vec(&entry)?.len() + 1;
+        if bytes > PAGE_BYTES {
+            if page.entries.is_empty() {
+                return Err(io::Error::other("audit record exceeds page budget"));
+            }
+            page.has_more = true;
+            break;
+        }
+        acknowledged = bad;
+        page.entries.push(entry);
+    }
+    if page.has_more {
+        page.next_seq = page.entries.last().unwrap().seq;
+    }
+    page.malformed_lines = if page.has_more {
+        acknowledged
+    } else {
+        malformed
+    };
+    page.truncated = page.has_more || dropped_total > 0;
+    Ok(page)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audit_query_is_tenant_scoped_bounded_and_rejects_linked_files() {
+        assert_eq!(epoch_day("19700101"), Some(0));
+        assert_eq!(epoch_day("20000229"), Some(11016));
+        for bad in ["19700229", "20270132", "20271200", "20261301", "2026121x"] {
+            assert_eq!(epoch_day(bad), None);
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let stem = "audit-paper.test-";
+        let cmd = AuditCmd::Logs {
+            tail: 10000,
+            limit: u32::MAX,
+            after_seq: None,
+            grep: None,
+            since_ms: None,
+            event: None,
+        };
+        let query = |cmd| scan(dir, stem, cmd, 7);
+        for name in [
+            "audit-paper-20270101.jsonl",
+            "audit-paper.test-20270229.jsonl",
+            "audit-testnet.test-20270101.jsonl",
+            "audit-paper.other-20270101.jsonl",
+        ] {
+            std::fs::write(dir.join(name), "invalid\n").unwrap();
+        }
+        let path = dir.join("audit-paper.test-20270101.jsonl");
+        let mut writer = File::create(&path).unwrap();
+        for i in 0..4 {
+            let entry = AuditRecord {
+                ts_ms: i,
+                event: AuditEvent::StrategyDeployed {
+                    strategy_id: "x".repeat(600000),
+                    artifact_id: "id".into(),
+                    bundle_sha256: "hash".into(),
+                    tier: "standard".into(),
+                },
+            };
+            serde_json::to_writer(&mut writer, &entry).unwrap();
+            writeln!(writer).unwrap();
+        }
+        write!(writer, "unfinished").unwrap();
+        drop(writer);
+        let page = query(&cmd).unwrap();
+        assert_eq!(
+            (
+                page.entries.len(),
+                page.has_more,
+                page.malformed_lines,
+                page.dropped_total
+            ),
+            (3, true, 0, 7)
+        );
+        assert!(serde_json::to_vec(&page).unwrap().len() <= PAGE_BYTES);
+        let mut next = cmd.clone();
+        let AuditCmd::Logs { after_seq, .. } = &mut next;
+        *after_seq = Some(page.next_seq);
+        let page = query(&next).unwrap();
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.next_seq % DAY_STRIDE, 4);
+        assert!(!page.has_more);
+        std::fs::hard_link(path, dir.join("another")).unwrap();
+        assert!(query(&cmd).is_err());
+    }
 
     // Write a real prefix, fail the next N nonempty writes, then pass through.
     struct ShortFile(File, usize, usize);

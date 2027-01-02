@@ -99,6 +99,11 @@ impl StrategyHostChannel for InProcessChannel {
 }
 
 pub struct SyncDirectDriverFactory {
+    decision: Option<(
+        velo_command::strategy_log::DecisionLogMode,
+        u64,
+        velo_strategy_step::DecisionSink,
+    )>,
     staged: Arc<StagedStrategy>,
     prepared: Option<PreparedStrategy>,
     strategy_id: StrategyId,
@@ -213,6 +218,7 @@ impl SyncDirectDriverFactory {
             market_streams: None,
             market_resolver: None,
             deferred_start_ns: None,
+            decision: None,
             guard_config,
             status_tx,
         }
@@ -245,6 +251,7 @@ impl SyncDirectDriverFactory {
             market_streams: None,
             market_resolver: None,
             deferred_start_ns: None,
+            decision: None,
             guard_config,
             status_tx,
         }
@@ -256,6 +263,15 @@ impl SyncDirectDriverFactory {
         self
     }
     #[must_use]
+    pub fn with_decision_log(
+        mut self,
+        mode: velo_command::strategy_log::DecisionLogMode,
+        sample: u64,
+        sink: velo_strategy_step::DecisionSink,
+    ) -> Self {
+        self.decision = Some((mode, sample, sink));
+        self
+    }
     pub fn with_raw_params(mut self, raw_params: BTreeMap<String, String>) -> Self {
         self.initial_raw_params = raw_params;
         self
@@ -403,7 +419,12 @@ impl SyncDirectDriverFactory {
             QuoteBook::Eager
         };
         let mut handler = SyncDirectDriver {
-            trace: velo_strategy_step::DecisionTrace::from_env()?,
+            trace: match self.decision {
+                Some((mode, sample, sink)) => {
+                    velo_strategy_step::DecisionTrace::configured(mode, sample, Some(sink))?
+                }
+                None => velo_strategy_step::DecisionTrace::from_env()?,
+            },
             deferred_start_ns: self.deferred_start_ns,
             _staged: self.staged,
             runtime,
@@ -892,6 +913,14 @@ impl BacktestStepHandler for SyncDirectDriver {
                 context.commands.clear();
             }
             self.awaiting_quote = self.awaiting_quote.or(context.paired_quote.take());
+        }
+        if let Some(trace) = &mut self.trace {
+            if let Some(q) = &input.quote {
+                trace.quote(q);
+            }
+            if let Some(m) = &input.mark_funding {
+                trace.mark(m);
+            }
         }
         let mut events = self.receipt_queue(&input.rejected_commands, input.execution_events, ts);
         // Fills can re-enter during the L2 half of a frame. Preserve the

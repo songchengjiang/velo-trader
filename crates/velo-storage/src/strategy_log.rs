@@ -333,6 +333,15 @@ fn stored_run(path: PathBuf, name: Option<&str>) -> io::Result<Option<Snapshot>>
 }
 
 pub fn offline(dir: &Path, cmd: &StratCmd, scoped: bool) -> io::Result<StrategyLogPage> {
+    with_history(dir, cmd, scoped, Vec::new())
+}
+
+pub fn with_history(
+    dir: &Path,
+    cmd: &StratCmd,
+    scoped: bool,
+    mut runs: Vec<Snapshot>,
+) -> io::Result<StrategyLogPage> {
     let StratCmd::Logs { target, .. } = cmd else {
         return Err(io::ErrorKind::InvalidInput.into());
     };
@@ -348,8 +357,18 @@ pub fn offline(dir: &Path, cmd: &StratCmd, scoped: bool) -> io::Result<StrategyL
             return page(cmd, vec![run]);
         }
     }
-    let mut runs = Vec::new();
+    if !dir.try_exists()? && target == "*" {
+        return page(cmd, runs);
+    }
+    let memory: std::collections::BTreeSet<_> = runs.iter().map(|r| r.run_id.clone()).collect();
     for path in files(dir).map_err(directory_error)? {
+        if path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|id| memory.contains(id))
+        {
+            continue;
+        }
         if let Some(run) = stored_run(path, Some(target))? {
             runs.push(run);
         }
@@ -396,7 +415,7 @@ pub fn page(cmd: &StratCmd, runs: Vec<Snapshot>) -> io::Result<StrategyLogPage> 
     else {
         return Err(io::ErrorKind::InvalidInput.into());
     };
-    let limit = (*limit).clamp(1, 512) as usize;
+    let limit = (*limit).clamp(1, 256) as usize;
     let tail = (*tail).min(10_000) as usize;
     let after = after_seq.unwrap_or_default();
     let first = after_seq.is_none();

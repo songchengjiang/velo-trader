@@ -564,12 +564,18 @@ fn run(mut args: Args) -> Result<(), RunError> {
         testnet_ws_url,
         credentials,
         risk_config_store,
-        service_audit,
+        mut service_audit,
     } = prepare_live_startup(
         args.environment,
         live_env.filter(|_| !args.offline),
         live_exec,
     )?;
+    if args.environment == Environment::Paper {
+        service_audit = Some(
+            AuditLog::for_environment(Environment::Paper)
+                .map_err(|e| RunError::Execution(args.environment, e.into()))?,
+        );
+    }
     let service = Service::start(args.environment)?;
     let stdin_eof = args
         .shutdown_on_stdin_eof
@@ -595,13 +601,15 @@ fn run(mut args: Args) -> Result<(), RunError> {
         };
         if let Some(backend) = simple_backend {
             report(service.status()).map_err(RunError::Status)?;
-            return local::run(
+            return local::run_with_audit(
                 listener,
                 args.environment,
                 shutdown,
                 backend,
                 reports,
                 daemon_info,
+                None,
+                service_audit.clone(),
             )
             .await
             .map_err(RunError::Ipc);
@@ -618,7 +626,7 @@ fn run(mut args: Args) -> Result<(), RunError> {
                 book_feed: args.book_feed,
                 ..Default::default()
             });
-            let host = LiveNodeHost::build_paper_with_settlement(
+            let host = LiveNodeHost::build_audited_paper(
                 TraderId::from("TRADER-PAPER"),
                 primary_venue,
                 feed.as_ref()
@@ -630,6 +638,7 @@ fn run(mut args: Args) -> Result<(), RunError> {
                 Some(&max_order_submit_rate),
                 Some(&max_order_modify_rate),
                 feed.map(|f| f.window),
+                service_audit.clone(),
             )
             .map_err(|e| RunError::Execution(args.environment, e.into()))?;
             let extra = RiskLimitUpdate {
@@ -718,6 +727,7 @@ fn run(mut args: Args) -> Result<(), RunError> {
             &service,
             reports,
             daemon_info,
+            service_audit.clone(),
         )
         .await
     };
@@ -765,6 +775,7 @@ async fn run_hosted_node(
     service: &Service,
     reports: crate::reporting::Reports,
     daemon_info: DaemonInfo,
+    audit: Option<AuditLog>,
 ) -> Result<(), RunError> {
     let (unexpected_exit_tx, unexpected_exit_rx) = mpsc::unbounded_channel();
     let (ctx, mut hosted) = host.spawn_hosted(Some(unexpected_exit_tx));
@@ -790,7 +801,7 @@ async fn run_hosted_node(
         }
         let state = new_shared_live_state(ctx, execute_enabled, ws_action_inflight);
         ready = true;
-        local::run_with_node_exit(
+        local::run_with_audit(
             listener,
             environment,
             shutdown,
@@ -798,6 +809,7 @@ async fn run_hosted_node(
             reports,
             daemon_info,
             Some(unexpected_exit_rx),
+            audit,
         )
         .await
         .map_err(RunError::Ipc)

@@ -109,7 +109,8 @@ pub fn classify_command_error(code: &str) -> (ErrorCategory, bool) {
         {
             RiskDenied
         }
-        "no_matching_tests" => StrategyError,
+        "audit_log_failed" => InternalError,
+        "parity_version_mismatch" | "artifact_not_deployed" | "no_matching_tests" => StrategyError,
         _ if ["strategy_", "bundle_", "sandbox_", "ERR_"]
             .iter()
             .any(|prefix| code.starts_with(prefix)) =>
@@ -177,7 +178,9 @@ pub fn canonical_command_name(command: &Command) -> &'static str {
             QueryTarget::Risk => "query.risk",
             QueryTarget::Status => "query.status",
         },
+        Command::Audit { .. } => "audit.logs",
         Command::Strat { cmd } => match cmd {
+            StratCmd::Deploy { .. } => "strat.deploy",
             StratCmd::List => "strat.list",
             StratCmd::Start { .. } => "strat.start",
             StratCmd::Logs { .. } => "strat.logs",

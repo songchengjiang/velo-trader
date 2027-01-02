@@ -385,11 +385,67 @@ impl QueryTarget {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Subcommand)]
 #[serde(tag = "op", rename_all = "snake_case")]
+pub enum AuditCmd {
+    /// Read audit events from the selected daemon.
+    Logs {
+        #[arg(long, value_name = "SEQ")]
+        after_seq: Option<u64>,
+        #[arg(long,default_value_t=100,value_parser=clap::value_parser!(u32).range(0..=10000))]
+        tail: u32,
+        #[arg(skip = 256u32)]
+        limit: u32,
+        #[arg(long="since", value_parser=crate::strategy_log::since)]
+        since_ms: Option<u64>,
+        #[arg(long)]
+        event: Option<String>,
+        #[arg(long)]
+        grep: Option<String>,
+    },
+}
+
+fn default_sample() -> u64 {
+    1
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Subcommand)]
+#[serde(tag = "op", rename_all = "snake_case")]
 pub enum StratCmd {
     /// List strategy projects.
     List,
+    /// Compile (or load --prebuilt) and push a verified bundle to the target velod artifact store.
+    Deploy {
+        #[arg(value_name = "PROJECT", default_value = "")]
+        name: String,
+        #[arg(long)]
+        #[serde(default)]
+        prebuilt: bool,
+        #[arg(short = 'p', long = "param")]
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        params: Vec<ParamAssignment>,
+        #[arg(skip)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        payload: Option<Box<crate::strategy_bundle::DeployStrategyPayload>>,
+    },
     /// Start a strategy project (defaults to the enclosing project).
     Start {
+        #[arg(long, value_name = "NAME@SHA256")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        artifact: Option<String>,
+        #[arg(skip)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_ipc_schema_version: Option<u32>,
+        #[arg(skip)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_engine_parity_version: Option<u32>,
+        #[arg(skip)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_sdk_sha256: Option<String>,
+        #[arg(long, value_enum, default_value = "off")]
+        #[serde(default)]
+        decision_log: crate::strategy_log::DecisionLogMode,
+        #[arg(long, default_value_t=1,value_parser=clap::value_parser!(u64).range(1..))]
+        #[serde(default = "default_sample")]
+        decision_sample: u64,
         #[arg(long, value_enum, default_value = "info")]
         #[serde(default)]
         log_level: crate::strategy_log::LogLevel,
@@ -691,6 +747,11 @@ pub enum Command {
         #[command(subcommand)]
         target: QueryTarget,
     },
+    /// Query daemon audit events.
+    Audit {
+        #[command(subcommand)]
+        cmd: AuditCmd,
+    },
     /// Manage TypeScript strategies.
     Strat {
         #[command(subcommand)]
@@ -868,7 +929,11 @@ impl Command {
                 TwapCmd::Cancel { symbol, .. } => symbol.as_deref(),
             },
             Self::Query { target } => target.symbol(),
-            Self::Strat { .. } | Self::Risk { .. } | Self::Halt | Self::Resume => None,
+            Self::Audit { .. }
+            | Self::Strat { .. }
+            | Self::Risk { .. }
+            | Self::Halt
+            | Self::Resume => None,
         }
     }
 

@@ -114,3 +114,100 @@ pub fn since(s: &str) -> Result<u64, String> {
     }
     Err("expected ts_ms or duration such as 30s, 5m, 1h, 2d".into())
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum DecisionLogMode {
+    #[default]
+    Off,
+    Actions,
+    All,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepDecisionSummary {
+    pub frame_index: u64,
+    pub frame_ts_ms: u64,
+    pub bbo: BTreeMap<String, [String; 2]>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mark: BTreeMap<String, String>,
+    pub action_count: u64,
+    pub actions_sha256: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub denials: Vec<String>,
+}
+
+pub fn verify_step_decision_parity(
+    cloud: &[StrategyLogEntry],
+    local: &[StrategyLogEntry],
+) -> Result<(), String> {
+    fn summaries(entries: &[StrategyLogEntry]) -> Result<Vec<StepDecisionSummary>, String> {
+        entries
+            .iter()
+            .filter(|e| {
+                e.source == LogSource::Runtime
+                    && e.line.fields.get("event").and_then(Value::as_str) == Some("step_decision")
+            })
+            .map(|e| {
+                let summary: StepDecisionSummary =
+                    serde_json::from_value(serde_json::json!(&e.line.fields))
+                        .map_err(|err| format!("Invalid step_decision seq {}: {err}", e.seq))?;
+                if summary.actions_sha256.len() != 64
+                    || !summary
+                        .actions_sha256
+                        .bytes()
+                        .all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'))
+                {
+                    return Err(format!(
+                        "Invalid actions_sha256 at frame_index {}",
+                        summary.frame_index
+                    ));
+                }
+                Ok(summary)
+            })
+            .collect()
+    }
+    let cloud = summaries(cloud)?;
+    let local = summaries(local)?;
+    if cloud.is_empty() && local.is_empty() {
+        return Err("No step_decision entries".into());
+    }
+    for i in 0..cloud.len().max(local.len()) {
+        if cloud.get(i) != local.get(i) {
+            return Err(format!(
+                "step_decision mismatch at {i}: cloud {:?}, local {:?}",
+                cloud.get(i),
+                local.get(i)
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn parity_requires_real_runtime_frames_and_reports_both_hashes() {
+    let row=StrategyLogEntry{v:1,seq:1,ts_ms:0,run_id:"x".into(),strategy:"demo".into(),source:LogSource::Runtime,
+        line:LogLine{level:LogLevel::Info,hook:None,msg:"step_decision".into(),fields:serde_json::from_value(serde_json::json!({
+            "event":"step_decision","frame_index":2,"frame_ts_ms":23,"bbo":{},"action_count":1,"actions_sha256":"a".repeat(64)
+        })).unwrap()}};
+    let mut other = row.clone();
+    let entries = std::slice::from_ref(&row);
+    assert!(verify_step_decision_parity(entries, entries).is_ok());
+    assert!(verify_step_decision_parity(&[], &[]).is_err());
+    other.source = LogSource::Strategy;
+    assert!(verify_step_decision_parity(entries, &[other.clone()]).is_err());
+    other.source = LogSource::Runtime;
+    other
+        .line
+        .fields
+        .insert("actions_sha256".into(), "b".repeat(64).into());
+    let err = verify_step_decision_parity(entries, &[other]).unwrap_err();
+    for field in [
+        "frame_index",
+        "frame_ts_ms",
+        &"a".repeat(64),
+        &"b".repeat(64),
+    ] {
+        assert!(err.contains(field))
+    }
+}

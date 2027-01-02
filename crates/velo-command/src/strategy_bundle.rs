@@ -283,3 +283,204 @@ pub fn prepare_job_with_warnings(
         })
         .collect()
 }
+
+use crate::{
+    protocol::{CommandError, ENGINE_PARITY_VERSION, IPC_SCHEMA_VERSION},
+    sdk_assets::SDK_SHA256,
+};
+use std::collections::BTreeMap;
+pub use velo_strategy_bundler::sha256;
+
+pub const MAX_DEPLOY_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeployStrategyPayload {
+    pub ipc_schema_version: u32,
+    pub engine_parity_version: u32,
+    pub sdk_version: String,
+    pub sdk_sha256: String,
+    pub bundle_sha256: String,
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sourcemap: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sourcemap_sha256: Option<String>,
+    pub manifest: crate::strategy_project::ProjectManifest,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params_snapshot: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeployedArtifact {
+    pub artifact_id: String,
+    pub name: String,
+    pub version: String,
+    pub tier: crate::strategy_project::Tier,
+    pub bundle_sha256: String,
+    pub bundle_bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sourcemap_sha256: Option<String>,
+    pub engine_parity_version: u32,
+    pub sdk_version: String,
+    pub sdk_sha256: String,
+    pub verified: bool,
+}
+
+pub fn parse_artifact_id(raw: &str) -> Result<(&str, &str), String> {
+    if let Some((name, digest)) = raw.split_once('@')
+        && crate::strategy_project::valid_strategy_name(name)
+        && name.len() <= 64
+        && digest.len() == 64
+        && digest.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'))
+    {
+        return Ok((name, digest));
+    }
+    Err("expected NAME@SHA256 with a 1..64 character strategy name and lowercase digest".into())
+}
+
+pub fn check_parity(ipc: u32, engine: u32, sdk: &str, hash: &str) -> Result<(), CommandError> {
+    if ipc != IPC_SCHEMA_VERSION {
+        return Err(CommandError::new(
+            "daemon_version_mismatch",
+            format!(
+                "ipc_schema_version {ipc}, expected {IPC_SCHEMA_VERSION}. Upgrade velo or restart the target daemon."
+            ),
+        ));
+    }
+    if engine != ENGINE_PARITY_VERSION || sdk != SDK_VERSION || hash != *SDK_SHA256 {
+        return Err(CommandError::new(
+            "parity_version_mismatch",
+            format!(
+                "engine_parity_version {engine} (expected {ENGINE_PARITY_VERSION}), sdk_version {sdk} (expected {SDK_VERSION}), sdk_sha256 {hash} (expected {}). Upgrade velo and velot, refresh .velo/sdk with 'velo strat build', rerun backtests and 'velo strat deploy'.",
+                *SDK_SHA256
+            ),
+        ));
+    }
+    Ok(())
+}
+
+pub fn too_large(size: usize) -> CommandError {
+    CommandError::new(
+        "bundle_too_large",
+        format!(
+            "Deployment size {size} bytes exceeds the tier or 4 MiB frame limit. Set \"sourcemap\": false in velo.strategy.json or reduce modules."
+        ),
+    )
+}
+
+impl DeployStrategyPayload {
+    pub fn from_project(
+        ctx: &ProjectContext,
+        reference: &BundleRef,
+        params_snapshot: BTreeMap<String, serde_json::Value>,
+    ) -> Result<Self, CommandError> {
+        let load = |p: &Path| {
+            let bytes = bounded_read(p, MAX_MAP_BYTES)
+                .map_err(|e| CommandError::new("bundle_invalid", e.to_string()))?;
+            String::from_utf8(bytes)
+                .map_err(|_| CommandError::new("bundle_invalid", "Expected UTF-8 bundle"))
+        };
+        let payload = Self {
+            ipc_schema_version: IPC_SCHEMA_VERSION,
+            engine_parity_version: ENGINE_PARITY_VERSION,
+            sdk_version: SDK_VERSION.into(),
+            sdk_sha256: SDK_SHA256.clone(),
+            bundle_sha256: reference.expected_sha256.clone(),
+            code: load(&reference.path)?,
+            sourcemap: reference.sourcemap.as_deref().map(load).transpose()?,
+            sourcemap_sha256: reference.map_sha256.clone(),
+            manifest: ctx.manifest.clone(),
+            params_snapshot,
+        };
+        payload.verify_bytes()?;
+        Ok(payload)
+    }
+
+    pub fn verify_bytes(&self) -> Result<(), CommandError> {
+        check_parity(
+            self.ipc_schema_version,
+            self.engine_parity_version,
+            &self.sdk_version,
+            &self.sdk_sha256,
+        )?;
+        let size = self.code.len() + self.sourcemap.as_ref().map_or(0, String::len);
+        if size > MAX_DEPLOY_PAYLOAD_BYTES
+            || (self.manifest.bundle.tier == crate::strategy_project::Tier::Standard
+                && self.code.len() > 1 << 20)
+        {
+            return Err(too_large(size));
+        }
+        if sha256(self.code.as_bytes()) != self.bundle_sha256
+            || self.sourcemap.as_ref().map(|m| sha256(m.as_bytes())) != self.sourcemap_sha256
+            || self.manifest.bundle.sourcemap != self.sourcemap.is_some()
+        {
+            return Err(CommandError::new(
+                "bundle_hash_mismatch",
+                "Bundle or sourcemap SHA-256 verification failed. Rebuild and deploy again.",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod deployment_tests {
+    use super::*;
+
+    #[test]
+    fn artifact_ids_are_portable_path_components() {
+        let sha = "ab".repeat(32);
+        assert!(parse_artifact_id(&format!("demo_1-X@{sha}")).is_ok());
+        for name in ["", "..", "a/b", r"a\b", "a@", ".", "策略", &"a".repeat(65)] {
+            assert!(parse_artifact_id(&format!("{name}@{sha}")).is_err());
+        }
+        for digest in [
+            "",
+            &sha[..63],
+            &sha.to_uppercase(),
+            &"0".repeat(65),
+            &"g".repeat(64),
+        ] {
+            assert!(parse_artifact_id(&format!("x@{digest}")).is_err());
+        }
+    }
+
+    #[test]
+    fn old_or_drifted_peers_cannot_pass_the_lock() {
+        let sdk = &*SDK_SHA256;
+        for (ipc, engine, version, hash, code) in [
+            (
+                0,
+                ENGINE_PARITY_VERSION,
+                SDK_VERSION,
+                sdk.as_str(),
+                "daemon_version_mismatch",
+            ),
+            (
+                IPC_SCHEMA_VERSION,
+                0,
+                SDK_VERSION,
+                sdk.as_str(),
+                "parity_version_mismatch",
+            ),
+            (
+                IPC_SCHEMA_VERSION,
+                ENGINE_PARITY_VERSION,
+                "0.0.0",
+                sdk.as_str(),
+                "parity_version_mismatch",
+            ),
+            (
+                IPC_SCHEMA_VERSION,
+                ENGINE_PARITY_VERSION,
+                SDK_VERSION,
+                "",
+                "parity_version_mismatch",
+            ),
+        ] {
+            let err = check_parity(ipc, engine, version, hash).unwrap_err();
+            assert_eq!(err.code, code);
+            assert!(!crate::json_envelope::classify_command_error(code).1);
+        }
+    }
+}

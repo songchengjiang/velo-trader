@@ -64,7 +64,7 @@ fn reject_in_session(cwd: &Path, input: &str, reason: &str) {
 }
 
 #[test]
-fn only_development_and_backtests_reach_top_level_strat() {
+fn only_runtime_controls_and_project_list_require_a_session() {
     let dir = tempdir().unwrap();
     let cwd = dir.path();
     fs::write(cwd.join("aliases.json"),r#"{"launch":"strat start demo -s BTC","tail":"strat logs * --offline","projects":"strat list","watch":"strat status --watch"}"#).unwrap();
@@ -98,12 +98,9 @@ fn only_development_and_backtests_reach_top_level_strat() {
         "strat set demo -p qty=1",
         "strat status",
         "strat status --watch",
-        "strat logs demo -f",
-        "strat logs * --offline",
         "strat list",
         "strat unknown",
         "strat start --help",
-        "strat logs --offline --help",
         "strat list -h",
     ] {
         let split = input.split_whitespace().collect::<Vec<_>>();
@@ -113,16 +110,45 @@ fn only_development_and_backtests_reach_top_level_strat() {
     for input in [
         "--environment paper strat start demo",
         "--json strat status",
-        "--no-autostart strat logs",
         "--json strat list",
         "launch",
         "--environment paper launch",
-        "--json tail",
         "projects",
         "--no-autostart watch",
     ] {
         rejected(&input.split_whitespace().collect::<Vec<_>>(), "velo start");
     }
+    for args in [
+        &["--json", "strat", "logs", "*", "--offline"][..],
+        &["--json", "tail"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_velo"))
+            .current_dir(cwd)
+            .env("VELO_DATA_DIR", cwd)
+            .env("VELO_ALIASES_FILE", cwd.join("aliases.json"))
+            .env("VELO_IPC_NAMESPACE", "pr09-logs")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let row: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(row["command"], "strat.logs");
+        assert_eq!(row["data"]["entries"], json!([]));
+    }
+    let remote = cli(
+        cwd,
+        &[
+            "--json",
+            "--target",
+            "cloud",
+            "strat",
+            "logs",
+            "*",
+            "--offline",
+        ],
+    );
+    let row: serde_json::Value = serde_json::from_slice(&remote.stdout).unwrap();
+    assert_eq!(row["error"]["code"], "invalid_input");
     for input in ["strat sdk", "strat sdk sync", "strat sdk sync --help"] {
         rejected(
             &input.split_whitespace().collect::<Vec<_>>(),
@@ -168,7 +194,7 @@ fn help_separates_shell_from_session_and_list_is_local() {
         }
         assert!(!help.contains("sdk sync") && !help.contains("velo strat start"));
     }
-    for cmd in ["init", "build", "test", "bt"] {
+    for cmd in ["init", "build", "test", "bt", "deploy", "logs"] {
         ok(cwd, &["strat", cmd, "--help"]);
         ok(cwd, &["help", "strat", cmd]);
     }
@@ -185,7 +211,11 @@ fn help_separates_shell_from_session_and_list_is_local() {
         text.contains("Usage: strat start") && text.contains("Usage: strat logs"),
         "{text}"
     );
-    assert!(!text.contains("velo strat start") && !text.contains("velo strat logs"));
+    assert!(
+        !text.contains("velo strat start")
+            && text.contains("velo strat logs")
+            && text.contains("velo strat deploy")
+    );
     reject_in_session(cwd, "strat set", "Usage: strat set");
     assert!(text.contains("demo 0.1.0") && text.contains("dist: missing or invalid"));
 }

@@ -209,6 +209,10 @@ impl SimArgs {
 
 #[derive(Parser, Debug)]
 pub struct RunArgs {
+    #[arg(long = "decision-log", value_enum, default_value = "off")]
+    decision_log: velo_command::strategy_log::DecisionLogMode,
+    #[arg(long="decision-sample",default_value_t=1,value_parser=positive_u64)]
+    decision_sample: u64,
     #[arg(long,default_value="info",value_parser=["debug","info","warn","error","off"])]
     log_level: String,
     /// Export the admitted strategy log to a local JSONL file.
@@ -551,12 +555,16 @@ impl LogExport {
             worker,
         })
     }
-    fn sink(&self, run_id: String, strategy: String) -> velo_ts_runtime::LogSink {
-        use velo_command::strategy_log::{LogSource, StrategyLogEntry, now_ms};
+    fn emit(
+        &self,
+        run_id: String,
+        strategy: String,
+    ) -> impl Fn(velo_command::strategy_log::LogSource, velo_command::strategy_log::LogLine) + use<>
+    {
+        use velo_command::strategy_log::{StrategyLogEntry, now_ms};
         let tx = self.tx.clone();
         let failed = self.failed.clone();
-        let limiter = std::sync::Mutex::new(velo_ts_runtime::LogLimiter::default());
-        let emit = move |source, line| {
+        move |source, line| {
             if tx
                 .try_send(StrategyLogEntry {
                     v: 1,
@@ -571,7 +579,16 @@ impl LogExport {
             {
                 failed.store(true, Ordering::Relaxed);
             }
-        };
+        }
+    }
+    fn runtime_sink(&self, run_id: String, strategy: String) -> velo_strategy_step::DecisionSink {
+        let emit = self.emit(run_id, strategy);
+        Arc::new(move |line| emit(velo_command::strategy_log::LogSource::Runtime, line))
+    }
+    fn sink(&self, run_id: String, strategy: String) -> velo_ts_runtime::LogSink {
+        use velo_command::strategy_log::LogSource;
+        let limiter = std::sync::Mutex::new(velo_ts_runtime::LogLimiter::default());
+        let emit = self.emit(run_id, strategy);
         velo_ts_runtime::LogSink(Arc::new(move |line| {
             let (admitted, summary) = limiter
                 .lock()
@@ -945,6 +962,17 @@ fn execute_run(
         .with_raw_params(raw_params.clone())
         .with_catalog_start(dataset.as_ref().map(|ds| ds.from))
         .with_market_resolver(catalog_resolver.clone());
+        let factory = if let Some(export) = &export
+            && args.decision_log != velo_command::strategy_log::DecisionLogMode::Off
+        {
+            factory.with_decision_log(
+                args.decision_log,
+                args.decision_sample,
+                export.runtime_sink(format!("bt-{ordinal}"), reference.name.clone()),
+            )
+        } else {
+            factory
+        };
         mounted.push(MountedBacktestStrategy {
             strategy_id,
             handler: MountedHandler::Factory(Box::new(factory)),

@@ -148,6 +148,12 @@ fn write_exchange(out: &mut impl Write, ex: &ExchangeResult) -> io::Result<()> {
         ExchangeResult::RecoveryStatus(r) => write_recovery_status(out, r),
         ExchangeResult::RiskStatus(r) => write_risk_status(out, r),
         ExchangeResult::Nuke(r) => write_nuke_report(out, r),
+        ExchangeResult::StrategyDeployed(a) => writeln!(
+            out,
+            "Deployed {} ({} bytes, verified: {})",
+            a.artifact_id, a.bundle_bytes, a.verified
+        ),
+        ExchangeResult::AuditLogs(p) => crate::audit_logs::print(out, p),
         ExchangeResult::StrategyLogs(p) => crate::strategy_logs::print(out, p),
         ExchangeResult::StrategyRuns(r) => write_strategy_runs(out, r),
     }

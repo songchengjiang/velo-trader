@@ -282,7 +282,7 @@ fn canonical_names() -> BTreeSet<String> {
         out.identify(&split_repl_args(route).unwrap());
         canonical.insert(out.command);
     }
-    assert_eq!(canonical.len(), 60);
+    assert_eq!(canonical.len(), 62);
     canonical
 }
 
@@ -390,6 +390,8 @@ fn load_shell_grammar() -> Grammar {
         "strat test",
         "strat bt run",
         "strat bt opt",
+        "strat deploy",
+        "strat logs",
     ];
     let advertised: BTreeSet<_> = strat
         .lines()
@@ -414,6 +416,9 @@ fn load_shell_grammar() -> Grammar {
         "strat init",
         "strat build",
         "strat test",
+        "strat deploy",
+        "strat logs",
+        "audit logs",
     ] {
         let output = if route.is_empty() {
             help.clone()
@@ -787,7 +792,7 @@ fn check_invocation(example: &str, shell: &Grammar, session: &Grammar) -> Result
     };
     let sub = parts.get(1).map(String::as_str);
     const SESSION_ONLY: &[&str] = &[
-        "start", "stop", "pause", "resume", "set", "status", "logs", "list", "sdk",
+        "start", "stop", "pause", "resume", "set", "status", "list", "sdk",
     ];
     if top
         && (matches!(first, "bt" | "backtest" | "mcp")
@@ -800,7 +805,10 @@ fn check_invocation(example: &str, shell: &Grammar, session: &Grammar) -> Result
         return Ok(());
     }
     // Local options and concrete metrics are checkable even with template values.
-    if top && matches!(first, "data" | "strat" | "auth" | "profile") {
+    if top
+        && matches!(first, "data" | "strat" | "auth" | "profile")
+        && !(first == "strat" && matches!(sub, Some("logs" | "deploy")))
+    {
         return check_local(&parts, shell);
     }
     if has_placeholder(&parts) {
@@ -1061,7 +1069,7 @@ fn json_examples_categories_retry_rules_and_exit_codes() {
     for (args, status, command) in [
         ("--json status", 0, "status"),
         ("--no-autostart query balance --json", 1, "query.balance"),
-        ("--json strat logs", 2, "strat.logs"),
+        ("--json strat status", 2, "strat.status"),
         ("--json strat bt run --report-dir", 2, "strat.bt.run"),
         (
             "--json strat bt opt --prebuilt --prebuilt",
@@ -1223,7 +1231,7 @@ fn command_regressions() {
         "./target/debug/velo --json strat start ./demo",
         "velo --json bt run",
         "velo --json mcp",
-        r#"target\debug\velo.exe --environment=paper --instrument BTC "--json strat logs""#,
+        r#"target\debug\velo.exe --environment=paper --instrument BTC "--json strat status""#,
         "velo start --environment paper --offline --mainnet-data --detach --json",
         "velo start --environment testnet --dms-timeout-secs 14",
         "velo --no-autostart start",
@@ -1281,7 +1289,7 @@ fn command_regressions() {
     for example in [
         "velo --json strat start demo",
         "velo status --wrong",
-        "velo strat logs",
+        "velo strat logs --tail bad",
         "velo --json bt run",
         "velo --json mcp",
         "velo mcp",
@@ -1296,7 +1304,7 @@ fn command_regressions() {
         "```sh\nVELO_IPC_NAMESPACE=demo velo --json bt run\n```",
         "```sh\nexport VELO_IPC_NAMESPACE=demo && ./target/debug/velo --json mcp\n```",
         "`env velo --json mcp`",
-        "`env A=1 B=2 velo --json strat logs`",
+        "`env A=1 B=2 velo --json strat stop demo`",
         "`A=1 limit buy 1 50000`",
         "`env A=1 strat start demo`",
         "`velo status || velo mcp`",

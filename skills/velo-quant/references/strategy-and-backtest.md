@@ -78,3 +78,16 @@ run 的 `--report-dir` 要用新目录或空目录。单项导出与目录导出
 使用独立资金费目录时，终端可见 `data.summary.funding_catalog`，导出文件在 `provenance.funding_catalog_sha256` 记录其摘要。逐项核对来源和指标，避免假定两个 summary 逐字段相同。
 
 按运行 ID、时间和标的关联日志与成交。若报告缺失，先按 [JSON 契约](cli-json-contract.md)区分参数失败、运行失败与中断，再决定修正输入还是代码。
+
+## 部署与决策复核
+
+核对目标和交易环境后再发布。标准档代码上限 1 MiB，扩展档上限 4 MiB。代码与源码映射合计、序列化后的整帧各自不得超过 4 MiB。接近上限时在工程清单设 `"sourcemap": false` 后重新构建。
+
+```sh
+velo strat deploy ./demo --prebuilt -p period=20 --json
+velo strat logs demo-1 --source runtime --grep step_decision --tail 500 --json
+velo audit logs --event strategy_deployed --tail 50 --json
+velo strat bt run --strategy ./demo --prebuilt --data-dir ./market-data --symbols BTC --from "$FROM" --to "$TO" --decision-log all --decision-sample 1 --export-logs ./replay.jsonl --json
+```
+
+启动和回测可选择 `--decision-log off`（默认）、`--decision-log actions`（有动作或拒单）或 `--decision-log all`。从第 0 帧起按 `--decision-sample` 指定的正整数间隔采样。完整验真选 all 和 1，固定同一产物、参数、绑定和行情窗口，逐帧检查 `actions_sha256`。日志含业务信息，按需开启并妥善保管。
