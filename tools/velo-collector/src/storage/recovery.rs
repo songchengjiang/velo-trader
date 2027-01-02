@@ -10,9 +10,21 @@ use anyhow::{Context, Result, bail, ensure};
 
 use crate::index::{DailyIndex, Manifest, validate_relative_posix_path};
 
+struct DirectoryLock(File);
+
+impl Drop for DirectoryLock {
+    fn drop(&mut self) {
+        // A concurrent spawn can still hold a duplicate between fork and exec.
+        // Release the shared flock now, without waiting for the last close.
+        if let Err(error) = self.0.unlock() {
+            tracing::warn!(%error, "failed to unlock collector directory before close");
+        }
+    }
+}
+
 pub struct RecoveryState {
-    /// Held for the lifetime of the collector process to enforce single writer per directory.
-    pub _lock_file: File,
+    /// Enforces a single writer until this recovery session ends.
+    _lock: DirectoryLock,
     pub manifest: Manifest,
     pub daily_indexes: BTreeMap<(String, String), DailyIndex>,
     /// Last published `to` millisecond per `instrument_id` across market streams.
@@ -51,8 +63,8 @@ fn recover(out_dir: &Path, runtime: bool, dry_run: bool) -> Result<RecoveryState
             .open(&lock_path)
             .with_context(|| format!("failed to open lock file {}", lock_path.display()))?
     };
-    match lock_file.try_lock() {
-        Ok(()) => {}
+    let lock = match lock_file.try_lock() {
+        Ok(()) => DirectoryLock(lock_file),
         Err(fs::TryLockError::WouldBlock) => {
             bail!(
                 "another velo-collector instance already holds {}",
@@ -62,7 +74,7 @@ fn recover(out_dir: &Path, runtime: bool, dry_run: bool) -> Result<RecoveryState
         Err(fs::TryLockError::Error(err)) => {
             return Err(err).with_context(|| format!("failed to lock {}", lock_path.display()));
         }
-    }
+    };
 
     let marker = out_dir.join(".clean_shutdown");
     let clean = marker.try_exists()?;
@@ -175,7 +187,7 @@ fn recover(out_dir: &Path, runtime: bool, dry_run: bool) -> Result<RecoveryState
     };
 
     Ok(RecoveryState {
-        _lock_file: lock_file,
+        _lock: lock,
         manifest,
         daily_indexes,
         last_market_to_by_instrument,
@@ -263,6 +275,22 @@ pub fn available_disk_bytes(path: &Path) -> Result<u64> {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn restart_does_not_wait_for_a_duplicate_handle_to_close() {
+        let dir = tempdir().unwrap();
+        let state = open_and_recover(dir.path()).unwrap();
+        // Model a parallel spawn between fork and exec without forking the test runner.
+        let inherited = state._lock.0.try_clone().unwrap();
+        assert!(open_maintenance(dir.path(), false).is_err());
+        drop(state);
+
+        let maintenance = open_maintenance(dir.path(), false).unwrap();
+        drop(inherited);
+        assert!(open_and_recover(dir.path()).is_err());
+        drop(maintenance);
+        open_and_recover(dir.path()).unwrap();
+    }
 
     #[test]
     fn exclusive_lock_blocks_second_writer_and_cleans_orphan_staging() {
