@@ -76,8 +76,8 @@ jobs:
           bash .github/scripts/test-production-dependencies.sh
           bash .github/scripts/check-production-dependencies.sh
 
-      - name: Build velo, velot, and velod
-        run: cargo build --locked -p velo-cli -p velot -p velod --bins
+      - name: Build velo, velot, velod, and velo-cloud-gateway
+        run: cargo build --locked -p velo-cli -p velot -p velod -p velo-cloud-gateway --bins
 
       - uses: actions/setup-python@v6
         with:

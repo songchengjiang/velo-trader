@@ -114,9 +114,13 @@ for pkg in velo-venues-core velo-engine-core velo-command velo-strategy-bundler 
 done
 reject_transitive velo-engine-core nautilus-risk
 check_case 'CLI can use the remote transport' velo-cli 0 $'0 velo-cli v0.1.0\n1 velo-remote v0.1.0' 0 'velo-cli passed'
+check_case 'gateway can use remote' velo-cloud-gateway 0 $'0 velo-cloud-gateway v0.1.0\n1 velo-remote v0.1.0' 0 'velo-cloud-gateway passed'
+reject_transitive velo-cloud-gateway velo-backtest parquet arrow-array nautilus-core v8 deno_core velod velot velo-cli velo-storage openssl
+reject_transitive velo-remote velo-cloud-gateway
+reject_transitive velo-cli velo-cloud-gateway
 reject_transitive velo-remote velo-storage velo-cli velod openssl openssl-sys
 for pkg in velot velod velo-command velo-backtest velo-live-core velo-engine-core velo-venues velo-venues-core velo-storage velo-strategy-step velo-ts-runtime velo-strategy-bundler; do
-  reject_transitive "$pkg" velo-remote
+  reject_transitive "$pkg" velo-remote velo-cloud-gateway
 done
 reject_transitive velo-cli arrow arrow-buffer velo-live-core
 reject_transitive velo-storage nautilus-core nautilus-risk parquet arrow-array velo-live-core
@@ -286,6 +290,10 @@ license_case velo-cli self_cell 'Apache-2.0 OR GPL-2.0-only' 0
 license_case velo-cli velo-remote LicenseRef-Velo-Proprietary 0
 license_case velo-remote velo-remote LicenseRef-Velo-Proprietary 0
 license_case velo-remote velo-storage LicenseRef-Velo-Proprietary 1
+license_case velo-cloud-gateway velo-cloud-gateway LicenseRef-Velo-Proprietary 0
+license_case velo-cloud-gateway velo-remote LicenseRef-Velo-Proprietary 0
+license_case velo-cloud-gateway velo-storage LicenseRef-Velo-Proprietary 1
+license_case velo-cloud-gateway third-party LGPL-3.0-or-later 1
 license_case velo-remote third-party LGPL-3.0-only 1
 license_case velo-remote third-party GPL-3.0-only 1
 license_case velo-cli velo-storage LicenseRef-Velo-Proprietary 0
