@@ -460,6 +460,8 @@ pub enum ExchangeResult {
     RecoveryStatus(RecoveryStatus),
     RiskStatus(RiskStatus),
     StrategyRuns(Vec<StrategyStatus>),
+    StrategyDeployed(crate::strategy_bundle::DeployedArtifact),
+    AuditLogs(crate::audit_log::AuditLogPage),
     StrategyLogs(crate::strategy_log::StrategyLogPage),
     Order(OrderReport),
     OrderBatch(OrderBatchResult),

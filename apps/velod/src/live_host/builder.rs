@@ -495,11 +495,40 @@ impl LiveNodeHost {
         max_order_modify_rate: Option<&str>,
         funding: Option<FundingWindow>,
     ) -> anyhow::Result<Self> {
+        Self::build_audited_paper(
+            trader_id,
+            venue,
+            initial_balance,
+            offline,
+            live_data_options,
+            max_order_notional,
+            max_market_exposure,
+            max_order_submit_rate,
+            max_order_modify_rate,
+            funding,
+            None,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub fn build_audited_paper(
+        trader_id: TraderId,
+        venue: Venue,
+        initial_balance: Money,
+        offline: bool,
+        live_data_options: Option<HyperliquidLiveOptions>,
+        max_order_notional: Option<Decimal>,
+        max_market_exposure: Option<Decimal>,
+        max_order_submit_rate: Option<&str>,
+        max_order_modify_rate: Option<&str>,
+        funding: Option<FundingWindow>,
+        audit: Option<AuditLog>,
+    ) -> anyhow::Result<Self> {
         let account_id = AccountId::from(format!("{venue}-PAPER-001").as_str());
         let submit_rate = resolve_submit_rate(max_order_submit_rate)?;
         let risk_gate = build_risk_gate(
             None,
-            None,
+            audit.clone(),
             false,
             RiskLimitUpdate {
                 max_order_notional,
@@ -572,7 +601,7 @@ impl LiveNodeHost {
                 venue,
                 account_id,
                 risk_gate,
-                audit_log: AuditLog::noop(),
+                audit_log: audit.unwrap_or_else(AuditLog::noop),
                 adapter,
                 connection_gate: None,
                 recovery_gate: None,

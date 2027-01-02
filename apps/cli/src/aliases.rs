@@ -40,6 +40,7 @@ const RESERVED_NAMES: &[&str] = &[
     "leverage",
     "query",
     "strat",
+    "audit",
     "risk",
     "halt",
     "resume",

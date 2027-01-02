@@ -36,7 +36,9 @@ use velo_command::{
         STRATEGY_STOP_TIMEOUT, StrategyParamSpec, StrategyParamType, StrategyState, StrategyStatus,
         validate_param_updates,
     },
-    strategy_bundle::BundleRef,
+    strategy_bundle::{
+        BundleRef, DeployStrategyPayload, DeployedArtifact, check_parity, parse_artifact_id,
+    },
     strategy_project::valid_strategy_name,
 };
 use velo_engine_core::{strategy_staging::stage, strategy_status::bounded_message};
@@ -44,6 +46,7 @@ use velod::paper_sim::parse_candle_bar_type_with_source;
 
 /// Unified Nautilus-native TS strategy supervisor.
 pub struct VeloStrategySupervisor {
+    pub(crate) audit: Option<velo_storage::audit_log::AuditLog>,
     pub(super) backend: SupervisorBackend,
     pub(super) runs: Rc<RefCell<RunRegistry>>,
 }
@@ -75,10 +78,59 @@ impl Drop for ShutdownGuard<'_> {
     }
 }
 
+enum LaunchSource<'a> {
+    Project(&'a BundleRef),
+    Artifact(&'a str),
+}
+
+fn artifacts_root() -> Result<std::path::PathBuf, CommandError> {
+    velo_command::data_dir::velo_data_dir()
+        .map(|p| p.join("artifacts"))
+        .map_err(|e| error("strategy_storage_failed", e.to_string()))
+}
+
 impl VeloStrategySupervisor {
+    pub async fn deploy(
+        &self,
+        payload: &DeployStrategyPayload,
+    ) -> Result<DeployedArtifact, CommandError> {
+        use velo_storage::audit_log::{AuditEvent, AuditRecord};
+        if self.backend.environment() == velo_command::protocol::Environment::Backtest {
+            return Err(error(
+                "wrong_environment",
+                "Deploy requires a trading environment",
+            ));
+        }
+        let root = artifacts_root()?;
+        let payload = payload.clone();
+        let artifact = tokio::task::spawn_blocking(move || {
+            velo_engine_core::strategy_staging::store_deployed_artifact(
+                &root,
+                &payload,
+                velo_command::strategy_log::now_ms(),
+            )
+        })
+        .await
+        .map_err(|e| error("strategy_storage_failed", e.to_string()))??;
+        if let Some(audit) = &self.audit {
+            audit.record(AuditRecord::now(AuditEvent::StrategyDeployed {
+                strategy_id: artifact.name.clone(),
+                artifact_id: artifact.artifact_id.clone(),
+                bundle_sha256: artifact.bundle_sha256.clone(),
+                tier: match artifact.tier {
+                    velo_command::strategy_project::Tier::Standard => "standard",
+                    velo_command::strategy_project::Tier::Extended => "extended",
+                }
+                .into(),
+            }));
+        }
+        Ok(artifact)
+    }
+
     pub fn new(backend: SupervisorBackend) -> Self {
         Self {
             backend,
+            audit: None,
             runs: Rc::default(),
         }
     }
@@ -189,7 +241,7 @@ impl VeloStrategySupervisor {
             };
         }
         match command {
-            StratCmd::Logs { .. } => Err(error(
+            StratCmd::Deploy { .. } | StratCmd::Logs { .. } => Err(error(
                 "invalid_strategy_target",
                 "use the log query handler",
             )),
@@ -199,6 +251,12 @@ impl VeloStrategySupervisor {
                 name,
                 bundle,
                 prebuilt: _,
+                artifact,
+                expected_engine_parity_version,
+                expected_ipc_schema_version,
+                expected_sdk_sha256,
+                decision_log,
+                decision_sample,
                 log_level,
                 symbol,
                 bind,
@@ -217,20 +275,33 @@ impl VeloStrategySupervisor {
                 } else {
                     None
                 };
+                if *decision_sample == 0 {
+                    return Err(error("invalid_input", "decision-sample must be positive"));
+                }
+                check_parity(
+                    expected_ipc_schema_version.unwrap_or_default(),
+                    expected_engine_parity_version.unwrap_or_default(),
+                    velo_command::sdk_assets::SDK_VERSION,
+                    expected_sdk_sha256.as_deref().unwrap_or_default(),
+                )?;
                 let bars = RunBars {
+                    decision: (*decision_log, *decision_sample),
                     log_level: *log_level,
                     candle: candle.clone(),
                     source: *bar_source,
                 };
-                let reference = bundle
-                    .as_deref()
-                    .filter(|b| b.name == *name)
-                    .ok_or_else(|| {
-                        error(
+                let reference = match (bundle.as_deref(), artifact.as_deref()) {
+                    (Some(b), None) if b.name == *name => LaunchSource::Project(b),
+                    (None, Some(id)) if parse_artifact_id(id).is_ok_and(|(n, _)| n == name) => {
+                        LaunchSource::Artifact(id)
+                    }
+                    _ => {
+                        return Err(error(
                             "invalid_strategy_project",
-                            "Missing verified bundle: run velo start, then enter strat start <project-dir>",
-                        )
-                    })?;
+                            "Expected one verified bundle or deployed NAME@SHA256",
+                        ));
+                    }
+                };
                 self.start_target(name, explicit, bind, params, bars, reference)
                     .await
                     .map(|s| vec![s])
@@ -314,7 +385,7 @@ impl VeloStrategySupervisor {
         bind: &[BindSpec],
         params: &[ParamAssignment],
         bars: RunBars,
-        reference: &BundleRef,
+        reference: LaunchSource<'_>,
     ) -> Result<StrategyStatus, CommandError> {
         let resolved_bind = self.resolve_bindings(bind)?;
         let (instruments, roles) = if !resolved_bind.is_empty() {
@@ -430,7 +501,7 @@ impl VeloStrategySupervisor {
         instruments: Vec<InstrumentAny>,
         roles: Vec<(String, InstrumentId)>,
         bars: RunBars,
-        reference: &BundleRef,
+        reference: LaunchSource<'_>,
         params: &[ParamAssignment],
     ) -> Result<StrategyStatus, CommandError> {
         let instrument_id = instruments[0].id();
@@ -455,15 +526,53 @@ impl VeloStrategySupervisor {
         }
         let run = self.runs.borrow_mut().register()?;
         let logs = super::logs::RunLog::new(run.id.clone(), name.into(), bars.log_level);
+        if bars.decision.0 != velo_command::strategy_log::DecisionLogMode::Off {
+            let _ = logs.decision.set(bars.decision);
+        }
         let _ = run.logs.set(logs.clone());
         let (run_epoch, started) = (run.generation, run.started);
         let prepare = async {
-            let reference = reference.clone();
-            let hash = reference.expected_sha256.clone();
-            let staged = tokio::task::spawn_blocking(move || stage(&reference))
-                .await
-                .map_err(|e| error("strategy_load_failed", e.to_string()))?
-                .map_err(|e| error("strategy_load_failed", e))?;
+            let (staged, hash, defaults) = match reference {
+                LaunchSource::Project(reference) => {
+                    let reference = reference.clone();
+                    let hash = reference.expected_sha256.clone();
+                    let staged = tokio::task::spawn_blocking(move || stage(&reference))
+                        .await
+                        .map_err(|e| error("strategy_load_failed", e.to_string()))?
+                        .map_err(|e| {
+                            error(
+                                if e.starts_with("bundle_hash_mismatch") {
+                                    "bundle_hash_mismatch"
+                                } else {
+                                    "strategy_load_failed"
+                                },
+                                e,
+                            )
+                        })?;
+                    (staged, hash, BTreeMap::new())
+                }
+                LaunchSource::Artifact(id) => {
+                    let id = id.to_owned();
+                    let root = artifacts_root()?;
+                    let (staged, meta) = tokio::task::spawn_blocking(move || {
+                        velo_engine_core::strategy_staging::stage_deployed_artifact(&root, &id)
+                    })
+                    .await
+                    .map_err(|e| error("strategy_load_failed", e.to_string()))??;
+                    (staged, meta.artifact.bundle_sha256, meta.params_snapshot)
+                }
+            };
+            let params: Vec<_> = defaults
+                .into_iter()
+                .map(|(key, value)| ParamAssignment {
+                    key,
+                    value: match value {
+                        Value::String(s) => s,
+                        v => v.to_string(),
+                    },
+                })
+                .chain(params.iter().cloned())
+                .collect();
             let pre_handshake = if !params.is_empty() || !roles.is_empty() {
                 let mut probe = spawn_logged_strategy(
                     staged.source.path(),
@@ -475,7 +584,7 @@ impl VeloStrategySupervisor {
                 )
                 .await
                 .map_err(|e| error("strategy_load_failed", e.to_string()))?;
-                self.validate_launch(params, &mut probe, &instruments, &roles, bar_type)?;
+                self.validate_launch(&params, &mut probe, &instruments, &roles, bar_type)?;
                 Some(probe)
             } else {
                 None

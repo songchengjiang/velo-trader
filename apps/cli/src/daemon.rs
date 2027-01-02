@@ -48,6 +48,7 @@ pub struct SessionClient {
     endpoint: Option<Endpoint>,
     wake: bool,
     conn: Option<FrameTransport>,
+    peer_info: Option<DaemonInfo>,
 }
 
 impl SessionClient {
@@ -61,6 +62,7 @@ impl SessionClient {
             endpoint,
             wake,
             conn: None,
+            peer_info: None,
         })
     }
 
@@ -72,10 +74,11 @@ impl SessionClient {
             endpoint: Some(endpoint),
             wake: false,
             conn: None,
+            peer_info: None,
         }
     }
 
-    fn is_remote(&self) -> bool {
+    pub fn is_remote(&self) -> bool {
         matches!(self.route, ResolvedRoute::Remote(_))
     }
 
@@ -85,6 +88,32 @@ impl SessionClient {
         timeout_dur: Duration,
         idempotent: bool,
     ) -> io::Result<Reply> {
+        use velo_command::command::{Command, StratCmd};
+        let locked = matches!(
+            request.command,
+            Command::Strat {
+                cmd: StratCmd::Deploy { .. } | StratCmd::Start { .. }
+            }
+        );
+        if locked {
+            if matches!(
+                request.command,
+                Command::Strat {
+                    cmd: StratCmd::Deploy { .. }
+                }
+            ) {
+                let size = serde_json::to_vec(&IpcRequest::Command(request.clone()))?.len();
+                if size > velo_command::ipc::MAX_FRAME_BYTES {
+                    return Err(io::Error::other(velo_command::strategy_bundle::too_large(
+                        size,
+                    )));
+                }
+            }
+            let peer = self.ensure_connected_info().await?;
+            verify_parity_lock(true, peer)
+                .await
+                .map_err(io::Error::other)?;
+        }
         let close = matches!(
             request.command,
             velo_command::command::Command::Close { .. }
@@ -92,7 +121,7 @@ impl SessionClient {
         self.send_ipc(
             &IpcRequest::Command(request.clone()),
             timeout_dur,
-            idempotent && !close,
+            idempotent && !close && !locked,
         )
         .await
         .map_err(|error| {
@@ -156,6 +185,13 @@ impl SessionClient {
         Ok(reply)
     }
 
+    pub async fn ensure_connected_info(&mut self) -> io::Result<&DaemonInfo> {
+        self.ensure_connected().await?;
+        self.peer_info
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Missing daemon handshake"))
+    }
+
     async fn ensure_connected(&mut self) -> io::Result<()> {
         if self.conn.is_some() {
             return Ok(());
@@ -173,7 +209,7 @@ impl SessionClient {
                 FrameTransport::Remote(Box::new(config.connect(self.environment, self.wake).await?))
             }
         };
-        handshake(&mut stream, self.environment).await?;
+        self.peer_info = Some(handshake(&mut stream, self.environment).await?);
         self.conn = Some(stream);
         Ok(())
     }
@@ -201,6 +237,102 @@ impl SessionClient {
             )),
         }
     }
+}
+
+async fn verify_parity_lock(
+    local_velot_check: bool,
+    peer: &DaemonInfo,
+) -> Result<(), CommandError> {
+    use velo_command::strategy_bundle::check_parity;
+    let verify = |info: &DaemonInfo| {
+        check_parity(
+            info.ipc_schema_version,
+            info.engine_parity_version,
+            &info.sdk_version,
+            &info.sdk_sha256,
+        )
+    };
+    verify(peer)?;
+    if !local_velot_check {
+        return Ok(());
+    }
+    let probe_error = |e: String| {
+        CommandError::new(
+            "parity_version_mismatch",
+            format!(
+                "Cannot verify local velot: {e}. Upgrade velo and velot, rebuild and run velo strat deploy."
+            ),
+        )
+    };
+    let explicit = std::env::var_os("VELO_VELOT_BIN").is_some_and(|p| !p.is_empty());
+    match resolve_velot_binary() {
+        Ok(path) if explicit || path.is_file() => {
+            #[derive(serde::Deserialize)]
+            struct BuildInfo {
+                daemon_kind: DaemonKind,
+                ipc_schema_version: u32,
+                engine_parity_version: u32,
+                sdk_version: String,
+                sdk_sha256: String,
+            }
+            let info = tokio::task::spawn_blocking(move || -> io::Result<BuildInfo> {
+                let mut probe = ProcessCommand::new(path);
+                isolate_velot(&mut probe);
+                let mut child = probe
+                    .arg("--build-info")
+                    .stdin(Stdio::null())
+                    .stderr(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .spawn()?;
+                // A valid build report fits in a small pipe. Never wait indefinitely
+                // for a stale or misconfigured executable during a trading session.
+                let deadline = Instant::now() + CONTROL_TIMEOUT;
+                loop {
+                    if let Some(status) = child.try_wait()? {
+                        if !status.success() {
+                            return Err(io::Error::other("--build-info failed"));
+                        }
+                        let output = child.stdout.take().expect("piped stdout");
+                        return Ok(serde_json::from_reader(output.take(4096))?);
+                    }
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "--build-info timed out",
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            })
+            .await
+            .map_err(|e| probe_error(e.to_string()))?
+            .map_err(|e| probe_error(e.to_string()))?;
+            if info.daemon_kind != DaemonKind::Velot {
+                return Err(probe_error("wrong daemon kind".into()));
+            }
+            check_parity(
+                info.ipc_schema_version,
+                info.engine_parity_version,
+                &info.sdk_version,
+                &info.sdk_sha256,
+            )?;
+        }
+        Err(e) if explicit || e.kind() != io::ErrorKind::NotFound => {
+            return Err(probe_error(e.to_string()));
+        }
+        _ => {}
+    }
+    let endpoint = Endpoint::velot().map_err(|e| probe_error(e.to_string()))?;
+    if let Some(info) = query_daemon_info(&endpoint, Instant::now() + CONTROL_TIMEOUT)
+        .await
+        .map_err(|e| probe_error(e.to_string()))?
+    {
+        verify(&info)?;
+        check_velot_handshake(&info).map_err(|e| probe_error(e.to_string()))?;
+    }
+    Ok(())
 }
 
 fn incomplete() -> io::Error {

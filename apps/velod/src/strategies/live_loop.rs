@@ -352,7 +352,20 @@ pub(super) async fn supervise_async(
     let mut playback = velod::paper_sim::feed::Playback::take();
     let mut delivered = None;
     let mut lp = LiveLoop {
-        trace: velo_strategy_step::DecisionTrace::from_env()?,
+        trace: if let Some(log) = run.logs.get()
+            && let Some(&(mode, sample)) = log.decision.get()
+        {
+            let log = log.clone();
+            velo_strategy_step::DecisionTrace::configured(
+                mode,
+                sample,
+                Some(Arc::new(move |line| {
+                    log.runtime_fields(line.level, &line.msg, line.fields)
+                })),
+            )?
+        } else {
+            velo_strategy_step::DecisionTrace::from_env()?
+        },
         host,
         processes_quotes: subscribed.quote,
         strategy_id,
@@ -822,6 +835,14 @@ impl LiveLoop<'_> {
         {
             trace.begin(ns / 1_000_000)?;
         }
+        if let Some(trace) = &mut self.trace {
+            for q in &batch.quotes {
+                trace.quote(q);
+            }
+            for m in &batch.mark_funding {
+                trace.mark(m);
+            }
+        }
         let (q_cnt, t_cnt, b_cnt, bar_cnt) = (
             batch.quotes.len() as u64,
             batch.trades.len() as u64,
@@ -1205,6 +1226,12 @@ mod market_tests {
                 state: new_shared_live_state(ctx, true, None),
             });
             let start = StratCmd::Start {
+                artifact: None,
+                expected_ipc_schema_version: Some(1),
+                expected_engine_parity_version: Some(1),
+                expected_sdk_sha256: Some(velo_command::sdk_assets::SDK_SHA256.clone()),
+                decision_log: Default::default(),
+                decision_sample: 1,
                 log_level: Default::default(),
                 prebuilt: false,
                 bundle: Some(Box::new(velo_command::test_project::bundle(

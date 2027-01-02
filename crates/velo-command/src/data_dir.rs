@@ -284,6 +284,21 @@ pub fn read_private_file(path: &Path) -> io::Result<File> {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the File owns the handle throughout the call, and info is writable.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if info.nNumberOfLinks != 1 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+    }
     Ok(file)
 }
 

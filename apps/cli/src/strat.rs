@@ -81,6 +81,10 @@ Strategy development and backtests (shell):
   velo strat bt run [OPTIONS]     Run a historical backtest
   velo strat bt opt [OPTIONS]     Optimize strategy parameters
 
+Strategy shell and session:
+  velo strat deploy [project]     Build and deploy a verified artifact
+  velo strat logs [target] [-f]   Read or follow logs
+
 Strategy session only (run velo start or pipe commands to velo --stdin):
   strat start [project]           Start a strategy
   strat pause [target]            Pause a running strategy
@@ -88,7 +92,6 @@ Strategy session only (run velo start or pipe commands to velo --stdin):
   strat stop [target]             Stop a strategy
   strat set [target] -p KEY=VALUE Update parameters
   strat status [--watch]          Inspect running strategies
-  strat logs [-f] [--offline]     Read or follow logs
   strat list [dir]                Show local strategy projects";
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -490,19 +493,63 @@ pub fn reject_retired(args: &[String]) -> io::Result<()> {
     ))
 }
 
-pub fn resolve(command: &mut Command, out: &mut Output) -> io::Result<bool> {
+pub fn resolve(command: &mut Command, out: &mut Output, remote: bool) -> io::Result<bool> {
     use StratCmd::*;
     let Command::Strat { cmd } = command else {
         return Ok(false);
     };
     let cwd = env::current_dir()?;
     match cmd {
+        Deploy {
+            name,
+            prebuilt,
+            params,
+            payload,
+        } => {
+            let p = ProjectContext::resolve(&cwd, (!name.is_empty()).then(|| Path::new(name)))?;
+            let prepared = if out.json {
+                p.prepare_with_warnings(*prebuilt, |w| out.warnings.push(w))?
+            } else {
+                p.prepare(*prebuilt)?
+            };
+            *name = prepared.name.clone();
+            *payload = Some(Box::new(
+                velo_command::strategy_bundle::DeployStrategyPayload::from_project(
+                    &p,
+                    &prepared,
+                    velo_command::command::params_to_json_map(params),
+                )
+                .map_err(io::Error::other)?,
+            ));
+            params.clear();
+        }
         Start {
             name,
             prebuilt,
             bundle,
+            artifact,
+            expected_ipc_schema_version,
+            expected_engine_parity_version,
+            expected_sdk_sha256,
             ..
         } => {
+            *expected_ipc_schema_version = Some(velo_command::protocol::IPC_SCHEMA_VERSION);
+            *expected_engine_parity_version = Some(velo_command::protocol::ENGINE_PARITY_VERSION);
+            *expected_sdk_sha256 = Some(SDK_SHA256.clone());
+            if artifact.is_some() && !name.is_empty() {
+                return Err(invalid("Specify either PROJECT or --artifact"));
+            }
+            if artifact.is_none() && name.contains('@') {
+                *artifact = Some(std::mem::take(name));
+            }
+            if let Some(id) = artifact {
+                *name = velo_command::strategy_bundle::parse_artifact_id(id)
+                    .map_err(invalid)?
+                    .0
+                    .into();
+                *bundle = None;
+                return Ok(false);
+            }
             let p = ProjectContext::resolve(&cwd, (!name.is_empty()).then(|| Path::new(name)))?;
             let prepared = if out.json {
                 p.prepare_with_warnings(*prebuilt, |warning| out.warnings.push(warning))?
@@ -518,7 +565,12 @@ pub fn resolve(command: &mut Command, out: &mut Output) -> io::Result<bool> {
                 }
             }
             *name = prepared.name.clone();
-            *bundle = Some(Box::new(prepared));
+            if remote {
+                *artifact = Some(format!("{name}@{}", prepared.expected_sha256));
+                *bundle = None;
+            } else {
+                *bundle = Some(Box::new(prepared));
+            }
         }
         Logs { target, .. }
         | Pause { target }

@@ -1,4 +1,5 @@
 mod aliases;
+mod audit_logs;
 mod auth;
 mod backtest;
 mod daemon;
@@ -258,7 +259,9 @@ fn dispatch(
             output,
         ));
     }
-    if let Some((args, help)) = strat::invocation(&tokens) {
+    if let Some((args, help)) = strat::invocation(&tokens)
+        && !matches!(args.get(1).map(String::as_str), Some("deploy" | "logs"))
+    {
         return strat::top_level(args, help, output, invocation);
     }
     output.environment = daemon::infer_environment_from_args(tokens.iter().map(String::as_str))
@@ -337,7 +340,21 @@ fn dispatch(
         return Ok(ExitCode::SUCCESS);
     }
     let cmd = parse_command(&tokens, output)?;
-    if matches!(cmd, Command::Strat { .. }) {
+    if output.json
+        && matches!(
+            cmd,
+            Command::Strat {
+                cmd: StratCmd::Logs { follow: true, .. }
+            }
+        )
+    {
+        return Err(Failure::usage(
+            "interactive_only",
+            "Use --after-seq to poll JSON logs.",
+        ));
+    }
+    if matches!(cmd, Command::Strat { ref cmd } if !matches!(cmd,StratCmd::Deploy{..}|StratCmd::Logs{..}))
+    {
         return Err(Failure::usage(
             "session_only_command",
             "Run velo start, then enter 'strat ...' in the session.",
@@ -463,9 +480,26 @@ impl Session {
                 "Use velo strat bt run or velo strat bt opt for historical jobs",
             ));
         }
-        let scoped = strat::resolve(&mut cmd, out).map_err(Failure::strategy)?;
-        if !offline && self.client.is_none() {
-            let route = self.routing.resolve(env)?;
+        let route = if !offline && self.client.is_none() {
+            Some(self.routing.resolve(env)?)
+        } else {
+            None
+        };
+        let remote = if let Some(client) = &self.client {
+            client.is_remote()
+        } else if offline {
+            self.routing.offline_is_remote(env)?
+        } else {
+            matches!(route, Some(ResolvedRoute::Remote(_)))
+        };
+        if offline && remote {
+            return Err(Failure::usage(
+                "invalid_input",
+                "--offline cannot read remote logs. Remove --offline or use --target local.",
+            ));
+        }
+        let scoped = strat::resolve(&mut cmd, out, remote).map_err(Failure::strategy)?;
+        if let Some(route) = route {
             if !self.no_autostart && matches!(route, ResolvedRoute::Local) {
                 daemon::ensure_daemon_running(env)
                     .await
@@ -482,6 +516,9 @@ impl Session {
                 .await;
         }
         let client = self.client.as_mut().expect("online session");
+        if let Command::Audit { cmd } = cmd {
+            return audit_logs::run(client, env, cmd, out).await;
+        }
         if let Some((input, interrupt)) = terminal
             && let Some((poll_cmd, label)) = strategy_watch::extract_watch_command(&cmd)
         {
@@ -628,6 +665,10 @@ async fn execute_one_command(
                 _ => None,
             };
             if output.json {
+                if let Some(ExchangeResult::StrategyDeployed(artifact)) = &result.exchange {
+                    output.success(serde_json::json!(artifact))?;
+                    return Ok(());
+                }
                 let mut data = serde_json::to_value(&result).map_err(io::Error::other)?;
                 data["simulated"] = simulated.into();
                 if let Some(msg) = incomplete_error {

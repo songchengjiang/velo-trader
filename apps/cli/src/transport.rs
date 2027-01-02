@@ -28,6 +28,22 @@ impl Routing {
         self.target = self.target.or(top.target);
         self.profile = self.profile.take().or(top.profile);
     }
+    /// Decide whether local file reads are meaningful without loading any credentials.
+    pub fn offline_is_remote(&self, env: Environment) -> Result<bool, CommandError> {
+        use velo_remote::profile::{ProfileDefinition, ProfileStore};
+        if env == Environment::Backtest || self.target == Some(TargetArg::Local) {
+            return Ok(false);
+        }
+        if self.target == Some(TargetArg::Cloud) {
+            return Ok(true);
+        }
+        let store = ProfileStore::open(false)?;
+        let name = self
+            .profile
+            .as_deref()
+            .unwrap_or(&store.config.active_profile);
+        Ok(matches!(store.get(name)?, ProfileDefinition::Remote { .. }))
+    }
     pub fn resolve(&self, env: Environment) -> Result<ResolvedRoute, CommandError> {
         let target = self.target.map(|t| match t {
             TargetArg::Cloud => Target::Cloud,

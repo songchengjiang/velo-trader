@@ -45,6 +45,7 @@
 | 风控 | `risk.status` `risk.set` `risk.clear` `risk.reset-drawdown` |
 | 行情 | `query.instruments` `query.instrument` `query.quote` `query.book` |
 | 账户和状态 | `query.balance` `query.positions` `query.orders` `query.order` `query.twap` `query.fills` `query.funding` `query.leverage` `query.risk` `query.status` |
+| 部署与审计 | `strat.deploy` `audit.logs` |
 | 策略会话 | `strat.list` `strat.start` `strat.pause` `strat.resume` `strat.stop` `strat.set` `strat.status` `strat.logs` |
 
 本地路由由 `Output::identify` 和各入口补充。`stop` 也用于停止守护进程，按调用参数和载荷区分。
@@ -113,6 +114,13 @@
 - 在工程内用 `strat logs --after-seq <SEQ> --tail <N>`，工程外在 logs 后加运行 ID、策略名或 `*`。首次省略游标取最近 N 条，默认 100，允许 0 到 10,000。全量顺读从 0 开始，分页时 N 取正数。
 - 每次只读一个 `strat.logs` 信封，内部按最多 256 条分批聚合。`data` 包含 `run_id`、`run_state`、`entries`、`next_seq`、`has_more`、`truncated`。无日志也返回一个信封。固定运行 ID、环境与过滤条件，处理成功后原样保存 `next_seq`，下次传给 `--after-seq`。
 - `has_more` 为真继续取页，游标不前进则停止并排查。`truncated` 表示还有后页或发生过丢弃，不能据此无限循环。`--offline` 读取本地存档。`strat status --watch` 和 `strat logs -f`（`--follow`）在 JSON 模式返回 `interactive_only`。
+
+## 部署、审计与回放
+
+- `strat.deploy` 成功时 `data` 包含 `artifact_id`、`name`、`version`、`tier`、`bundle_sha256`、`bundle_bytes`、可选的 `sourcemap_sha256`、`engine_parity_version`、`sdk_version`、`sdk_sha256` 和 `verified`。核对哈希和验证状态后才能启动。相同代码再次部署会更新参数快照。
+- `daemon_version_mismatch` 表示 IPC 不兼容。引擎或 SDK 漂移返回 `parity_version_mismatch`。升级两端，重新构建、回测和部署。遇到 `artifact_not_deployed` 先确认目标再部署，遇到 `bundle_hash_mismatch` 停止使用该产物并检查完整性，遇到 `bundle_too_large` 可关掉源码映射或精简模块。这四个策略错误都属于 `strategy_error`，均为 `retryable: false`。
+- `audit.logs` 仅通过目标服务查询。每页最多 256 条、2 MiB，客户端按 `--tail` 汇总。每条含 `seq`、`ts_ms`、`event` 及事件字段。用相同筛选条件保存并续传 `next_seq`。审计游标按 UTC 自纪元天数乘十亿加当天行号计算，独立于策略日志游标。检查 `has_more`、`truncated`、`dropped_total` 和非零时出现的 `malformed_lines`。读取失败返回 `audit_log_failed`。
+- 决策行的 `source` 为 `runtime`，`fields.event` 为 `step_decision`。两侧按顺序核对帧号、时间、报价、标记价、动作数、动作哈希和拒单码。缺帧或两侧均为空时不能确认一致。
 
 ## 回测与导出
 

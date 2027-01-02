@@ -67,7 +67,31 @@ impl Failure {
     }
 
     pub fn strategy(err: io::Error) -> Self {
+        if err
+            .get_ref()
+            .is_some_and(|inner| inner.is::<CommandError>())
+        {
+            return Self::ipc(err);
+        }
         let message = err.to_string();
+        if message.contains("ERR_BUNDLE_TOO_LARGE")
+            || message.contains("exceeds 4194304 bytes")
+            || message.contains("exceeds 8388608 bytes")
+        {
+            return Self::new(
+                "bundle_too_large",
+                format!("{message}. Deployment limit 4 MiB. Disable sourcemap or reduce modules."),
+            );
+        }
+        if message.contains("bundle_hash_mismatch") {
+            return Self::new("bundle_hash_mismatch", message);
+        }
+        if message.contains("incompatible bundle schema or SDK") {
+            return Self::new(
+                "parity_version_mismatch",
+                format!("{message}. Upgrade and run velo strat build and velo strat deploy."),
+            );
+        }
         let code = message
             .split(':')
             .next()
@@ -126,7 +150,7 @@ impl Output {
                     _ => 2,
                 }
             }
-            "strat" | "data" | "auth" | "profile" | "query" | "risk" | "twap" => 2,
+            "audit" | "strat" | "data" | "auth" | "profile" | "query" | "risk" | "twap" => 2,
             _ => 1,
         };
         let name = tokens

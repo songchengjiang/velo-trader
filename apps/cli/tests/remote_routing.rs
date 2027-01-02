@@ -40,6 +40,8 @@ fn token() -> String {
 fn paper_info(pid: u32) -> DaemonInfo {
     serde_json::from_value(json!({
         "daemon_kind":"velod", "daemon_version":"fixture", "ipc_schema_version":IPC_SCHEMA_VERSION,
+        "engine_parity_version":velo_command::protocol::ENGINE_PARITY_VERSION,
+        "sdk_version":velo_command::sdk_assets::SDK_VERSION,"sdk_sha256":*velo_command::sdk_assets::SDK_SHA256,
         "pid":pid, "environment":"paper", "execute_enabled":false, "offline":false,
         "book_feed":"l2Book"
     }))
@@ -665,6 +667,7 @@ async fn post_write_disconnect_never_replays_even_on_a_reused_stream() {
         ("halt", "halt"),
         ("resume", "resume"),
         ("risk.set", "risk set --max-order-notional 100"),
+        ("strat.deploy", "strat deploy demo"),
         ("strat.start", "strat start demo -s BTC"),
         ("strat.stop", "strat stop run-1"),
     ] {

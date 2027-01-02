@@ -16,7 +16,7 @@ use std::{
 pub const MANIFEST: &str = "velo.strategy.json";
 const DISCOVERY_LIMIT: usize = 32;
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectManifest {
     pub schema_version: u32,
@@ -31,7 +31,7 @@ pub struct ProjectManifest {
     pub sandbox: Sandbox,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Bundle {
     pub out_dir: String,
@@ -50,21 +50,21 @@ impl Default for Bundle {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Tier {
     Standard,
     Extended,
 }
 
-#[derive(Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Sandbox {
     #[serde(deserialize_with = "string_enum")]
     pub deterministic_clock: ClockPolicy,
 }
 
-#[derive(Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum ClockPolicy {
     #[default]

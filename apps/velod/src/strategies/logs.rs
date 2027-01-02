@@ -29,6 +29,7 @@ pub(super) struct RunLog {
     pub id: String,
     pub name: String,
     level: LogLevel,
+    pub decision: std::sync::OnceLock<(velo_command::strategy_log::DecisionLogMode, u64)>,
     inner: Mutex<Buffer>,
     suppressed: AtomicU64,
 }
@@ -48,6 +49,7 @@ impl RunLog {
             id,
             name,
             level,
+            decision: Default::default(),
             suppressed: AtomicU64::default(),
             inner: Mutex::new(Buffer {
                 rows: VecDeque::with_capacity(512),
@@ -94,6 +96,26 @@ impl RunLog {
             self.push(&mut b, LogSource::Strategy, line);
         }
         admitted
+    }
+    pub fn runtime_fields(
+        &self,
+        level: LogLevel,
+        msg: &str,
+        fields: std::collections::BTreeMap<String, serde_json::Value>,
+    ) {
+        let mut b = self.inner.lock().unwrap();
+        if !b.finished {
+            self.push(
+                &mut b,
+                LogSource::Runtime,
+                LogLine {
+                    level,
+                    hook: None,
+                    msg: msg.into(),
+                    fields,
+                },
+            );
+        }
     }
     pub fn event(&self, msg: &str, failure: Option<&str>) {
         let mut b = self.inner.lock().unwrap();
@@ -205,33 +227,46 @@ impl VeloStrategySupervisor {
             } else if let Some(run) = active_by_name(&runs.entries, target)? {
                 Some(run.logs.id.clone())
             } else {
-                Some(
-                    all()
-                        .filter(|(l, _)| l.name == *target)
-                        .max_by_key(|(l, _)| {
-                            l.id.split_once('-')
-                                .and_then(|(_, n)| n.parse::<u128>().ok())
-                        })
-                        .map(|(l, _)| l.id.clone())
-                        .ok_or_else(|| {
-                            error(
-                                "strategy_not_found",
-                                format!("No run for {target}; try --offline for stored logs"),
-                            )
-                        })?,
-                )
+                all()
+                    .filter(|(l, _)| l.name == *target)
+                    .max_by_key(|(l, _)| {
+                        l.id.split_once('-')
+                            .and_then(|(_, n)| n.parse::<u128>().ok())
+                    })
+                    .map(|(l, _)| l.id.clone())
             };
             let through = SEQUENCE.lock().unwrap().0;
             all()
-                .filter(|(log, _)| selected.as_ref().is_none_or(|id| *id == log.id))
+                .filter(|(log, _)| {
+                    (target == "*" && !scoped) || selected.as_ref().is_some_and(|id| *id == log.id)
+                })
                 .map(|(log, state)| log.snapshot(state, through, after_seq.unwrap_or_default()))
                 .collect::<Vec<_>>()
         };
+        let dir = self.runs.borrow().log_dir.clone();
+        let history = snapshots.is_empty() || (!scoped && target == "*");
         let cmd = cmd.clone();
-        tokio::task::spawn_blocking(move || strategy_log::page(&cmd, snapshots))
-            .await
-            .map_err(|e| error("strategy_log_failed", e.to_string()))?
-            .map_err(|e| error("strategy_log_failed", e.to_string()))
+        tokio::task::spawn_blocking(move || {
+            if history && let Some(dir) = dir {
+                strategy_log::with_history(&dir, &cmd, scoped, snapshots)
+            } else if snapshots.is_empty() {
+                Err(std::io::ErrorKind::NotFound.into())
+            } else {
+                strategy_log::page(&cmd, snapshots)
+            }
+        })
+        .await
+        .map_err(|e| error("strategy_log_failed", e.to_string()))?
+        .map_err(|e| {
+            error(
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    "strategy_not_found"
+                } else {
+                    "strategy_log_failed"
+                },
+                e.to_string(),
+            )
+        })
     }
 }
 
