@@ -146,6 +146,7 @@ FORBIDDEN = re.compile(
     r"LicenseRef-Velo-Proprietary|apps/(cli|velod|velo-cloud-gateway)|"
     r"tools/velo-collector|vendor/|doc/(design|implementation)/|\[\s*patch\.crates-io\s*\]|"
     r"velo-venues(?!-core\b)|velo_venues(?!_core(?:\b|_))|"
+    r"velo_pat_[A-Za-z0-9_-]{16,}|"
     r"0x[0-9a-fA-F]{64}|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{20,}|"
     r"-----BEGIN (?:RSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY-----|\.env\.mainnet"
 )
@@ -208,6 +209,9 @@ def self_test(root):
     cases = [
         ("README.md", "ApproveBuilderFee"),
         ("Cargo.lock", "velo-live-core"),
+        ("Cargo.lock", "velo-remote"),
+        ("README.md", "velo_remote"),
+        ("README.md", "velo_pat_" + "x" * 16),
         (".gitattributes", "velo-venues"),
         (".gitignore", "velo_venues"),
         ("README.md", "doc/design/foo.md"),

@@ -14,6 +14,11 @@ description: 使用 Velo CLI 开发和测试 Hyperliquid TypeScript 策略，审
 | Testnet | 新服务默认只读，查公开行情和预演。`--live` 启用测试网账户交易、策略与风控 | 对测试网写操作也执行下方实盘规程 |
 | Mainnet | 新服务默认只读。`--live` 启用真实资金交易、原生 TWAP、策略与风控 | 测试网授权不跨环境。未指定 `--live` 也可能接入已有实盘服务 |
 
+## 选择运行位置
+
+实时命令先看 `velo profile show --json`。全局选项 `--target <local|cloud>` 优先于 `--profile <NAME>`，再看当前配置，未配置时默认本机。用 `velo --target local status --json` 明确查看本机。工程初始化、构建、单测、回测及历史数据操作始终在本机执行。
+用 `velo profile ls` 列出配置，`velo profile use local-dev` 切回本机。身份管理用 `velo auth login`、`velo auth status` 和 `velo auth logout`。请用户自行授权，禁止在命令行、对话或日志里写入凭据。
+
 ## 读取结果
 
 用 `--json`，每条命令从 stdout 读一个完整单行 `CliEnvelope`。核对 `schema_version: 1`、`command`、适用时的 `environment` 和 `ok`，保留 `warnings`。

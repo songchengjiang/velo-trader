@@ -52,6 +52,7 @@
 | 本地入口 | `command` |
 | --- | --- |
 | 生命周期 | `start` `status` `stop` |
+| 身份与路由 | `auth.login` `auth.status` `auth.logout` `profile.ls` `profile.use` `profile.show` |
 | 工具 | `help` `alias` `unalias` `data.ls` `data.pull` |
 | 工程和作业 | `strat.init` `strat.build` `strat.test` `strat.bt.run` `strat.bt.opt` |
 
@@ -71,8 +72,8 @@
 
 | category | retryable | code |
 | --- | --- | --- |
-| `invalid_input` | `false` | `invalid_command` `invalid_input` `invalid_binding` `invalid_strategy_target` `invalid_strategy_project` `instrument_required` `unknown_instrument` `wrong_environment` `unsupported_protocol_version` `retired_command` `session_only_command` `interactive_only` |
-| `policy_denied` | `false` | `mainnet_account_not_configured` `testnet_account_not_configured` `account_not_configured` `read_only` `unauthorized_instrument` |
+| `invalid_input` | `false` | `invalid_command` `invalid_input` `invalid_binding` `invalid_strategy_target` `invalid_strategy_project` `instrument_required` `unknown_instrument` `wrong_environment` `unsupported_protocol_version` `retired_command` `session_only_command` `interactive_only` `remote_profile_not_configured` |
+| `policy_denied` | `false` | `mainnet_account_not_configured` `testnet_account_not_configured` `account_not_configured` `read_only` `unauthorized_instrument` `remote_auth_required` `remote_auth_failed` `remote_auth_expired` `remote_auth_denied` |
 | `daemon_unavailable` | `true` | `daemon_not_running` `daemon_unavailable` `ipc_timeout` `ipc_error` `too_many_requests` `market_data_unavailable` `reconciling` `recovering` |
 | `execution_incomplete` | `false` | `execution_incomplete` `close_deadline_exceeded` `client_disconnected` `twap_unknown` `nuke_unverified` |
 | `canceled` | `true` | `canceled` |
@@ -84,6 +85,11 @@
 `retryable: true` 只表示故障可能消退。只读请求可在恢复后有限重查，写操作按[运行手册](paper-testnet-mainnet-ops.md)对账、汇报、确认。
 
 守护进程版本不兼容时，`daemon_version_mismatch` 归 `daemon_unavailable`，但 `retryable: false`。先用 `velo status --environment paper` 查看版本，确认环境和在途订单后执行 `velo stop --environment paper` 并以匹配版本重启。其他环境请替换示例中的 `paper`。
+
+## 身份与路由
+
+`velo auth status --json` 提供当前配置名、目标端点、凭据来源、脱敏预览和有效期。来源为 `env`、`credentials_file` 或 `none`。本地状态不保证远端已接受认证。注销后若环境变量仍存在，检查 `warnings`。
+远程写入开始后若断连或超时，`execution_incomplete` 表示结果未知。先查询订单、成交、仓位、策略或风险状态，禁止自动重发。
 
 ## 载荷与部分失败
 

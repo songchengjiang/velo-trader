@@ -7127,6 +7127,7 @@ dependencies = [
  "tokio",
  "unicode-width",
  "velo-command",
+ "velo-remote",
  "velo-storage",
  "velo-strategy-bundler",
  "winapi-util",
@@ -7192,6 +7193,35 @@ dependencies = [
  "velo-engine-core",
  "velo-storage",
  "velo-strategy-step",
+]
+
+[[package]]
+name = "velo-remote"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "bytes",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
+ "libc",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "url",
+ "velo-command",
+ "webpki-roots 1.0.12",
+ "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]

@@ -32,26 +32,27 @@ collect_tree() {
 
 live_adapters='velo-venues nautilus-hyperliquid nautilus-live nautilus-network'
 v8='v8 deno_core velo-ts-runtime'
-removed='rusqlite smart-orders'
+removed='rusqlite smart-orders openssl openssl-sys'
 network='hyper-* reqwest sockudo-ws *tungstenite'
 columnar='parquet arrow-*'
 thin="$removed $v8 $live_adapters $columnar nautilus-* velo-engine-core velo-backtest velo-strategy-step velo-live-core velo-venues-core velot"
-shared="$removed $live_adapters velo-live-core velo-storage"
+shared="$removed $live_adapters velo-live-core velo-storage velo-remote"
 collect_tree velo-cli "$thin"
-collect_tree velo-strategy-bundler "$thin $network velo-storage"
-collect_tree velod "$removed velo-backtest $columnar nautilus-analysis"
+collect_tree velo-remote "$thin velo-storage velo-cli velod"
+collect_tree velo-strategy-bundler "velo-remote $thin $network velo-storage"
+collect_tree velod "velo-remote $removed velo-backtest $columnar nautilus-analysis"
 collect_tree velot "$shared $network nautilus-analysis velod velo-cli"
 collect_tree velo-venues-core "$shared $network $v8 $columnar"
 collect_tree velo-engine-core "$shared nautilus-risk $v8 velo-backtest nautilus-backtest velo-venues-core $columnar"
 collect_tree velo-backtest "$shared nautilus-backtest nautilus-system nautilus-risk $v8" --no-default-features
 collect_tree velo-backtest "$shared nautilus-backtest nautilus-system nautilus-risk"
-collect_tree velo-live-core "$removed $live_adapters $v8 velo-backtest nautilus-backtest $columnar"
-collect_tree velo-command "$thin velo-storage"
+collect_tree velo-live-core "velo-remote $removed $live_adapters $v8 velo-backtest nautilus-backtest $columnar"
+collect_tree velo-command "velo-remote $thin velo-storage"
 collect_tree velo-strategy-step "$shared $v8 velo-engine-core velo-backtest $columnar"
 collect_tree velo-ts-runtime "$shared $columnar"
-collect_tree velo-storage "$removed $live_adapters $v8 velo-backtest nautilus-* velo-live-core $columnar"
+collect_tree velo-storage "velo-remote $removed $live_adapters $v8 velo-backtest nautilus-* velo-live-core $columnar"
 # The live adapter shares simulation types via velo-venues-core -> nautilus-backtest.
-collect_tree velo-venues "$removed velo-live-core $columnar" --direct "$v8 velo-backtest nautilus-backtest"
+collect_tree velo-venues "velo-remote $removed velo-live-core $columnar" --direct "$v8 velo-backtest nautilus-backtest"
 
 # Each invocation resolves its own features. Never union edges across roots.
 for index in "${!trees[@]}"; do
@@ -237,8 +238,9 @@ check_permissive_licenses() {
       if (NF != 2 || !pkg[1] || (NR == 1 && pkg[1] != root)) reject()
       expression = $2
       if (expression ~ /LicenseRef-Velo-Proprietary/) {
-        if (expression != "LicenseRef-Velo-Proprietary" || root != "velo-cli" ||
-            pkg[1] !~ /^velo-(cli|storage|remote)$/) reject()
+        if (expression != "LicenseRef-Velo-Proprietary" ||
+            !((root == "velo-cli" && pkg[1] ~ /^velo-(cli|storage|remote)$/) ||
+              (root == "velo-remote" && pkg[1] == root))) reject()
         next
       }
       gsub(/\//, " OR ", expression)
@@ -252,6 +254,6 @@ check_permissive_licenses() {
   printf '%s passed permissive license checks\n' "$package"
 }
 
-for package in velo-cli velo-command velo-strategy-bundler; do
+for package in velo-cli velo-remote velo-command velo-strategy-bundler; do
   check_permissive_licenses "$package"
 done

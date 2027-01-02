@@ -1,5 +1,12 @@
 # 守护进程、交易和策略运行手册
 
+## 先确认目标
+
+用 `velo profile ls --json` 与 `velo profile show --json` 核对当前目标、租户和端点。实时命令按 `--target <local|cloud>`、`--profile <NAME>`、激活配置、本机的顺序选择目标。切换目标后重新核验。回测、单测及数据下载始终本机执行。
+由用户在自己的终端运行 `velo auth login --device --profile cloud-default`。可用 `--endpoint`、`--auth-endpoint`、`--tenant-id`、`--ca-cert` 指定服务，`--no-activate` 仅保存。自动化登录使用受保护的 `--token-stdin` 或环境变量 `VELO_CLOUD_TOKEN`。不要让 Agent 接收或打印凭据。
+`velo auth status --json` 只查本地状态。用 `velo auth logout --all` 清除所有保存的凭据，并单独移除环境变量。用 `velo profile use local-dev` 恢复本机默认值。
+`velo --target cloud status --json`、停止命令和 `--no-autostart` 都不会唤醒已停实例。远程写入结果未知时必须先查单与对账，禁止自动重试。
+
 ## 先确定环境
 
 `velo` 是客户端。每个环境按 IPC 命名空间连接对应的 velod。所有示例都要先确认目标，交易语法块是独立示例，禁止整块提交。系统终端使用 `velo`，会话行不带此前缀。

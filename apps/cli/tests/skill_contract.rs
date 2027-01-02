@@ -22,6 +22,10 @@ use velo_command::{
 #[path = "../src/response.rs"]
 mod response;
 
+#[allow(dead_code)]
+#[path = "../src/transport.rs"]
+mod transport;
+
 // daemon.rs belongs to the binary. Keep its IPC tests local to this function so the
 // documentation suite doesn't register them again or require a running/built velod.
 fn parse_control(
@@ -278,7 +282,7 @@ fn canonical_names() -> BTreeSet<String> {
         out.identify(&split_repl_args(route).unwrap());
         canonical.insert(out.command);
     }
-    assert_eq!(canonical.len(), 54);
+    assert_eq!(canonical.len(), 60);
     canonical
 }
 
@@ -401,6 +405,12 @@ fn load_shell_grammar() -> Grammar {
         "status",
         "data ls",
         "data pull",
+        "auth login",
+        "auth status",
+        "auth logout",
+        "profile ls",
+        "profile use",
+        "profile show",
         "strat init",
         "strat build",
         "strat test",
@@ -424,7 +434,7 @@ fn load_shell_grammar() -> Grammar {
             .flat_map(flags);
         shell.insert(route.into(), opts.map(str::to_owned).collect());
     }
-    for cmd in ["start", "stop", "status", "data", "help"] {
+    for cmd in ["start", "stop", "status", "data", "auth", "profile", "help"] {
         assert!(
             help.lines()
                 .any(|l| l.split_whitespace().next() == Some(cmd)),
@@ -518,6 +528,8 @@ fn is_known_or_retired_verb(word: &str, session: &Grammar) -> bool {
             | "stop"
             | "status"
             | "data"
+            | "auth"
+            | "profile"
             | "strat"
             | "help"
             | "alias"
@@ -614,6 +626,10 @@ fn split_shell_segments(snippet: &str) -> Vec<&str> {
 #[derive(Default, Parser)]
 #[command(version)]
 struct Globals {
+    #[arg(long, value_parser = ["local", "cloud"])]
+    target: Option<String>,
+    #[arg(long)]
+    profile: Option<String>,
     #[arg(long)]
     environment: Option<Environment>,
     #[arg(long)]
@@ -688,7 +704,7 @@ fn has_placeholder(parts: &[String]) -> bool {
 fn check_local(parts: &[String], shell: &Grammar) -> Result<(), String> {
     let depth = match parts[0].as_str() {
         "strat" if parts.get(1).is_some_and(|s| s == "bt") => 3,
-        "strat" | "data" => 2,
+        "strat" | "data" | "auth" | "profile" => 2,
         _ => 1,
     };
     let Some((path, rest)) = parts.split_at_checked(depth) else {
@@ -780,11 +796,11 @@ fn check_invocation(example: &str, shell: &Grammar, session: &Grammar) -> Result
         return Err(format!("not a top-level command: {example}"));
     }
     // Inline references can name a command family or describe syntax, not a call.
-    if parts.len() == 1 && (!top || matches!(first, "data" | "strat")) {
+    if parts.len() == 1 && (!top || matches!(first, "data" | "strat" | "auth" | "profile")) {
         return Ok(());
     }
     // Local options and concrete metrics are checkable even with template values.
-    if top && matches!(first, "data" | "strat") {
+    if top && matches!(first, "data" | "strat" | "auth" | "profile") {
         return check_local(&parts, shell);
     }
     if has_placeholder(&parts) {

@@ -30,6 +30,7 @@ The legacy slash separator denotes alternatives.
 | `aws-lc-rs` | 1.19.0 | ISC AND (Apache-2.0 OR ISC) |
 | `aws-lc-sys` | 0.47.0 | ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0) |
 | `base64` | 0.22.1 | MIT OR Apache-2.0 |
+| `base64` | 0.23.1 | MIT OR Apache-2.0 |
 | `base64-simd` | 0.8.0 | MIT |
 | `bitflags` | 2.13.2 | MIT OR Apache-2.0 |
 | `block-buffer` | 0.10.4 | MIT OR Apache-2.0 |
@@ -56,6 +57,7 @@ The legacy slash separator denotes alternatives.
 | `crypto-common` | 0.1.7 | MIT OR Apache-2.0 |
 | `dashmap` | 6.2.1 | MIT |
 | `digest` | 0.10.7 | MIT OR Apache-2.0 |
+| `displaydoc` | 0.2.7 | MIT OR Apache-2.0 |
 | `dragonbox_ecma` | 0.0.5 | Apache-2.0 WITH LLVM-exception OR BSL-1.0 |
 | `dunce` | 1.0.5 | CC0-1.0 OR MIT-0 OR Apache-2.0 |
 | `either` | 1.19.0 | MIT OR Apache-2.0 |
@@ -67,6 +69,7 @@ The legacy slash separator denotes alternatives.
 | `flate2` | 1.1.11 | MIT OR Apache-2.0 |
 | `float-cmp` | 0.10.0 | MIT |
 | `foldhash` | 0.2.0 | Zlib |
+| `form_urlencoded` | 1.2.3 | MIT OR Apache-2.0 |
 | `fs_extra` | 1.3.0 | MIT |
 | `futures-channel` | 0.3.34 | MIT OR Apache-2.0 |
 | `futures-core` | 0.3.34 | MIT OR Apache-2.0 |
@@ -87,6 +90,15 @@ The legacy slash separator denotes alternatives.
 | `hyper-rustls` | 0.27.10 | Apache-2.0 OR ISC OR MIT |
 | `hyper-util` | 0.1.21 | MIT |
 | `iana-time-zone` | 0.1.65 | MIT OR Apache-2.0 |
+| `icu_collections` | 2.1.1 | Unicode-3.0 |
+| `icu_locale_core` | 2.4.0 | Unicode-3.0 |
+| `icu_normalizer` | 2.1.1 | Unicode-3.0 |
+| `icu_normalizer_data` | 2.1.1 | Unicode-3.0 |
+| `icu_properties` | 2.1.2 | Unicode-3.0 |
+| `icu_properties_data` | 2.1.2 | Unicode-3.0 |
+| `icu_provider` | 2.4.0 | Unicode-3.0 |
+| `idna` | 1.1.0 | MIT OR Apache-2.0 |
+| `idna_adapter` | 1.2.1 | Apache-2.0 OR MIT |
 | `indexmap` | 2.14.2 | Apache-2.0 OR MIT |
 | `is_terminal_polyfill` | 1.70.2 | MIT OR Apache-2.0 |
 | `itertools` | 0.14.0 | MIT OR Apache-2.0 |
@@ -96,6 +108,7 @@ The legacy slash separator denotes alternatives.
 | `json-strip-comments` | 3.1.3 | Apache-2.0 |
 | `libc` | 0.2.191 | MIT OR Apache-2.0 |
 | `linux-raw-sys` | 0.12.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
+| `litemap` | 0.8.3 | Unicode-3.0 |
 | `lock_api` | 0.4.14 | MIT OR Apache-2.0 |
 | `memchr` | 2.8.3 | Unlicense OR MIT |
 | `miniz_oxide` | 0.9.1 | MIT OR Zlib OR Apache-2.0 |
@@ -142,6 +155,7 @@ The legacy slash separator denotes alternatives.
 | `phf_shared` | 0.13.1 | MIT |
 | `pin-project-lite` | 0.2.19 | Apache-2.0 OR MIT |
 | `postcard` | 1.2.0 | MIT OR Apache-2.0 |
+| `potential_utf` | 0.1.6 | Unicode-3.0 |
 | `proc-macro2` | 1.0.107 | MIT OR Apache-2.0 |
 | `quote` | 1.0.47 | MIT OR Apache-2.0 |
 | `ropey` | 1.6.1 | MIT |
@@ -172,16 +186,19 @@ The legacy slash separator denotes alternatives.
 | `smallvec` | 1.16.6 | MIT OR Apache-2.0 |
 | `smawk` | 0.3.3 | MIT |
 | `socket2` | 0.6.5 | MIT OR Apache-2.0 |
+| `stable_deref_trait` | 1.2.1 | MIT OR Apache-2.0 |
 | `static_assertions` | 1.1.0 | MIT OR Apache-2.0 |
 | `str_indices` | 0.4.4 | MIT OR Apache-2.0 |
 | `strsim` | 0.11.1 | MIT |
 | `subtle` | 2.6.1 | BSD-3-Clause |
 | `syn` | 2.0.119 | MIT OR Apache-2.0 |
 | `syn` | 3.0.10 | MIT OR Apache-2.0 |
+| `synstructure` | 0.14.0 | MIT |
 | `tempfile` | 3.27.0 | MIT OR Apache-2.0 |
 | `textwrap` | 0.16.2 | MIT |
 | `thiserror` | 2.0.21 | MIT OR Apache-2.0 |
 | `thiserror-impl` | 2.0.21 | MIT OR Apache-2.0 |
+| `tinystr` | 0.8.5 | Unicode-3.0 |
 | `tokio` | 1.54.1 | MIT |
 | `tokio-macros` | 2.7.2 | MIT |
 | `tokio-rustls` | 0.26.6 | MIT OR Apache-2.0 |
@@ -197,7 +214,10 @@ The legacy slash separator denotes alternatives.
 | `unicode-segmentation` | 1.13.3 | MIT OR Apache-2.0 |
 | `unicode-width` | 0.2.3 | MIT OR Apache-2.0 |
 | `untrusted` | 0.9.0 | ISC |
+| `url` | 2.5.9 | MIT OR Apache-2.0 |
+| `utf8_iter` | 1.1.0 | Apache-2.0 OR MIT |
 | `utf8parse` | 0.2.2 | Apache-2.0 OR MIT |
+| `utf_types` | 1.0.0 | Apache-2.0 OR MIT |
 | `value-trait` | 0.12.3 | Apache-2.0/MIT |
 | `version_check` | 0.9.5 | MIT/Apache-2.0 |
 | `vsimd` | 0.8.0 | MIT |
@@ -219,7 +239,15 @@ The legacy slash separator denotes alternatives.
 | `windows-sys` | 0.61.2 | MIT OR Apache-2.0 |
 | `windows-threading` | 0.101.0 | MIT OR Apache-2.0 |
 | `windows-time` | 0.101.0 | MIT OR Apache-2.0 |
+| `writeable` | 0.6.4 | Unicode-3.0 |
+| `yoke` | 0.8.4 | Unicode-3.0 |
+| `yoke-derive` | 0.8.4 | Unicode-3.0 |
+| `zerofrom` | 0.1.8 | Unicode-3.0 |
+| `zerofrom-derive` | 0.1.8 | Unicode-3.0 |
 | `zeroize` | 1.9.2 | Apache-2.0 OR MIT |
+| `zerotrie` | 0.2.5 | Unicode-3.0 |
+| `zerovec` | 0.11.9 | Unicode-3.0 |
+| `zerovec-derive` | 0.11.7 | Unicode-3.0 |
 | `zmij` | 1.0.23 | MIT |
 
 ## 2. Additional velot engine and runtime components
@@ -252,7 +280,6 @@ Hikaru Nakashima.
 | `arrow-select` | 60.2.0 | Apache-2.0 |
 | `async-trait` | 0.1.92 | MIT OR Apache-2.0 |
 | `az` | 1.3.0 | MIT/Apache-2.0 |
-| `base64` | 0.23.1 | MIT OR Apache-2.0 |
 | `bincode` | 1.3.3 | MIT |
 | `bindgen` | 0.72.1 | BSD-3-Clause |
 | `bit-set` | 0.8.0 | Apache-2.0 OR MIT |
@@ -295,11 +322,9 @@ Hikaru Nakashima.
 | `diplomat` | 0.14.0 | MIT OR Apache-2.0 |
 | `diplomat-runtime` | 0.14.0 | MIT OR Apache-2.0 |
 | `diplomat_core` | 0.14.0 | MIT OR Apache-2.0 |
-| `displaydoc` | 0.2.7 | MIT OR Apache-2.0 |
 | `enum_dispatch` | 0.3.13 | MIT OR Apache-2.0 |
 | `flatbuffers` | 25.12.19 | Apache-2.0 |
 | `fnv` | 1.0.7 | Apache-2.0 / MIT |
-| `form_urlencoded` | 1.2.3 | MIT OR Apache-2.0 |
 | `fslock` | 0.2.1 | MIT |
 | `funty` | 2.0.0 | MIT |
 | `futures` | 0.3.34 | MIT OR Apache-2.0 |
@@ -313,18 +338,9 @@ Hikaru Nakashima.
 | `home` | 0.5.12 | MIT OR Apache-2.0 |
 | `icu_calendar` | 2.1.1 | Unicode-3.0 |
 | `icu_calendar_data` | 2.1.1 | Unicode-3.0 |
-| `icu_collections` | 2.1.1 | Unicode-3.0 |
 | `icu_locale` | 2.1.1 | Unicode-3.0 |
-| `icu_locale_core` | 2.4.0 | Unicode-3.0 |
 | `icu_locale_data` | 2.1.2 | Unicode-3.0 |
-| `icu_normalizer` | 2.1.1 | Unicode-3.0 |
-| `icu_normalizer_data` | 2.1.1 | Unicode-3.0 |
-| `icu_properties` | 2.1.2 | Unicode-3.0 |
-| `icu_properties_data` | 2.1.2 | Unicode-3.0 |
-| `icu_provider` | 2.4.0 | Unicode-3.0 |
 | `ident_case` | 1.0.1 | MIT/Apache-2.0 |
-| `idna` | 1.1.0 | MIT OR Apache-2.0 |
-| `idna_adapter` | 1.2.1 | Apache-2.0 OR MIT |
 | `if_chain` | 1.0.3 | MIT/Apache-2.0 |
 | `implied-vol` | 2.1.0 | MIT (LICENSE) |
 | `itertools` | 0.13.0 | MIT OR Apache-2.0 |
@@ -335,7 +351,6 @@ Hikaru Nakashima.
 | `lazy_static` | 1.5.1 | MIT OR Apache-2.0 |
 | `libloading` | 0.8.9 | ISC |
 | `libm` | 0.2.16 | MIT |
-| `litemap` | 0.8.3 | Unicode-3.0 |
 | `lock_api` | 0.5.0 | MIT OR Apache-2.0 |
 | `log` | 0.4.35 | MIT OR Apache-2.0 |
 | `minimal-lexical` | 0.2.1 | MIT/Apache-2.0 |
@@ -368,7 +383,6 @@ Hikaru Nakashima.
 | `pin-project` | 1.2.0 | Apache-2.0 OR MIT |
 | `pin-project-internal` | 1.2.0 | Apache-2.0 OR MIT |
 | `pkg-config` | 0.3.34 | MIT OR Apache-2.0 |
-| `potential_utf` | 0.1.6 | Unicode-3.0 |
 | `prettyplease` | 0.2.37 | MIT OR Apache-2.0 |
 | `radium` | 0.7.0 | MIT |
 | `rand` | 0.10.4 | MIT OR Apache-2.0 |
@@ -392,7 +406,6 @@ Hikaru Nakashima.
 | `slab` | 0.4.12 | MIT |
 | `snap` | 1.1.1 | BSD-3-Clause |
 | `sourcemap` | 9.3.2 | BSD-3-Clause |
-| `stable_deref_trait` | 1.2.1 | MIT OR Apache-2.0 |
 | `strck` | 1.0.0 | MIT |
 | `stringcase` | 0.4.0 | MIT |
 | `strum` | 0.27.2 | MIT |
@@ -400,7 +413,6 @@ Hikaru Nakashima.
 | `strum_macros` | 0.27.2 | MIT |
 | `strum_macros` | 0.28.0 | MIT |
 | `syn-match` | 0.3.1 | MIT |
-| `synstructure` | 0.14.0 | MIT |
 | `sys_traits` | 0.1.30 | MIT |
 | `sys_traits_macros` | 0.1.0 | MIT |
 | `sysinfo` | 0.40.5 | MIT |
@@ -409,15 +421,11 @@ Hikaru Nakashima.
 | `temporal_capi` | 0.1.2 | MIT OR Apache-2.0 |
 | `temporal_rs` | 0.1.2 | MIT OR Apache-2.0 |
 | `timezone_provider` | 0.1.2 | MIT OR Apache-2.0 |
-| `tinystr` | 0.8.5 | Unicode-3.0 |
 | `toml` | 1.2.3+spec-1.1.0 | MIT OR Apache-2.0 |
 | `toml_datetime` | 1.1.3+spec-1.1.0 | MIT OR Apache-2.0 |
 | `toml_parser` | 1.1.7+spec-1.1.0 | MIT OR Apache-2.0 |
 | `twox-hash` | 2.1.2 | MIT |
-| `url` | 2.5.9 | MIT OR Apache-2.0 |
 | `ustr` | 1.1.0 | BSD-2-Clause-Patent |
-| `utf8_iter` | 1.1.0 | Apache-2.0 OR MIT |
-| `utf_types` | 1.0.0 | Apache-2.0 OR MIT |
 | `uuid` | 1.29.3 | Apache-2.0 OR MIT |
 | `v8` | 142.2.0 | MIT |
 | `value-bag` | 1.14.1 | Apache-2.0 OR MIT |
@@ -436,18 +444,10 @@ Hikaru Nakashima.
 | `windows-threading` | 0.2.1 | MIT OR Apache-2.0 |
 | `winnow` | 1.0.5 | MIT |
 | `winsafe` | 0.0.19 | MIT |
-| `writeable` | 0.6.4 | Unicode-3.0 |
 | `wyz` | 0.5.1 | MIT |
-| `yoke` | 0.8.4 | Unicode-3.0 |
-| `yoke-derive` | 0.8.4 | Unicode-3.0 |
 | `zerocopy` | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT |
 | `zerocopy-derive` | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT |
-| `zerofrom` | 0.1.8 | Unicode-3.0 |
-| `zerofrom-derive` | 0.1.8 | Unicode-3.0 |
 | `zeroize_derive` | 1.5.0 | Apache-2.0 OR MIT |
-| `zerotrie` | 0.2.5 | Unicode-3.0 |
-| `zerovec` | 0.11.9 | Unicode-3.0 |
-| `zerovec-derive` | 0.11.7 | Unicode-3.0 |
 | `zoneinfo64` | 0.2.1 | Unicode-3.0 |
 | `zstd` | 0.14.4 | BSD-3-Clause |
 | `zstd-safe` | 8.3.0 | BSD-3-Clause |

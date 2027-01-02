@@ -14,6 +14,9 @@ type Aliases = BTreeMap<String, String>;
 const BACKTEST_SHORTHAND: &str = "bt";
 const RESERVED_NAMES: &[&str] = &[
     "alias",
+    "auth",
+    "profile",
+    "data",
     "unalias",
     "help",
     "exit",

@@ -1,4 +1,5 @@
 mod aliases;
+mod auth;
 mod backtest;
 mod daemon;
 mod data;
@@ -7,6 +8,7 @@ mod response;
 mod strat;
 mod strategy_logs;
 mod strategy_watch;
+mod transport;
 
 use std::{
     env,
@@ -29,6 +31,8 @@ use velo_command::{
 use daemon::SessionClient;
 use response::{CliResult, Failure, Output};
 use strategy_watch::Interrupt;
+use transport::Routing;
+use velo_remote::profile::ResolvedRoute;
 
 const PAPER_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 const EXCHANGE_COMMAND_TIMEOUT: Duration = Duration::from_secs(25);
@@ -44,9 +48,11 @@ const NUKE_CLI_TIMEOUT: Duration =
     name = "velo",
     version,
     about = "Velo HFT command-line interface and interactive REPL",
-    after_help = format!("Lifecycle Commands:\n  start     Start or attach to velod and open an interactive REPL (velo start [OPTIONS])\n  stop      Gracefully stop the local velod daemon (velo stop [--environment <ENV>])\n  status    Show the local velod daemon status (velo status [--environment <ENV>])\n  data      List and pull historical market data from a velo-collector endpoint (velo data <ls|pull>)\n  help      Show typed trading command grammar (velo help [COMMAND])\n\n{}", strat::HELP)
+    after_help = format!("Lifecycle Commands:\n  start     Start or attach to velod and open an interactive REPL (velo start [OPTIONS])\n  stop      Gracefully stop the selected velod daemon (velo stop [--environment <ENV>])\n  status    Show the selected velod daemon status (velo status [--environment <ENV>])\n  data      List and pull historical market data from a velo-collector endpoint (velo data <ls|pull>)\n  auth      Authenticate with Velo Cloud credentials (velo auth <login|status|logout>)\n  profile   Manage local and cloud routing profiles (velo profile <ls|use|show>)\n  help      Show typed trading command grammar (velo help [COMMAND])\n\n{}", strat::HELP)
 )]
 pub(crate) struct Options {
+    #[command(flatten)]
+    pub(crate) routing: Routing,
     #[arg(long)]
     pub(crate) environment: Option<Environment>,
     #[arg(long, value_name = "SYMBOL")]
@@ -177,11 +183,14 @@ fn dispatch(
         output.environment = Some(environment);
         return invocation.run(async |interrupt| {
             run_session(
-                environment,
-                options.instrument,
+                Session::new(
+                    environment,
+                    options.instrument,
+                    options.no_autostart,
+                    options.routing,
+                ),
                 false,
                 output.json,
-                options.no_autostart,
                 interrupt,
             )
             .await
@@ -225,6 +234,9 @@ fn dispatch(
             println!("{}", strat::HELP);
             return Ok(ExitCode::SUCCESS);
         }
+    }
+    if matches!(tokens.first().map(String::as_str), Some("auth" | "profile")) {
+        return invocation.cancellable(auth::run(&tokens, options.routing.profile, output));
     }
     if let Some(flag) = daemon::has_removed_flag(switches.clone()) {
         let env = daemon::infer_environment_from_args(switches.clone()).or(options.environment);
@@ -271,14 +283,16 @@ fn dispatch(
         });
         return invocation.run(async |interrupt| {
             match control {
-                daemon::ControlCommand::Start(args) => {
+                daemon::ControlCommand::Start(mut args) => {
                     if options.no_autostart {
                         return Err(Failure::usage(
                             "invalid_input",
                             "--no-autostart conflicts with start",
                         ));
                     }
-                    let info = cancellable(interrupt, daemon::ensure_daemon_started(&args))
+                    args.routing.inherit(options.routing);
+                    let route = args.routing.resolve(args.environment)?;
+                    let info = cancellable(interrupt, daemon::start(&args, &route))
                         .await?
                         .map_err(Failure::daemon)?;
                     daemon::show_info(&info, output)?;
@@ -287,23 +301,20 @@ fn dispatch(
                         && args.environment != Environment::Backtest
                         && io::stdin().is_terminal()
                     {
-                        return run_session(
-                            args.environment,
-                            args.instrument,
-                            true,
-                            false,
-                            false,
-                            interrupt,
-                        )
-                        .await;
+                        let mut session =
+                            Session::new(args.environment, args.instrument, false, args.routing);
+                        session.client = Some(SessionClient::new(args.environment, route, true)?);
+                        return run_session(session, true, false, interrupt).await;
                     }
                 }
-                daemon::ControlCommand::Stop(args) => {
+                daemon::ControlCommand::Stop(mut args) => {
+                    args.routing.inherit(options.routing);
                     cancellable(interrupt, daemon::run_stop(args, output))
                         .await?
                         .map_err(Failure::ipc)?;
                 }
-                daemon::ControlCommand::Status(args) => {
+                daemon::ControlCommand::Status(mut args) => {
+                    args.routing.inherit(options.routing);
                     cancellable(interrupt, daemon::run_status(args, output))
                         .await?
                         .map_err(Failure::ipc)?;
@@ -332,7 +343,12 @@ fn dispatch(
             "Run velo start, then enter 'strat ...' in the session.",
         ));
     }
-    let mut session = Session::new(environment, options.instrument, options.no_autostart);
+    let mut session = Session::new(
+        environment,
+        options.instrument,
+        options.no_autostart,
+        options.routing,
+    );
     invocation.cancellable(session.execute(cmd, output, None))?;
     Ok(ExitCode::SUCCESS)
 }
@@ -354,16 +370,23 @@ fn parse_command(tokens: &[String], output: &mut Output) -> CliResult<Command> {
 struct Session {
     environment: Environment,
     selected: Option<String>,
-    needs_start: bool,
+    routing: Routing,
+    no_autostart: bool,
     client: Option<SessionClient>,
 }
 
 impl Session {
-    fn new(environment: Environment, selected: Option<String>, attach_only: bool) -> Self {
+    fn new(
+        environment: Environment,
+        selected: Option<String>,
+        no_autostart: bool,
+        routing: Routing,
+    ) -> Self {
         Self {
             environment,
             selected,
-            needs_start: !attach_only,
+            no_autostart,
+            routing,
             client: None,
         }
     }
@@ -441,24 +464,24 @@ impl Session {
             ));
         }
         let scoped = strat::resolve(&mut cmd, out).map_err(Failure::strategy)?;
-        if !offline && self.needs_start {
-            daemon::ensure_daemon_running(env)
-                .await
-                .map_err(Failure::daemon)?;
-            self.needs_start = false;
+        if !offline && self.client.is_none() {
+            let route = self.routing.resolve(env)?;
+            if !self.no_autostart && matches!(route, ResolvedRoute::Local) {
+                daemon::ensure_daemon_running(env)
+                    .await
+                    .map_err(Failure::daemon)?;
+            }
+            self.client =
+                Some(SessionClient::new(env, route, !self.no_autostart).map_err(Failure::ipc)?);
         }
         if let Command::Strat {
             cmd: logs @ StratCmd::Logs { .. },
         } = cmd
         {
-            return strategy_logs::run(env, logs, scoped, out, terminal).await;
+            return strategy_logs::run(self.client.as_mut(), env, logs, scoped, out, terminal)
+                .await;
         }
-        let client = match &mut self.client {
-            Some(client) => client,
-            None => self
-                .client
-                .insert(SessionClient::for_environment(env).map_err(Failure::ipc)?),
-        };
+        let client = self.client.as_mut().expect("online session");
         if let Some((input, interrupt)) = terminal
             && let Some((poll_cmd, label)) = strategy_watch::extract_watch_command(&cmd)
         {
@@ -480,14 +503,12 @@ impl Session {
 }
 
 async fn run_session(
-    environment: Environment,
-    initial_instrument: Option<String>,
+    mut session: Session,
     interactive: bool,
     json: bool,
-    no_autostart: bool,
     interrupt: &mut Interrupt,
 ) -> CliResult<ExitCode> {
-    let mut session = Session::new(environment, initial_instrument, interactive || no_autostart);
+    let environment = session.environment;
     let mut input = SessionInput::start()?;
     let mut had_error = false;
     loop {

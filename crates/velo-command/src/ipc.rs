@@ -15,6 +15,9 @@ mod platform;
 #[path = "ipc/windows.rs"]
 mod platform;
 
+#[cfg(windows)]
+pub use platform::{app_container_sid, current_sid};
+
 pub use platform::{
     LocalClient, LocalConnection, LocalListener, SyncLocalClient, connect, connect_sync,
     endpoint_in_use,
