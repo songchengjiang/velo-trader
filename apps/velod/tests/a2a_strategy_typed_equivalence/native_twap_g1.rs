@@ -3005,6 +3005,14 @@ fn assert_disputed_cancel(report: &velo_command::protocol::NukeReport, id: u64) 
     assert!(report.latched && report.verified_at_ms.is_none() && report.close_attempts.is_empty());
 }
 
+// Learning the two external IDs starts account recovery while the query
+// is still reading slices. Let that reader finish on the prior image before
+// arming the mock's next-slice barriers for the cancellation polls.
+async fn query_before_partial_cancel(ctx: &LiveNodeContext) {
+    query_account_twaps(ctx).await;
+    ready(ctx).await;
+}
+
 // Two inconsistent plans surround a legal one. A second cancellation
 // sees only clean rows and must still respect both previous contradictions.
 #[test]
@@ -3022,7 +3030,7 @@ fn mixed_cancel_preserves_each_conflict_and_confirms_its_sibling() {
                     p.history_offset_ms = Some(2300);
                     p.history_row = Some((1, 2000, "0"));
                 }
-                query_account_twaps(&ctx).await;
+                query_before_partial_cancel(&ctx).await;
                 let manager = ctx.nuke_manager();
                 for round in 1..=2 {
                     let (poll, entered) = tokio::sync::oneshot::channel();
@@ -3307,7 +3315,7 @@ fn check_partial_confirmation(case: SecondPoll, force: bool, reverse: bool) {
                     p.history_offset_ms = Some(2000);
                     p.history_row = Some((0, 2300, "0"));
                 }
-                query_account_twaps(&ctx).await;
+                query_before_partial_cancel(&ctx).await;
             }
             let (poll1, entered1) = tokio::sync::oneshot::channel();
             let (resume1, wait1) = tokio::sync::oneshot::channel();
@@ -3323,6 +3331,7 @@ fn check_partial_confirmation(case: SecondPoll, force: bool, reverse: bool) {
                 p.rows_after_cancel = Some(order(partial));
                 p.post_cancel_pause = Some((poll1, wait1));
             }
+            *state.twap_reads.lock().unwrap() = Some(vec![]);
             let (first, ()) = tokio::join!(manager.execute_nuke(true, force, None), async {
                 timeout(Duration::from_secs(5), entered1)
                     .await
@@ -3388,6 +3397,19 @@ fn check_partial_confirmation(case: SecondPoll, force: bool, reverse: bool) {
                 resume2.send(()).unwrap();
             });
             let first = first.unwrap();
+            // Only the second poll may see the new history or malformed slices.
+            let reads = state.twap_reads.lock().unwrap().take().unwrap();
+            let sequence: Vec<_> = reads.iter().map(|r| r[0].as_str().unwrap()).collect();
+            let expected = [
+                "twapHistory",
+                "twapHistory",
+                "userTwapSliceFills",
+                "twapHistory",
+                "userTwapSliceFills",
+            ];
+            let count = if history_error { 4 } else { 5 };
+            assert!(sequence.starts_with(&expected[..count]), "{reads:?}");
+            assert_eq!(reads[2][1], json!([]));
             {
                 let mut p = state.native_twap.lock().unwrap();
                 p.rows = Some(order(active()));
