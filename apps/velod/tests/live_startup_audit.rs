@@ -35,7 +35,7 @@ fn occupied_ipc_rejects_live_before_creating_or_repairing_an_audit_file() {
     let _entered = rt.enter();
     let _listener = LocalListener::bind(&endpoint).unwrap();
     let mut cmd = live(root.path(), &namespace);
-    cmd.env("HYPERLIQUID_TESTNET_PK", "11".repeat(32)).env(
+    cmd.env("HYPERLIQUID_TESTNET_PK", random_key()).env(
         "HYPERLIQUID_ACCOUNT_ADDRESS",
         format!("0x{}", "22".repeat(20)),
     );
@@ -75,4 +75,67 @@ fn missing_live_credentials_fail_without_an_audit_file() {
     );
     assert!(stderr.contains("Set HYPERLIQUID_TESTNET_PK"), "{stderr}");
     assert!(!root.path().join("logs").exists());
+}
+
+fn random_key() -> String {
+    loop {
+        let mut bytes = [0; 32];
+        aws_lc_rs::rand::fill(&mut bytes).unwrap();
+        let key = hex::encode(bytes);
+        if velo_venues::credentials::derive_evm_signer_address(&key).is_ok() {
+            return key;
+        }
+    }
+}
+
+#[test]
+fn stdin_is_exclusive_bounded_and_rejects_master_before_audit() {
+    use std::{io::Write, process::Stdio};
+    let root = tempfile::tempdir().unwrap();
+    let namespace = format!("stdin-{}", std::process::id());
+    let key = random_key();
+    let account = velo_venues::credentials::derive_evm_signer_address(&key)
+        .unwrap()
+        .to_string();
+    let payload = serde_json::json!({"account_address":account,"agent_secret":key}).to_string();
+    let mut local = live(root.path(), &namespace);
+    let output = local
+        .env("HYPERLIQUID_ACCOUNT_ADDRESS", &account)
+        .env("HYPERLIQUID_TESTNET_PK", &key)
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&output.stderr).contains("master_wallet_forbidden"));
+    for (body, reason) in [
+        (payload, "master_wallet_forbidden"),
+        (" ".repeat(16385), "credentials_invalid"),
+        ("{}".into(), "credentials_invalid"),
+    ] {
+        let mut child = live(root.path(), &namespace)
+            .arg("--credentials-stdin")
+            .env("HYPERLIQUID_ACCOUNT_ADDRESS", &account)
+            .env("HYPERLIQUID_TESTNET_PK", &key)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(body.as_bytes())
+            .unwrap();
+        let result = child.wait_with_output().unwrap();
+        assert!(!result.status.success());
+        let err = String::from_utf8_lossy(&result.stderr);
+        assert!(!err.contains(&key));
+        assert!(err.contains(reason), "{err}");
+        assert!(!root.path().join("logs").exists());
+        assert!(!root.path().join(".env").exists());
+    }
+    let result = live(root.path(), &namespace)
+        .args(["--credentials-stdin", "--shutdown-on-stdin-eof"])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(2));
 }

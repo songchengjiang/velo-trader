@@ -40,6 +40,17 @@ enum Action {
 }
 #[derive(Subcommand)]
 enum Auth {
+    /// Verify a trade-only agent. Read the private key only from stdin.
+    CheckAgent {
+        #[arg(long)]
+        account_address: String,
+        #[arg(long)]
+        vault_address: Option<String>,
+        #[arg(long, conflicts_with = "offline")]
+        info_url: Option<String>,
+        #[arg(long)]
+        offline: bool,
+    },
     /// Save a cloud token or authorize this device.
     Login(Login),
     /// Show the local credential source and expiry.
@@ -243,6 +254,49 @@ pub async fn run(
         Action::Auth { profile, action } => {
             let profile = profile.or(global);
             match action {
+                Auth::CheckAgent {
+                    account_address,
+                    vault_address,
+                    info_url,
+                    offline,
+                } => {
+                    use std::io::Read;
+                    use velo_command::protocol::{CommandError, Environment};
+                    use velo_remote::agent_wallet::{
+                        ExtraAgentsVerifier, HyperliquidInfoExtraAgentsVerifier,
+                        verify_not_master_wallet,
+                    };
+                    let pair = {
+                        let mut secret = SecretToken(String::with_capacity(128));
+                        io::stdin()
+                            .lock()
+                            .take(128)
+                            .read_line(&mut secret.0)
+                            .map_err(|_| {
+                                Failure::usage("credentials_invalid", "Cannot read agent key")
+                            })?;
+                        if secret.0.len() == 128 {
+                            return Err(Failure::usage("credentials_invalid", "Invalid agent key"));
+                        }
+                        verify_not_master_wallet(
+                            &account_address,
+                            &mut secret.0,
+                            vault_address.as_deref(),
+                        )
+                        .map_err(CommandError::from)?
+                    };
+                    if !offline {
+                        let environment = out.environment.unwrap_or(Environment::Mainnet);
+                        HyperliquidInfoExtraAgentsVerifier {
+                            environment,
+                            info_url: info_url.as_deref(),
+                        }
+                        .verify(pair)
+                        .await
+                        .map_err(CommandError::from)?;
+                    }
+                    json!({"account_address":pair.account_address.to_string(),"signer_address":pair.signer_address.to_string(),"vault_address":pair.vault_address.map(|a|a.to_string()),"authorization":if offline{"not_checked"}else{"verified"}})
+                }
                 Auth::Login(args) => {
                     login(profile.as_deref().unwrap_or(DEFAULT_CLOUD_PROFILE), args).await?
                 }
@@ -306,7 +360,12 @@ pub async fn run(
         for warning in &out.warnings {
             eprintln!("{warning}");
         }
-        if let Some(list) = data["profiles"].as_array() {
+        if let Some(status) = data["authorization"].as_str() {
+            println!(
+                "Agent {} for {} (authorization {status})",
+                data["signer_address"], data["account_address"]
+            );
+        } else if let Some(list) = data["profiles"].as_array() {
             for profile in list {
                 print_profile(profile)
             }

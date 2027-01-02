@@ -121,7 +121,7 @@ mod tests {
 
     use super::resolve_execution_account_address_from_values;
 
-    const PRIVATE_KEY: &str = "0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+    use crate::test_wallet::KEY as PRIVATE_KEY;
     const EXPLICIT_ACCOUNT: &str = " 0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ";
     const EXPLICIT_VAULT: &str = " 0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb ";
     const ENV_ACCOUNT: &str = " 0xcccccccccccccccccccccccccccccccccccccccc ";
@@ -129,37 +129,37 @@ mod tests {
 
     #[rstest]
     #[case(
-        Some(PRIVATE_KEY),
+        Some(PRIVATE_KEY.as_str()),
         Some(EXPLICIT_VAULT),
         Some(EXPLICIT_ACCOUNT),
-        Some(PRIVATE_KEY),
+        Some(PRIVATE_KEY.as_str()),
         Some(ENV_VAULT),
         Some(ENV_ACCOUNT),
         Some("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
     )]
     #[case(
-        Some(PRIVATE_KEY),
+        Some(PRIVATE_KEY.as_str()),
         Some(EXPLICIT_VAULT),
         None,
-        Some(PRIVATE_KEY),
+        Some(PRIVATE_KEY.as_str()),
         Some(ENV_VAULT),
         Some(ENV_ACCOUNT),
         Some("0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
     )]
     #[case(
-        Some(PRIVATE_KEY),
+        Some(PRIVATE_KEY.as_str()),
         None,
         None,
-        Some(PRIVATE_KEY),
+        Some(PRIVATE_KEY.as_str()),
         Some(ENV_VAULT),
         Some(ENV_ACCOUNT),
         Some("0xcccccccccccccccccccccccccccccccccccccccc")
     )]
     #[case(
-        Some(PRIVATE_KEY),
+        Some(PRIVATE_KEY.as_str()),
         None,
         None,
-        Some(PRIVATE_KEY),
+        Some(PRIVATE_KEY.as_str()),
         Some(ENV_VAULT),
         None,
         Some("0xdddddddddddddddddddddddddddddddddddddddd")
@@ -190,7 +190,7 @@ mod tests {
     #[rstest]
     fn test_resolve_execution_account_address_uses_signer_fallback() {
         let result = resolve_execution_account_address_from_values(
-            Some(PRIVATE_KEY),
+            Some(PRIVATE_KEY.as_str()),
             None,
             None,
             None,
@@ -201,7 +201,7 @@ mod tests {
 
         assert_eq!(
             result.as_deref(),
-            Some("0xc96aaa54e2d44c299564da76e1cd3184a2386b8d"),
+            Some(crate::test_wallet::ADDRESS.as_str()),
         );
     }
 
@@ -211,7 +211,7 @@ mod tests {
             None,
             None,
             None,
-            Some(PRIVATE_KEY),
+            Some(PRIVATE_KEY.as_str()),
             None,
             None,
         )
@@ -219,14 +219,14 @@ mod tests {
 
         assert_eq!(
             result.as_deref(),
-            Some("0xc96aaa54e2d44c299564da76e1cd3184a2386b8d"),
+            Some(crate::test_wallet::ADDRESS.as_str()),
         );
     }
 
     #[rstest]
     fn test_resolve_execution_account_address_rejects_invalid_selected_vault() {
         let err = resolve_execution_account_address_from_values(
-            Some(PRIVATE_KEY),
+            Some(PRIVATE_KEY.as_str()),
             Some("0xinvalid"),
             None,
             None,
@@ -248,7 +248,7 @@ mod tests {
     #[case(" \t0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045\n")]
     fn test_resolve_execution_account_address_normalizes(#[case] address: &str) {
         let explicit = resolve_execution_account_address_from_values(
-            Some(PRIVATE_KEY),
+            Some(PRIVATE_KEY.as_str()),
             None,
             Some(address),
             None,
@@ -257,7 +257,7 @@ mod tests {
         )
         .unwrap();
         let from_env = resolve_execution_account_address_from_values(
-            Some(PRIVATE_KEY),
+            Some(PRIVATE_KEY.as_str()),
             None,
             None,
             None,
@@ -282,7 +282,7 @@ mod tests {
     #[case("0xd8da6bf26964af9d7eed9e03e53415d37aa9604é")]
     fn test_resolve_execution_account_address_rejects_invalid_hex(#[case] address: &str) {
         let e = resolve_execution_account_address_from_values(
-            Some(PRIVATE_KEY),
+            Some(PRIVATE_KEY.as_str()),
             Some(EXPLICIT_VAULT),
             Some(address),
             None,
@@ -304,7 +304,7 @@ mod tests {
     #[case("0xD8DA6BF26964AF9D7EED9E03E53415D37AA96045")]
     fn test_resolve_execution_account_address_rejects_invalid_format(#[case] address: &str) {
         let e = resolve_execution_account_address_from_values(
-            Some(PRIVATE_KEY),
+            Some(PRIVATE_KEY.as_str()),
             Some(EXPLICIT_VAULT),
             Some(address),
             None,
@@ -322,7 +322,7 @@ mod tests {
     #[rstest]
     fn test_resolve_execution_account_address_rejects_invalid_env_account() {
         let e = resolve_execution_account_address_from_values(
-            Some(PRIVATE_KEY),
+            Some(PRIVATE_KEY.as_str()),
             None,
             None,
             None,
@@ -340,12 +340,12 @@ mod tests {
     #[rstest]
     #[case(None, None, None)]
     #[case(
-        Some(PRIVATE_KEY),
+        Some(PRIVATE_KEY.as_str()),
         None,
-        Some("0xc96aaa54e2d44c299564da76e1cd3184a2386b8d")
+        Some(crate::test_wallet::ADDRESS.as_str())
     )]
     #[case(
-        Some(PRIVATE_KEY),
+        Some(PRIVATE_KEY.as_str()),
         Some(ENV_VAULT),
         Some("0xdddddddddddddddddddddddddddddddddddddddd")
     )]

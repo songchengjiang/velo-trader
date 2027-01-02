@@ -33,6 +33,14 @@ const REASONS: [&str; 6] = [
     "too_many_sessions",
     "unsupported_version",
 ];
+const INJECTIONS: [&str; 6] = [
+    "succeeded",
+    "master_forbidden",
+    "agent_unauthorized",
+    "agent_expired",
+    "envelope_invalid",
+    "verifier_error",
+];
 const BOUNDS: [f64; 7] = [0.05, 0.1, 0.25, 0.5, 1., 3., 5.];
 
 #[derive(Default)]
@@ -46,6 +54,7 @@ pub struct GatewayMetrics {
     pub(crate) forced_stops: AtomicU64,
     pub(crate) probe_errors: AtomicU64,
     rejections: [AtomicU64; REASONS.len()],
+    injections: [AtomicU64; INJECTIONS.len()],
     wakes: [AtomicU64; 3],
     wake_buckets: [AtomicU64; BOUNDS.len() + 1],
     wake_micros: AtomicU64,
@@ -60,6 +69,18 @@ pub(crate) enum Wake {
 impl GatewayMetrics {
     pub(crate) fn reject(&self, reason: Rejection) {
         self.rejections[reason as usize].fetch_add(1, Relaxed);
+    }
+    pub(crate) fn injection(&self, error: Option<crate::secrets::SecretInjectionError>) {
+        use crate::secrets::SecretInjectionError::*;
+        let idx = match error {
+            None => 0,
+            Some(MasterWalletForbidden) => 1,
+            Some(AgentWalletUnauthorized) => 2,
+            Some(AgentWalletExpired) => 3,
+            Some(EnvelopeTamperedOrMissing) => 4,
+            Some(VerifierUnavailable) => 5,
+        };
+        self.injections[idx].fetch_add(1, Relaxed);
     }
     pub(crate) fn wake(&self, outcome: Wake, elapsed: Duration) {
         self.wakes[outcome as usize].fetch_add(1, Relaxed);
@@ -87,6 +108,15 @@ impl GatewayMetrics {
                 s,
                 "# TYPE velo_gateway_{name} {kind}\nvelo_gateway_{name} {}",
                 value.load(Relaxed)
+            )
+            .unwrap();
+        }
+        s.push_str("# TYPE velo_gateway_secret_injections_total counter\n");
+        for (name, count) in INJECTIONS.iter().zip(&self.injections) {
+            writeln!(
+                s,
+                "velo_gateway_secret_injections_total{{outcome=\"{name}\"}} {}",
+                count.load(Relaxed)
             )
             .unwrap();
         }

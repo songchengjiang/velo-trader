@@ -282,7 +282,7 @@ fn canonical_names() -> BTreeSet<String> {
         out.identify(&split_repl_args(route).unwrap());
         canonical.insert(out.command);
     }
-    assert_eq!(canonical.len(), 62);
+    assert_eq!(canonical.len(), 63);
     canonical
 }
 
@@ -407,6 +407,7 @@ fn load_shell_grammar() -> Grammar {
         "status",
         "data ls",
         "data pull",
+        "auth check-agent",
         "auth login",
         "auth status",
         "auth logout",

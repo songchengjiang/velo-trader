@@ -188,18 +188,33 @@ impl TenantSandboxManager {
             let started = Instant::now();
             let mut starting = None;
             let result = timeout(Duration::from_millis(self.limits.wake_timeout_ms), async {
+                let result = self
+                    .injector
+                    .prepare_injection(
+                        &slot.id,
+                        slot.env,
+                        slot.live,
+                        slot.envelope.as_deref().map(CredentialEnvelopeRef),
+                    )
+                    .await;
+                if slot.live {
+                    slot.metrics.injection(result.as_ref().err().copied());
+                }
                 let spec = SandboxLaunchSpec {
                     tenant_id: &slot.id,
                     environment: slot.env,
                     live: slot.live,
-                    injection: self.injector.prepare_injection(
-                        &slot.id,
-                        slot.env,
-                        slot.envelope.as_deref().map(CredentialEnvelopeRef),
-                    )?,
+                    injection: result.map_err(|e| e.code())?,
                 };
-                let sandbox = starting.insert(self.runtime.start_sandbox(&spec).await?);
-                wait_ready(sandbox, slot).await
+                let sandbox = starting.insert(
+                    self.runtime
+                        .start_sandbox(spec)
+                        .await
+                        .map_err(|_| Code::GatewayUnavailable)?,
+                );
+                wait_ready(sandbox, slot)
+                    .await
+                    .map_err(|_| Code::GatewayUnavailable)
             })
             .await;
             match result {
@@ -209,11 +224,11 @@ impl TenantSandboxManager {
                     slot.metrics.wake(Wake::Succeeded, started.elapsed());
                     (State::Woken, stream)
                 }
-                err => {
-                    let (outcome, code) = if err.is_err() {
-                        (Wake::Timeout, Code::WakeTimeout)
-                    } else {
-                        (Wake::Failed, Code::GatewayUnavailable)
+                failure => {
+                    let (outcome, code) = match failure {
+                        Err(_) => (Wake::Timeout, Code::WakeTimeout),
+                        Ok(Err(code)) => (Wake::Failed, code),
+                        Ok(Ok(_)) => unreachable!(),
                     };
                     slot.metrics.wake(outcome, started.elapsed());
                     if let Some(mut sandbox) = starting {

@@ -459,6 +459,16 @@ impl InfoRequest {
         }
     }
 
+    /// Lists the API wallets authorized by this account.
+    pub fn extra_agents(user: &str) -> Self {
+        Self {
+            request_type: HyperliquidInfoRequestType::ExtraAgents,
+            params: InfoRequestParams::SpotClearinghouseState(SpotClearinghouseStateParams {
+                user: user.to_string(),
+            }),
+        }
+    }
+
     /// Creates a request to get the account abstraction mode for a user.
     pub fn user_abstraction(user: &str) -> Self {
         Self {

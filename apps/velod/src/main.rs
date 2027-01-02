@@ -55,6 +55,12 @@ struct Args {
     /// Enable live order execution on testnet or mainnet (omit for read-only market data).
     #[arg(long, conflicts_with = "offline")]
     live: bool,
+    /// Consume one injected credential document from stdin.
+    #[arg(long,requires="live",conflicts_with_all=["offline","shutdown_on_stdin_eof"])]
+    credentials_stdin: bool,
+    #[cfg(unix)]
+    #[arg(long,requires="live",conflicts_with_all=["offline","credentials_stdin"])]
+    credentials_fd: Option<i32>,
     /// Disable public market data and exchange execution.
     #[arg(long)]
     offline: bool,
@@ -422,7 +428,8 @@ struct LiveStartup {
 
 // Called synchronously under the exclusive IPC binding, before starting the
 // local executor. A rejected configuration must never open the audit file.
-fn prepare_live_startup(
+async fn prepare_live_startup(
+    injected: Option<VenueCredentials>,
     environment: Environment,
     live_env: Option<VenueEnvironment>,
     live_exec: bool,
@@ -444,15 +451,26 @@ fn prepare_live_startup(
         ));
     }
     if live_exec {
-        startup.credentials = Some(
-            CredentialsStore::new()
+        let mut credentials = match injected {
+            Some(value) => value,
+            None => CredentialsStore::new()
                 .load(
                     HyperliquidAdapter::venue_id(),
                     env,
                     &AccountProfile::default(),
                 )
                 .map_err(|e| RunError::Execution(environment, e.into()))?,
-        );
+        };
+        credentials
+            .verify_agent(
+                &velo_venues::credentials::HyperliquidHttpExtraAgentsVerifier {
+                    environment: env,
+                    base_url: startup.testnet_http_url.as_deref(),
+                },
+            )
+            .await
+            .map_err(|e| RunError::Execution(environment, e.into()))?;
+        startup.credentials = Some(credentials);
         startup.risk_config_store = Some(
             RiskConfigStore::for_environment(environment)
                 .map_err(|e| RunError::Execution(environment, e.into()))?,
@@ -466,6 +484,19 @@ fn prepare_live_startup(
 }
 
 fn run(mut args: Args) -> Result<(), RunError> {
+    let injected = args
+        .credentials_stdin
+        .then(velo_venues::credentials::read_one_shot_credentials_stdin);
+    #[cfg(unix)]
+    let injected = injected.or_else(|| {
+        args.credentials_fd.map(|fd| {
+            // SAFETY: launch protocol transfers the inherited fd before runtime setup.
+            unsafe { velo_venues::credentials::read_one_shot_credentials_fd(fd) }
+        })
+    });
+    let injected = injected
+        .transpose()
+        .map_err(|e| RunError::Execution(args.environment, e.into()))?;
     let perp_dex_scope = velo_venues::hyperliquid::resolve_perp_dex_scope(
         args.perp_dexes.as_deref(),
         venue_env(args.environment).is_some() && !args.offline,
@@ -565,11 +596,12 @@ fn run(mut args: Args) -> Result<(), RunError> {
         credentials,
         risk_config_store,
         mut service_audit,
-    } = prepare_live_startup(
+    } = runtime.block_on(prepare_live_startup(
+        injected,
         args.environment,
         live_env.filter(|_| !args.offline),
         live_exec,
-    )?;
+    ))?;
     if args.environment == Environment::Paper {
         service_audit = Some(
             AuditLog::for_environment(Environment::Paper)

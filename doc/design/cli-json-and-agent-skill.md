@@ -17,6 +17,8 @@
 
 ## 目标和身份
 
+用户可在自己的终端执行 `printf '%s\n' "$HL_AGENT_KEY" | velo auth check-agent --account-address "$HL_ACCOUNT" --offline --json`，仅从标准输入读取交易代理私钥。离线模式只检查地址与密钥，授权状态为 `not_checked`。移除 `--offline` 可核验主网授权，测试网请在 `auth` 前加 `--environment testnet`。切勿提供主钱包私钥。
+
 `velo auth login`、`velo auth status`、`velo auth logout`、`velo profile ls`、`velo profile use local-dev` 与 `velo profile show` 使用同一版 JSON 信封。凭据独立保存，状态只返回预览。实时命令按 `--target`、`--profile`、激活配置、本机依次选择。回测、策略单测和历史数据操作不经过云端。连接远端后先校验服务身份、环境和协议。复用连接上的只读操作可重连一次。写入开始后若连接中断或超时，返回 `execution_incomplete` 且禁止自动重试。
 
 ## 输出与状态

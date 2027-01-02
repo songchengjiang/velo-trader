@@ -554,28 +554,24 @@ book_snapshot_timeout_secs = 4
     #[rstest]
     fn test_data_config_debug_redacts_private_key() {
         let config = HyperliquidDataClientConfig {
-            private_key: Some(
-                "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
-            ),
+            private_key: Some(crate::test_wallet::KEY.as_str().into()),
             ..HyperliquidDataClientConfig::default()
         };
         let debug = format!("{config:?}");
 
         assert!(debug.contains(REDACTED));
-        assert!(!debug.contains("0123456789abcdef"));
+        assert!(!debug.contains(crate::test_wallet::KEY.as_str()));
     }
 
     #[rstest]
     fn test_exec_config_debug_redacts_private_key() {
         let config = HyperliquidExecutionClientConfig {
-            private_key: Some(
-                "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
-            ),
+            private_key: Some(crate::test_wallet::KEY.as_str().into()),
             ..HyperliquidExecutionClientConfig::default()
         };
         let debug = format!("{config:?}");
 
         assert!(debug.contains(REDACTED));
-        assert!(!debug.contains("0123456789abcdef"));
+        assert!(!debug.contains(crate::test_wallet::KEY.as_str()));
     }
 }

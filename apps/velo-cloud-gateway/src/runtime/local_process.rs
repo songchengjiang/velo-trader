@@ -42,13 +42,15 @@ impl LocalProcessSandboxRuntime {
 }
 
 impl SandboxRuntime for LocalProcessSandboxRuntime {
-    async fn start_sandbox(&self, spec: &SandboxLaunchSpec<'_>) -> io::Result<RunningSandbox> {
+    async fn start_sandbox(&self, spec: SandboxLaunchSpec<'_>) -> io::Result<RunningSandbox> {
         self.validate()?;
         let env = spec.environment;
+        let offline = self.offline
+            || (env == Environment::Paper && self.extra_env.contains_key("VELO_PAPER_SIM"));
         if !valid_tenant_id(spec.tenant_id)
             || env == Environment::Backtest
             || (loopback_only()
-                && !self.offline
+                && !offline
                 && (env != Environment::Testnet
                     || !["VELO_TESTNET_HTTP_URL", "VELO_TESTNET_WS_URL"]
                         .iter()
@@ -74,7 +76,16 @@ impl SandboxRuntime for LocalProcessSandboxRuntime {
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .args(["--environment", env.as_str(), "--shutdown-on-stdin-eof"]);
+            .args(["--environment", env.as_str()]);
+        if !spec.live || cfg!(unix) {
+            cmd.arg("--shutdown-on-stdin-eof");
+        }
+        if spec.live {
+            #[cfg(unix)]
+            cmd.args(["--credentials-fd", "3"]);
+            #[cfg(windows)]
+            cmd.arg("--credentials-stdin");
+        }
         for name in [
             "SystemRoot",
             "WINDIR",
@@ -87,10 +98,22 @@ impl SandboxRuntime for LocalProcessSandboxRuntime {
                 cmd.env(name, value);
             }
         }
-        cmd.envs(&self.extra_env)
-            .env("VELO_DATA_DIR", &data)
+        // Local overrides are strictly loopback origins. The exchange adapters
+        // expect full endpoint URLs and derive /exchange from /info.
+        for (name, value) in &self.extra_env {
+            let path = match name.as_str() {
+                "VELO_TESTNET_HTTP_URL" => "/info",
+                "VELO_TESTNET_WS_URL" => "/ws",
+                _ => {
+                    cmd.env(name, value);
+                    continue;
+                }
+            };
+            cmd.env(name, format!("{}{path}", value.trim_end_matches('/')));
+        }
+        cmd.env("VELO_DATA_DIR", &data)
             .env("VELO_IPC_NAMESPACE", ns);
-        if self.offline {
+        if offline {
             cmd.arg("--offline");
         }
         if spec.live {
@@ -98,7 +121,7 @@ impl SandboxRuntime for LocalProcessSandboxRuntime {
         }
         Ok(RunningSandbox {
             endpoint: BackendEndpoint::Local(endpoint),
-            child: cmd.spawn()?,
+            child: spec.injection.spawn(cmd, spec.live)?,
             container: None,
         })
     }

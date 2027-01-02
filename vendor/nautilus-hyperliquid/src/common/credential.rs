@@ -290,14 +290,13 @@ mod tests {
 
     use super::*;
 
-    const TEST_PRIVATE_KEY: &str =
-        "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef";
+    use crate::test_wallet::KEY as TEST_PRIVATE_KEY;
     const TEST_VAULT_ADDRESS: &str = "0x1234567890123456789012345678901234567890";
 
     #[rstest]
     fn test_evm_private_key_creation() {
-        let key = EvmPrivateKey::new(TEST_PRIVATE_KEY).unwrap();
-        assert_eq!(key.as_hex(), TEST_PRIVATE_KEY);
+        let key = EvmPrivateKey::new(TEST_PRIVATE_KEY.as_str()).unwrap();
+        assert_eq!(key.as_hex(), TEST_PRIVATE_KEY.as_str());
         assert_eq!(key.as_bytes().len(), 32);
     }
 
@@ -305,7 +304,7 @@ mod tests {
     fn test_evm_private_key_without_0x_prefix() {
         let key_without_prefix = &TEST_PRIVATE_KEY[2..]; // Remove 0x
         let key = EvmPrivateKey::new(key_without_prefix).unwrap();
-        assert_eq!(key.as_hex(), TEST_PRIVATE_KEY);
+        assert_eq!(key.as_hex(), TEST_PRIVATE_KEY.as_str());
     }
 
     #[rstest]
@@ -324,7 +323,7 @@ mod tests {
 
     #[rstest]
     fn test_evm_private_key_debug_redacts() {
-        let key = EvmPrivateKey::new(TEST_PRIVATE_KEY).unwrap();
+        let key = EvmPrivateKey::new(TEST_PRIVATE_KEY.as_str()).unwrap();
         let debug_str = format!("{key:?}");
         assert_eq!(debug_str, format!("EvmPrivateKey({REDACTED})"));
         assert!(!debug_str.contains("1234"));

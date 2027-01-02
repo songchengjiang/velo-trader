@@ -82,7 +82,16 @@ mod native_twap;
 mod reduce_scope;
 #[path = "phase4/settlement_parity.rs"]
 mod settlement_parity;
-const TEST_PRIVATE_KEY: &str = "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+static TEST_PRIVATE_KEY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    loop {
+        let mut bytes = [0u8; 32];
+        aws_lc_rs::rand::fill(&mut bytes).unwrap();
+        let secret = format!("0x{}", hex::encode(bytes));
+        if velo_venues::credentials::derive_evm_signer_address(&secret).is_ok() {
+            break secret;
+        }
+    }
+});
 const WAIT: Duration = Duration::from_secs(20);
 static NEXT_NS: AtomicUsize = AtomicUsize::new(0);
 static NODE_TEST_LOCK: Mutex<()> = Mutex::new(());

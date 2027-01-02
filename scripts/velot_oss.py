@@ -143,6 +143,7 @@ FORBIDDEN = re.compile(
     r"nautilus-hyperliquid|ApproveBuilderFee|NAUTILUS_BUILDER_ADDRESS|VELO_BUILDER|"
     r"VeloManualDesk|LiveNodeHost|NukeManager|LiveRiskSupervisor|"
     r"velo[-_]live[-_]core|velo[-_](remote|storage|cli|cloud[-_]gateway)|"
+    r"KmsEnvelopeSecretInjector|"
     r"LicenseRef-Velo-Proprietary|apps/(cli|velod|velo-cloud-gateway)|deploy/cloud(?:/|\b)|"
     r"tools/velo-collector|vendor/|doc/(design|implementation)/|\[\s*patch\.crates-io\s*\]|"
     r"velo-venues(?!-core\b)|velo_venues(?!_core(?:\b|_))|"
@@ -211,6 +212,7 @@ def self_test(root):
         ("Cargo.lock", "velo-live-core"),
         ("Cargo.lock", "velo-remote"),
         ("README.md", "velo_remote"),
+        ("README.md", "KmsEnvelopeSecretInjector"),
         ("Cargo.lock", "velo-cloud-gateway"),
         ("README.md", "velo_cloud_gateway"),
         ("README.md", "apps/velo-cloud-gateway"),

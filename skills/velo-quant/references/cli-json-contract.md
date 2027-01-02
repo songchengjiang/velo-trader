@@ -53,7 +53,7 @@
 | 本地入口 | `command` |
 | --- | --- |
 | 生命周期 | `start` `status` `stop` |
-| 身份与路由 | `auth.login` `auth.status` `auth.logout` `profile.ls` `profile.use` `profile.show` |
+| 身份与路由 | `auth.check-agent` `auth.login` `auth.status` `auth.logout` `profile.ls` `profile.use` `profile.show` |
 | 工具 | `help` `alias` `unalias` `data.ls` `data.pull` |
 | 工程和作业 | `strat.init` `strat.build` `strat.test` `strat.bt.run` `strat.bt.opt` |
 
@@ -74,7 +74,7 @@
 | category | retryable | code |
 | --- | --- | --- |
 | `invalid_input` | `false` | `invalid_command` `invalid_input` `invalid_binding` `invalid_strategy_target` `invalid_strategy_project` `instrument_required` `unknown_instrument` `wrong_environment` `unsupported_protocol_version` `retired_command` `session_only_command` `interactive_only` `remote_profile_not_configured` |
-| `policy_denied` | `false` | `mainnet_account_not_configured` `testnet_account_not_configured` `account_not_configured` `read_only` `unauthorized_instrument` `remote_auth_required` `remote_auth_failed` `remote_auth_expired` `remote_auth_denied` |
+| `policy_denied` | `false` | `mainnet_account_not_configured` `testnet_account_not_configured` `account_not_configured` `read_only` `unauthorized_instrument` `remote_auth_required` `remote_auth_failed` `remote_auth_expired` `remote_auth_denied` `master_wallet_forbidden` `agent_wallet_unauthorized` `agent_wallet_expired` `remote_credentials_unavailable` |
 | `daemon_unavailable` | `true` | `daemon_not_running` `daemon_unavailable` `ipc_timeout` `ipc_error` `too_many_requests` `market_data_unavailable` `reconciling` `recovering` |
 | `execution_incomplete` | `false` | `execution_incomplete` `close_deadline_exceeded` `client_disconnected` `twap_unknown` `nuke_unverified` |
 | `canceled` | `true` | `canceled` |

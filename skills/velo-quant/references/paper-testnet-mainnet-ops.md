@@ -3,6 +3,8 @@
 ## 先确认目标
 
 用 `velo profile ls --json` 与 `velo profile show --json` 核对当前目标、租户和端点。实时命令按 `--target <local|cloud>`、`--profile <NAME>`、激活配置、本机的顺序选择目标。切换目标后重新核验。回测、单测及数据下载始终本机执行。
+用户可在自己的终端执行 `printf '%s\n' "$HL_AGENT_KEY" | velo auth check-agent --account-address "$HL_ACCOUNT" --offline --json`，仅从标准输入读取交易代理私钥。离线模式只检查地址与密钥，授权状态为 `not_checked`。移除 `--offline` 可核验主网授权，测试网请在 `auth` 前加 `--environment testnet`。切勿提供主钱包私钥。
+
 由用户在自己的终端运行 `velo auth login --device --profile cloud-default`。可用 `--endpoint`、`--auth-endpoint`、`--tenant-id`、`--ca-cert` 指定服务，`--no-activate` 仅保存。自动化登录使用受保护的 `--token-stdin` 或环境变量 `VELO_CLOUD_TOKEN`。不要让 Agent 接收或打印凭据。
 `velo auth status --json` 只查本地状态。用 `velo auth logout --all` 清除所有保存的凭据，并单独移除环境变量。用 `velo profile use local-dev` 恢复本机默认值。
 `velo --target cloud status --json`、停止命令和 `--no-autostart` 都不会唤醒已停实例。远程写入结果未知时必须先查单与对账，禁止自动重试。

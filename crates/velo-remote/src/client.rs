@@ -62,6 +62,7 @@ fn unavailable(_: impl std::fmt::Debug) -> CommandError {
     )
 }
 fn rejection(code: Option<Code>) -> CommandError {
+    use crate::agent_wallet::AgentWalletError as ErrWallet;
     // The peer's free-form message may include sensitive data. Only expose known codes.
     let (code, message) = match code {
         Some(Code::UnsupportedVersion) => {
@@ -81,6 +82,13 @@ fn rejection(code: Option<Code>) -> CommandError {
         Some(Code::TooManySessions | Code::RateLimited) => {
             ("too_many_requests", "Gateway rate or session limit reached")
         }
+        Some(Code::MasterWalletForbidden) => return ErrWallet::MasterWalletForbidden.into(),
+        Some(Code::AgentWalletUnauthorized) => return ErrWallet::Unauthorized.into(),
+        Some(Code::AgentWalletExpired) => return ErrWallet::Expired.into(),
+        Some(Code::CredentialInjectionFailed) => (
+            "remote_credentials_unavailable",
+            "Check the remote credential envelope and key configuration",
+        ),
         Some(Code::WakeTimeout | Code::GatewayUnavailable) | None => return unavailable(()),
     };
     CommandError::new(code, message)
