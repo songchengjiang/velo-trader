@@ -221,7 +221,7 @@ fn create_pipe(
     }
 }
 
-fn current_sid() -> io::Result<String> {
+pub fn current_sid() -> io::Result<String> {
     // SAFETY: GetCurrentProcess returns a pseudo handle valid for token queries.
     process_sid(unsafe { GetCurrentProcess() })
 }
@@ -258,7 +258,7 @@ fn process_sid(process: HANDLE) -> io::Result<String> {
     sid_string(user.User.Sid)
 }
 
-fn app_container_sid() -> io::Result<Option<String>> {
+pub fn app_container_sid() -> io::Result<Option<String>> {
     // SAFETY: GetCurrentProcess returns a valid pseudo handle.
     let buffer = token_info(
         unsafe { GetCurrentProcess() },

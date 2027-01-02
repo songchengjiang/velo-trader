@@ -1,4 +1,4 @@
-//! A short IPC request per page. Offline reads never open an IPC endpoint.
+//! Online pages share the current session and its pinned target. Offline reads never open an IPC endpoint.
 use crate::{
     SessionInput, command_timeout,
     daemon::SessionClient,
@@ -58,6 +58,7 @@ fn advance(cmd: &mut StratCmd, page: &StrategyLogPage) {
 }
 
 async fn fetch(
+    client: Option<&mut SessionClient>,
     env: Environment,
     cmd: &StratCmd,
     scoped: bool,
@@ -79,8 +80,7 @@ async fn fetch(
         .map_err(|e| Failure::new("internal_error", e))?
         .map_err(Failure::strategy);
     }
-    // Release the connection permit before printing or sleeping.
-    let mut client = SessionClient::for_environment(env).map_err(Failure::ipc)?;
+    let client = client.expect("online log session");
     let req = Request {
         command: Command::Strat { cmd: cmd.clone() },
         instrument: None,
@@ -113,6 +113,7 @@ async fn fetch(
 }
 
 async fn aggregate(
+    mut client: Option<&mut SessionClient>,
     env: Environment,
     mut cmd: StratCmd,
     mut scoped: bool,
@@ -134,7 +135,7 @@ async fn aggregate(
         // bound the page too so next_seq never acknowledges unseen matches.
         *limit = remaining.clamp(1, 256) as u32;
         let previous = *after_seq;
-        let mut page = fetch(env, &cmd, scoped, true).await?;
+        let mut page = fetch(client.as_deref_mut(), env, &cmd, scoped, true).await?;
         if page.entries.len() > remaining {
             page.entries.truncate(remaining);
             page.next_seq = page
@@ -167,6 +168,7 @@ async fn aggregate(
 }
 
 pub async fn run(
+    mut client: Option<&mut SessionClient>,
     env: Environment,
     mut cmd: StratCmd,
     mut scoped: bool,
@@ -174,12 +176,12 @@ pub async fn run(
     terminal: Option<(&mut SessionInput, &mut Interrupt)>,
 ) -> CliResult {
     if out.json {
-        return aggregate(env, cmd, scoped, out).await;
+        return aggregate(client, env, cmd, scoped, out).await;
     }
     let follow = matches!(cmd, StratCmd::Logs { follow: true, .. });
     let poll = async {
         loop {
-            let page = fetch(env, &cmd, scoped, false).await?;
+            let page = fetch(client.as_deref_mut(), env, &cmd, scoped, false).await?;
             print(&mut io::stdout().lock(), &page)?;
             advance(&mut cmd, &page);
             scoped = false;

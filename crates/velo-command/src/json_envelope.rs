@@ -53,6 +53,7 @@ pub fn classify_command_error(code: &str) -> (ErrorCategory, bool) {
     let category = match code {
         "invalid_command"
         | "invalid_input"
+        | "remote_profile_not_configured"
         | "invalid_binding"
         | "invalid_strategy_target"
         | "invalid_strategy_project"
@@ -66,6 +67,10 @@ pub fn classify_command_error(code: &str) -> (ErrorCategory, bool) {
         "mainnet_account_not_configured"
         | "testnet_account_not_configured"
         | "account_not_configured"
+        | "remote_auth_required"
+        | "remote_auth_failed"
+        | "remote_auth_expired"
+        | "remote_auth_denied"
         | "read_only"
         | "unauthorized_instrument" => PolicyDenied,
         "daemon_version_mismatch" => return (DaemonUnavailable, false),

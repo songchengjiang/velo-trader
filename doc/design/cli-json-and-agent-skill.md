@@ -8,12 +8,16 @@
 
 | 使用场景 | 接口 | 执行边界 |
 | --- | --- | --- |
-| 工程与历史数据 | `velo data ls`、`velo data pull`、`velo strat init`、`velo strat build`、`velo strat test` | 数据请求访问指定源，单测调用一次性本机 velod |
+| 工程与历史数据 | `velo data ls`、`velo data pull`、`velo strat init`、`velo strat build`、`velo strat test` | 数据请求访问指定源，单测调用一次性本机 velot |
 | 回放与寻优 | `velo strat bt run`、`velo strat bt opt` | 独立 backtest 服务、专用作业会话，禁止实时交易 |
 | Paper | `velo start --environment paper` | 模拟执行，可选离线样本或主网公开行情 |
 | Testnet / Mainnet | `velo status`、`velo start`、`velo stop`，显式指定环境 | 新服务默认只读，`--live` 才启用账户执行，附着时核对实际模式 |
 
 顶层策略入口限上表五项。运行控制、实例查询、工程列表和日志使用交互或 `--stdin` 会话。顶层误用在拉起交易服务前拒绝。工程命令及回测输入以[策略与回测指南](../../skills/velo-quant/references/strategy-and-backtest.md)及工程里的 `.velo/sdk/index.ts`、`.velo/sdk/testing.ts` 为准。
+
+## 目标和身份
+
+`velo auth login`、`velo auth status`、`velo auth logout`、`velo profile ls`、`velo profile use local-dev` 与 `velo profile show` 使用同一版 JSON 信封。凭据独立保存，状态只返回预览。实时命令按 `--target`、`--profile`、激活配置、本机依次选择。回测、策略单测和历史数据操作不经过云端。连接远端后先校验服务身份、环境和协议。复用连接上的只读操作可重连一次。写入开始后若连接中断或超时，返回 `execution_incomplete` 且禁止自动重试。
 
 ## 输出与状态
 

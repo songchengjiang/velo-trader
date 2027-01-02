@@ -44,16 +44,20 @@ impl Failure {
     }
 
     pub fn daemon(err: io::Error) -> Self {
-        if is_version_mismatch(&err) {
+        if err
+            .get_ref()
+            .is_some_and(|inner| inner.is::<CommandError>())
+        {
             return Self::ipc(err);
         }
         Self::new("daemon_unavailable", err)
     }
 
     pub fn ipc(err: io::Error) -> Self {
-        if is_version_mismatch(&err) {
-            return Self::new("daemon_version_mismatch", err);
-        }
+        let err = match err.downcast::<CommandError>() {
+            Ok(command) => return command.into(),
+            Err(err) => err,
+        };
         let code = match err.kind() {
             io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => "daemon_not_running",
             io::ErrorKind::TimedOut => "ipc_timeout",
@@ -122,7 +126,7 @@ impl Output {
                     _ => 2,
                 }
             }
-            "strat" | "data" | "query" | "risk" | "twap" => 2,
+            "strat" | "data" | "auth" | "profile" | "query" | "risk" | "twap" => 2,
             _ => 1,
         };
         let name = tokens

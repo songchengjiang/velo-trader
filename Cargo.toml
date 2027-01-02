@@ -7,6 +7,7 @@ members = [
     "crates/velo-command",
     "crates/velo-engine-core",
     "crates/velo-live-core",
+    "crates/velo-remote",
     "crates/velo-storage",
     "crates/velo-strategy-bundler",
     "crates/velo-strategy-step",
@@ -56,6 +57,7 @@ velo-live-core = { path = "crates/velo-live-core" }
 velo-engine-core = { path = "crates/velo-engine-core" }
 velo-strategy-bundler = { path = "crates/velo-strategy-bundler" }
 velo-strategy-step = { path = "crates/velo-strategy-step" }
+velo-remote = { path = "crates/velo-remote" }
 velo-storage = { path = "crates/velo-storage" }
 velo-ts-runtime = { path = "crates/velo-ts-runtime" }
 velo-venues = { path = "crates/velo-venues" }

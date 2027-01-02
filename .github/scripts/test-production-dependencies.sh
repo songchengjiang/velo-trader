@@ -113,6 +113,11 @@ for pkg in velo-venues-core velo-engine-core velo-command velo-strategy-bundler 
   reject_transitive "$pkg" velo-storage velo-live-core parquet arrow arrow-array arrow-schema
 done
 reject_transitive velo-engine-core nautilus-risk
+check_case 'CLI can use the remote transport' velo-cli 0 $'0 velo-cli v0.1.0\n1 velo-remote v0.1.0' 0 'velo-cli passed'
+reject_transitive velo-remote velo-storage velo-cli velod openssl openssl-sys
+for pkg in velot velod velo-command velo-backtest velo-live-core velo-engine-core velo-venues velo-venues-core velo-storage velo-strategy-step velo-ts-runtime velo-strategy-bundler; do
+  reject_transitive "$pkg" velo-remote
+done
 reject_transitive velo-cli arrow arrow-buffer velo-live-core
 reject_transitive velo-storage nautilus-core nautilus-risk parquet arrow-array velo-live-core
 reject_transitive velo-venues arrow-array parquet velo-live-core
@@ -144,7 +149,7 @@ done
 check_case 'CLI cannot reach model via command' velo-cli 0 \
   $'0 velo-cli v0.1.0\n1 velo-command v0.1.0 (D:/source with spaces/velo-command)\n2 nautilus-model v0.69.0' 1 \
   'velo-cli -> velo-command -> nautilus-model'
-for pkg in velo-cli velo-command; do
+for pkg in velo-cli velo-command velo-remote; do
   for dep in nautilus-core nautilus-new-adapter velo-strategy-step; do
     check_case "$pkg rejects $dep" "$pkg" 0 \
       "$(printf '0 %s v0.1.0\n1 intermediate v0.1.0\n2 %s v0.1.0' "$pkg" "$dep")" 1 \
@@ -229,7 +234,7 @@ for dep in velo-backtest parquet arrow arrow-array arrow-schema nautilus-analysi
     "$(printf '0 velod v0.1.0\n1 %s v0.69.0' "$dep")" 1 "velod -> $dep"
   reject_transitive velod "$dep"
 done
-for pkg in velo-cli velo-command; do
+for pkg in velo-cli velo-command velo-remote; do
   reject_transitive "$pkg" velot velo-venues-core
 done
 reject_transitive velot velo-live-core velo-storage velo-venues velod velo-cli \
@@ -278,6 +283,11 @@ for expression in 'MIT OR Apache-2.0' '(MIT OR Apache-2.0) AND Unicode-3.0' \
   license_case velo-command example "$expression" 0
 done
 license_case velo-cli self_cell 'Apache-2.0 OR GPL-2.0-only' 0
+license_case velo-cli velo-remote LicenseRef-Velo-Proprietary 0
+license_case velo-remote velo-remote LicenseRef-Velo-Proprietary 0
+license_case velo-remote velo-storage LicenseRef-Velo-Proprietary 1
+license_case velo-remote third-party LGPL-3.0-only 1
+license_case velo-remote third-party GPL-3.0-only 1
 license_case velo-cli velo-storage LicenseRef-Velo-Proprietary 0
 for expression in LGPL-3.0-only LGPL-3.0-or-later GPL-2.0-only GPL-3.0-or-later \
     AGPL-3.0-only MPL-2.0 'Apache-2.0 AND GPL-2.0-only' '' 'Unknown' \

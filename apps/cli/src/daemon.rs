@@ -1,4 +1,4 @@
-//! Local daemon lifecycle management and persistent IPC [`SessionClient`] for `velo`.
+//! Daemon lifecycle management and persistent IPC [`SessionClient`] for `velo`.
 
 use std::{
     fs::File,
@@ -8,8 +8,13 @@ use std::{
     time::Duration,
 };
 
-use crate::{output, response::Output};
+use crate::{
+    output,
+    response::Output,
+    transport::{FrameTransport, Routing},
+};
 use clap::{Parser, error::ErrorKind};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 use velo_command::{
     data_dir::{
@@ -24,6 +29,7 @@ use velo_command::{
         parse_risk_decimal, parse_spread_bps, validate_order_rate_limit,
     },
 };
+use velo_remote::{RemoteClientConfig, profile::ResolvedRoute};
 
 pub const DAEMON_READY_TIMEOUT: Duration = Duration::from_secs(45);
 pub const DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(35);
@@ -35,18 +41,25 @@ const MIN_DMS_TIMEOUT_SECS: u64 = 15;
 const MAX_LOG_TAIL_BYTES: usize = 4096;
 const MAX_LOG_TAIL_LINES: usize = 30;
 
-/// Persistent IPC client that reuses a single `LocalClient` across REPL / watch commands.
+/// A session pins its selected destination across reconnects.
 pub struct SessionClient {
     environment: Environment,
-    endpoint: Endpoint,
-    conn: Option<LocalClient>,
+    route: ResolvedRoute,
+    endpoint: Option<Endpoint>,
+    wake: bool,
+    conn: Option<FrameTransport>,
 }
 
 impl SessionClient {
-    pub fn for_environment(environment: Environment) -> io::Result<Self> {
+    pub fn new(environment: Environment, route: ResolvedRoute, wake: bool) -> io::Result<Self> {
+        let endpoint = matches!(route, ResolvedRoute::Local)
+            .then(|| Endpoint::for_environment(environment))
+            .transpose()?;
         Ok(Self {
             environment,
-            endpoint: Endpoint::for_environment(environment)?,
+            route,
+            endpoint,
+            wake,
             conn: None,
         })
     }
@@ -55,9 +68,15 @@ impl SessionClient {
     pub fn from_endpoint(endpoint: Endpoint) -> Self {
         Self {
             environment: Environment::Paper,
-            endpoint,
+            route: ResolvedRoute::Local,
+            endpoint: Some(endpoint),
+            wake: false,
             conn: None,
         }
+    }
+
+    fn is_remote(&self) -> bool {
+        matches!(self.route, ResolvedRoute::Remote(_))
     }
 
     pub async fn send_command(
@@ -77,7 +96,7 @@ impl SessionClient {
         )
         .await
         .map_err(|error| {
-            if close && !crate::response::is_version_mismatch(&error) {
+            if close && !self.is_remote() && !crate::response::is_version_mismatch(&error) {
                 io::Error::new(
                     error.kind(),
                     format!("{error}. Close outcome unknown. Check orders, fills and positions before retrying."),
@@ -113,30 +132,57 @@ impl SessionClient {
         retry_on_stale: bool,
     ) -> io::Result<Reply> {
         let had_existing = self.conn.is_some();
-        match self.try_exchange(req, timeout_dur).await {
-            Ok(reply) => Ok(reply),
+        self.ensure_connected().await?;
+        // Take ownership before starting a frame. Cancellation, errors and partial
+        // replies must never leave a reusable stream with an unknown frame boundary.
+        let mut stream = self.conn.take().expect("connected");
+        let reply = match Self::exchange_frame(&mut stream, req, timeout_dur).await {
+            Ok(Reply::ShutdownAck | Reply::DaemonInfo { .. })
+                if self.is_remote() && !retry_on_stale =>
+            {
+                return Err(incomplete());
+            }
+            Ok(reply) => reply,
+            Err(_) if self.is_remote() && !retry_on_stale => return Err(incomplete()),
             Err(err) if had_existing && retry_on_stale && is_reconnectable(&err) => {
-                self.conn = None;
-                self.try_exchange(req, timeout_dur).await
+                drop(stream);
+                self.ensure_connected().await?;
+                stream = self.conn.take().expect("reconnected");
+                Self::exchange_frame(&mut stream, req, timeout_dur).await?
             }
-            Err(err) => {
-                self.conn = None;
-                Err(err)
-            }
-        }
+            Err(err) => return Err(err),
+        };
+        self.conn = Some(stream);
+        Ok(reply)
     }
 
-    async fn try_exchange(&mut self, req: &IpcRequest, timeout_dur: Duration) -> io::Result<Reply> {
-        if self.conn.is_none() {
-            let mut stream = timeout(CONTROL_TIMEOUT, connect(&self.endpoint))
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "IPC connect timed out"))??;
-            // Validate the actual connection, including --no-autostart and reconnects.
-            // A successful earlier launch probe cannot vouch for a replacement daemon.
-            handshake(&mut stream, self.environment).await?;
-            self.conn = Some(stream);
+    async fn ensure_connected(&mut self) -> io::Result<()> {
+        if self.conn.is_some() {
+            return Ok(());
         }
-        let stream = self.conn.as_mut().expect("connection initialized");
+        let mut stream = match &self.route {
+            ResolvedRoute::Local => FrameTransport::Local(
+                timeout(
+                    CONTROL_TIMEOUT,
+                    connect(self.endpoint.as_ref().expect("local endpoint")),
+                )
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "IPC connect timed out"))??,
+            ),
+            ResolvedRoute::Remote(config) => {
+                FrameTransport::Remote(Box::new(config.connect(self.environment, self.wake).await?))
+            }
+        };
+        handshake(&mut stream, self.environment).await?;
+        self.conn = Some(stream);
+        Ok(())
+    }
+
+    async fn exchange_frame(
+        stream: &mut FrameTransport,
+        req: &IpcRequest,
+        timeout_dur: Duration,
+    ) -> io::Result<Reply> {
         timeout(timeout_dur, write_frame(stream, req))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "IPC write timed out"))?
@@ -155,6 +201,13 @@ impl SessionClient {
             )),
         }
     }
+}
+
+fn incomplete() -> io::Error {
+    io::Error::other(CommandError::new(
+        "execution_incomplete",
+        "Remote connection interrupted or timed out before reply. Write outcome is unknown. Do not retry blindly. Query orders, fills, positions, strategy or risk status first.",
+    ))
 }
 
 fn is_reconnectable(err: &io::Error) -> bool {
@@ -203,6 +256,8 @@ impl std::str::FromStr for BookFeedArg {
     about = "Start or attach to a singleton local daemon (and enter the interactive REPL on a TTY)"
 )]
 pub struct StartArgs {
+    #[command(flatten)]
+    pub routing: Routing,
     #[arg(long, default_value_t)]
     pub environment: Environment,
 
@@ -342,15 +397,19 @@ pub fn infer_environment_from_args<'a>(
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Parser)]
-#[command(name = "velo stop", about = "Gracefully stop the local daemon")]
+#[command(name = "velo stop", about = "Gracefully stop the selected daemon")]
 pub struct StopArgs {
+    #[command(flatten)]
+    pub routing: Routing,
     #[arg(long, default_value_t)]
     pub environment: Environment,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Parser)]
-#[command(name = "velo status", about = "Show status of the local daemon")]
+#[command(name = "velo status", about = "Show status of the selected daemon")]
 pub struct StatusArgs {
+    #[command(flatten)]
+    pub routing: Routing,
     #[arg(long, default_value_t)]
     pub environment: Environment,
 }
@@ -372,9 +431,11 @@ fn is_daemon_stop_invocation(args: &[String]) -> bool {
     let mut index = 0;
     while index < args.len() {
         let arg = args[index].as_str();
-        if arg == "--environment" {
+        if matches!(arg, "--environment" | "--target" | "--profile") {
             index += 2;
         } else if arg.starts_with("--environment=")
+            || arg.starts_with("--target=")
+            || arg.starts_with("--profile=")
             || matches!(arg, "-h" | "--help" | "-V" | "--version")
         {
             index += 1;
@@ -628,6 +689,7 @@ pub fn build_velod_args(spec: &StartArgs) -> Vec<String> {
 
 pub fn auto_start_spec(environment: Environment) -> StartArgs {
     StartArgs {
+        routing: Routing::default(),
         environment,
         detach: true,
         live: false,
@@ -654,7 +716,9 @@ pub fn auto_start_spec(environment: Environment) -> StartArgs {
     }
 }
 
-async fn read_daemon_info(stream: &mut LocalClient) -> io::Result<DaemonInfo> {
+async fn read_daemon_info(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+) -> io::Result<DaemonInfo> {
     let req = IpcRequest::Control(ControlRequest::DaemonInfo);
     write_frame(stream, &req).await.map_err(frame_to_io)?;
     match read_frame::<_, Reply>(stream).await.map_err(frame_to_io)? {
@@ -729,7 +793,7 @@ fn check_velot_handshake(info: &DaemonInfo) -> io::Result<()> {
 }
 
 pub(super) async fn handshake(
-    stream: &mut LocalClient,
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
     environment: Environment,
 ) -> io::Result<DaemonInfo> {
     let info = timeout(CONTROL_TIMEOUT, read_daemon_info(stream))
@@ -1163,10 +1227,69 @@ fn check_daemon_compatibility(spec: &StartArgs, info: &DaemonInfo) -> io::Result
     Ok(())
 }
 
+pub async fn start(spec: &StartArgs, route: &ResolvedRoute) -> io::Result<DaemonInfo> {
+    match route {
+        ResolvedRoute::Local => ensure_daemon_started(spec).await,
+        ResolvedRoute::Remote(config) => {
+            let mut stream = config.connect(spec.environment, true).await?;
+            let info = handshake(&mut stream, spec.environment).await?;
+            check_daemon_compatibility(spec, &info)?;
+            Ok(info)
+        }
+    }
+}
+
+// Status can inspect an old daemon. Never wake a stopped instance just to inspect or stop it.
+async fn remote_probe(
+    config: &RemoteClientConfig,
+    env: Environment,
+) -> io::Result<Option<(FrameTransport, DaemonInfo)>> {
+    let stream = match config.connect(env, false).await {
+        Err(e)
+            if e.get_ref()
+                .and_then(|v| v.downcast_ref::<CommandError>())
+                .is_some_and(|e| e.code == "daemon_not_running") =>
+        {
+            return Ok(None);
+        }
+        result => result?,
+    };
+    let mut stream = FrameTransport::Remote(Box::new(stream));
+    let info = timeout(CONTROL_TIMEOUT, read_daemon_info(&mut stream)).await??;
+    Ok(Some((stream, info)))
+}
+
+async fn remote_stop(config: &RemoteClientConfig, env: Environment) -> io::Result<bool> {
+    let Some((mut stream, info)) = remote_probe(config, env).await? else {
+        return Ok(false);
+    };
+    if info.environment != env || info.daemon_kind != DaemonKind::Velod {
+        return Err(mismatch(env, &info));
+    }
+    match SessionClient::exchange_frame(
+        &mut stream,
+        &IpcRequest::Control(ControlRequest::Shutdown),
+        DAEMON_STOP_TIMEOUT,
+    )
+    .await
+    {
+        Ok(Reply::ShutdownAck) => Ok(true),
+        Ok(Reply::CommandError { error }) => Err(io::Error::other(error)),
+        _ => Err(incomplete()),
+    }
+}
+
 pub async fn run_stop(args: StopArgs, out: &Output) -> io::Result<()> {
     let environment = args.environment;
     let name = daemon_name(environment);
-    let was_running = stop(args).await?;
+    let was_running = match args
+        .routing
+        .resolve(environment)
+        .map_err(io::Error::other)?
+    {
+        ResolvedRoute::Local => stop(args).await?,
+        ResolvedRoute::Remote(config) => remote_stop(&config, environment).await?,
+    };
     if out.json {
         out.success(serde_json::json!({"environment": environment, "running": false, "was_running": was_running, "stopped": true}))
     } else if was_running {
@@ -1250,8 +1373,20 @@ pub fn show_info(info: &DaemonInfo, out: &Output) -> io::Result<()> {
 }
 
 pub async fn run_status(args: StatusArgs, out: &Output) -> io::Result<()> {
-    let endpoint = Endpoint::for_environment(args.environment)?;
-    match query_daemon_info(&endpoint, Instant::now() + CONTROL_TIMEOUT).await? {
+    let info = match args
+        .routing
+        .resolve(args.environment)
+        .map_err(io::Error::other)?
+    {
+        ResolvedRoute::Local => {
+            let endpoint = Endpoint::for_environment(args.environment)?;
+            query_daemon_info(&endpoint, Instant::now() + CONTROL_TIMEOUT).await?
+        }
+        ResolvedRoute::Remote(config) => remote_probe(&config, args.environment)
+            .await?
+            .map(|(_, info)| info),
+    };
+    match info {
         Some(info) => show_info(&info, out),
         None if out.json => {
             out.success(serde_json::json!({ "running": false, "environment": args.environment }))
@@ -1315,7 +1450,11 @@ fn spawn_detached_velod(
             .current_dir(data_dir)
             .args(["serve", "--idle-timeout-secs", "300"]);
     } else {
-        command.args(build_velod_args(spec));
+        command
+            .args(build_velod_args(spec))
+            .env_remove("VELO_CLOUD_TOKEN")
+            .env_remove("VELO_CLOUD_ENDPOINT")
+            .env_remove("VELO_REMOTE_CA_CERT");
     }
     command
         .env("VELO_DATA_DIR", data_dir)
@@ -1725,7 +1864,12 @@ mod tests {
             } else {
                 Ok(())
             };
-            let _ = stop(StopArgs { environment }).await.unwrap();
+            let _ = stop(StopArgs {
+                environment,
+                routing: Routing::default(),
+            })
+            .await
+            .unwrap();
             assert_eq!(misses.get(), 2);
             let info = result.unwrap();
             job.unwrap();
@@ -2013,7 +2157,12 @@ mod tests {
                 assert_eq!(a.await.unwrap().pid, pending.pid);
             }
             let status = peer.wait().unwrap();
-            let _ = stop(StopArgs { environment }).await.unwrap();
+            let _ = stop(StopArgs {
+                environment,
+                routing: Routing::default(),
+            })
+            .await
+            .unwrap();
             assert!(status.success(), "{status}");
             let info: DaemonInfo =
                 serde_json::from_slice(&std::fs::read(path.join("ready")).unwrap()).unwrap();
@@ -2057,7 +2206,12 @@ mod tests {
         assert_eq!(existing.pid, info.pid);
         assert_eq!(existing.server_instance_id, info.server_instance_id);
         let finished = timeout(CONTROL_TIMEOUT, finish_backtest(&endpoint, &info)).await;
-        let _ = stop(StopArgs { environment }).await.unwrap();
+        let _ = stop(StopArgs {
+            environment,
+            routing: Routing::default(),
+        })
+        .await
+        .unwrap();
         finished.unwrap();
     }
 
