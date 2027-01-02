@@ -94,8 +94,26 @@ pub struct GatewayServer {
     reaper_interval: Duration,
 }
 impl GatewayServer {
-    pub async fn bind(cfg: GatewayConfig) -> io::Result<Self> {
-        Self::with_injector(cfg, Arc::new(NoopSecretInjector)).await
+    pub async fn bind(mut cfg: GatewayConfig) -> io::Result<Self> {
+        cfg.validate()?;
+        let Some(config) = cfg.secrets.take() else {
+            return Self::with_injector(cfg, Arc::new(NoopSecretInjector)).await;
+        };
+        // Local provider bootstrap never accepts key bytes in JSON, argv or env.
+        use tokio::io::AsyncReadExt;
+        let mut key = zeroize::Zeroizing::new([0u8; 32]);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::io::stdin().read_exact(&mut *key),
+        )
+        .await??;
+        let provider = crate::kms::LocalKekProvider::new(config.kek_id.clone(), key);
+        let injector = crate::secrets::KmsEnvelopeSecretInjector::new(
+            Arc::new(provider),
+            config,
+            &cfg.runtime,
+        );
+        Self::with_injector(cfg, Arc::new(injector)).await
     }
     pub async fn with_injector(
         cfg: GatewayConfig,
@@ -206,7 +224,10 @@ async fn session(
                 .acquire_backend(permit, handshake.wake_if_stopped)
                 .await
             {
-                Err(code) => ack.error_code = Some(code),
+                Err(code) => {
+                    ack.error_code = Some(code);
+                    ack.message = code.credential_guidance();
+                }
                 Ok(s) => {
                     ack.tenant_id = Some(id);
                     ack.instance_state = Some(s.state);
@@ -276,6 +297,65 @@ async fn crash_does_not_restart_a_strategy_or_wake_for_status() {
             .render()
             .contains("sandbox_unexpected_exits_total 1")
     );
+    tx.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[cfg(test)]
+use crate as gateway;
+#[cfg(test)]
+#[path = "../tests/support/live.rs"]
+mod live;
+
+#[cfg(test)]
+#[tokio::test]
+async fn live_crash_requires_operator_resume() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = live::Fixture::new(root.path()).await;
+    let (server, cli) = fixture.server(root.path()).await;
+    let manager = server.manager.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(server.serve_until(async {
+        let _ = rx.await;
+    }));
+    let artifact = cli.deploy("crashdemo").await;
+    cli.start(&artifact).await;
+    let slot = manager
+        .registry
+        .slots()
+        .find(|s| s.id == fixture.id && s.env == velo_command::protocol::Environment::Testnet)
+        .unwrap();
+    slot.crash_owned_child().await;
+    let risk = cli.session("query risk").await;
+    assert_eq!(risk["paused"], true, "{risk}");
+    let runs = cli.session("strat status").await;
+    assert!(
+        runs.as_array()
+            .unwrap()
+            .iter()
+            .all(|r| matches!(r["state"].as_str(), Some("stopped" | "faulted"))),
+        "{runs}"
+    );
+    let order = cli.raw(&["--stdin"], "limit buy 0.001 50000 -s BTC").await;
+    assert!(
+        matches!(
+            order["error"]["code"].as_str(),
+            Some("risk_breach_halted" | "trading_halted")
+        ),
+        "{order}"
+    );
+    use std::sync::atomic::Ordering::SeqCst;
+    assert!(fixture.mock.calls.load(SeqCst) >= 4);
+    manager.sweep(true).await;
+    for (state, code) in [
+        (1, "agent_wallet_expired"),
+        (2, "agent_wallet_unauthorized"),
+    ] {
+        fixture.mock.state.store(state, SeqCst);
+        let row = cli.raw(&["--stdin"], "query risk").await;
+        assert_eq!(row["error"]["code"], code, "{row}");
+        assert_eq!(row["error"]["retryable"], false);
+    }
     tx.send(()).unwrap();
     task.await.unwrap().unwrap();
 }

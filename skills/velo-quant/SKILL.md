@@ -19,6 +19,8 @@ description: 使用 Velo CLI 开发和测试 Hyperliquid TypeScript 策略，审
 部署、启动与日志查询使用同一个目标和环境。先在本机回测，再用 `velo strat deploy ./demo --json` 发布已核对的版本。保存返回的 `artifact_id`，启动后核对运行版本与参数。复盘时用 `velo strat logs demo-1 --source runtime --grep step_decision --json` 取决策摘要，用 `velo audit logs --event strategy_deployed --json` 查发布记录。部署会上传代码、可选源码映射、清单和参数，发布前检查其中没有敏感信息。
 
 实时命令先看 `velo profile show --json`。全局选项 `--target <local|cloud>` 优先于 `--profile <NAME>`，再看当前配置，未配置时默认本机。用 `velo --target local status --json` 明确查看本机。工程初始化、构建、单测、回测及历史数据操作始终在本机执行。
+用户可在自己的终端执行 `printf '%s\n' "$HL_AGENT_KEY" | velo auth check-agent --account-address "$HL_ACCOUNT" --offline --json`，仅从标准输入读取交易代理私钥。离线模式只检查地址与密钥，授权状态为 `not_checked`。移除 `--offline` 可核验主网授权，测试网请在 `auth` 前加 `--environment testnet`。切勿提供主钱包私钥。
+
 用 `velo profile ls` 列出配置，`velo profile use local-dev` 切回本机。身份管理用 `velo auth login`、`velo auth status` 和 `velo auth logout`。请用户自行授权，禁止在命令行、对话或日志里写入凭据。
 
 ## 读取结果

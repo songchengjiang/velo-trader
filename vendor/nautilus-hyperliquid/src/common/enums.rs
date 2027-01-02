@@ -949,6 +949,8 @@ pub enum HyperliquidInfoRequestType {
     AllPerpMetas,
     /// Get the account abstraction mode for a user.
     UserAbstraction,
+    /// Authorized API wallets for the supplied account.
+    ExtraAgents,
 }
 
 impl HyperliquidInfoRequestType {
@@ -988,6 +990,7 @@ impl HyperliquidInfoRequestType {
             Self::UserFees => "userFees",
             Self::PerpDexs => "perpDexs",
             Self::AllPerpMetas => "allPerpMetas",
+            Self::ExtraAgents => "extraAgents",
             Self::UserAbstraction => "userAbstraction",
         }
     }

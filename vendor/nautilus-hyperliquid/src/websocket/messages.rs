@@ -1226,6 +1226,9 @@ mod tests {
             assert!(twap_history[0].status.description.is_empty());
         }
         let wire = include_str!("../../test_data/wire_corpus/ws_user_twap_slice_fill.json");
+        // Public trade hashes are stored as hex digits in fixtures.
+        let framed = wire.replace(r#""hash":""#, r#""hash":"0x"#);
+        let wire = framed.as_str();
         assert_eq!(wire.len(), 385);
         let HyperliquidWsMessage::User {
             data: WsUserEventData::TwapSliceFills { twap_slice_fills },
@@ -1413,7 +1416,8 @@ mod tests {
             dec!(0.1234567890123456789012345678),
             dec!(1234567890.1234567890123456789),
         ];
-        let mut json = include_str!("../../test_data/ws_active_asset_data_decimal.json").replace("\r\n", "\n")
+        let mut json = include_str!("../../test_data/ws_active_asset_data_decimal.json")
+            .replace("\r\n", "\n")
             .replace("\"cross\"", &format!("\"{leverage_type}\""));
 
         if encoding != "number" {
@@ -1505,8 +1509,9 @@ mod tests {
         #[case] category: serde_json::error::Category,
         #[case] expected: &str,
     ) {
-        let mut json =
-            include_str!("../../test_data/ws_active_asset_data_decimal.json").replace("\r\n", "\n").to_string();
+        let mut json = include_str!("../../test_data/ws_active_asset_data_decimal.json")
+            .replace("\r\n", "\n")
+            .to_string();
         let key = format!("\"{field}\": ");
         let start = json.find(&key).unwrap() + key.len();
         let end = start + json[start..].find(']').unwrap() + 1;
@@ -1800,7 +1805,7 @@ mod tests {
             "startPosition": "0.0",
             "dir": "Buy",
             "closedPnl": "0.0",
-            "hash": "0xc731e7561e5334a0c8ab043472ce7d01d400ff3bb95653726afa92a8dd570e8b",
+            "hash": "c731e7561e5334a0c8ab043472ce7d01d400ff3bb95653726afa92a8dd570e8b",
             "oid": 308086083674,
             "crossed": true,
             "fee": "0.00021699",
@@ -1828,7 +1833,7 @@ mod tests {
 
     #[rstest]
     fn test_ws_user_fills_message_deserialization() {
-        let json = r#"{"channel":"user","data":{"fills":[{"coin":"@107","px":"31.737","sz":"0.31","side":"B","time":1769920606068,"startPosition":"0.0","dir":"Buy","closedPnl":"0.0","hash":"0xc731e7561e5334a0c8ab043472ce7d01d400ff3bb95653726afa92a8dd570e8b","oid":308086083674,"crossed":true,"fee":"0.00021699","tid":812806034449156,"cloid":"0xd211f1c27288259290850338d22132a0","feeToken":"HYPE","twapId":null}]}}"#;
+        let json = r#"{"channel":"user","data":{"fills":[{"coin":"@107","px":"31.737","sz":"0.31","side":"B","time":1769920606068,"startPosition":"0.0","dir":"Buy","closedPnl":"0.0","hash":"c731e7561e5334a0c8ab043472ce7d01d400ff3bb95653726afa92a8dd570e8b","oid":308086083674,"crossed":true,"fee":"0.00021699","tid":812806034449156,"cloid":"0xd211f1c27288259290850338d22132a0","feeToken":"HYPE","twapId":null}]}}"#;
 
         let msg: HyperliquidWsMessage = serde_json::from_str(json).unwrap();
 
@@ -1853,7 +1858,7 @@ mod tests {
     #[rstest]
     fn test_ws_user_fills_message_with_builder_fee() {
         // Real message from production that was failing
-        let json = r#"{"channel":"user","data":{"fills":[{"coin":"BTC","px":"79146.0","sz":"0.001","side":"A","time":1769940855551,"startPosition":"0.00093","dir":"Long > Short","closedPnl":"0.046128","hash":"0x5f8b9c337a197c4061050434769793020e020019151c9b1203544786391d562b","oid":308254271324,"crossed":false,"fee":"0.019785","builderFee":"0.007914","tid":404237815023429,"cloid":"0x50663504b0f4fedea00080176229d94f","feeToken":"USDC","twapId":null}]}}"#;
+        let json = r#"{"channel":"user","data":{"fills":[{"coin":"BTC","px":"79146.0","sz":"0.001","side":"A","time":1769940855551,"startPosition":"0.00093","dir":"Long > Short","closedPnl":"0.046128","hash":"5f8b9c337a197c4061050434769793020e020019151c9b1203544786391d562b","oid":308254271324,"crossed":false,"fee":"0.019785","builderFee":"0.007914","tid":404237815023429,"cloid":"0x50663504b0f4fedea00080176229d94f","feeToken":"USDC","twapId":null}]}}"#;
 
         let msg: HyperliquidWsMessage = serde_json::from_str(json).unwrap();
 

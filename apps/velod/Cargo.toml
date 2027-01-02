@@ -42,6 +42,8 @@ velo-venues.workspace = true
 velo-venues-core.workspace = true
 
 [dev-dependencies]
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
+hex = "0.4"
 velo-backtest = { workspace = true, features = ["test-support"] }
 velo-command = { workspace = true, features = ["test-support"] }
 arrow-array = "60.2"

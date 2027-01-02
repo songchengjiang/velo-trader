@@ -229,10 +229,7 @@ mod tests {
 
     #[rstest]
     fn test_sign_request_l1_action() {
-        let private_key = EvmPrivateKey::new(
-            "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
-        )
-        .unwrap();
+        let private_key = EvmPrivateKey::new(crate::test_wallet::KEY.as_str()).unwrap();
         let signer = HyperliquidEip712Signer::new(&private_key).unwrap();
         let debug = format!("{signer:?}");
 
@@ -262,10 +259,7 @@ mod tests {
     // L1 sign with neither field set must error, not panic on missing input
     #[rstest]
     fn test_sign_l1_rejects_when_action_and_bytes_missing() {
-        let private_key = EvmPrivateKey::new(
-            "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
-        )
-        .unwrap();
+        let private_key = EvmPrivateKey::new(crate::test_wallet::KEY.as_str()).unwrap();
         let signer = HyperliquidEip712Signer::new(&private_key).unwrap();
 
         let request = SignRequest {
@@ -296,15 +290,7 @@ mod tests {
             num: u64,
         }
 
-        let python_quantity_hex = |value: &str| {
-            let digits = value.trim_start_matches("0x").trim_start_matches('0');
-            format!("0x{}", if digits.is_empty() { "0" } else { digits })
-        };
-
-        let private_key = EvmPrivateKey::new(
-            "0x0123456789012345678901234567890123456789012345678901234567890123",
-        )
-        .unwrap();
+        let private_key = EvmPrivateKey::new(crate::test_wallet::KEY.as_str()).unwrap();
         let signer = HyperliquidEip712Signer::new(&private_key).unwrap();
         let action_bytes = rmp_serde::to_vec_named(&DummyAction {
             action_type: "dummy",
@@ -321,27 +307,54 @@ mod tests {
             expires_after: None,
         };
 
-        let mainnet = signer.sign_l1_action(&request(false)).unwrap();
-        assert_eq!(
-            python_quantity_hex(mainnet.r.expose_secret()),
-            "0x53749d5b30552aeb2fca34b530185976545bb22d0b3ce6f62e31be961a59298"
+        let mainnet = check_sdk_vector(
+            &signer,
+            &request(false),
+            "53749d5b30552aeb2fca34b530185976545bb22d0b3ce6f62e31be961a59298",
+            "755c40ba9bf05223521753995abb2f73ab3229be8ec921f350cb447e384d8ed8",
+            27,
         );
-        assert_eq!(
-            mainnet.s.expose_secret(),
-            "0x755c40ba9bf05223521753995abb2f73ab3229be8ec921f350cb447e384d8ed8"
+        let testnet = check_sdk_vector(
+            &signer,
+            &request(true),
+            "542af61ef1f429707e3c76c5293c80d01f74ef853e34b76efffcb57e574f9510",
+            "17b8b32f086e8cdede991f1e2c529f5dd5297cbe8128500e00cbaf766204a613",
+            28,
         );
-        assert_eq!(mainnet.v, 27);
+        assert_eq!(mainnet, testnet);
+    }
 
-        let testnet = signer.sign_l1_action(&request(true)).unwrap();
+    // Preserve the public SDK signature vectors without embedding their signing keys.
+    // Check both the SDK signature and a fresh local signature over the same digest.
+    fn check_sdk_vector(
+        signer: &HyperliquidEip712Signer,
+        request: &SignRequest,
+        r: &str,
+        s: &str,
+        v: u64,
+    ) -> Address {
+        let agent = Agent {
+            source: if request.is_testnet { "b" } else { "a" }.into(),
+            connectionId: signer.compute_connection_id(request).unwrap(),
+        };
+        let hash = agent.eip712_signing_hash(&signer.domain);
+        let recover = |r: &str, s: &str, v: u64| {
+            let r = r.trim_start_matches("0x");
+            let s = s.trim_start_matches("0x");
+            let wire = format!("0x{r:0>64}{s:0>64}{v:02x}");
+            let sig = wire.parse::<alloy_primitives::Signature>().unwrap();
+            sig.recover_address_from_prehash(&hash).unwrap()
+        };
+        let local = signer.sign_l1_action(request).unwrap();
         assert_eq!(
-            testnet.r.expose_secret(),
-            "0x542af61ef1f429707e3c76c5293c80d01f74ef853e34b76efffcb57e574f9510"
+            recover(
+                local.r.expose_secret(),
+                local.s.expose_secret(),
+                local.v.into()
+            ),
+            signer.signer.address()
         );
-        assert_eq!(
-            testnet.s.expose_secret(),
-            "0x17b8b32f086e8cdede991f1e2c529f5dd5297cbe8128500e00cbaf766204a613"
-        );
-        assert_eq!(testnet.v, 28);
+        recover(r, s, v)
     }
 
     #[rstest]
@@ -364,10 +377,7 @@ mod tests {
         let action: HyperliquidExchangeAction =
             serde_json::from_value(case["input"].clone()).unwrap();
         let action_bytes = rmp_serde::to_vec_named(&action).unwrap();
-        let key = EvmPrivateKey::new(
-            "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
-        )
-        .unwrap();
+        let key = EvmPrivateKey::new(crate::test_wallet::KEY.as_str()).unwrap();
         let signer = HyperliquidEip712Signer::new(&key).unwrap();
 
         let request = SignRequest {
@@ -381,8 +391,6 @@ mod tests {
         };
 
         let connection_id = signer.compute_connection_id(&request).unwrap();
-        let signature = signer.sign_l1_action(&request).unwrap();
-
         let expected_signature = &case[if is_testnet {
             "testnet_signature"
         } else {
@@ -410,17 +418,22 @@ mod tests {
             hex::encode(connection_id),
             case["connection_id"].as_str().unwrap()
         );
-        assert_eq!(signature.r.expose_secret(), expected_r);
-        assert_eq!(signature.s.expose_secret(), expected_s);
-        assert_eq!(signature.v, expected_signature["v"].as_u64().unwrap());
+        let reference = check_sdk_vector(
+            &signer,
+            &request,
+            &expected_r,
+            &expected_s,
+            expected_signature["v"].as_u64().unwrap(),
+        );
+        assert_eq!(
+            format!("{reference:#x}"),
+            "0x1be31a94361a391bbafb2a4ccd704f57dc04d4bb"
+        );
     }
 
     #[rstest]
     fn test_sign_user_signed_returns_error() {
-        let private_key = EvmPrivateKey::new(
-            "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
-        )
-        .unwrap();
+        let private_key = EvmPrivateKey::new(crate::test_wallet::KEY.as_str()).unwrap();
         let signer = HyperliquidEip712Signer::new(&private_key).unwrap();
 
         let request = SignRequest {
@@ -447,10 +460,7 @@ mod tests {
         // MsgPack bytes: 83a474797065a56f72646572a66f72646572739186a16100a162c3a170a53530303030a173a3302e31a172c2a17481a56c696d697481a3746966a3477463a867726f7570696e67a26e61
         // Connection ID: 207b9fb52defb524f5a7f1c80f069ff8b58556b018532401de0e1342bcb13b40
 
-        let private_key = EvmPrivateKey::new(
-            "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
-        )
-        .unwrap();
+        let private_key = EvmPrivateKey::new(crate::test_wallet::KEY.as_str()).unwrap();
         let signer = HyperliquidEip712Signer::new(&private_key).unwrap();
 
         // NOTE: json! macro sorts keys alphabetically, but Python preserves insertion order.
@@ -569,10 +579,7 @@ mod tests {
 
     #[rstest]
     fn test_connection_id_includes_expires_after_when_present() {
-        let private_key = EvmPrivateKey::new(
-            "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
-        )
-        .unwrap();
+        let private_key = EvmPrivateKey::new(crate::test_wallet::KEY.as_str()).unwrap();
         let signer = HyperliquidEip712Signer::new(&private_key).unwrap();
 
         let typed_action = HyperliquidExchangeAction::Order {
@@ -619,10 +626,7 @@ mod tests {
 
     #[rstest]
     fn test_connection_id_with_vault_matches_reference() {
-        let private_key = EvmPrivateKey::new(
-            "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
-        )
-        .unwrap();
+        let private_key = EvmPrivateKey::new(crate::test_wallet::KEY.as_str()).unwrap();
         let signer = HyperliquidEip712Signer::new(&private_key).unwrap();
 
         let typed_action = HyperliquidExchangeAction::Order {
@@ -669,10 +673,7 @@ mod tests {
         // Test with CLOID included - this is what production actually sends.
         // The key difference: production always includes a cloid field.
 
-        let private_key = EvmPrivateKey::new(
-            "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
-        )
-        .unwrap();
+        let private_key = EvmPrivateKey::new(crate::test_wallet::KEY.as_str()).unwrap();
         let _signer = HyperliquidEip712Signer::new(&private_key).unwrap();
 
         // Create a cloid - this is how Python SDK expects it
@@ -776,10 +777,7 @@ mod tests {
 
     #[rstest]
     fn test_production_like_order_with_deterministic_cloid() {
-        let private_key = EvmPrivateKey::new(
-            "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
-        )
-        .unwrap();
+        let private_key = EvmPrivateKey::new(crate::test_wallet::KEY.as_str()).unwrap();
         let signer = HyperliquidEip712Signer::new(&private_key).unwrap();
 
         // Production-like values

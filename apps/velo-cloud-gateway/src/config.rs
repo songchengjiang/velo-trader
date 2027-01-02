@@ -39,7 +39,22 @@ pub struct GatewayConfig {
     #[serde(default)]
     pub idle_policy: IdlePolicyConfig,
     pub runtime: SandboxRuntimeConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secrets: Option<GatewaySecretsConfig>,
     pub tenants: Vec<TenantRecord>,
+}
+/// Maps opaque tenant references to per-environment ciphertext. The
+/// standalone local provider reads the 32-byte KEK from a separate pipe.
+#[derive(Clone, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct GatewaySecretsConfig {
+    pub kek_id: String,
+    pub envelopes: BTreeMap<String, BTreeMap<String, crate::kms::EncryptedCredentialEnvelope>>,
+}
+impl fmt::Debug for GatewaySecretsConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("GatewaySecretsConfig([redacted])")
+    }
 }
 fn metrics_default() -> Option<SocketAddr> {
     Some(([127, 0, 0, 1], 9464).into())

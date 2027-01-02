@@ -49,7 +49,16 @@ use velod::{
     live_host::{LiveNodeHost, LiveNodeHostConfig},
 };
 
-const TEST_PRIVATE_KEY: &str = "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+static TEST_PRIVATE_KEY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    loop {
+        let mut bytes = [0u8; 32];
+        aws_lc_rs::rand::fill(&mut bytes).unwrap();
+        let secret = format!("0x{}", hex::encode(bytes));
+        if velo_venues::credentials::derive_evm_signer_address(&secret).is_ok() {
+            break secret;
+        }
+    }
+});
 
 #[derive(Default)]
 struct MockState {

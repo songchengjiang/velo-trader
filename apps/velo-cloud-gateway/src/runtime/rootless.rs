@@ -11,6 +11,22 @@ pub(super) struct Container {
     // Only ever remove a container identified by our own private cidfile.
     id_dir: tempfile::TempDir,
 }
+fn engine_command(engine: &std::path::Path) -> Command {
+    let mut cmd = Command::new(engine);
+    cmd.env_clear();
+    for name in [
+        "PATH",
+        "HOME",
+        "USER",
+        "XDG_RUNTIME_DIR",
+        "DBUS_SESSION_BUS_ADDRESS",
+    ] {
+        if let Some(value) = std::env::var_os(name) {
+            cmd.env(name, value);
+        }
+    }
+    cmd
+}
 impl Container {
     pub(super) async fn remove(&self) -> io::Result<()> {
         let file = self.id_dir.path().join("cid");
@@ -19,7 +35,7 @@ impl Container {
         }
         let status = timeout(
             Duration::from_secs(3),
-            Command::new(&self.engine)
+            engine_command(&self.engine)
                 .args(["rm", "--force", "--ignore", "--cidfile"])
                 .arg(file)
                 .kill_on_drop(true)
@@ -137,7 +153,8 @@ impl RootlessContainerRuntime {
             "--shutdown-on-stdin-eof".into(),
         ];
         if spec.live {
-            args.push("--live".into());
+            args.insert(1, "--preserve-fds=1".into());
+            args.extend(["--live".into(), "--credentials-fd=3".into()]);
         }
         args.extend(self.extra_velod_args.iter().cloned());
         Ok(args)
@@ -145,9 +162,9 @@ impl RootlessContainerRuntime {
 }
 impl SandboxRuntime for RootlessContainerRuntime {
     #[cfg(target_os = "linux")]
-    async fn start_sandbox(&self, spec: &SandboxLaunchSpec<'_>) -> io::Result<RunningSandbox> {
+    async fn start_sandbox(&self, spec: SandboxLaunchSpec<'_>) -> io::Result<RunningSandbox> {
         use super::BackendEndpoint;
-        let mut args = self.arguments(spec)?;
+        let mut args = self.arguments(&spec)?;
         // SAFETY: these calls only read the gateway's effective user and group.
         let ids = unsafe { (libc::geteuid(), libc::getegid()) };
         if ids != (self.container_uid, self.container_gid) || crate::config::loopback_only() {
@@ -171,13 +188,13 @@ impl SandboxRuntime for RootlessContainerRuntime {
                 container.id_dir.path().join("cid").display()
             ),
         );
-        let child = Command::new(&self.engine_bin)
-            .args(args)
+        let mut cmd = engine_command(&self.engine_bin);
+        cmd.args(args)
             .kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
+            .stderr(Stdio::null());
+        let child = spec.injection.spawn(cmd, spec.live)?;
         Ok(RunningSandbox {
             endpoint: BackendEndpoint::DirectUnix(socket),
             child,
@@ -185,7 +202,7 @@ impl SandboxRuntime for RootlessContainerRuntime {
         })
     }
     #[cfg(not(target_os = "linux"))]
-    async fn start_sandbox(&self, _: &SandboxLaunchSpec<'_>) -> io::Result<RunningSandbox> {
+    async fn start_sandbox(&self, _: SandboxLaunchSpec<'_>) -> io::Result<RunningSandbox> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "rootless containers require Linux",

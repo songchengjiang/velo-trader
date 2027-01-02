@@ -64,7 +64,16 @@ use velo_venues::{
     VenueEnvironment,
 };
 
-const TEST_PRIVATE_KEY: &str = "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+static TEST_PRIVATE_KEY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    loop {
+        let mut bytes = [0u8; 32];
+        aws_lc_rs::rand::fill(&mut bytes).unwrap();
+        let secret = format!("0x{}", hex::encode(bytes));
+        if velo_venues::credentials::derive_evm_signer_address(&secret).is_ok() {
+            break secret;
+        }
+    }
+});
 const TEST_ACCOUNT_ADDR: &str = "0x1111111111111111111111111111111111111111";
 
 #[tokio::test]
@@ -496,7 +505,7 @@ async fn build_connected_harness(
     let config = HyperliquidExecutionClientConfig::builder()
         .account_id(account_id)
         .environment(HyperliquidEnvironment::Testnet)
-        .private_key(TEST_PRIVATE_KEY.into())
+        .private_key(TEST_PRIVATE_KEY.as_str().into())
         .account_address(TEST_ACCOUNT_ADDR.to_string())
         .base_url_http(http_url.clone())
         .base_url_exchange(exchange_url)

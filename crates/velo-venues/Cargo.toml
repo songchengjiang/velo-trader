@@ -17,15 +17,25 @@ nautilus-network.workspace = true
 rust_decimal.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+hex = "0.4"
+k256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
+sha3 = "0.11"
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync", "time"] }
+subtle = "2.6"
+zeroize = { version = "1.9", features = ["derive"] }
 ustr.workspace = true
 velo-venues-core.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
+
 [dev-dependencies]
+alloy = { version = "2.6.1", default-features = false, features = ["signer-local"] }
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
 futures-util = { version = "0.3", features = ["sink"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt", "time", "test-util"] }

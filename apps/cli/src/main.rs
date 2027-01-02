@@ -49,7 +49,7 @@ const NUKE_CLI_TIMEOUT: Duration =
     name = "velo",
     version,
     about = "Velo HFT command-line interface and interactive REPL",
-    after_help = format!("Lifecycle Commands:\n  start     Start or attach to velod and open an interactive REPL (velo start [OPTIONS])\n  stop      Gracefully stop the selected velod daemon (velo stop [--environment <ENV>])\n  status    Show the selected velod daemon status (velo status [--environment <ENV>])\n  data      List and pull historical market data from a velo-collector endpoint (velo data <ls|pull>)\n  auth      Authenticate with Velo Cloud credentials (velo auth <login|status|logout>)\n  profile   Manage local and cloud routing profiles (velo profile <ls|use|show>)\n  help      Show typed trading command grammar (velo help [COMMAND])\n\n{}", strat::HELP)
+    after_help = format!("Lifecycle Commands:\n  start     Start or attach to velod and open an interactive REPL (velo start [OPTIONS])\n  stop      Gracefully stop the selected velod daemon (velo stop [--environment <ENV>])\n  status    Show the selected velod daemon status (velo status [--environment <ENV>])\n  data      List and pull historical market data from a velo-collector endpoint (velo data <ls|pull>)\n  auth      Authenticate with Velo Cloud credentials (velo auth <login|status|logout|check-agent>)\n  profile   Manage local and cloud routing profiles (velo profile <ls|use|show>)\n  help      Show typed trading command grammar (velo help [COMMAND])\n\n{}", strat::HELP)
 )]
 pub(crate) struct Options {
     #[command(flatten)]

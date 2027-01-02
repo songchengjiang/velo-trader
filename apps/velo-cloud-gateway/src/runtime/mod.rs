@@ -72,12 +72,12 @@ impl RunningSandbox {
 pub trait SandboxRuntime: Send + Sync {
     fn start_sandbox(
         &self,
-        spec: &SandboxLaunchSpec<'_>,
+        spec: SandboxLaunchSpec<'_>,
     ) -> impl Future<Output = io::Result<RunningSandbox>> + Send;
 }
 
 impl SandboxRuntime for SandboxRuntimeConfig {
-    async fn start_sandbox(&self, spec: &SandboxLaunchSpec<'_>) -> io::Result<RunningSandbox> {
+    async fn start_sandbox(&self, spec: SandboxLaunchSpec<'_>) -> io::Result<RunningSandbox> {
         match self {
             Self::RootlessContainer(config) => config.start_sandbox(spec).await,
             Self::LocalProcess(config) => config.start_sandbox(spec).await,

@@ -670,6 +670,18 @@ impl HyperliquidRawHttpClient {
         self.send_info_request(&request).await
     }
 
+    /// Check API wallet authorization once, requiring HTTP 200.
+    pub async fn info_extra_agents(&self, user: &str) -> Result<Value> {
+        require_loopback(&self.base_info).map_err(Error::bad_request)?;
+        let request = InfoRequest::extra_agents(user);
+        self.info_limiter.acquire(info_base_weight(&request)).await;
+        let response = self.http_roundtrip_info(&request).await?;
+        if response.status.as_u16() != 200 || response.body.len() > 64 * 1024 {
+            return Err(Error::bad_request("Agent authorization unavailable"));
+        }
+        serde_json::from_slice(&response.body).map_err(Error::Serde)
+    }
+
     /// Get the account abstraction mode for a user.
     pub async fn info_user_abstraction(&self, user: &str) -> Result<Value> {
         let request = InfoRequest::user_abstraction(user);
@@ -5249,8 +5261,7 @@ mod tests {
         signing::{HyperliquidActionType, HyperliquidEip712Signer, SignRequest, nonce::TimeNonce},
     };
 
-    const TEST_PRIVATE_KEY: &str =
-        "0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+    use crate::test_wallet::KEY as TEST_PRIVATE_KEY;
 
     #[rstest]
     #[case::perp(vec![HyperliquidProductType::Perp])]
@@ -5464,9 +5475,14 @@ mod tests {
         #[values(None, Some("0x1234567890123456789012345678901234567890"))] vault: Option<&str>,
         #[values(None, Some(1_900_000_000_000))] expires_after: Option<u64>,
     ) {
-        let mut client =
-            HyperliquidHttpClient::from_credentials(TEST_PRIVATE_KEY, vault, environment, 5, None)
-                .unwrap();
+        let mut client = HyperliquidHttpClient::from_credentials(
+            TEST_PRIVATE_KEY.as_str(),
+            vault,
+            environment,
+            5,
+            None,
+        )
+        .unwrap();
         Arc::get_mut(&mut client.inner).unwrap().nonce_manager = None;
 
         let action = HyperliquidExchangeAction::UsdClassTransfer {
@@ -5494,9 +5510,14 @@ mod tests {
     ) {
         let (addr, count, server) =
             start_retry_server(RetryFailure::Response(400), usize::MAX, None).await;
-        let mut client =
-            HyperliquidHttpClient::from_credentials(TEST_PRIVATE_KEY, None, environment, 5, None)
-                .unwrap();
+        let mut client = HyperliquidHttpClient::from_credentials(
+            TEST_PRIVATE_KEY.as_str(),
+            None,
+            environment,
+            5,
+            None,
+        )
+        .unwrap();
         client.set_base_exchange_url(format!("http://{addr}/exchange"));
 
         let action = HyperliquidExchangeAction::UsdClassTransfer {
@@ -5533,14 +5554,19 @@ mod tests {
         let case = &fixture["cases"][case_index];
         let action: HyperliquidExchangeAction =
             serde_json::from_str(case["json"].as_str().unwrap()).unwrap();
-        let client =
-            HyperliquidHttpClient::from_credentials(TEST_PRIVATE_KEY, None, environment, 60, None)
-                .unwrap();
+        let client = HyperliquidHttpClient::from_credentials(
+            TEST_PRIVATE_KEY.as_str(),
+            None,
+            environment,
+            60,
+            None,
+        )
+        .unwrap();
         let expires_after = Some(1_900_000_000_000);
         let request = client
             .sign_action_exec_request(&action, expires_after)
             .unwrap();
-        let key = EvmPrivateKey::new(TEST_PRIVATE_KEY).unwrap();
+        let key = EvmPrivateKey::new(TEST_PRIVATE_KEY.as_str()).unwrap();
         let signer = HyperliquidEip712Signer::new(&key).unwrap();
         let expected_bytes = hex::decode(case["msgpack"].as_str().unwrap()).unwrap();
 
@@ -5730,7 +5756,7 @@ mod tests {
     ) {
         let (addr, count, server) = start_retry_server(failure, usize::MAX, Some("0")).await;
         let mut client = HyperliquidHttpClient::from_credentials(
-            TEST_PRIVATE_KEY,
+            TEST_PRIVATE_KEY.as_str(),
             None,
             HyperliquidEnvironment::Testnet,
             1,

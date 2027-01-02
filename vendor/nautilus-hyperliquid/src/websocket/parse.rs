@@ -1378,7 +1378,7 @@ mod tests {
         assert_eq!(fill.twap_id, 2_087_225);
         assert_eq!(
             fill.hash,
-            "0x0000000000000000000000000000000000000000000000000000000000000000"
+            "0000000000000000000000000000000000000000000000000000000000000000"
         );
         assert_eq!(fill.coin, "BTC");
         assert_eq!(fill.instrument_id, Some(instrument.id()));

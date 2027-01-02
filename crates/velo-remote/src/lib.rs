@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-Velo-Proprietary
 //! Authenticated remote transport for the Velo client and gateway.
+pub mod agent_wallet;
 mod client;
 pub mod device_auth;
 mod endpoint;

@@ -40,6 +40,10 @@ pub enum RemoteHandshakeErrorCode {
     WakeTimeout,
     TooManySessions,
     RateLimited,
+    MasterWalletForbidden,
+    AgentWalletUnauthorized,
+    AgentWalletExpired,
+    CredentialInjectionFailed,
     GatewayUnavailable,
 }
 
@@ -114,5 +118,21 @@ impl SecretToken {
             ));
         }
         Ok(())
+    }
+}
+
+impl RemoteHandshakeErrorCode {
+    /// Use the same fixed guidance on either side of the trust boundary.
+    pub fn credential_guidance(self) -> Option<String> {
+        use crate::agent_wallet::AgentWalletError;
+        Some(match self {
+            Self::MasterWalletForbidden => AgentWalletError::MasterWalletForbidden.to_string(),
+            Self::AgentWalletUnauthorized => AgentWalletError::Unauthorized.to_string(),
+            Self::AgentWalletExpired => AgentWalletError::Expired.to_string(),
+            Self::CredentialInjectionFailed => {
+                "Check the remote credential envelope and key configuration".into()
+            }
+            _ => return None,
+        })
     }
 }

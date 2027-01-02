@@ -1002,11 +1002,8 @@ mod tests {
 
     #[rstest]
     fn test_signature_serialization_and_debug_redaction() {
-        let signature = HyperliquidSignature::new(
-            "0x1111111111111111111111111111111111111111111111111111111111111111".to_string(),
-            "0x2222222222222222222222222222222222222222222222222222222222222222".to_string(),
-            27,
-        );
+        let signature =
+            HyperliquidSignature::new(format!("0x{:064x}", 1), format!("0x{:064x}", 2), 27);
         let wire = serde_json::to_value(&signature).unwrap();
         let debug = format!("{signature:?}");
 

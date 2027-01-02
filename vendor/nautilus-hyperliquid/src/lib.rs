@@ -94,3 +94,14 @@ pub use crate::{
     http::client::HyperliquidHttpClient,
     websocket::client::HyperliquidWebSocketClient,
 };
+
+#[cfg(test)]
+mod test_wallet {
+    use alloy::signers::local::PrivateKeySigner;
+    use std::sync::LazyLock;
+
+    static SIGNER: LazyLock<PrivateKeySigner> = LazyLock::new(PrivateKeySigner::random);
+    pub(crate) static KEY: LazyLock<String> = LazyLock::new(|| format!("{:#x}", SIGNER.to_bytes()));
+    pub(crate) static ADDRESS: LazyLock<String> =
+        LazyLock::new(|| format!("{:#x}", SIGNER.address()));
+}

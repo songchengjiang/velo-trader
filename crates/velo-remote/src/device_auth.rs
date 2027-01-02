@@ -96,26 +96,7 @@ pub async fn authorize(
     ca: Option<&Path>,
     prompt: impl FnOnce(&str, &str),
 ) -> Result<Grant, CommandError> {
-    let mut url = validate_endpoint(endpoint)?;
-    let host = url
-        .host_str()
-        .ok_or_else(failed)?
-        .trim_matches(['[', ']'])
-        .to_owned();
-    guard(&host)?;
-    // Pin localhost before Hyper resolves it, retaining the original TLS identity.
-    let connector = HttpsConnectorBuilder::new()
-        .with_tls_config(tls_config(ca)?)
-        .https_or_http();
-    let connector = if host == "localhost" {
-        url.set_host(Some("127.0.0.1")).map_err(|_| failed())?;
-        connector.with_server_name_resolver(FixedServerNameResolver::new(
-            "localhost".try_into().map_err(|_| failed())?,
-        ))
-    } else {
-        connector
-    };
-    let http = Client::builder(TokioExecutor::new()).build(connector.enable_http1().build());
+    let (http, url) = http_endpoint(endpoint, ca)?;
     let (ok, device): (_, Device) = post(
         &http,
         &url,
@@ -172,4 +153,31 @@ pub async fn authorize(
     })
     .await
     .map_err(|_| expired())?
+}
+
+pub(crate) fn http_endpoint(
+    endpoint: &str,
+    ca: Option<&Path>,
+) -> Result<(Http, Url), CommandError> {
+    let mut url = validate_endpoint(endpoint)?;
+    let host = url
+        .host_str()
+        .ok_or_else(failed)?
+        .trim_matches(['[', ']'])
+        .to_owned();
+    guard(&host)?;
+    // Pin localhost before Hyper resolves it, retaining the original TLS identity.
+    let connector = HttpsConnectorBuilder::new()
+        .with_tls_config(tls_config(ca)?)
+        .https_or_http();
+    let connector = if host == "localhost" {
+        url.set_host(Some("127.0.0.1")).map_err(|_| failed())?;
+        connector.with_server_name_resolver(FixedServerNameResolver::new(
+            "localhost".try_into().map_err(|_| failed())?,
+        ))
+    } else {
+        connector
+    };
+    let http = Client::builder(TokioExecutor::new()).build(connector.enable_http1().build());
+    Ok((http, url))
 }

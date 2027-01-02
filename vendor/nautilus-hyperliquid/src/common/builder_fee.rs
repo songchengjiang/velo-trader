@@ -488,17 +488,16 @@ mod tests {
 
     use super::*;
 
-    // Well-known development key (hardhat/anvil account 0)
-    const TEST_PK: &str = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
-    const TEST_ADDRESS: &str = "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266";
+    use crate::test_wallet::ADDRESS as TEST_ADDRESS;
+    use crate::test_wallet::KEY as TEST_PK;
 
     #[rstest]
-    fn test_derive_address_known_key() {
-        let pk = EvmPrivateKey::new(TEST_PK).unwrap();
+    fn test_derive_address_matches_signer() {
+        let pk = EvmPrivateKey::new(TEST_PK.as_str()).unwrap();
 
         let address = derive_address(&pk).unwrap();
 
-        assert_eq!(address, TEST_ADDRESS);
+        assert_eq!(address, TEST_ADDRESS.as_str());
     }
 
     #[rstest]
@@ -522,7 +521,7 @@ mod tests {
 
     #[rstest]
     fn test_sign_approve_builder_fee_recovers_signer() {
-        let pk = EvmPrivateKey::new(TEST_PK).unwrap();
+        let pk = EvmPrivateKey::new(TEST_PK.as_str()).unwrap();
         let nonce = 1_700_000_000_000;
 
         let signature = sign_approve_builder_fee(&pk, false, nonce, ZERO_FEE_RATE).unwrap();
@@ -541,7 +540,7 @@ mod tests {
             format!("0x{:064x}", direct.s())
         );
         assert_eq!(signature.v, if direct.v() { 28 } else { 27 });
-        assert_eq!(format!("{recovered:#x}"), TEST_ADDRESS);
+        assert_eq!(format!("{recovered:#x}"), TEST_ADDRESS.as_str());
     }
 
     #[rstest]

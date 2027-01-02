@@ -57,6 +57,7 @@ pub fn config(root: &Path, token: &str, id: &str, idle_ms: u64) -> GatewayConfig
 
 pub struct Client {
     dir: PathBuf,
+    pub environment: &'static str,
     ns: String,
     token: String,
 }
@@ -80,11 +81,12 @@ impl Client {
         }
         Self {
             dir,
+            environment: "paper",
             ns,
             token: token.into(),
         }
     }
-    async fn run(&self, args: &[&str], input: &str) -> Value {
+    pub async fn raw(&self, args: &[&str], input: &str) -> Value {
         let mut cmd = Command::new(binary("velo"));
         cmd.current_dir(&self.dir)
             .env_clear()
@@ -96,7 +98,13 @@ impl Client {
             .env("VELO_ALIASES_FILE", self.dir.join("aliases.json"))
             .env("VELO_DAEMON_BIN", self.dir.join("no-local-daemon"))
             .env("VELO_VELOT_BIN", binary("velot"))
-            .args(["--target", "cloud", "--environment", "paper", "--json"])
+            .args([
+                "--target",
+                "cloud",
+                "--environment",
+                self.environment,
+                "--json",
+            ])
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -134,6 +142,10 @@ impl Client {
         let err = String::from_utf8_lossy(&result.stderr);
         assert!(!out.contains(&self.token) && !err.contains(&self.token));
         let row: Value = serde_json::from_str(&out).unwrap_or_else(|_| panic!("{out} {err}"));
+        row
+    }
+    async fn run(&self, args: &[&str], input: &str) -> Value {
+        let row = self.raw(args, input).await;
         if row["command"] != "status" {
             assert_eq!(row["ok"], true, "{row}");
         }

@@ -39,9 +39,23 @@ fn production_policies_and_container_contract() {
         tenant_id: "tenant-alpha",
         environment: Environment::Paper,
         live: false,
-        injection: PreparedSecretInjection,
+        injection: PreparedSecretInjection::default(),
     };
     let args = runtime.arguments(&spec).unwrap();
+    let live = runtime
+        .arguments(&SandboxLaunchSpec {
+            tenant_id: "tenant-alpha",
+            environment: Environment::Testnet,
+            live: true,
+            injection: PreparedSecretInjection::default(),
+        })
+        .unwrap();
+    assert!(live.iter().any(|a| a == "--preserve-fds=1"));
+    assert!(live.iter().any(|a| a == "--credentials-fd=3"));
+    assert!(
+        live.iter()
+            .all(|a| !a.contains("_PK") && !a.contains("agent_secret"))
+    );
     let shared = [
         "--userns=keep-id",
         "--read-only",
