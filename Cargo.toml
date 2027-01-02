@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "apps/cli",
+    "apps/velo-cloud-gateway",
     "crates/velo-backtest",
     "apps/velod",
     "apps/velot",

@@ -1,0 +1,10 @@
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 velod \
+    && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin velod \
+    && install -d -m 0700 -o velod -g velod /run/velo-runtime /var/lib/velo
+COPY --chmod=0555 velod /usr/local/bin/velod
+USER 10001:10001
+ENV VELO_DATA_DIR=/var/lib/velo XDG_RUNTIME_DIR=/run/velo-runtime
+ENTRYPOINT ["/usr/local/bin/velod"]

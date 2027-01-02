@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "listen_addr": "127.0.0.1:8443",
+  "metrics_addr": "127.0.0.1:9464",
+  "tls": {
+    "kind": "pem_files",
+    "cert_path": "/etc/velo/tls/server-chain.pem",
+    "key_path": "/etc/velo/tls/server-key.pem"
+  },
+  "runtime": {
+    "kind": "rootless_container",
+    "engine_bin": "/usr/bin/podman",
+    "image": "registry.example.invalid/velo/velod:release",
+    "container_uid": 10001,
+    "container_gid": 10001,
+    "network_mode": "ns:/run/netns/velo-{tenant_id}-{env}"
+  },
+  "tenants": [
+    {
+      "tenant_id": "tenant-demo",
+      "status": "disabled",
+      "token_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "allowed_environments": ["paper"]
+    }
+  ]
+}

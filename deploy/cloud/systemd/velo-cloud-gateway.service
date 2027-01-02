@@ -1,0 +1,21 @@
+[Unit]
+ConditionUser=!root
+Description=Velo tenant gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStartPre=/usr/local/bin/velo-cloud-gateway --config /etc/velo/gateway.json --validate-config
+ExecStart=/usr/local/bin/velo-cloud-gateway --config /etc/velo/gateway.json
+Restart=on-failure
+RestartSec=5
+KillMode=mixed
+TimeoutStopSec=45
+LimitNOFILE=65536
+UMask=0077
+Delegate=yes
+LimitCORE=0
+
+[Install]
+WantedBy=default.target

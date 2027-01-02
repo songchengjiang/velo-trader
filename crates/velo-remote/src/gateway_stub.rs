@@ -55,21 +55,34 @@ impl GatewaySession {
     }
 }
 
-pub async fn accept(
+/// Enforce the shared TLS policy and read exactly one bounded IPC v8 handshake.
+pub async fn read_handshake(
     tcp: TcpStream,
     tls: &TlsAcceptor,
-    backend: &impl GatewayBackend,
+    deadline: Duration,
 ) -> io::Result<GatewaySession> {
-    let mut stream = timeout(Duration::from_secs(3), tls.accept(tcp)).await??;
+    let mut stream = timeout(deadline, tls.accept(tcp)).await??;
     if stream.get_ref().1.alpn_protocol() != Some(VELO_RPC_ALPN)
         || stream.get_ref().1.protocol_version() != Some(rustls::ProtocolVersion::TLSv1_3)
     {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let mut handshake: RemoteHandshake = timeout(Duration::from_secs(3), read_frame(&mut stream))
+    let handshake: RemoteHandshake = timeout(deadline, read_frame(&mut stream))
         .await?
         .map_err(|_| io::ErrorKind::InvalidData)?
         .ok_or(io::ErrorKind::UnexpectedEof)?;
+    Ok(GatewaySession { handshake, stream })
+}
+
+pub async fn accept(
+    tcp: TcpStream,
+    tls: &TlsAcceptor,
+    backend: &impl GatewayBackend,
+) -> io::Result<GatewaySession> {
+    let GatewaySession {
+        mut stream,
+        mut handshake,
+    } = read_handshake(tcp, tls, Duration::from_secs(3)).await?;
     let result = if handshake.version != REMOTE_HANDSHAKE_VERSION {
         Err(Code::UnsupportedVersion)
     } else if handshake.environment == Environment::Backtest {

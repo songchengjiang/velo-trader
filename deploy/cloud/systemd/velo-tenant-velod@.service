@@ -1,0 +1,28 @@
+[Unit]
+ConditionUser=!root
+Description=Isolated Velo Paper daemon for %i
+After=network-online.target
+
+[Service]
+Type=simple
+UMask=0077
+MemoryMax=384M
+MemorySwapMax=0
+CPUQuota=100%
+TasksMax=64
+OOMPolicy=kill
+LimitCORE=0
+Restart=no
+ExecStart=/usr/bin/podman run --rm --pull=never --name=velo-%i-paper \
+    --userns=keep-id --user %U:%G --read-only --cap-drop=ALL \
+    --security-opt=no-new-privileges --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m \
+    --memory=384m --memory-swap=384m --cpus=1.0 --pids-limit=64 \
+    --network=ns:/run/netns/velo-%i-paper \
+    -e XDG_RUNTIME_DIR=/run/velo-runtime -e VELO_DATA_DIR=/var/lib/velo \
+    -v /run/velo-tenants/%i:/run/velo-runtime/velo-ipc-%U:rw,nosuid,nodev,noexec \
+    -v /var/lib/velo-tenants/%i:/var/lib/velo:rw,nosuid,nodev,noexec \
+    registry.example.invalid/velo/velod:release --environment paper
+ExecStop=/usr/bin/podman stop --time=10 velo-%i-paper
+
+[Install]
+WantedBy=default.target

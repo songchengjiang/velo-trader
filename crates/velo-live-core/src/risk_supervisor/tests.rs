@@ -191,6 +191,7 @@ fn checkpoint_failure_closes_openings_and_unclean_restart_requires_acknowledgeme
     let gate = LiveRiskSupervisor::with_store(store.clone(), None).unwrap();
     assert!(gate.is_paused());
     gate.on_equity_update(104.into());
+    assert_eq!(opening_result(&gate).as_deref(), Some("risk_breach_halted"));
     gate.set_paused(false, None).unwrap();
     assert!(!gate.is_paused());
     gate.flush_risk_state().unwrap();

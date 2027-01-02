@@ -7135,6 +7135,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "velo-cloud-gateway"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "bytes",
+ "clap",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "velo-command",
+ "velo-remote",
+ "velo-storage",
+ "zeroize",
+]
+
+[[package]]
 name = "velo-command"
 version = "0.1.0"
 dependencies = [
